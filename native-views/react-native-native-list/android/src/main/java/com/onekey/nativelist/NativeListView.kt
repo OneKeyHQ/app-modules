@@ -2205,6 +2205,7 @@ class NativeListView(
     adapter.onRowPress = ::handleRowPress
     adapter.onAction = ::handleAction
     adapter.onBindingInvalidated = ::handleBindingInvalidated
+    adapter.onContextMenu = ::showContextMenu
     adapter.checkboxState = ::resolveCheckboxState
     stickyHeaderView.onRowPress = ::handleRowPress
     stickyHeaderView.onAction = ::handleAction
@@ -3964,7 +3965,7 @@ class NativeListView(
   )
 
   /** Opens a row's native context menu; false leaves the long press unhandled. */
-  internal fun showContextMenu(
+  private fun showContextMenu(
     item: NativeListItem,
     origin: NativeListActionOrigin,
     touchXOnScreen: Float,
@@ -3972,9 +3973,8 @@ class NativeListView(
     if (disposed || !isAttachedToWindow || !isOriginValid(origin)) return false
     val current = config ?: return false
     val actions = nativeListContextMenuActions(item)
-    // A row nested in a wallet group is not a list item, and a row whose own long press starts
-    // a reorder keeps that gesture.
-    if (actions.isEmpty() || current.items.none { it.key == item.key } ||
+    // A row whose own long press starts a reorder keeps that gesture.
+    if (actions.isEmpty() ||
       (current.reorderable && !current.reorderFromHandleOnly && item.isReorderable)) return false
     dismissContextMenu()
     invalidateActionAnchor("rebind")

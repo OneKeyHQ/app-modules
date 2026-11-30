@@ -2511,7 +2511,7 @@ content row, so a list adopts it with row data and an `onRowAction` case.
 - `contextMenu` is a row field and a patch field of those types; a `null` patch
   value clears it. `sectionHeader`, `action`, `buttonGroup`, `system` and
   `walletGroup` rows do not have it. A row nested in a wallet group accepts the
-  data but presents no menu.
+  data but presents no menu, whatever its key.
 - Choosing an enabled entry emits one `onRowAction` with the row's current
   `rowKey`, the entry's `actionKey` and `sectionKey` when present. It carries no
   anchor: the menu is native and needs no consumer positioning.
@@ -2537,7 +2537,7 @@ entries with their valid optional fields and drops a menu that keeps none.
 | --- | --- |
 | iOS 16+ | `UICollectionView` context menu for a press-enabled, non-retiring content row with at least one presentable entry. That row's `longPressActionKey` recognizer does not begin, so one gesture never produces both. |
 | iOS 15 | `contextMenu` is ignored; `longPressActionKey` behaves as before. |
-| Android | The row's platform long click (system timeout, touch slop, haptic feedback, accessibility long press) opens a focusable popup next to the row: below it when it fits, otherwise above, centered on the touch (row center for a keyboard or accessibility long press). Colors come from the snapshot theme (`background`, `primaryText`, `icon`, `negative`); dark themes lift the surface tone instead of relying on shadow. The row keeps its pressed fill while the menu is open, and `longPressActionKey` is not emitted for that row. Back and outside touches dismiss without an action. |
+| Android | The row's platform long click (system timeout, touch slop, haptic feedback, accessibility long press) opens a focusable popup next to the row: below it when it fits, otherwise above, centered on the touch (row center for a keyboard or accessibility long press). The popup stays inside the window; entries that do not fit scroll. Colors come from the snapshot theme (`background`, `primaryText`, `icon`, `negative`); dark themes lift the surface tone instead of relying on shadow. The row keeps its pressed fill while the menu is open, and `longPressActionKey` is not emitted for that row. Back and outside touches dismiss without an action. |
 | Web | `contextMenu` is ignored; `longPressActionKey` and `webTable.contextMenuActionKey` are unchanged. |
 
 A consumer that already uses `longPressActionKey` keeps sending it beside

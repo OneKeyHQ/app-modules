@@ -16,6 +16,7 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
 import kotlin.math.roundToInt
@@ -55,7 +56,8 @@ internal class NativeListContextMenuPopup(
 ) {
   private val context = host.context
   private val density = context.resources.displayMetrics.density
-  private val card = LinearLayout(context)
+  private val card = ScrollView(context)
+  private val entries = LinearLayout(context)
   // Transparent room around the card so its elevation shadow is not clipped by the window.
   private val frame = FrameLayout(context)
   private val window = PopupWindow(frame, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -83,9 +85,12 @@ internal class NativeListContextMenuPopup(
     val negativeColor = themeColor(theme, "negative", Color.rgb(0xD9, 0x2D, 0x20))
     val stateLayerColor = ColorUtils.setAlphaComponent(textColor, 0x1F)
 
-    card.orientation = LinearLayout.VERTICAL
-    card.setPadding(0, dp(8f), 0, dp(8f))
-    card.minimumWidth = dp(MIN_WIDTH_DP)
+    entries.orientation = LinearLayout.VERTICAL
+    entries.setPadding(0, dp(8f), 0, dp(8f))
+    entries.minimumWidth = dp(MIN_WIDTH_DP)
+    card.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+    card.addView(entries, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+      ViewGroup.LayoutParams.WRAP_CONTENT))
     card.background = GradientDrawable().apply {
       setColor(surfaceColor)
       cornerRadius = dp(CORNER_RADIUS_DP).toFloat()
@@ -93,7 +98,7 @@ internal class NativeListContextMenuPopup(
     card.clipToOutline = true
     card.elevation = dp(6f).toFloat()
     // Padding and disabled entries are inside the menu; only the shadow room dismisses it.
-    card.setOnTouchListener { _, _ -> true }
+    entries.setOnTouchListener { _, _ -> true }
 
     actions.forEach { action ->
       val actionKey = action.opt("actionKey") as String
@@ -141,7 +146,7 @@ internal class NativeListContextMenuPopup(
         },
         LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
       )
-      card.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+      entries.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.WRAP_CONTENT))
     }
 
@@ -175,17 +180,21 @@ internal class NativeListContextMenuPopup(
     val visible = Rect().also(host::getWindowVisibleDisplayFrame)
     val margin = dp(12f)
     val maxWidth = minOf(dp(MAX_WIDTH_DP), visible.width() - margin * 2).coerceAtLeast(1)
-    card.measure(
+    entries.measure(
       View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
       View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
     )
-    val width = card.measuredWidth.coerceIn(minOf(dp(MIN_WIDTH_DP), maxWidth), maxWidth)
-    card.layoutParams = (card.layoutParams as FrameLayout.LayoutParams).apply { this.width = width }
-    card.measure(
+    val width = entries.measuredWidth.coerceIn(minOf(dp(MIN_WIDTH_DP), maxWidth), maxWidth)
+    entries.measure(
       View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
       View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
     )
-    val height = card.measuredHeight
+    // A short window (landscape, split screen) keeps the whole card on screen; entries scroll.
+    val height = minOf(entries.measuredHeight, visible.height() - margin * 2).coerceAtLeast(1)
+    card.layoutParams = (card.layoutParams as FrameLayout.LayoutParams).apply {
+      this.width = width
+      this.height = height
+    }
     val gap = dp(4f)
     val left = (touchXOnScreen - width / 2f).roundToInt()
       .coerceIn(visible.left + margin, maxOf(visible.left + margin, visible.right - margin - width))

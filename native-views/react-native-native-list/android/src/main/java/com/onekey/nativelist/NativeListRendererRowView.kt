@@ -217,9 +217,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
   private fun showNativeContextMenu(): Boolean {
     val item = current ?: return false
     if (!isEnabled || reorderActive || nativeListContextMenuActions(item).isEmpty()) return false
-    var host = parent
-    while (host != null && host !is NativeListView) host = host.parent
-    val list = host as? NativeListView ?: return false
+    val showMenu = onContextMenu ?: return false
     // Without a touch point the menu centers on the row.
     val pointX = if (touchActive) touchX else width / 2f
     val pointY = if (touchActive) touchY else height / 2f
@@ -232,7 +230,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
       "row",
       windowPointPixels = PointF(window[0] + pointX, window[1] + pointY),
     )
-    if (!list.showContextMenu(item, origin, screen[0] + pointX)) return false
+    if (!showMenu(item, origin, screen[0] + pointX)) return false
     onContextMenuShown()
     // The rest of this gesture must not scroll the list out from under the menu.
     parent?.requestDisallowInterceptTouchEvent(true)
@@ -316,7 +314,8 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     isEnabled = !item.json.optBoolean("disabled")
     isClickable = item.isWholeRowInteractive
     isFocusable = isClickable
-    isLongClickable = handlesLongClick(item) || nativeListContextMenuActions(item).isNotEmpty()
+    isLongClickable = handlesLongClick(item) ||
+      (onContextMenu != null && nativeListContextMenuActions(item).isNotEmpty())
     if (!isEnabled) touchPressed = false
     bindSelectionContent(item, checkboxState)
     appearance()
