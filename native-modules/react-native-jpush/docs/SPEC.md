@@ -180,6 +180,8 @@ Status: `Implemented` in clean-room Objective-C/Swift (iOS) and Java/Kotlin (And
 - **Cross-Process Identity (`:pushcore` on Android)**:
   - `DataShare` (`IDataShare.Stub`), `DataProvider`, `DownloadProvider`, and `MultiSpHelper` synchronize `registration_id`, `uid`, and event bundles between the main UI process and `:pushcore`.
 
+- The published iOS package includes `ios/PrivacyInfo.xcprivacy`. CocoaPods embeds it in the host app in `ReactNativeJpushPrivacyInfo.bundle`. The manifest declares Device ID for app functionality. The push service can associate the stable identifier with the device's push registration, so the manifest marks it as linked and sets tracking to false. The manifest also declares access to app-local user defaults for registration and push settings.
+
 ### Android notification channel compatibility (Implemented)
 
 - Android 8+ stores notification preferences by application and notification channel ID. SDK-posted TCP, FCM and local notifications use the JPush 5.9.0 channel IDs so an in-place upgrade preserves existing channel settings. The SDK posts to the selected channel even when the channel or its group is blocked, allowing Android to enforce the user's settings. Such posts are excluded from the SDK's recent-notification limit (five by default) so they cannot evict visible notifications.
