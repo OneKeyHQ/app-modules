@@ -115,14 +115,49 @@ class NativeListContextMenuPresentationTest {
     assertEquals(2 * 48 + 16, card.layoutParams.height)
   }
 
+  @Test
+  fun aChoiceRunsOnceTheMenuLeaves() {
+    val chosen = mutableListOf<String>()
+    val popup = popup(listOf(entry("remove")), chosen)
+    choose(popup, 0)
+    popup.dismiss(animated = false)
+    assertEquals(listOf("remove"), chosen)
+    popup.dismiss(animated = false)
+    assertEquals(listOf("remove"), chosen)
+  }
+
+  @Test
+  fun anInvalidatedMenuDropsTheChoiceThatWaitsForItToLeave() {
+    val chosen = mutableListOf<String>()
+    val popup = popup(listOf(entry("remove")), chosen)
+    choose(popup, 0)
+    popup.cancel()
+    assertFalse(popup.isShowing)
+    assertEquals(emptyList<String>(), chosen)
+  }
+
   private fun entry(key: String) = JSONObject().put("actionKey", key).put("title", "Title $key")
 
-  private fun showPopup(entries: List<JSONObject>): ViewGroup {
-    val popup = NativeListContextMenuPopup(root, null, NativeListFonts(), entries, {}, {})
-    popup.show(Rect(0, 100, root.width, 172), 100f)
-    assertTrue(popup.isShowing)
+  private fun popup(entries: List<JSONObject>, chosen: MutableList<String> = mutableListOf()) =
+    NativeListContextMenuPopup(root, null, NativeListFonts(), entries, { chosen += it }, {})
+      .also {
+        it.show(Rect(0, 100, root.width, 172), 100f)
+        assertTrue(it.isShowing)
+      }
+
+  private fun card(): ViewGroup {
     val window = shadowOf(RuntimeEnvironment.getApplication()).latestPopupWindow
     return (window.contentView as ViewGroup).getChildAt(0) as ViewGroup
+  }
+
+  private fun choose(popup: NativeListContextMenuPopup, index: Int) {
+    assertTrue(popup.isShowing)
+    (card().getChildAt(0) as ViewGroup).getChildAt(index).performClick()
+  }
+
+  private fun showPopup(entries: List<JSONObject>): ViewGroup {
+    popup(entries)
+    return card()
   }
 
   private fun wire() {

@@ -220,6 +220,12 @@ internal class NativeListContextMenuPopup(
       .start()
   }
 
+  /** Closes without running a choice that is still waiting for the menu to leave. */
+  fun cancel() {
+    selectedActionKey = null
+    dismiss(animated = false)
+  }
+
   fun dismiss(animated: Boolean) {
     if (!window.isShowing) return
     if (!animated) {

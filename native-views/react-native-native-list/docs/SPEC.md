@@ -2551,7 +2551,8 @@ refresh the row in place (on iOS the lifted preview is live). A removed row, a
 row that no longer offers a menu, a renderer change (its cell is reloaded) and
 disposal close it; on Android, list scrolling and window detachment also close
 it. When an entry is chosen, the action runs after the menu closes and only if
-the row is still in the list and still offers that entry enabled.
+the row is still in the list and still offers that entry enabled. An update that
+closes the menu while a chosen entry waits for it to leave drops that choice.
 
 On iOS the preview is the row's own cell. An edge-to-edge row lifts as a rounded
 card inset by 8pt; a narrower row (a padded row, card or grid tile) lifts in its

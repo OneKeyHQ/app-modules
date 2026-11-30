@@ -4014,20 +4014,28 @@ class NativeListView(
 
   /**
    * Data updates keep an open menu while its row still offers one through the same renderer;
-   * a removed row, a row that no longer offers a menu, or a renderer change closes it.
+   * a removed row, a row that no longer offers a menu, or a renderer change closes it. This runs
+   * before `config` takes the update, so a choice still waiting for the menu to leave is dropped:
+   * running it here would check it against the rows being replaced.
    */
   private fun reconcileContextMenu(items: List<NativeListItem>) {
     val record = contextMenu ?: return
     val item = items.firstOrNull { it.key == record.rowKey }
     if (item == null || item.rendererKey != record.rendererKey ||
-      nativeListContextMenuActions(item).isEmpty()) dismissContextMenu()
+      nativeListContextMenuActions(item).isEmpty()) {
+      takeContextMenu()?.cancel()
+    }
   }
 
   private fun dismissContextMenu() {
-    val record = contextMenu ?: return
+    takeContextMenu()?.dismiss(animated = false)
+  }
+
+  private fun takeContextMenu(): NativeListContextMenuPopup? {
+    val record = contextMenu ?: return null
     contextMenu = null
     record.ownerRow.get()?.setContextMenuOpen(false)
-    record.popup.dismiss(animated = false)
+    return record.popup
   }
 
   private fun createActionAnchor(origin: NativeListActionOrigin): JSONObject? {
