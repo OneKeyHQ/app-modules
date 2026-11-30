@@ -1054,11 +1054,14 @@ export function createToastDomRenderer(
       node.content = next;
     }
     // A loading card has no close control; it waits for its result.
+    // The icon the card shows decides it, as the content builder resolves it.
     const { spec } = node;
+    const shownIcon =
+      spec.layout === 'message' ? spec.statusIcon ?? spec.icon : undefined;
     node.li.toggleAttribute(
       'data-okt-loading',
-      spec.layout === 'message' &&
-        (spec.statusIcon?.status === 'loading' || spec.icon?.kind === 'spinner')
+      shownIcon?.kind === 'spinner' ||
+        (shownIcon?.kind === 'status' && shownIcon.status === 'loading')
     );
     if (node.spec.testID) {
       node.li.setAttribute('data-testid', node.spec.testID);

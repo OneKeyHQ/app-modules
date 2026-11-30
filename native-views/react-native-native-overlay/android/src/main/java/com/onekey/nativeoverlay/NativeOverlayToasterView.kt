@@ -1145,6 +1145,10 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
       slot.isEnabled = interactive
       slot.allowDrag = allowDrag && interactive
       slot.expansionOnly = hideBody
+      // Actions of a hidden or faded-back card cannot take keyboard focus.
+      slot.descendantFocusability = if (interactive && !hideBody) {
+        ViewGroup.FOCUS_AFTER_DESCENDANTS
+      } else ViewGroup.FOCUS_BLOCK_DESCENDANTS
       slot.importantForAccessibility = if (interactive && !hideBody) {
         View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
       } else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS

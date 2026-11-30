@@ -1526,6 +1526,8 @@ direction" (up for a top anchor, down for a bottom anchor).
 - Only cards that accept swipes start a drag: the front card of a collapsed
   stack and every visible card of an expanded stack. A touch on a collapsed
   back card still only expands the stack.
+- On Android the actions of a hidden or collapsed back card cannot take
+  keyboard focus.
 - One drag at a time. A card whose drag is refused because another card owns
   one stays a press for the rest of its gesture and never moves or ends the
   owner's drag. On Android a second finger on the dragged card cancels the
@@ -1569,7 +1571,9 @@ only in room the text leaves empty, measured at layout time on every
 platform: the action is at most `128` wide (Android Snackbar's inline limit),
 the text column beside it is at least `120`, the first text (title, or the
 message when there is no title) stays on one line beside it, and the message
-takes no more lines than it does without the action. It is centred on the first text
+takes no more lines than it does without the action. Text is measured without its
+`numberOfLines` clamp, so a clamp never hides extra wrapping, and a card with
+no title or message never puts its action in the title row. It is centred on the first text
 line and reaches into the content inset. Otherwise it stays in the lower row.
 Notification actions always use the lower row. Buttons keep the caller's
 padding and radius in either place. Disabled actions keep their configured

@@ -438,6 +438,7 @@ function buildOverlayToastCss(): string {
 [data-okt-paragraphs]>[data-okt-text],[data-okt-col]>[data-okt-text]{display:block}
 [data-okt-text][data-okt-selectable]{user-select:auto;-webkit-user-select:auto}
 [data-okt-text][data-okt-clamp]{display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;flex-shrink:1}
+[data-okt-measuring] [data-okt-text][data-okt-clamp]{display:block;-webkit-line-clamp:none!important}
 [data-okt-link]{cursor:pointer;text-decoration-line:underline}
 [data-okt-link]:hover{background-color:var(--okt-link-hover,transparent)}
 [data-okt-link]:active{background-color:var(--okt-link-active,transparent)}

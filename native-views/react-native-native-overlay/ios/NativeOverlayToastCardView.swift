@@ -247,6 +247,24 @@ final class ToastTextLabel: UIView {
     return pixelCeil(layout(width: width).height) + textBoxSlack
   }
 
+  /// The height the whole text needs, ignoring `numberOfLines`, so a layout
+  /// decision can tell a narrower column would truncate more of it.
+  func unclampedHeight(width: CGFloat) -> CGFloat {
+    guard storage.length > 0 else { return 0 }
+    let lines = container.maximumNumberOfLines
+    container.maximumNumberOfLines = 0
+    defer {
+      container.maximumNumberOfLines = lines
+      layoutManager.invalidateLayout(
+        forCharacterRange: NSRange(location: 0, length: storage.length), actualCharacterRange: nil
+      )
+    }
+    layoutManager.invalidateLayout(
+      forCharacterRange: NSRange(location: 0, length: storage.length), actualCharacterRange: nil
+    )
+    return pixelCeil(layout(width: width).height) + textBoxSlack
+  }
+
   override func draw(_ rect: CGRect) {
     guard storage.length > 0 else { return }
     _ = layout(width: bounds.width)
@@ -727,8 +745,9 @@ final class NativeOverlayToastCardView: UIView {
     let inset = ToastMetrics.contentInset
     layoutBlocks.append { [weak self] width, _ in
       guard let self else { return 0 }
+      // Measured without line clamps: a clamped text never looks taller.
       func height(_ labels: [ToastTextLabel], _ width: CGFloat) -> CGFloat {
-        labels.reduce(0) { $0 + $1.fittedHeight(width: width) }
+        labels.reduce(0) { $0 + $1.unclampedHeight(width: width) }
       }
       let startX = iconView == nil ? ToastMetrics.noIconPaddingStart : iconSize + ToastMetrics.messageIconGap
       let fullWidth = max(width - startX, 0)
@@ -744,7 +763,8 @@ final class NativeOverlayToastCardView: UIView {
         let restLabels = titleLabels.isEmpty ? [] : messageLabels
         if fitted.width <= ToastMetrics.inlineActionMaxWidth,
            inlineWidth >= ToastMetrics.inlineTextMinWidth,
-           firstLabels.isEmpty || height(firstLabels, inlineWidth) < firstLine * 1.5,
+           !firstLabels.isEmpty,
+           height(firstLabels, inlineWidth) < firstLine * 1.5,
            height(restLabels, inlineWidth) <= height(restLabels, fullWidth) + 0.5 {
           inlineButton = button
           columnWidth = inlineWidth

@@ -450,15 +450,21 @@ export function layoutMessageAction(content: HTMLElement) {
     actions.hidden = inline;
   };
 
-  // The copy without the action beside it, then with it.
+  // The copy without the action beside it, then with it, measured without
+  // line clamps: a clamped text never looks taller.
+  column.setAttribute('data-okt-measuring', '');
   placeInline(false);
   const messageAlone = message?.offsetHeight ?? 0;
   placeInline(true);
+  // An action never takes the title row of a card without text.
   const fits =
+    first !== null &&
+    lineHeight > 0 &&
     button.offsetWidth <= TOAST_GEOMETRY.inlineActionMaxWidth &&
     column.clientWidth >= TOAST_GEOMETRY.inlineTextMinWidth &&
-    (!first || !lineHeight || first.offsetHeight < lineHeight * 1.5) &&
+    first.offsetHeight < lineHeight * 1.5 &&
     (!message || message === first || message.offsetHeight <= messageAlone);
+  column.removeAttribute('data-okt-measuring');
   if (fits) {
     // Centre the action on the first text line; it reaches into the content
     // inset instead of making the row taller.

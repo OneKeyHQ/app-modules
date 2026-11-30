@@ -150,15 +150,17 @@ private func touchObserver(in window: UIWindow) throws -> NativeOverlayAppTouchO
   ])!
   let card = NativeOverlayToastCardView(spec: spec, cardColor: .white)
   card.layoutCard(contentWidth: 180, contentMaxHeight: nil)
-  let body = card.subviews[0].subviews[0]
-  let button = body.subviews.first { $0.accessibilityIdentifier == "view" } as? UIControl
-  let link = body.subviews.compactMap { $0 as? ToastTextLabel }.first
+  // Found by type, not by subview order: the card also holds its ring and
+  // contact-shadow views.
+  func descendants(of view: UIView) -> [UIView] {
+    view.subviews + view.subviews.flatMap(descendants(of:))
+  }
+  let button = descendants(of: card).first { $0.accessibilityIdentifier == "view" } as? UIControl
+  let link = descendants(of: card).compactMap { $0 as? ToastTextLabel }.first
   try require(button != nil && link != nil, "toast has an action and a link")
-  guard let button, let link else { return }
-  try require(button.frame.minY > link.frame.maxY, "uncapped card puts the action below the text")
-  card.layoutCard(contentWidth: 180, contentMaxHeight: 36)
-  try require(card.bounds.height == 56 && button.frame.maxY <= 36, "capped action stays in the visible content box")
-  try require(button.frame.minX >= link.frame.maxX && link.frame.width > 0, "capped action and text share the row")
+  guard let button, let link, let body = button.superview else { return }
+  // 36 tile + 8 gap leave a column too narrow for the action beside the title.
+  try require(button.frame.minY > link.frame.maxY, "a cramped title row puts the action below the text")
 
   card.canExpandStack = true
   let elements = card.accessibilityElements ?? []

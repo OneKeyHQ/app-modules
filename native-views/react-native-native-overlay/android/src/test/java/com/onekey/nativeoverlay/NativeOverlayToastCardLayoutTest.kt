@@ -12,12 +12,15 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import kotlin.math.roundToInt
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class NativeOverlayToastCardLayoutTest {
+  // Layout decides from measured text, so these use real text metrics.
   @Test
+  @GraphicsMode(GraphicsMode.Mode.NATIVE)
   fun actionSharesTheTitleRowWhenItFits() {
     val card = layoutCard(title = "Done", contentWidth = 300f)
     val density = card.resources.displayMetrics.density
@@ -28,6 +31,7 @@ class NativeOverlayToastCardLayoutTest {
   }
 
   @Test
+  @GraphicsMode(GraphicsMode.Mode.NATIVE)
   fun actionMovesBelowWhenTheTitleWouldWrapBesideIt() {
     val card = layoutCard(title = "Order value is below the 10 USDC minimum", contentWidth = 240f)
     val density = card.resources.displayMetrics.density

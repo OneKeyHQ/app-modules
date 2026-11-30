@@ -952,6 +952,16 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
     return view.measuredHeight
   }
 
+  /** The height the whole text needs, ignoring its line clamp. */
+  private fun unclampedTextHeight(view: TextView, width: Int): Int {
+    val lines = view.maxLines
+    if (view.text.isEmpty() || lines == Int.MAX_VALUE) return textHeight(view, width)
+    view.maxLines = Int.MAX_VALUE
+    val height = textHeight(view, width)
+    view.maxLines = lines
+    return height
+  }
+
   /**
    * Stacks text views in [parent] from [top] down; returns their total height.
    * Each view is a text node of its own.
@@ -1065,11 +1075,12 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
     // The icon and an action in the title row centre on the first text line.
     val firstText = if (titles.isEmpty()) spec.message else spec.title
     val firstLine = firstText?.let { px(it.lineHeight) } ?: iconSize
+    // Measured without line clamps: a clamped text never looks taller.
     fun blockHeight(block: List<TextView>, columnWidth: Double): Double {
       var height = 0.0
       for (view in block) {
         val node = measureColumn.child(0.0, height, text = true)
-        height += textHeight(view, node.width(columnWidth, text = true))
+        height += unclampedTextHeight(view, node.width(columnWidth, text = true))
       }
       return height
     }
@@ -1095,7 +1106,7 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
       val restBlock = if (titles.isEmpty()) emptyList() else messages
       inlineAction = inlineWidth <= px(ToastMetrics.INLINE_ACTION_MAX_WIDTH) &&
         textWidth >= px(ToastMetrics.INLINE_TEXT_MIN_WIDTH) &&
-        (firstBlock.isEmpty() || blockHeight(firstBlock, textWidth) < firstLine * 1.5) &&
+        firstBlock.isNotEmpty() && blockHeight(firstBlock, textWidth) < firstLine * 1.5 &&
         blockHeight(restBlock, textWidth) <= blockHeight(restBlock, fullWidth) + 0.5
       if (inlineAction) columnWidth = textWidth
     }
