@@ -3,23 +3,32 @@ import { springToCssLinear } from '../animation/spring';
 import type { IOverlaySpring } from '../animation/types';
 
 /**
- * Shared RareUI-inspired geometry and spring motion parameters for message
- * toasts across Web, iOS and Android.
- *
- * Concentric corner rule: `CARD_RADIUS = TILE_RADIUS + CARD_PADDING` (21 = 11 + 10).
+ * Shared geometry and spring motion parameters for message toasts across Web,
+ * iOS and Android. iOS and Android keep their own copies of the numbers in
+ * `ToastMetrics`; keep the three in step.
  */
 export const TOAST_GEOMETRY = {
-  inlineTextMinWidth: 96,
-  cardPadding: 10,
+  /** A single action leaves the title row when wider (Android Snackbar's inline limit). */
+  inlineActionMaxWidth: 128,
+  /** Narrowest text column an action in the title row may leave. */
+  inlineTextMinWidth: 120,
+  /** Text sits this far from every card edge. */
+  cardPadding: 16,
+  /**
+   * Part of the padding the content box keeps for itself, so a 28 action
+   * centred on a 20 text line can reach into it without being clipped.
+   */
+  contentInset: 4,
   tileSize: 36,
   tileRadius: 11,
-  cardRadius: 21,
+  /** Web radius; iOS and Android draw 16. */
+  cardRadius: 12,
   stackGap: 10,
-  contentGap: 12,
-  textGap: 2,
-  noIconPaddingStart: 6,
-  actionHeight: 36,
-  actionRadius: 11,
+  contentGap: 8,
+  textGap: 4,
+  noIconPaddingStart: 0,
+  /** Touch hit area height around an action (iOS 44, Android 48). */
+  touchTarget: 44,
 } as const;
 
 export const TOAST_MOTION = {

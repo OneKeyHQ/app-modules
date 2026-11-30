@@ -62,15 +62,26 @@ private object ToasterMetrics {
   const val FALLBACK_HEIGHT = 56f
   const val SWIPE_START = 10f
   const val SWIPE_DISTANCE = 64f
+  /** A collapsed stack pushed this far toward the top edge leaves (Sonner's 45). */
+  const val STACK_DISMISS_DISTANCE = 45f
   const val SWIPE_FLICK_DISTANCE = 20f
   const val SWIPE_FLICK_VELOCITY = 500f
   const val SWIPE_OPACITY_RANGE = 260f
   const val SWIPE_MIN_OPACITY = 0.35f
+  /** Pull away from the top edge that expands a collapsed stack. */
+  const val EXPAND_PULL_DISTANCE = 40f
+  /** Push toward the top edge that collapses an expanded stack. */
+  const val COLLAPSE_PUSH_DISTANCE = 50f
+  const val RUBBER_DIMENSION = 30f
+  const val EXPAND_RUBBER_DIMENSION = 70f
+  /** Extra pull per depth while expanding, so back cards fan out under the finger. */
+  const val EXPAND_SPREAD_STEP = 0.35f
   const val FALLBACK_MARGIN = 64f
   const val FALLBACK_MAX_PAGE_WIDTH = 640f
   const val LANE_MAX_WIDTH = 360f
   const val LANE_MARGIN = 32.0
-  const val CARD_PADDING_HORIZONTAL = 10f
+  /** Keep in step with the card's `ToastMetrics.CARD_PADDING_HORIZONTAL`. */
+  const val CARD_PADDING_HORIZONTAL = 16f
   const val MIN_SIDE_INSET = 16f
 }
 
@@ -181,18 +192,27 @@ private class ToastStageLayout(context: Context) : FrameLayout(context) {
   }
 }
 
-/** Hosts one card: forwards presses and horizontal drags to the presenter. */
+/**
+ * Hosts one card: forwards presses and drags to the presenter. A horizontal
+ * drag moves this card here; a vertical drag is reported in window pixels and
+ * the presenter moves every card it involves.
+ */
 @SuppressLint("ViewConstructor")
 internal class ToastSlot(context: Context, val card: NativeOverlayToastCardView) : FrameLayout(context) {
   var onPressChanged: (() -> Unit)? = null
-  var onRelease: ((translationX: Float, translationY: Float, velocityX: Float, cancelled: Boolean) -> Unit)? = null
+  /** Returns false when the presenter refuses the drag, e.g. another card owns one. */
+  var onDragStart: ((vertical: Boolean, dx: Float, dy: Float) -> Boolean)? = null
+  var onVerticalDrag: ((dy: Float) -> Unit)? = null
+  var onRelease: (
+    (translationX: Float, translationY: Float, velocityX: Float, velocityY: Float, cancelled: Boolean) -> Unit
+  )? = null
   var onTap: (() -> Unit)? = null
   var allowDrag = true
     set(value) {
       if (field && !value && dragging) {
         cancelDrag()
         moved = true
-        onRelease?.invoke(0f, 0f, 0f, true)
+        onRelease?.invoke(0f, 0f, 0f, 0f, true)
       }
       field = value
     }
@@ -201,7 +221,16 @@ internal class ToastSlot(context: Context, val card: NativeOverlayToastCardView)
   private var downX = 0f
   private var downY = 0f
   private var windowDragX = 0f
+  /** A vertical drag offset in window pixels, set by the presenter; reprojected as the slot rescales. */
+  var windowDragY: Float? = null
   var dragging = false
+    private set
+  /** The presenter refused this gesture's drag; it stays a press until the next down. */
+  private var dragRejected = false
+  /** A second finger joined: the gesture no longer drags or taps. */
+  private var multiTouch = false
+  /** The locked axis of the current drag. */
+  var dragVertical = false
     private set
   private var moved = false
   private val slop get() = ToasterMetrics.SWIPE_START * resources.displayMetrics.density
@@ -218,6 +247,7 @@ internal class ToastSlot(context: Context, val card: NativeOverlayToastCardView)
 
   private fun cancelDrag() {
     dragging = false
+    dragVertical = false
     windowDragX = 0f
     tracker?.recycle()
     tracker = null
@@ -263,9 +293,39 @@ internal class ToastSlot(context: Context, val card: NativeOverlayToastCardView)
   }
 
   fun reprojectDrag() {
-    if (dragging && scaleX > 0f) {
+    if (dragging && !dragVertical && scaleX > 0f) {
       card.translationX = windowDragX / scaleX
     }
+    windowDragY?.let { if (scaleY > 0.01f) card.translationY = it / scaleY }
+  }
+
+  /** Locks the axis once the drag passes the slop. */
+  private fun startDragIfNeeded(dx: Float, dy: Float): Boolean {
+    if (dragging || dragRejected || multiTouch || (abs(dx) <= slop && abs(dy) <= slop)) return false
+    val vertical = abs(dy) > abs(dx)
+    if (onDragStart?.invoke(vertical, dx, dy) == false) {
+      dragRejected = true
+      return false
+    }
+    dragging = true
+    dragVertical = vertical
+    return true
+  }
+
+  /** Ends the drag before reporting it, so a re-entrant layout never sees it still running. */
+  private fun releaseDrag(dx: Float, dy: Float, cancelled: Boolean) {
+    tracker?.computeCurrentVelocity(1000)
+    val velocityX = if (cancelled) 0f else tracker?.xVelocity ?: 0f
+    val velocityY = if (cancelled) 0f else tracker?.yVelocity ?: 0f
+    cancelDrag()
+    onRelease?.invoke(dx, dy, velocityX, velocityY, cancelled)
+  }
+
+  /** A second finger cancels the drag; the rest of the gesture is ignored. */
+  private fun onSecondPointer() {
+    multiTouch = true
+    moved = true
+    if (dragging) releaseDrag(0f, 0f, cancelled = true)
   }
 
   override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
@@ -274,17 +334,19 @@ internal class ToastSlot(context: Context, val card: NativeOverlayToastCardView)
         downX = event.rawX
         downY = event.rawY
         moved = false
+        dragRejected = false
+        multiTouch = false
         cancelDrag()
         if (expansionOnly) return true
         if (allowDrag) track(event)
       }
+      MotionEvent.ACTION_POINTER_DOWN -> onSecondPointer()
       MotionEvent.ACTION_MOVE -> {
-        if (!allowDrag) return false
+        if (!allowDrag || multiTouch) return false
         track(event)
         val dy = event.rawY - downY
         val dx = event.rawX - downX
-        if (!dragging && abs(dx) > slop && abs(dx) > abs(dy)) {
-          dragging = true
+        if (startDragIfNeeded(dx, dy)) {
           parent?.requestDisallowInterceptTouchEvent(true)
         }
       }
@@ -296,14 +358,18 @@ internal class ToastSlot(context: Context, val card: NativeOverlayToastCardView)
   override fun onTouchEvent(event: MotionEvent): Boolean {
     if (!isEnabled) return false
     when (event.actionMasked) {
+      MotionEvent.ACTION_POINTER_DOWN -> onSecondPointer()
       MotionEvent.ACTION_MOVE -> {
+        if (multiTouch) return true
         val dy = event.rawY - downY
         val dx = event.rawX - downX
         if (abs(dy) > slop || abs(dx) > slop) moved = true
         if (allowDrag) {
           track(event)
-          if (!dragging && abs(dx) > slop && abs(dx) > abs(dy)) dragging = true
-          if (dragging) {
+          startDragIfNeeded(dx, dy)
+          if (dragging && dragVertical) {
+            onVerticalDrag?.invoke(dy)
+          } else if (dragging) {
             windowDragX = dx
             card.animate().cancel()
             reprojectDrag()
@@ -315,12 +381,11 @@ internal class ToastSlot(context: Context, val card: NativeOverlayToastCardView)
         }
       }
       MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-        if (allowDrag) track(event)
+        if (allowDrag && !multiTouch) track(event)
         val cancelled = event.actionMasked == MotionEvent.ACTION_CANCEL
         if (dragging) {
-          tracker?.computeCurrentVelocity(1000)
-          onRelease?.invoke(event.rawX - downX, event.rawY - downY, tracker?.xVelocity ?: 0f, cancelled)
-        } else if (!cancelled && !moved &&
+          releaseDrag(event.rawX - downX, event.rawY - downY, cancelled)
+        } else if (!cancelled && !moved && !multiTouch &&
           abs(event.rawX - downX) <= slop && abs(event.rawY - downY) <= slop
         ) {
           onTap?.invoke()
@@ -352,9 +417,35 @@ private class ToastEntry(val id: String, var item: ToastItem, val slot: ToastSlo
   var entered = false
   var lastActiveIndex = 0
   var swipeExitSign = 1f
+  /** Left with its stack past the top edge rather than off to a side. */
+  var swipeExitUp = false
+  /** The body was faded behind the front card when the dismissal began. */
+  var exitBodyHidden = false
   var lastTargetY = Float.NaN
+  var lastTargetScale = 1f
   var lastPaneScale = 1f
   var dragStart = 0f
+}
+
+private enum class ToastDragMode {
+  /** One card, sideways. */
+  HORIZONTAL,
+  /** The collapsed stack toward the top edge, dismissing it. */
+  STACK,
+  /** The collapsed stack away from the top edge, expanding it. */
+  EXPAND,
+  /** The expanded stack toward the top edge, collapsing it. */
+  COLLAPSE,
+  /** Nothing to do in that direction: damped, then settles. */
+  RUBBER,
+}
+
+private class ToastDrag(val mode: ToastDragMode, val owner: ToastEntry, val participants: List<ToastEntry>)
+
+/** Damped displacement past a limit, as a scroll view's edge bounce. */
+private fun rubberBand(offset: Float, dimension: Float): Float {
+  val magnitude = dimension * (1f - 1f / (abs(offset) * 0.55f / dimension + 1f))
+  return if (offset < 0f) -magnitude else magnitude
 }
 
 /**
@@ -376,6 +467,9 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
   private var config = ToasterConfig()
   private var expanded = false
   private var obstructionShift = 0f
+  private var drag: ToastDrag? = null
+  /** Toasts first shown during a drag, oldest first; they enter when it ends. */
+  private val deferredAdds = mutableListOf<ToastItem>()
   private val motionObserver = object : ContentObserver(handler) {
     override fun onChange(selfChange: Boolean) {
       layout(animated = false)
@@ -401,6 +495,7 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
     val configChanged = next.cardColor != config.cardColor || next.cardBorderColor != config.cardBorderColor
     config = next
     val present = items.map { it.spec.id }.toSet()
+    deferredAdds.removeAll { it.spec.id !in present }
     // Cards the list no longer knows leave without ceremony.
     entries.filter { it.id !in present }.forEach { remove(it, report = false) }
     // Oldest first, so each new card joins in front of the previous one.
@@ -412,7 +507,14 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
         entry = null
       }
       if (entry == null) {
-        if (item.visible) add(item) else onEvent?.invoke(item.spec.id, item.generation, "close", "programmatic")
+        when {
+          item.visible && drag != null -> deferAdd(item)
+          item.visible -> add(item)
+          else -> {
+            deferredAdds.removeAll { it.spec.id == item.spec.id }
+            onEvent?.invoke(item.spec.id, item.generation, "close", "programmatic")
+          }
+        }
         continue
       }
       if (entry.item.revision != item.revision || configChanged) {
@@ -420,13 +522,25 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
           item.spec, config.cardColor, config.cardBorderColor,
           settleStatus = item.visible && entry.entered && !reduceMotion &&
             entry.item.generation != item.generation &&
-            (item.spec.icon as? ToastIcon.Status)?.status != "loading",
+            when (val icon = item.spec.icon) {
+              is ToastIcon.Status -> icon.status != "loading"
+              // A plain icon only animates when it replaces a loading one.
+              is ToastIcon.Named, is ToastIcon.Image -> isLoading(entry.item.spec.icon)
+              else -> false
+            },
         )
       }
       if (entry.item.generation != item.generation) {
         // Shown again: the toast starts its lifetime over.
         cancelTimer(entry)
         entry.remaining = lifetime(item.spec)
+        // New content on a card already up (a loading card's result) is
+        // announced as a new card would be.
+        if (item.visible && !entry.leaving &&
+          stage?.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        ) {
+          entry.slot.announceForAccessibility(entry.slot.card.announcement)
+        }
       }
       entry.item = item
       if (!item.visible) dismiss(entry, "programmatic", report = false)
@@ -448,8 +562,30 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
       entry.slot.card.cancelStatusMotion()
       entry.slot.card.cancelLoads()
     }
+    deferredAdds.clear()
+    drag = null
     expanded = false
     releaseStage()
+  }
+
+  private fun isLoading(icon: ToastIcon?): Boolean =
+    icon is ToastIcon.Spinner || (icon as? ToastIcon.Status)?.status == "loading"
+
+  private fun deferAdd(item: ToastItem) {
+    val index = deferredAdds.indexOfFirst { it.spec.id == item.spec.id }
+    if (index >= 0) deferredAdds[index] = item else deferredAdds.add(item)
+  }
+
+  /** Draws the toasts that arrived while a card was being dragged. */
+  private fun flushDeferredAdds() {
+    if (drag != null || deferredAdds.isEmpty()) return
+    val pending = deferredAdds.toList()
+    deferredAdds.clear()
+    for (item in pending) {
+      if (entries.none { it.id == item.spec.id }) add(item)
+    }
+    layout(animated = true)
+    syncTimers()
   }
 
   private fun lifetime(spec: ToastSpec): Long? =
@@ -547,19 +683,15 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
     card.onLink = { link -> if (!entry.leaving) onEvent?.invoke(entry.id, entry.item.generation, "link", link) }
     card.apply(item.spec, config.cardColor, config.cardBorderColor)
     slot.onPressChanged = { syncTimers() }
-    slot.onRelease = { translationX, _, velocityX, cancelled ->
-      if (!entry.leaving) {
-        val distance = abs(translationX) / density
-        val velocity = velocityX / density * (if (translationX >= 0f) 1f else -1f)
-        val dismissed = !cancelled &&
-          (distance >= ToasterMetrics.SWIPE_DISTANCE ||
-            (distance >= ToasterMetrics.SWIPE_FLICK_DISTANCE && velocity >= ToasterMetrics.SWIPE_FLICK_VELOCITY))
-        if (dismissed) {
-          entry.swipeExitSign = if (translationX >= 0f) 1f else -1f
-          dismiss(entry, "swipe", report = true)
-        } else {
-          settle(card)
-        }
+    slot.onDragStart = { vertical, _, dy -> beginDrag(entry, vertical, dy) }
+    slot.onVerticalDrag = { dy -> drag?.takeIf { it.owner === entry }?.let { applyVerticalDrag(it, dy) } }
+    slot.onRelease = { translationX, translationY, velocityX, velocityY, cancelled ->
+      // Only the drag's owner ends it; a release can arrive from inside a
+      // layout pass, so deferred toasts enter on the next turn.
+      drag?.takeIf { it.owner === entry }?.let { current ->
+        drag = null
+        finishDrag(current, translationX, translationY, velocityX, velocityY, cancelled)
+        handler.post { flushDeferredAdds() }
       }
     }
     val press = {
@@ -591,42 +723,203 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
   }
 
   private fun settle(card: View) {
+    (card.parent as? ToastSlot)?.windowDragY = null
     if (reduceMotion) {
       resetDrag(card)
       return
     }
-    card.animate().translationX(0f).alpha(1f).setDuration(ToasterMetrics.SPRING_MS)
+    card.animate().translationX(0f).translationY(0f).alpha(1f).setDuration(ToasterMetrics.SPRING_MS)
       .setInterpolator(toastSpringInterpolator).start()
   }
 
   private fun resetDrag(card: View) {
     card.translationX = 0f
+    card.translationY = 0f
     card.alpha = 1f
   }
 
-  private fun dismiss(entry: ToastEntry, reason: String, report: Boolean) {
+  // region Drag
+
+  private fun beginDrag(entry: ToastEntry, vertical: Boolean, dy: Float): Boolean {
+    if (entry.leaving || drag != null) return false
+    val active = activeEntries
+    val mode: ToastDragMode
+    val participants: List<ToastEntry>
+    when {
+      !vertical -> {
+        mode = ToastDragMode.HORIZONTAL
+        participants = listOf(entry)
+      }
+      dy < 0f -> {
+        mode = if (expanded) ToastDragMode.COLLAPSE else ToastDragMode.STACK
+        participants = active
+      }
+      !expanded && active.size > 1 -> {
+        mode = ToastDragMode.EXPAND
+        participants = active
+      }
+      else -> {
+        mode = ToastDragMode.RUBBER
+        participants = listOf(entry)
+      }
+    }
+    participants.forEach { it.slot.card.animate().cancel() }
+    val next = ToastDrag(mode, entry, participants)
+    drag = next
+    if (vertical) applyVerticalDrag(next, dy)
+    return true
+  }
+
+  /** [dy] is the drag in window pixels. */
+  private fun applyVerticalDrag(drag: ToastDrag, dy: Float) {
+    val rubber = ToasterMetrics.RUBBER_DIMENSION * density
+    when (drag.mode) {
+      ToastDragMode.HORIZONTAL -> Unit
+      ToastDragMode.STACK -> {
+        val offset = if (dy < 0f) dy else rubberBand(dy, rubber)
+        drag.participants.forEach { setDragOffset(it, offset) }
+      }
+      ToastDragMode.EXPAND -> {
+        val offset = if (dy > 0f) rubberBand(dy, ToasterMetrics.EXPAND_RUBBER_DIMENSION * density) else rubberBand(dy, rubber)
+        drag.participants.forEachIndexed { index, participant ->
+          setDragOffset(participant, offset * (1f + min(index, 2) * ToasterMetrics.EXPAND_SPREAD_STEP))
+        }
+      }
+      ToastDragMode.COLLAPSE -> {
+        val offset = if (dy < 0f) dy * 0.5f else rubberBand(dy, rubber)
+        drag.participants.forEach { setDragOffset(it, offset) }
+      }
+      ToastDragMode.RUBBER -> setDragOffset(drag.owner, rubberBand(dy, rubber))
+    }
+  }
+
+  /** Offsets a card inside its slot; the slot carries the depth and pane scale. */
+  private fun setDragOffset(entry: ToastEntry, offset: Float) {
     if (entry.leaving) return
-    entry.collapsedBackExit = !expanded && entry.lastActiveIndex > 0 && reason != "swipe"
-    entry.leaving = true
-    entry.slot.onPressChanged = null
-    entry.slot.clearTouch()
-    entry.slot.card.cancelStatusMotion()
-    entry.reason = reason
-    cancelTimer(entry)
-    if (report) onEvent?.invoke(entry.id, entry.item.generation, "dismiss", reason)
+    entry.slot.windowDragY = offset
+    val scale = entry.slot.scaleY.takeIf { it > 0.01f } ?: 1f
+    entry.slot.card.translationY = offset / scale
+  }
+
+  /**
+   * Ends a drag whose owner left or went away without a release, settling the
+   * other cards it moved and letting deferred toasts in.
+   */
+  private fun abandonDrag(owner: ToastEntry) {
+    val current = drag?.takeIf { it.owner === owner } ?: return
+    drag = null
+    current.participants.filter { it !== owner && !it.leaving }.forEach { settle(it.slot.card) }
+    handler.post { flushDeferredAdds() }
+  }
+
+  private fun passesSwipe(
+    distanceDp: Float,
+    speedDp: Float,
+    distance: Float = ToasterMetrics.SWIPE_DISTANCE,
+  ): Boolean =
+    distanceDp >= distance ||
+      (distanceDp >= ToasterMetrics.SWIPE_FLICK_DISTANCE && speedDp >= ToasterMetrics.SWIPE_FLICK_VELOCITY)
+
+  private fun finishDrag(
+    drag: ToastDrag,
+    translationX: Float,
+    translationY: Float,
+    velocityX: Float,
+    velocityY: Float,
+    cancelled: Boolean,
+  ) {
+    val remaining = drag.participants.filter { !it.leaving }
+    if (cancelled) {
+      remaining.forEach { settle(it.slot.card) }
+      return
+    }
+    val dyDp = translationY / density
+    val vyDp = velocityY / density
+    when (drag.mode) {
+      ToastDragMode.HORIZONTAL -> {
+        val entry = drag.owner
+        if (entry.leaving) return
+        val speed = velocityX / density * (if (translationX >= 0f) 1f else -1f)
+        if (passesSwipe(abs(translationX) / density, speed)) {
+          entry.swipeExitSign = if (translationX >= 0f) 1f else -1f
+          entry.swipeExitUp = false
+          dismiss(entry, "swipe", report = true)
+        } else {
+          settle(entry.slot.card)
+        }
+      }
+      ToastDragMode.STACK -> {
+        if (passesSwipe(-dyDp, -vyDp, ToasterMetrics.STACK_DISMISS_DISTANCE)) {
+          remaining.forEach { it.swipeExitUp = true }
+          dismiss(remaining, "swipe", report = true)
+        } else {
+          remaining.forEach { settle(it.slot.card) }
+        }
+      }
+      ToastDragMode.EXPAND -> {
+        remaining.forEach { settle(it.slot.card) }
+        val pulled = dyDp >= ToasterMetrics.EXPAND_PULL_DISTANCE || vyDp >= ToasterMetrics.SWIPE_FLICK_VELOCITY
+        if (pulled && !expanded && activeEntries.size > 1) {
+          expanded = true
+          layout(animated = true)
+          syncTimers()
+        }
+      }
+      ToastDragMode.COLLAPSE -> {
+        remaining.forEach { settle(it.slot.card) }
+        val pushed = -dyDp >= ToasterMetrics.COLLAPSE_PUSH_DISTANCE || -vyDp >= ToasterMetrics.SWIPE_FLICK_VELOCITY
+        if (pushed && expanded) {
+          expanded = false
+          layout(animated = true)
+          syncTimers()
+        }
+      }
+      ToastDragMode.RUBBER -> remaining.forEach { settle(it.slot.card) }
+    }
+  }
+
+  // endregion
+
+  private fun dismiss(entry: ToastEntry, reason: String, report: Boolean) {
+    dismiss(listOf(entry), reason, report)
+  }
+
+  /**
+   * Starts every exit before laying out once, so a group leaves together and
+   * no survivor is promoted between two of its cards.
+   */
+  private fun dismiss(group: List<ToastEntry>, reason: String, report: Boolean) {
+    val leaving = group.filter { !it.leaving }
+    if (leaving.isEmpty()) return
+    for (entry in leaving) {
+      abandonDrag(entry)
+      // The exit animates the card from where the finger left it.
+      entry.slot.windowDragY = null
+      entry.collapsedBackExit = !expanded && entry.lastActiveIndex > 0 && reason != "swipe"
+      entry.exitBodyHidden = !expanded && entry.lastActiveIndex > 0
+      entry.leaving = true
+      entry.slot.onPressChanged = null
+      entry.slot.clearTouch()
+      entry.slot.card.cancelStatusMotion()
+      entry.reason = reason
+      cancelTimer(entry)
+      if (report) onEvent?.invoke(entry.id, entry.item.generation, "dismiss", reason)
+    }
     if (reduceMotion) {
-      remove(entry, report = true)
+      leaving.forEach { remove(it, report = true) }
       layout(animated = false)
       syncTimers()
       return
     }
-    val removal = Runnable {
-      remove(entry, report = true)
-      layout(animated = true)
-      syncTimers()
+    for (entry in leaving) {
+      val removal = Runnable {
+        remove(entry, report = true)
+        layout(animated = true)
+        syncTimers()
+      }
+      entry.removal = removal
+      handler.postDelayed(removal, ToasterMetrics.REMOVE_DELAY_MS)
     }
-    entry.removal = removal
-    handler.postDelayed(removal, ToasterMetrics.REMOVE_DELAY_MS)
     if (activeEntries.size <= 1) {
       expanded = false
     }
@@ -635,6 +928,7 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
   }
 
   private fun remove(entry: ToastEntry, report: Boolean) {
+    abandonDrag(entry)
     entries.remove(entry)
     cancelTimer(entry)
     entry.removal?.let(handler::removeCallbacks)
@@ -785,12 +1079,20 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
       val swipeExit = entry.leaving && entry.reason == "swipe"
       val cardPaneScale = if (entry.leaving) entry.lastPaneScale else paneScale
       var swipeExitTranslationX: Float? = null
+      var swipeExitTranslationY: Float? = null
 
       if (entry.leaving) {
         displayHeight = card.currentDisplayHeightPx.takeIf { it > 0 } ?: naturalHeight
         val collapsedBackExit = entry.collapsedBackExit
         val baseY = if (entry.lastTargetY.isNaN()) top.toFloat() else entry.lastTargetY
-        if (swipeExit) {
+        if (swipeExit && entry.swipeExitUp) {
+          // Leaves with its stack: depth scale kept, travel measured in the
+          // slot's scaled space so every card clears the top edge.
+          targetY = baseY
+          targetScale = entry.lastTargetScale
+          val travel = baseY + obstructionShift + displayHeight + dp(ToasterMetrics.SWIPE_EXIT_MARGIN)
+          swipeExitTranslationY = -travel / max(targetScale * cardPaneScale, 0.01f)
+        } else if (swipeExit) {
           targetY = baseY
           targetScale = ToasterMetrics.SWIPE_EXIT_SCALE
           val cardWidthPx = slot.measuredWidth.takeIf { it > 0 }?.toFloat() ?: dp(ToasterMetrics.LANE_MAX_WIDTH).toFloat()
@@ -807,7 +1109,7 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
           targetScale = ToasterMetrics.AUTO_EXIT_SCALE
         }
         targetAlpha = 0f
-        hideBody = collapsedBackExit
+        hideBody = collapsedBackExit || (swipeExit && entry.swipeExitUp && entry.exitBodyHidden)
         interactive = false
         allowDrag = false
       } else {
@@ -830,6 +1132,7 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
           allowDrag = isVisible
         }
         entry.lastTargetY = targetY
+        entry.lastTargetScale = targetScale
         entry.lastPaneScale = cardPaneScale
         if (isVisible) {
           expandedOffset += naturalHeight + gutterPx
@@ -887,6 +1190,11 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
             .setDuration(ToasterMetrics.EXIT_MS)
             .setInterpolator(toastExitInterpolator)
             .start()
+        } else if (swipeExitTranslationY != null) {
+          card.animate().translationY(swipeExitTranslationY)
+            .setDuration(ToasterMetrics.EXIT_MS)
+            .setInterpolator(toastExitInterpolator)
+            .start()
         }
         if (slot.alpha != targetAlpha || entry.alphaAnimator?.isRunning == true) {
           entry.alphaAnimator?.cancel()
@@ -902,9 +1210,12 @@ internal class NativeOverlayToastPresenter(private val hostView: View) {
         entry.alphaAnimator?.cancel()
         entry.alphaAnimator = null
         slot.translationY = targetY
+        val held = slot.dragging || drag?.participants?.contains(entry) == true
         if (swipeExitTranslationX != null) {
           card.translationX = swipeExitTranslationX
-        } else if (!entry.leaving && !slot.dragging) {
+        } else if (swipeExitTranslationY != null) {
+          card.translationY = swipeExitTranslationY
+        } else if (!entry.leaving && !held) {
           resetDrag(card)
         }
         slot.alpha = targetAlpha

@@ -34,7 +34,8 @@ class NativeOverlayToastBoundsTest {
   fun requestedAndDefaultWidthsFitPaneAndRespectMaximum() {
     assertEquals(576f, toastContentWidth(900f, 900f), 0f)
     assertEquals(576f, toastContentWidth(900f, null), 0f)
-    assertEquals(288f, toastContentWidth(340f, 596f), 0f)
+    // 340 - 2 × (16 side inset + 16 card padding).
+    assertEquals(276f, toastContentWidth(340f, 596f), 0f)
     assertEquals(276f, toastContentWidth(340f, null), 0f)
     assertEquals(200f, toastContentWidth(340f, 200f), 0f)
   }

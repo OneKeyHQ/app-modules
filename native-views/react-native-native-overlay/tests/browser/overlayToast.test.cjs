@@ -455,7 +455,7 @@ for (const [position, direction] of [
   });
 }
 
-test('card adopts concentric squircle chrome, a hover close button and an inline right action', async (t) => {
+test('card chrome, a hover close button and an action centred on the title line', async (t) => {
   const page = await statusPage(t);
   await page.evaluate(() => {
     window.configure({
@@ -484,39 +484,21 @@ test('card adopts concentric squircle chrome, a hover close button and an inline
   const card = page.locator('[data-onekey-toast]');
   const closeButton = page.locator('[data-close-button]');
   const metrics = await page.evaluate(() => {
-    const surface = document.querySelector('[data-okt-surface]');
-    const tile = document.querySelector('[data-okt-status-tile]');
     const action = document.querySelector('[data-okt-inline-action]');
     const close = document.querySelector('[data-close-button]');
-    const surfaceStyle = getComputedStyle(surface);
+    const title = document.querySelector('[data-okt-title]');
     const actionBox = action.getBoundingClientRect();
-    const tileBox = tile.getBoundingClientRect();
+    const titleBox = title.getBoundingClientRect();
     return {
-      padding: surfaceStyle.padding,
-      radius: surfaceStyle.borderRadius,
-      boxShadow: surfaceStyle.boxShadow,
-      tileClip: tile.style.clipPath,
-      bg: surfaceStyle.backgroundColor,
       closeOpacityIdle: Number(getComputedStyle(close).opacity),
-      actionHeight: action.offsetHeight,
-      actionRadius: getComputedStyle(action).borderRadius,
+      // The action centres on the first title line (20) and reaches into the inset.
       alignedVertically:
-        Math.abs(
-          tileBox.top +
-            tileBox.height / 2 -
-            (actionBox.top + actionBox.height / 2)
-        ) <= 1,
+        Math.abs(titleBox.top + 10 - (actionBox.top + actionBox.height / 2)) <=
+        1,
     };
   });
 
-  assert.equal(metrics.padding, '10px');
-  assert.equal(metrics.radius, '21px');
-  assert.match(metrics.boxShadow, /0px 0px 0px 1px/);
-  assert.match(metrics.tileClip, /^path\(["']M/);
-  assert.equal(metrics.bg, 'rgb(27, 27, 27)');
   assert.equal(metrics.closeOpacityIdle, 0);
-  assert.equal(metrics.actionHeight, 36);
-  assert.equal(metrics.actionRadius, '11px');
   assert.equal(metrics.alignedVertically, true);
 
   await card.hover();
@@ -531,15 +513,22 @@ test('card adopts concentric squircle chrome, a hover close button and an inline
   assert.ok(await closeButton.isVisible());
 });
 
-test('a wide icon action falls back on a narrow viewport and returns inline on resize', async (t) => {
+test('an action leaves the title row while the title would wrap beside it and returns on resize', async (t) => {
   const page = await statusPage(t, 'reduce');
   await page.setViewportSize({ width: 320, height: 800 });
   await page.evaluate(() =>
     window.showStatus('success', {
+      title: {
+        paragraphs: [[{ text: 'Address copied to clipboard' }]],
+        color: '#111',
+        fontSize: 14,
+        lineHeight: 20,
+        fontWeight: '600',
+      },
       actions: [
         {
           id: 'view',
-          label: 'MMMMMMMM',
+          label: 'View',
           borderRadius: 28,
           color: '#111',
           backgroundColor: '#eee',
@@ -547,29 +536,28 @@ test('a wide icon action falls back on a narrow viewport and returns inline on r
           lineHeight: 20,
           fontWeight: '600',
           paddingHorizontal: 10,
-          paddingVertical: 4,
-          icon: { kind: 'icon', name: 'View', size: 20, color: '#111' },
-          iconGap: 4,
+          paddingVertical: 3,
+          borderWidth: 1,
+          icon: { kind: 'icon', name: 'View', size: 16, color: '#111' },
+          iconGap: 6,
         },
       ],
     })
   );
-  const action = page.getByRole('button', { name: 'MMMMMMMM' });
+  const action = page.getByRole('button', { name: 'View' });
+  // Beside the action the title would take two lines, so the action goes under it.
   assert.equal(await action.getAttribute('data-okt-inline-action'), null);
   assert.equal(
-    await action.evaluate((node) => getComputedStyle(node).borderRadius),
-    '28px'
-  );
-  assert.ok(
     await page
-      .locator('[data-okt-message-col]')
-      .evaluate((node) => node.clientWidth >= 96)
+      .locator('[data-okt-title]')
+      .evaluate((node) => Math.round(node.offsetHeight)),
+    20
   );
   await page.setViewportSize({ width: 820, height: 800 });
   await page.waitForSelector('[data-okt-inline-action]', { timeout: 2000 });
   assert.equal(
     await action.evaluate((node) => getComputedStyle(node).borderRadius),
-    '11px'
+    '28px'
   );
 });
 
@@ -642,57 +630,55 @@ test('restoring motion resumes the ring without replaying a mounted status anima
   assert.equal(await page.locator('[data-okt-status-motion]').count(), 0);
 });
 
-test('a compact action stays reachable when lowering it would exceed the content height cap', async (t) => {
+test('an action stays out of the title row when the message would wrap more beside it', async (t) => {
   const page = await statusPage(t, 'reduce');
-  await page.setViewportSize({ width: 232, height: 800 });
-  await page.evaluate(() =>
-    window.showStatus('success', {
-      title: {
-        paragraphs: [[{ text: 'Done' }]],
-        color: '#111',
-        fontSize: 16,
-        lineHeight: 24,
-        fontWeight: '600',
-      },
-      actions: [
-        {
-          id: 'view',
-          label: 'View',
-          borderRadius: 28,
-          color: '#111',
-          backgroundColor: '#eee',
-          fontSize: 14,
-          lineHeight: 20,
-          fontWeight: '600',
-          paddingHorizontal: 10,
-          paddingVertical: 4,
-        },
-      ],
-    })
-  );
+  await page.setViewportSize({ width: 393, height: 800 });
+  const show = (message) =>
+    page.evaluate(
+      (value) =>
+        window.showStatus('success', {
+          message: {
+            paragraphs: [[{ text: value }]],
+            color: '#666',
+            fontSize: 14,
+            lineHeight: 20,
+            fontWeight: '400',
+          },
+          actions: [
+            {
+              id: 'view',
+              label: 'View',
+              borderRadius: 28,
+              color: '#111',
+              backgroundColor: '#eee',
+              fontSize: 14,
+              lineHeight: 20,
+              fontWeight: '600',
+              paddingHorizontal: 10,
+              paddingVertical: 3,
+              borderWidth: 1,
+            },
+          ],
+        }),
+      message
+    );
   const action = page.getByRole('button', { name: 'View', exact: true });
-  assert.equal(await action.getAttribute('data-okt-inline-action'), null);
-  await action.focus();
 
-  await page.evaluate(() => window.configure({ webContentMaxHeight: 36 }));
+  await show('Add it again from Market');
   assert.equal(await action.getAttribute('data-okt-inline-action'), '');
-  const geometry = await action.evaluate((node) => {
-    const root = node.closest('[data-okt-root]').getBoundingClientRect();
-    const button = node.getBoundingClientRect();
-    const column = node.parentElement.querySelector('[data-okt-message-col]');
-    return {
-      cap: root.height,
-      fits: button.top >= root.top && button.bottom <= root.bottom,
-      textWidth: column.clientWidth,
-      focused: node === document.activeElement,
-    };
-  });
-  assert.equal(geometry.cap, 36);
-  assert.ok(geometry.fits && geometry.focused);
-  assert.ok(geometry.textWidth > 0 && geometry.textWidth < 96);
 
-  await page.evaluate(() => window.configure({ webContentMaxHeight: 160 }));
+  await show(
+    'Your device may restrict clipboard access. Check the clipboard permission in your system settings.'
+  );
   assert.equal(await action.getAttribute('data-okt-inline-action'), null);
+  const below = await action.evaluate((node) => {
+    const message = document.querySelector('[data-okt-message]');
+    return (
+      node.getBoundingClientRect().top >=
+      message.getBoundingClientRect().bottom + 11
+    );
+  });
+  assert.ok(below);
 });
 
 test('toasts beyond the display limit regain keyboard access only when visible', async (t) => {
@@ -863,8 +849,8 @@ test('collapse focus handoff preserves layout when a focus listener shows anothe
       ),
     [
       ['new', '0', '0px'],
-      ['front', '1', '66px'],
-      ['back', '2', '132px'],
+      ['front', '1', '78px'],
+      ['back', '2', '156px'],
     ]
   );
 

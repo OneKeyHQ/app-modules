@@ -18,31 +18,41 @@ import kotlin.math.roundToInt
 @Config(sdk = [34])
 class NativeOverlayToastCardLayoutTest {
   @Test
-  fun eligibleActionRemainsVisibleWhenHeightCapWouldClipLowerRow() {
+  fun actionSharesTheTitleRowWhenItFits() {
+    val card = layoutCard(title = "Done", contentWidth = 300f)
+    val density = card.resources.displayMetrics.density
+    val action = checkNotNull(card.findViewWithTag<View>("view"))
+    // One 20 line between 16 paddings; the 28 action is centred on that line.
+    assertEquals(52f, card.measuredHeight / density, 1f)
+    assertEquals(card.measuredHeight / 2f, (action.top + action.bottom) / 2f, density)
+  }
+
+  @Test
+  fun actionMovesBelowWhenTheTitleWouldWrapBesideIt() {
+    val card = layoutCard(title = "Order value is below the 10 USDC minimum", contentWidth = 240f)
+    val density = card.resources.displayMetrics.density
+    val action = checkNotNull(card.findViewWithTag<View>("view"))
+    val padding = (16f * density).roundToInt()
+    // The title keeps the full width; the action row sits under it.
+    assertTrue(action.top > padding + (20f * density).roundToInt())
+    assertTrue(action.bottom <= card.measuredHeight - padding + 1)
+  }
+
+  private fun layoutCard(title: String, contentWidth: Float): NativeOverlayToastCardView {
     val card = NativeOverlayToastCardView(RuntimeEnvironment.getApplication())
     val spec = ToastSpec.parse(JSONObject("""
       {
-        "id": "capped-toast",
-        "statusIcon": {"kind": "status", "status": "success", "size": 36, "glyph": {"contours": [[[6, 12], [10, 16], [18, 8]]]}},
-        "title": {"paragraphs": [[{"text": "Done"}]], "fontSize": 16, "lineHeight": 24},
-        "actions": [{"id": "view", "testID": "view", "label": "View", "lineHeight": 20, "paddingVertical": 4}]
+        "id": "toast",
+        "title": {"paragraphs": [[{"text": "$title"}]], "fontSize": 14, "lineHeight": 20},
+        "actions": [{"id": "view", "testID": "view", "label": "View", "fontSize": 14, "lineHeight": 20,
+          "paddingVertical": 3, "paddingHorizontal": 10, "borderWidth": 1, "borderRadius": 9999}]
       }
     """.trimIndent()))
-    card.contentWidth = 180f
+    card.contentWidth = contentWidth
     card.apply(spec, Color.WHITE)
     card.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
     card.layout(0, 0, card.measuredWidth, card.measuredHeight)
-    val action = checkNotNull(card.findViewWithTag<View>("view"))
-    val lowerTop = action.top
-
-    card.contentMaxHeight = 36f
-    card.requestLayout()
-    card.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-    card.layout(0, 0, card.measuredWidth, card.measuredHeight)
-
-    val padding = (10f * card.resources.displayMetrics.density).roundToInt()
-    assertTrue(lowerTop > action.top)
-    assertTrue(action.top >= padding && action.bottom <= card.height - padding)
+    return card
   }
 
   @Test
@@ -51,7 +61,7 @@ class NativeOverlayToastCardLayoutTest {
     val density = slot.resources.displayMetrics.density
     var releaseX = 0f
     var releaseVelocity = 0f
-    slot.onRelease = { x, _, velocity, cancelled ->
+    slot.onRelease = { x, _, velocity, _, cancelled ->
       assertTrue(!cancelled)
       releaseX = x / density
       releaseVelocity = velocity / density
@@ -86,14 +96,46 @@ class NativeOverlayToastCardLayoutTest {
     slot.clearTouch()
   }
 
+  @Test
+  fun verticalDragLocksItsAxisAndLeavesTheCardToThePresenter() {
+    val slot = toastSlot()
+    val density = slot.resources.displayMetrics.density
+    var startedVertical: Boolean? = null
+    var lastDy = 0f
+    var releaseY = 0f
+    var releaseVelocityY = 0f
+    slot.onDragStart = { vertical, _, _ ->
+      startedVertical = vertical
+      true
+    }
+    slot.onVerticalDrag = { dy -> lastDy = dy / density }
+    slot.onRelease = { _, y, _, velocityY, cancelled ->
+      assertTrue(!cancelled)
+      releaseY = y / density
+      releaseVelocityY = velocityY / density
+    }
+    sendTouch(slot, MotionEvent.ACTION_DOWN, 0L, 250f, 70f)
+    sendTouch(slot, MotionEvent.ACTION_MOVE, 40L, 252f, 56f)
+    sendTouch(slot, MotionEvent.ACTION_MOVE, 80L, 254f, 30f)
+
+    assertEquals(true, startedVertical)
+    assertEquals(-40f, lastDy, 0.01f)
+    // The presenter moves cards on a vertical drag; the slot leaves X alone.
+    assertEquals(0f, slot.card.translationX, 0f)
+
+    sendTouch(slot, MotionEvent.ACTION_UP, 100L, 254f, 20f)
+    assertEquals(-50f, releaseY, 0.01f)
+    assertTrue(releaseVelocityY < -300f)
+  }
+
   private fun toastSlot(): ToastSlot {
     val context = RuntimeEnvironment.getApplication()
     return ToastSlot(context, NativeOverlayToastCardView(context))
   }
 
-  private fun sendTouch(slot: ToastSlot, action: Int, time: Long, xDp: Float) {
+  private fun sendTouch(slot: ToastSlot, action: Int, time: Long, xDp: Float, yDp: Float = 70f) {
     val density = slot.resources.displayMetrics.density
-    val event = MotionEvent.obtain(1000L, 1000L + time, action, xDp * density, 70f * density, 0)
+    val event = MotionEvent.obtain(1000L, 1000L + time, action, xDp * density, yDp * density, 0)
     val windowToSlot = Matrix().apply {
       setTranslate(-100f * density, -40f * density)
       postScale(1f / slot.scaleX, 1f / slot.scaleY)

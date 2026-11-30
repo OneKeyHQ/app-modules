@@ -21,11 +21,22 @@ const VIEWPORT_OFFSET = 32;
 const TOAST_WIDTH = 356;
 const GAP = TOAST_GEOMETRY.stackGap;
 const SWIPE_DISTANCE = 64;
+/** A collapsed touch stack pushed this far toward its edge leaves (Sonner's 45). */
+const STACK_DISMISS_DISTANCE = 45;
 const SWIPE_FLICK_DISTANCE = 20;
 const SWIPE_FLICK_VELOCITY = 0.5; // px per ms (500 px/s)
 const SWIPE_VELOCITY_WINDOW_MS = 80;
 const SWIPE_OPACITY_RANGE = 260;
 const SWIPE_MIN_OPACITY = 0.35;
+/** Pull away from the anchored edge that expands a collapsed touch stack. */
+const EXPAND_PULL_DISTANCE = 40;
+/** Push toward the anchored edge that collapses an expanded touch stack. */
+const COLLAPSE_PUSH_DISTANCE = 50;
+const RUBBER_DIMENSION = 30;
+const EXPAND_RUBBER_DIMENSION = 70;
+/** Extra pull per depth while expanding, so back cards fan out under the finger. */
+const EXPAND_SPREAD_STEP = 0.35;
+const SWIPE_EXIT_MARGIN = 48;
 const TOUCH_START_THRESHOLD = 10;
 const POINTER_START_THRESHOLD = 2;
 const TIME_BEFORE_UNMOUNT = TOAST_MOTION.cardExitMs;
@@ -70,7 +81,21 @@ interface IToastPress {
   x: number;
   y: number;
   moved: boolean;
-  samples: { x: number; t: number }[];
+  samples: { x: number; y: number; t: number }[];
+}
+
+type IStackDragMode = 'stack' | 'expand' | 'collapse' | 'rubber';
+
+/** A touch drag on the vertical axis, which moves the whole stack. */
+interface IStackDrag {
+  pointerId: number;
+  mode: IStackDragMode;
+  owner: IToastNode;
+  group: IToastGroup;
+  /** Newest first. */
+  participants: IToastNode[];
+  /** -1 when the lane is anchored to the top edge, 1 for the bottom edge. */
+  edgeSign: number;
 }
 
 interface IToastGroup {
@@ -81,6 +106,13 @@ interface IToastGroup {
   /** Newest first, without leaving cards. */
   heights: { id: string; height: number }[];
   paneScale: number;
+}
+
+/** Damped displacement past a limit, as a scroll view's edge bounce. */
+function rubberBand(offset: number, dimension: number): number {
+  const magnitude =
+    dimension * (1 - 1 / ((Math.abs(offset) * 0.55) / dimension + 1));
+  return offset < 0 ? -magnitude : magnitude;
 }
 
 function getDocumentDirection(): 'ltr' | 'rtl' {
@@ -146,6 +178,9 @@ export function createToastDomRenderer(
   let section: HTMLElement | null = null;
   let keyboardExpanded = false;
   let touchExpandedGroup: IToastGroup | undefined;
+  let stackDrag: IStackDrag | undefined;
+  /** Toasts first shown during a drag, oldest first; they mount when it ends. */
+  let deferredItems: IOverlayToastItem[] = [];
   let destroyed = false;
   let documentDirection = getDocumentDirection();
   let itemOrder = new Map<string, number>();
@@ -302,10 +337,7 @@ export function createToastDomRenderer(
     const { style } = node.li;
     const originalHeight = style.height;
     style.height = 'auto';
-    const actionToFocus = layoutMessageAction(
-      node.content,
-      config.webContentMaxHeight
-    );
+    const actionToFocus = layoutMessageAction(node.content);
     if (actionToFocus) {
       focusAfterLayout(actionToFocus, document.body);
     }
@@ -379,7 +411,8 @@ export function createToastDomRenderer(
   function deleteToast(
     node: IToastNode,
     reason: IOverlayToastDismissReason,
-    notify: boolean
+    notify: boolean,
+    exitLayout?: IToastNode['exitLayout']
   ) {
     if (node.removed) {
       return;
@@ -394,8 +427,13 @@ export function createToastDomRenderer(
     if (statusTile) {
       stopStatusTile(statusTile);
     }
+    if (stackDrag?.owner === node) {
+      abandonStackDrag();
+    } else if (!node.swipeOut && stackDrag?.participants.includes(node)) {
+      releaseStackParticipant(stackDrag, node);
+    }
     if (group) {
-      node.exitLayout = {
+      node.exitLayout = exitLayout ?? {
         index: Math.max(
           0,
           group.heights.findIndex((entry) => entry.id === node.id)
@@ -431,6 +469,11 @@ export function createToastDomRenderer(
 
   function clearSwipe(node: IToastNode, pointerId: number) {
     if (node.swipePointerId === pointerId) {
+      if (node.swiping) {
+        // However a sideways swipe ends (release, blur, removal, losing its
+        // place), deferred toasts may enter once no drag remains.
+        queueMicrotask(flushDeferredItems);
+      }
       node.swipePointerId = undefined;
       node.swiping = false;
       node.li.setAttribute('data-swiping', 'false');
@@ -444,6 +487,9 @@ export function createToastDomRenderer(
 
   function clearPress(pointerId: number, { node }: IToastPress) {
     presses.delete(pointerId);
+    if (stackDrag?.pointerId === pointerId) {
+      abandonStackDrag();
+    }
     clearSwipe(node, pointerId);
   }
 
@@ -479,8 +525,13 @@ export function createToastDomRenderer(
     return isExpanded() || index === 0;
   }
 
-  function recordSwipeSample(press: IToastPress, x: number, now: number) {
-    press.samples.push({ x, t: now });
+  function recordSwipeSample(
+    press: IToastPress,
+    x: number,
+    y: number,
+    now: number
+  ) {
+    press.samples.push({ x, y, t: now });
     while (
       press.samples.length > 1 &&
       now - press.samples[0]!.t > SWIPE_VELOCITY_WINDOW_MS
@@ -489,7 +540,12 @@ export function createToastDomRenderer(
     }
   }
 
-  function swipeVelocity(press: IToastPress, x: number, now: number): number {
+  function swipeVelocity(
+    press: IToastPress,
+    axis: 'x' | 'y',
+    value: number,
+    now: number
+  ): number {
     const oldest = press.samples.find(
       (sample) => now - sample.t <= SWIPE_VELOCITY_WINDOW_MS
     );
@@ -497,7 +553,249 @@ export function createToastDomRenderer(
       return 0;
     }
     const dt = Math.max(1, now - oldest.t);
-    return (x - oldest.x) / dt;
+    return (value - oldest[axis]) / dt;
+  }
+
+  /** Whether a drag owned by another pointer is under way. One drag at a time. */
+  function isDraggingElsewhere(pointerId: number): boolean {
+    return (
+      (stackDrag !== undefined && stackDrag.pointerId !== pointerId) ||
+      [...nodes.values()].some(
+        (entry) => entry.swiping && entry.swipePointerId !== pointerId
+      )
+    );
+  }
+
+  function isDragging(): boolean {
+    return (
+      stackDrag !== undefined ||
+      [...nodes.values()].some((node) => node.swiping)
+    );
+  }
+
+  function deferItem(item: IOverlayToastItem) {
+    const index = deferredItems.findIndex(
+      (entry) => entry.spec.id === item.spec.id
+    );
+    if (index >= 0) {
+      deferredItems[index] = item;
+    } else {
+      deferredItems.push(item);
+    }
+  }
+
+  /** Mounts the toasts that arrived while a card was being dragged. */
+  function flushDeferredItems() {
+    if (destroyed || isDragging() || deferredItems.length === 0) {
+      return;
+    }
+    const pending = deferredItems;
+    deferredItems = [];
+    pending.forEach((item) => {
+      if (!nodes.has(item.spec.id)) {
+        mountNode(createNode(item));
+      }
+    });
+  }
+
+  function setStackDragOffset(node: IToastNode, offset: number) {
+    if (node.removed) {
+      return;
+    }
+    node.li.setAttribute('data-stack-drag', 'true');
+    node.li.style.setProperty('--drag-y', `${offset}px`);
+  }
+
+  function settleStackDrag(node: IToastNode) {
+    if (node.removed) {
+      return;
+    }
+    node.li.removeAttribute('data-stack-drag');
+    node.li.style.removeProperty('--drag-y');
+  }
+
+  /**
+   * Lets a card leave a stack drag it no longer belongs to (closed in code or
+   * moved to another lane), so it animates from where the finger left it.
+   */
+  function releaseStackParticipant(drag: IStackDrag, node: IToastNode) {
+    drag.participants = drag.participants.filter((entry) => entry !== node);
+    node.li.removeAttribute('data-stack-drag');
+    node.li.style.removeProperty('--drag-y');
+  }
+
+  function beginStackDrag(
+    node: IToastNode,
+    pointerId: number,
+    dy: number
+  ): IStackDrag | undefined {
+    const group = groups.get(node.position);
+    if (!group || stackDrag) {
+      return undefined;
+    }
+    const edgeSign = group.position.startsWith('top') ? -1 : 1;
+    const active = group.toasts.filter((entry) => !entry.removed);
+    const expanded = isExpanded();
+    let mode: IStackDragMode;
+    let participants: IToastNode[];
+    if (dy * edgeSign > 0) {
+      mode = expanded ? 'collapse' : 'stack';
+      participants = active;
+    } else if (!expanded && active.length > 1) {
+      mode = 'expand';
+      participants = active;
+    } else {
+      mode = 'rubber';
+      participants = [node];
+    }
+    node.li.setPointerCapture?.(pointerId);
+    stackDrag = { pointerId, mode, owner: node, group, participants, edgeSign };
+    return stackDrag;
+  }
+
+  function applyStackDrag(drag: IStackDrag, dy: number) {
+    const toward = dy * drag.edgeSign > 0;
+    switch (drag.mode) {
+      case 'stack': {
+        const offset = toward ? dy : rubberBand(dy, RUBBER_DIMENSION);
+        drag.participants.forEach((node) => setStackDragOffset(node, offset));
+        break;
+      }
+      case 'expand': {
+        const offset = rubberBand(
+          dy,
+          toward ? RUBBER_DIMENSION : EXPAND_RUBBER_DIMENSION
+        );
+        drag.participants.forEach((node, index) =>
+          setStackDragOffset(
+            node,
+            offset * (1 + Math.min(index, 2) * EXPAND_SPREAD_STEP)
+          )
+        );
+        break;
+      }
+      case 'collapse': {
+        const offset = toward ? dy * 0.5 : rubberBand(dy, RUBBER_DIMENSION);
+        drag.participants.forEach((node) => setStackDragOffset(node, offset));
+        break;
+      }
+      default:
+        setStackDragOffset(drag.owner, rubberBand(dy, RUBBER_DIMENSION));
+    }
+  }
+
+  /** Ends a stack drag whose owner left before the pointer was released. */
+  function abandonStackDrag() {
+    const drag = stackDrag;
+    if (!drag) {
+      return;
+    }
+    stackDrag = undefined;
+    drag.participants
+      .filter((node) => !node.swipeOut)
+      .forEach((node) => releaseStackParticipant(drag, node));
+    queueMicrotask(flushDeferredItems);
+  }
+
+  function dismissStack(drag: IStackDrag) {
+    const { group, edgeSign } = drag;
+    const leaving = drag.participants.filter(
+      (node) => !node.removed && node.position === group.position
+    );
+    const expanded = isExpanded();
+    // Capture every card's place first so back cards keep their depth while
+    // the cards in front of them are removed.
+    const layouts = leaving.map((node) => ({
+      node,
+      layout: {
+        index: Math.max(
+          0,
+          group.heights.findIndex((entry) => entry.id === node.id)
+        ),
+        offset: offsetOf(group, node) * group.paneScale,
+        expanded,
+        paneScale: group.paneScale,
+      },
+    }));
+    leaving.forEach((node) => {
+      const rect = node.li.getBoundingClientRect();
+      const current =
+        Number.parseFloat(node.li.style.getPropertyValue('--drag-y')) || 0;
+      // Freeze what the stack showed at release: cards past the visible three
+      // stay hidden, and back cards keep their height while the front leaves.
+      node.li.style.setProperty(
+        '--stack-exit-opacity',
+        node.li.getAttribute('data-visible') === 'false' ? '0' : '1'
+      );
+      node.li.style.height = `${node.li.offsetHeight}px`;
+      const travel =
+        edgeSign < 0
+          ? rect.bottom + SWIPE_EXIT_MARGIN
+          : globalThis.innerHeight - rect.top + SWIPE_EXIT_MARGIN;
+      node.li.style.setProperty(
+        '--stack-exit-y',
+        `${current + edgeSign * travel}px`
+      );
+      node.li.setAttribute('data-swipe-axis', 'y');
+      node.swipeOut = true;
+    });
+    const generations = new Map(leaving.map((node) => [node, node.generation]));
+    layouts.forEach(({ node, layout }) => {
+      if (node.generation === generations.get(node)) {
+        deleteToast(node, 'swipe', true, layout);
+        return;
+      }
+      // An earlier card's callback showed this id again: the new toast stays.
+      node.swipeOut = false;
+      node.li.removeAttribute('data-swipe-axis');
+      node.li.removeAttribute('data-stack-drag');
+      ['--drag-y', '--stack-exit-y', '--stack-exit-opacity', 'height'].forEach(
+        (property) => node.li.style.removeProperty(property)
+      );
+      update();
+    });
+  }
+
+  function finishStackDrag(
+    drag: IStackDrag,
+    dy: number,
+    velocityY: number,
+    cancelled: boolean
+  ) {
+    const toward = dy * drag.edgeSign;
+    const towardSpeed = velocityY * drag.edgeSign;
+    const remaining = drag.participants.filter((node) => !node.removed);
+    if (
+      !cancelled &&
+      drag.mode === 'stack' &&
+      (toward >= STACK_DISMISS_DISTANCE ||
+        (toward >= SWIPE_FLICK_DISTANCE && towardSpeed >= SWIPE_FLICK_VELOCITY))
+    ) {
+      dismissStack(drag);
+      return;
+    }
+    remaining.forEach(settleStackDrag);
+    if (cancelled) {
+      update();
+      return;
+    }
+    if (
+      drag.mode === 'expand' &&
+      (-toward >= EXPAND_PULL_DISTANCE ||
+        -towardSpeed >= SWIPE_FLICK_VELOCITY) &&
+      remaining.length > 1
+    ) {
+      touchExpandedGroup = drag.group;
+    } else if (
+      drag.mode === 'collapse' &&
+      (toward >= COLLAPSE_PUSH_DISTANCE || towardSpeed >= SWIPE_FLICK_VELOCITY)
+    ) {
+      touchExpandedGroup = undefined;
+      keyboardExpanded = false;
+      // A parked mouse would keep the stack open; its next move expands again.
+      hoveredGroups.clear();
+    }
+    update();
   }
 
   function onGlobalPointerMove(event: PointerEvent) {
@@ -517,12 +815,38 @@ export function createToastDomRenderer(
     if (node.swipePointerId !== event.pointerId) {
       return;
     }
+    const dy = event.clientY - press.y;
     if (!canSwipeNode(node)) {
+      if (stackDrag?.pointerId === event.pointerId) {
+        abandonStackDrag();
+      }
       clearSwipe(node, event.pointerId);
       return;
     }
-    recordSwipeSample(press, event.clientX, event.timeStamp);
+    recordSwipeSample(press, event.clientX, event.clientY, event.timeStamp);
+    if (stackDrag?.pointerId === event.pointerId) {
+      applyStackDrag(stackDrag, dy);
+      return;
+    }
     if (!node.swiping) {
+      if (isDraggingElsewhere(event.pointerId)) {
+        // Refused: this press stays a press until it is released.
+        node.swipePointerId = undefined;
+        return;
+      }
+      // Touch follows the stack gestures once the vertical axis wins; mouse
+      // and pen keep the horizontal swipe only.
+      if (
+        event.pointerType === 'touch' &&
+        absDy > threshold &&
+        absDy >= absDx
+      ) {
+        const drag = beginStackDrag(node, event.pointerId, dy);
+        if (drag) {
+          applyStackDrag(drag, dy);
+        }
+        return;
+      }
       if (absDx <= threshold || absDx <= absDy) {
         return;
       }
@@ -550,13 +874,36 @@ export function createToastDomRenderer(
         Math.abs(event.clientX - press.x),
         Math.abs(event.clientY - press.y)
       ) > threshold;
+    const stack = stackDrag?.pointerId === pointerId ? stackDrag : undefined;
+    if (stack) {
+      stackDrag = undefined;
+      const dy = event.clientY - press.y;
+      const velocityY = released
+        ? swipeVelocity(press, 'y', event.clientY, event.timeStamp)
+        : 0;
+      clearPress(pointerId, press);
+      if (released) {
+        node.suppressNotificationClick = true;
+        if (node.suppressClickTimer !== undefined) {
+          clearTimeout(node.suppressClickTimer);
+        }
+        node.suppressClickTimer = setTimeout(() => {
+          node.suppressClickTimer = undefined;
+          node.suppressNotificationClick = false;
+        }, 0);
+      }
+      finishStackDrag(stack, released ? dy : 0, velocityY, !released);
+      flushDeferredItems();
+      return;
+    }
     const rawDx = event.clientX - press.x;
     const swiped =
       released && node.swipePointerId === pointerId && node.swiping;
     const amount = swiped ? rawDx : 0;
     const absAmount = Math.abs(amount);
     const velocity = swiped
-      ? swipeVelocity(press, event.clientX, event.timeStamp) * Math.sign(amount)
+      ? swipeVelocity(press, 'x', event.clientX, event.timeStamp) *
+        Math.sign(amount)
       : 0;
     const dismissed =
       swiped &&
@@ -612,6 +959,7 @@ export function createToastDomRenderer(
     } else {
       update();
     }
+    flushDeferredItems();
   }
 
   function attachPointerHandlers(node: IToastNode) {
@@ -667,7 +1015,7 @@ export function createToastDomRenderer(
         x: event.clientX,
         y: event.clientY,
         moved: false,
-        samples: [{ x: event.clientX, t: event.timeStamp }],
+        samples: [{ x: event.clientX, y: event.clientY, t: event.timeStamp }],
       });
       update();
     });
@@ -705,6 +1053,13 @@ export function createToastDomRenderer(
       }
       node.content = next;
     }
+    // A loading card has no close control; it waits for its result.
+    const { spec } = node;
+    node.li.toggleAttribute(
+      'data-okt-loading',
+      spec.layout === 'message' &&
+        (spec.statusIcon?.status === 'loading' || spec.icon?.kind === 'spinner')
+    );
     if (node.spec.testID) {
       node.li.setAttribute('data-testid', node.spec.testID);
     } else {
@@ -993,6 +1348,9 @@ export function createToastDomRenderer(
     position: IOverlayToastPosition
   ): IToastGroup {
     clearNodePresses(node);
+    if (stackDrag?.participants.includes(node)) {
+      releaseStackParticipant(stackDrag, node);
+    }
     const previous = groups.get(node.position);
     if (previous) {
       previous.toasts = previous.toasts.filter((entry) => entry !== node);
@@ -1133,6 +1491,9 @@ export function createToastDomRenderer(
       content
         .querySelector('[data-okt-content-swap]')
         ?.removeAttribute('data-okt-content-swap');
+      content
+        .querySelector('[data-okt-icon-settle]')
+        ?.removeAttribute('data-okt-icon-settle');
     }
   }
 
@@ -1178,6 +1539,7 @@ export function createToastDomRenderer(
       }
       itemOrder = new Map(items.map((item, index) => [item.spec.id, index]));
       const present = new Set(items.map((item) => item.spec.id));
+      deferredItems = deferredItems.filter((item) => present.has(item.spec.id));
       [...nodes.values()].forEach((node) => {
         if (!present.has(node.id)) {
           unmount(node, 'programmatic');
@@ -1191,9 +1553,14 @@ export function createToastDomRenderer(
           node = undefined;
         }
         if (!node) {
-          if (item.visible) {
+          if (item.visible && isDragging()) {
+            deferItem(item);
+          } else if (item.visible) {
             mountNode(createNode(item));
           } else {
+            deferredItems = deferredItems.filter(
+              (entry) => entry.spec.id !== item.spec.id
+            );
             onEvent({
               id: item.spec.id,
               generation: item.generation,
@@ -1205,15 +1572,21 @@ export function createToastDomRenderer(
         }
         const needsRedraw = node.revision !== item.revision;
         if (needsRedraw) {
-          const nextIcon =
-            item.spec.layout === 'message'
-              ? item.spec.statusIcon ?? item.spec.icon
+          const iconOf = (spec: IOverlayToastSpec) =>
+            spec.layout === 'message'
+              ? spec.statusIcon ?? spec.icon
               : undefined;
+          const previousIcon = iconOf(node.spec);
+          const nextIcon = iconOf(item.spec);
+          const isLoading = (icon: typeof nextIcon) =>
+            icon?.kind === 'spinner' ||
+            (icon?.kind === 'status' && icon.status === 'loading');
           const settling =
             item.visible &&
             node.generation !== item.generation &&
-            nextIcon?.kind === 'status' &&
-            nextIcon.status !== 'loading';
+            !!nextIcon &&
+            !isLoading(nextIcon) &&
+            (nextIcon.kind === 'status' || isLoading(previousIcon));
           node.revision = item.revision;
           node.spec = item.spec;
           renderContent(node, settling ? 'settle' : undefined);
@@ -1260,6 +1633,8 @@ export function createToastDomRenderer(
       globalThis.removeEventListener('resize', onResize);
       globalThis.removeEventListener('blur', onWindowBlur);
       presses.forEach((press, pointerId) => clearPress(pointerId, press));
+      stackDrag = undefined;
+      deferredItems = [];
       hoveredGroups.clear();
       nodes.forEach((node) => {
         clearCloseTimer(node);

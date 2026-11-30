@@ -39,6 +39,7 @@ import android.text.style.MetricAffectingSpan
 import android.util.Base64
 import android.util.TypedValue
 import android.view.MotionEvent
+import android.view.TouchDelegate
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -64,27 +65,35 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-// RareUI-inspired concentric geometry in dp: cardRadius = tileRadius (11) + padding (10).
+/** The glyph pop spring, shared with the status tile: a plain icon settling after loading. */
+private val ICON_SETTLE_SPRING = OverlayMotion.Spring(1.0, 920.0, 40.0)
+private const val ICON_SETTLE_FROM_SCALE = 0.6f
+
+// Keep in step with `TOAST_GEOMETRY` (src/toast/toastMotion.ts) and iOS's `ToastMetrics`.
 private object ToastMetrics {
-  const val CARD_PADDING_HORIZONTAL = 10f
-  const val CARD_PADDING_VERTICAL = 10f
-  const val CARD_RADIUS = 21f
+  const val CARD_PADDING_HORIZONTAL = 16f
+  const val CARD_PADDING_VERTICAL = 16f
+  const val CARD_RADIUS = 16f
   const val CARD_ELEVATION = 4f
-  const val MESSAGE_ICON_GAP = 12f
-  const val MESSAGE_TEXT_GAP = 2f
-  const val NO_ICON_PADDING_START = 6f
-  const val TILE_MIN_HEIGHT = 36f
-  const val INLINE_ACTION_HEIGHT = 36f
-  const val INLINE_ACTION_RADIUS = 11f
-  const val INLINE_TEXT_MIN_WIDTH = 96f
-  const val INLINE_ACTION_MAX_LABEL = 16
-  const val INLINE_ACTION_MAX_MESSAGE = 72
-  const val NOTIFICATION_GAP = 10f
-  const val NOTIFICATION_TEXT_GAP = 2f
+  const val MESSAGE_ICON_GAP = 8f
+  const val MESSAGE_TEXT_GAP = 4f
+  const val NO_ICON_PADDING_START = 0f
+  /** A single action leaves the title row when wider (Android Snackbar's inline limit). */
+  const val INLINE_ACTION_MAX_WIDTH = 128f
+  const val INLINE_TEXT_MIN_WIDTH = 120f
+  const val NOTIFICATION_GAP = 8f
+  const val NOTIFICATION_TEXT_GAP = 4f
   const val ACTIONS_GAP = 8f
-  const val ACTIONS_PADDING_TOP = 10f
-  const val ACTIONS_PADDING_END = 2f
-  const val ACTIONS_PADDING_BOTTOM = 2f
+  /** With the text gap, the action row sits 12 below the text. */
+  const val ACTIONS_PADDING_TOP = 8f
+  /**
+   * Touch area around an action: this tall (Material's 48), at least this
+   * wide, and only [TOUCH_SLOP_X] wider than the action so neighbours never
+   * overlap.
+   */
+  const val TOUCH_TARGET_HEIGHT = 48f
+  const val TOUCH_TARGET_MIN_WIDTH = 44f
+  const val TOUCH_SLOP_X = 2f
   const val CONTENT_SWAP_MS = 160L
   const val BODY_FADE_MS = 240L
 }
@@ -562,7 +571,6 @@ private class ToastActionButton(context: Context, val action: ToastAction) : Vie
   private val surface = ToastPillDrawable(if (action.borderWidth > 0) 0.8f else 0f)
   val label = TextView(context)
   val iconView = action.icon?.let { ToastIconView(context, it) }
-  var isInline = false
   /** Child frames in the card's coordinates; the card lays the button out. */
   var frame = Rect()
   var labelFrame = Rect()
@@ -619,8 +627,7 @@ private class ToastActionButton(context: Context, val action: ToastAction) : Vie
   }
 
   override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-    val radiusDp = if (isInline) ToastMetrics.INLINE_ACTION_RADIUS else action.borderRadius
-    surface.radius = minOf(radiusDp * resources.displayMetrics.density, (bottom - top) / 2f)
+    surface.radius = minOf(action.borderRadius * resources.displayMetrics.density, (bottom - top) / 2f)
     label.layoutAt(labelFrame, frame.left, frame.top)
     iconView?.layoutAt(iconFrame, frame.left, frame.top)
   }
@@ -836,7 +843,32 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
       for (index in 0 until childCount) {
         getChildAt(index).alpha = 0f
       }
-    } else if (settleStatus && retained != null) {
+    } else if (settleStatus) {
+      if (retained == null && !spec.isNotification) {
+        // A loading card reaching its result with a plain icon: the new icon
+        // pops in on the glyph spring while the rest crossfades.
+        iconView?.let { view ->
+          val restAlpha = childRestAlpha(view)
+          val durationMs = SpringInterpolator.settleTimeMs(ICON_SETTLE_SPRING)
+          val spring = SpringInterpolator(ICON_SETTLE_SPRING)
+          view.alpha = 0f
+          view.scaleX = ICON_SETTLE_FROM_SCALE
+          view.scaleY = ICON_SETTLE_FROM_SCALE
+          ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = null
+            addUpdateListener { animator ->
+              val t = animator.animatedFraction
+              val scale = ICON_SETTLE_FROM_SCALE + (1f - ICON_SETTLE_FROM_SCALE) * spring.getInterpolation(t)
+              view.scaleX = scale
+              view.scaleY = scale
+              val fade = min(1f, t * durationMs / ToastMetrics.CONTENT_SWAP_MS.toFloat())
+              view.alpha = restAlpha * contentSwapInterpolator.getInterpolation(fade)
+            }
+            start()
+          }
+        }
+      }
       val shiftPx = context.dp(3f).toFloat()
       val swapped: List<View> = titles + messages + buttons
       for (view in swapped) {
@@ -986,23 +1018,22 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
     return paddingTop + rowHeight + px(paddingBottom)
   }
 
+  /** Whether the single action may try the title row; layout decides whether it fits. */
   private fun shouldUseInlineAction(spec: ToastSpec): Boolean {
     if (buttons.size != 1 || spec.actionsAlignLeft) return false
     val action = buttons.first().action
-    if (action.label.length > ToastMetrics.INLINE_ACTION_MAX_LABEL) return false
-    if (action.marginHorizontal != 0f || action.marginVertical != 0f) return false
-    val message = spec.message ?: return true
-    if (message.paragraphs.size > 1) return false
-    val length = message.paragraphs.sumOf { runs -> runs.sumOf { it.text.length } }
-    return length <= ToastMetrics.INLINE_ACTION_MAX_MESSAGE
+    return action.marginHorizontal == 0f && action.marginVertical == 0f
   }
 
   /** Lays the content box out from [content]; returns its height in px. */
   private fun placeContent(spec: ToastSpec, content: Node, width: Double): Double {
-    buttons.forEach { it.isInline = false }
     if (spec.isNotification) {
       val badgeSize = px(spec.badgeSize)
-      val badgeNode = content.child(0.0, 0.0)
+      // A badge taller than the title line reaches into the padding, so the
+      // title keeps its distance from the top edge.
+      val titleLine = spec.title?.let { px(it.lineHeight) } ?: badgeSize
+      val badgeY = minOf(0.0, (titleLine - badgeSize) / 2)
+      val badgeNode = content.child(0.0, badgeY)
       badge?.let { frames[it] = badgeNode.frame(badgeSize, badgeSize) }
       iconView?.let { view ->
         val size = px(view.icon.size)
@@ -1024,67 +1055,51 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
         y += textGap
         y += placeActions(column.child(0.0, y), columnWidth, 0f, 0f)
       }
-      return maxOf(y, badgeSize, imageSize)
+      return maxOf(y, badgeY + badgeSize, imageSize)
     }
     val icon = spec.icon
     val iconSize = icon?.let { px(it.size) } ?: 0.0
     val columnX = icon?.let { iconSize + px(ToastMetrics.MESSAGE_ICON_GAP) } ?: px(ToastMetrics.NO_ICON_PADDING_START)
     val gap = px(ToastMetrics.MESSAGE_TEXT_GAP)
     val measureColumn = content.child(columnX, 0.0)
-    val textBlocks = listOf(titles, messages).filter { it.isNotEmpty() }
-    fun measureText(columnWidth: Double): Double {
+    // The icon and an action in the title row centre on the first text line.
+    val firstText = if (titles.isEmpty()) spec.message else spec.title
+    val firstLine = firstText?.let { px(it.lineHeight) } ?: iconSize
+    fun blockHeight(block: List<TextView>, columnWidth: Double): Double {
       var height = 0.0
-      textBlocks.forEachIndexed { index, block ->
-        if (index > 0) height += gap
-        for (view in block) {
-          val node = measureColumn.child(0.0, height, text = true)
-          height += textHeight(view, node.width(columnWidth, text = true))
-        }
+      for (view in block) {
+        val node = measureColumn.child(0.0, height, text = true)
+        height += textHeight(view, node.width(columnWidth, text = true))
       }
       return height
     }
-    var inlineAction = false
+    val fullWidth = max(width - columnX, 0.0)
+    var columnWidth = fullWidth
     var inlineWidth = 0.0
     var inlineHeight = 0.0
+    var inlineAction = false
+    // The title row takes the action only in room the text leaves empty: at
+    // most 128 wide, the first text still one line, the message wrapping as
+    // it does without the action.
     if (shouldUseInlineAction(spec)) {
-      val button = buttons.first()
-      val action = button.action
-      val (labelWidth, labelHeight) = button.measureLabel()
+      val action = buttons.first().action
+      val (labelWidth, labelHeight) = buttons.first().measureLabel()
       val actionIconSize = action.icon?.let { px(it.size) } ?: 0.0
       val iconExtent = if (action.icon != null) actionIconSize + px(action.iconGap) else 0.0
-      val insetX = px(max(action.paddingHorizontal, 14f) + action.borderWidth)
+      val insetX = px(action.paddingHorizontal + action.borderWidth)
       val insetY = px(action.paddingVertical + action.borderWidth)
       inlineWidth = labelWidth + iconExtent + 2 * insetX
-      val minTextWidth = if (textBlocks.isEmpty()) 0.0 else px(ToastMetrics.INLINE_TEXT_MIN_WIDTH)
-      val inlineTextWidth = width - columnX - px(ToastMetrics.MESSAGE_ICON_GAP) - inlineWidth
-      val fittedHeight = max(labelHeight.toDouble(), actionIconSize) + 2 * insetY
-      val candidateHeight = max(fittedHeight, px(ToastMetrics.INLINE_ACTION_HEIGHT))
-      inlineAction = inlineTextWidth >= minTextWidth
-      if (!inlineAction && contentMaxHeight > 0f && inlineTextWidth > 0.0) {
-        val heightCap = px(contentMaxHeight)
-        val lowerButtonBottom = measureText(max(width - columnX, 0.0)) + gap +
-          px(ToastMetrics.ACTIONS_PADDING_TOP) + fittedHeight
-        if (lowerButtonBottom > heightCap) {
-          val inlineTextHeight = measureText(inlineTextWidth)
-          inlineAction = maxOf(inlineTextHeight, candidateHeight, iconSize, px(ToastMetrics.TILE_MIN_HEIGHT)) <= heightCap
-        }
-      }
-      button.isInline = inlineAction
-      if (inlineAction) inlineHeight = candidateHeight
+      inlineHeight = max(labelHeight.toDouble(), actionIconSize) + 2 * insetY
+      val textWidth = fullWidth - px(ToastMetrics.MESSAGE_ICON_GAP) - inlineWidth
+      val firstBlock = if (titles.isEmpty()) messages else titles
+      val restBlock = if (titles.isEmpty()) emptyList() else messages
+      inlineAction = inlineWidth <= px(ToastMetrics.INLINE_ACTION_MAX_WIDTH) &&
+        textWidth >= px(ToastMetrics.INLINE_TEXT_MIN_WIDTH) &&
+        (firstBlock.isEmpty() || blockHeight(firstBlock, textWidth) < firstLine * 1.5) &&
+        blockHeight(restBlock, textWidth) <= blockHeight(restBlock, fullWidth) + 0.5
+      if (inlineAction) columnWidth = textWidth
     }
-    val trailing = if (inlineAction) inlineWidth + px(ToastMetrics.MESSAGE_ICON_GAP) else 0.0
-    val columnWidth = max(width - columnX - trailing, 0.0)
-    var textHeight = measureText(columnWidth)
-    var bottomActionsHeight = 0.0
-    if (buttons.isNotEmpty() && !inlineAction) {
-      if (textBlocks.isNotEmpty()) textHeight += gap
-      bottomActionsHeight = placeActions(
-        measureColumn.child(0.0, textHeight), columnWidth, ToastMetrics.ACTIONS_PADDING_END, ToastMetrics.ACTIONS_PADDING_BOTTOM,
-      )
-    }
-    val rowHeight = maxOf(textHeight + bottomActionsHeight, iconSize, inlineHeight, px(ToastMetrics.TILE_MIN_HEIGHT))
-    val textTop = if (bottomActionsHeight > 0.0) 0.0 else (rowHeight - textHeight) / 2.0
-    val textColumn = content.child(columnX, textTop)
+    val textColumn = content.child(columnX, 0.0)
     var y = 0.0
     var placedBlock = false
     for (block in listOf(titles, messages)) {
@@ -1093,16 +1108,23 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
       placedBlock = true
       y += placeParagraphs(block, textColumn.child(0.0, y), columnWidth)
     }
+    if (buttons.isNotEmpty() && !inlineAction) {
+      if (placedBlock) y += gap
+      y += placeActions(measureColumn.child(0.0, y), columnWidth, 0f, 0f)
+    }
     iconView?.let { view ->
-      frames[view] = content.child(0.0, (rowHeight - iconSize) / 2.0).frame(iconSize, iconSize)
+      val iconY = (firstLine - iconSize) / 2.0
+      frames[view] = content.child(0.0, iconY).frame(iconSize, iconSize)
+      y = max(y, iconY + iconSize)
     }
     if (inlineAction) {
+      // Centred on the first line, reaching into the card padding.
       val button = buttons.first()
       val action = button.action
-      val node = content.child(width - inlineWidth, (rowHeight - inlineHeight) / 2.0)
+      val node = content.child(width - inlineWidth, (firstLine - inlineHeight) / 2.0)
       button.frame = node.frame(inlineWidth, inlineHeight)
       frames[button] = button.frame
-      val insetX = px(max(action.paddingHorizontal, 14f) + action.borderWidth)
+      val insetX = px(action.paddingHorizontal + action.borderWidth)
       var labelX = insetX
       button.iconView?.let {
         val actionIconSize = px(action.icon!!.size)
@@ -1113,7 +1135,7 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
       button.labelFrame = node.child(labelX, (inlineHeight - labelHeight) / 2.0, text = true)
         .frame(button.label.measuredWidth.toDouble(), labelHeight, text = true)
     }
-    return rowHeight
+    return y
   }
 
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -1144,5 +1166,39 @@ internal class NativeOverlayToastCardView(context: Context) : ViewGroup(context)
         view.layoutAt(frame)
       }
     }
+    touchDelegate = ToastActionTouchDelegate(
+      this,
+      buttons.filter { it.isEnabled }.map { button ->
+        val frame = button.frame
+        val dy = max(0.0, (px(ToastMetrics.TOUCH_TARGET_HEIGHT) - frame.height()) / 2).toInt()
+        val dx = max(px(ToastMetrics.TOUCH_SLOP_X), (px(ToastMetrics.TOUCH_TARGET_MIN_WIDTH) - frame.width()) / 2).toInt()
+        Rect(frame.left - dx, frame.top - dy, frame.right + dx, frame.bottom + dy) to button
+      },
+    )
+  }
+}
+
+/**
+ * Routes a touch that lands near an action, outside its drawn bounds, to that
+ * action. A view holds one `TouchDelegate`, so this one serves every action of
+ * the card. Touches inside an action reach it directly and never get here.
+ */
+private class ToastActionTouchDelegate(
+  card: View,
+  targets: List<Pair<Rect, View>>,
+) : TouchDelegate(Rect(), card) {
+  private val delegates = targets.map { (area, view) -> area to TouchDelegate(area, view) }
+  private var active: TouchDelegate? = null
+
+  override fun onTouchEvent(event: MotionEvent): Boolean {
+    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+      active = delegates.firstOrNull { (area, _) -> area.contains(event.x.toInt(), event.y.toInt()) }?.second
+    }
+    val delegate = active ?: return false
+    val handled = delegate.onTouchEvent(event)
+    if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+      active = null
+    }
+    return handled
   }
 }
