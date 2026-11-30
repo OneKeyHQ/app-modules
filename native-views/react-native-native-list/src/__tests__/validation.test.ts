@@ -3778,6 +3778,231 @@ describe('native Market metric columns', () => {
   });
 });
 
+describe('native row context menu', () => {
+  const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+  const menu: NonNullable<MarketRow['contextMenu']> = {
+    title: 'BTC',
+    actions: [
+      {
+        actionKey: 'market.moveToTop',
+        title: 'Move to top',
+        iosSystemImage: 'arrow.up.to.line',
+        icon: 'AlignTopOutline',
+        disabled: true,
+      },
+      {
+        actionKey: 'market.remove',
+        title: 'Remove from watchlist',
+        iosSystemImage: 'star.slash',
+        icon: 'DeleteOutline',
+        destructive: true,
+      },
+    ],
+  };
+  const withEnvironment = (development: boolean, run: () => void) => {
+    const previous = environment.__DEV__;
+    environment.__DEV__ = development;
+    try {
+      run();
+    } finally {
+      environment.__DEV__ = previous;
+    }
+  };
+  type ContentRow = Extract<RowModel, { contextMenu?: unknown }>;
+  const contentRows: readonly ContentRow[] = [
+    row('identity'),
+    {
+      type: 'rail',
+      key: 'rail',
+      visual: { kind: 'token', fallbackText: 'BTC' },
+      title: 'BTC',
+    },
+    {
+      type: 'activity',
+      key: 'activity',
+      leading: { kind: 'token', fallbackText: 'ETH' },
+      title: 'Send',
+    },
+    {
+      type: 'message',
+      key: 'message',
+      title: 'Sent',
+      body: 'Body',
+      time: '1 day ago',
+    },
+    {
+      type: 'dataRow',
+      key: 'data',
+      columns: [
+        { key: 'asset', text: 'BTC' },
+        { key: 'price', text: '80,922.00' },
+      ],
+    },
+    {
+      type: 'mediaTile',
+      key: 'media',
+      variant: 'gallery',
+      imageState: 'empty',
+      title: 'NFT',
+    },
+    { type: 'metricCard', key: 'metric', title: 'PNL', value: '1' },
+    marketRow('market'),
+  ];
+  const otherRows: readonly RowModel[] = [
+    {
+      type: 'sectionHeader',
+      key: 'header',
+      sectionKey: 'assets',
+      title: 'Assets',
+    },
+    { type: 'action', key: 'action', title: 'Add', actionKey: 'add' },
+    {
+      type: 'buttonGroup',
+      key: 'buttons',
+      buttons: [{ key: 'a', label: 'A', actionKey: 'a' }],
+    },
+    { type: 'system', key: 'system', variant: 'end' },
+  ];
+
+  it.each(
+    contentRows.flatMap((item) =>
+      [true, false].map((development) => ({ item, development }))
+    )
+  )(
+    'accepts and patches the menu of a $item.type row (development=$development)',
+    ({ item, development }) =>
+      withEnvironment(development, () => {
+        const withMenu: ContentRow = { ...item, contextMenu: menu };
+        const next = validateSnapshot(snapshot([withMenu]));
+        expect((next.rows[0] as ContentRow).contextMenu).toEqual(menu);
+        const [patch] = validatePatches([
+          {
+            type: item.type,
+            key: item.key,
+            changes: { contextMenu: menu },
+          } as RowPatch,
+        ]);
+        expect(patch?.changes).toEqual({ contextMenu: menu });
+        const cleared = applyRowPatches(snapshot([withMenu]), [
+          {
+            type: item.type,
+            key: item.key,
+            changes: { contextMenu: null },
+          } as RowPatch,
+        ]);
+        expect(cleared.rows[0]).not.toHaveProperty('contextMenu');
+      })
+  );
+
+  it.each(otherRows)('does not accept a menu on a $type row', (item) => {
+    const withMenu = { ...item, contextMenu: menu } as unknown as RowModel;
+    withEnvironment(true, () =>
+      expect(() => validateSnapshot(snapshot([withMenu]))).toThrow()
+    );
+    withEnvironment(false, () =>
+      expect(validateSnapshot(snapshot([withMenu])).rows[0]).not.toHaveProperty(
+        'contextMenu'
+      )
+    );
+  });
+
+  it.each([true, false])(
+    'keeps a valid menu beside the long-press key (development=%s)',
+    (development) =>
+      withEnvironment(development, () => {
+        const next = validateSnapshot(
+          snapshot([{ ...marketRow(), contextMenu: menu }])
+        );
+        expect((next.rows[0] as MarketRow).contextMenu).toEqual(menu);
+        expect((next.rows[0] as MarketRow).longPressActionKey).toBe(
+          'market.menu'
+        );
+        expect(
+          validateSnapshot(snapshot([marketRow()])).rows[0]
+        ).not.toHaveProperty('contextMenu');
+      })
+  );
+
+  it('rejects malformed menus in development', () =>
+    withEnvironment(true, () => {
+      const action = menu.actions[1]!;
+      for (const contextMenu of [
+        { actions: [] },
+        {
+          actions: Array.from({ length: 9 }, (_, index) => ({
+            ...action,
+            actionKey: `a${index}`,
+          })),
+        },
+        { actions: [action, action] },
+        { actions: [{ ...action, actionKey: ' ' }] },
+        { actions: [{ ...action, title: ' ' }] },
+        { actions: [{ ...action, destructive: 'yes' }] },
+        { actions: [{ ...action, iosSystemImage: '' }] },
+        { actions: [{ ...action, icon: ' ' }] },
+        { actions: [{ ...action, systemImage: 'star' }] },
+        { actions: [action], subtitle: 'x' },
+      ]) {
+        expect(() =>
+          validateSnapshot(
+            snapshot([{ ...marketRow(), contextMenu } as unknown as MarketRow])
+          )
+        ).toThrow();
+        expect(() =>
+          validatePatches([
+            {
+              type: 'market',
+              key: 'market-btc',
+              changes: { contextMenu },
+            } as unknown as RowPatch,
+          ])
+        ).toThrow();
+      }
+    }));
+
+  it('keeps only valid unique entries in production and drops an empty menu', () =>
+    withEnvironment(false, () => {
+      const action = menu.actions[1]!;
+      const next = validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            contextMenu: {
+              actions: [
+                action,
+                { ...action, title: 'Duplicate' },
+                { ...action, actionKey: 'market.blank', title: ' ' },
+                { ...action, actionKey: 'market.flag', destructive: 'yes' },
+                ...Array.from({ length: 10 }, (_, index) => ({
+                  actionKey: `market.extra${index}`,
+                  title: `Extra ${index}`,
+                })),
+              ],
+            },
+          } as unknown as MarketRow,
+        ])
+      );
+      const actions = (next.rows[0] as MarketRow).contextMenu?.actions ?? [];
+      expect(actions).toHaveLength(8);
+      expect(actions[0]).toEqual(action);
+      expect(actions[1]).toEqual({
+        actionKey: 'market.flag',
+        title: action.title,
+        iosSystemImage: action.iosSystemImage,
+        icon: action.icon,
+      });
+      const dropped = validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            contextMenu: { actions: [{ ...action, title: '' }] },
+          },
+        ])
+      );
+      expect(dropped.rows[0]).not.toHaveProperty('contextMenu');
+    }));
+});
+
 describe.each([true, false])(
   'canonical input and partial patches (development=%s)',
   (development) => {

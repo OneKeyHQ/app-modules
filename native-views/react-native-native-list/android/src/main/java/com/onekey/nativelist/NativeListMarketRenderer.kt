@@ -983,6 +983,11 @@ internal abstract class NativeListMarketGestureRowView(context: ThemedReactConte
   private var touchX = 0f
   private var touchY = 0f
 
+  override fun onContextMenuShown() {
+    cancelMarketHold()
+    held = false
+  }
+
   protected fun bindMarketGesture(item: NativeListItem) {
     // The release still belongs to a hold that fired before a same-row content bind.
     if (item.type == "market" && (tag as? NativeListItem)?.key == item.key) cancelMarketHold()
@@ -1015,7 +1020,9 @@ internal abstract class NativeListMarketGestureRowView(context: ThemedReactConte
           item.json.optString("pressInActionKey").takeIf(String::isNotEmpty)?.let {
             emitAction(it, this, "row")
           }
-          item.json.optString("longPressActionKey").takeIf(String::isNotEmpty)?.let { key ->
+          item.json.optString("longPressActionKey")
+            .takeIf { it.isNotEmpty() && nativeListContextMenuActions(item).isEmpty() }
+            ?.let { key ->
             val epoch = bindingEpoch
             val task = Runnable {
               val current = tag as? NativeListItem

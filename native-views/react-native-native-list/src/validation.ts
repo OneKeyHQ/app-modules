@@ -7,6 +7,7 @@ import type {
   LeadingVisual,
   MarketRow,
   MarketRowStyle,
+  NativeListContextMenu,
   NativeListTableColumn,
   NativeListListStyle,
   NativeListSnapshot,
@@ -34,6 +35,16 @@ const MAX_HEADER_LENGTH = 4096;
 const MAX_SPACER_HEIGHT = 512;
 const MAX_SECTION_INDEX_TITLE_LENGTH = 8;
 const MAX_MARKET_BADGES = 3;
+const MAX_CONTEXT_MENU_ACTIONS = 8;
+const CONTEXT_MENU_FIELDS = ['title', 'actions'] as const;
+const CONTEXT_MENU_ACTION_FIELDS = [
+  'actionKey',
+  'title',
+  'iosSystemImage',
+  'icon',
+  'destructive',
+  'disabled',
+] as const;
 const MARKET_METRIC_FIELDS = [
   'key',
   'text',
@@ -1221,6 +1232,56 @@ function assertMetricColumn(
   );
 }
 
+function assertContextMenu(
+  menu: NativeListContextMenu | null | undefined,
+  path: string
+): void {
+  // A patch clears the menu with null.
+  if (menu === undefined || menu === null) return;
+  assertUnknownKeys(
+    protocolObject(menu, path),
+    CONTEXT_MENU_FIELDS,
+    path,
+    'context menu key'
+  );
+  assertText(menu.title, `${path}.title`);
+  if (
+    !Array.isArray(menu.actions) ||
+    menu.actions.length === 0 ||
+    menu.actions.length > MAX_CONTEXT_MENU_ACTIONS
+  ) {
+    fail(
+      `${path}.actions`,
+      `must contain 1 to ${MAX_CONTEXT_MENU_ACTIONS} actions`
+    );
+  }
+  const actionKeys = new Set<string>();
+  menu.actions.forEach((action, index) => {
+    const actionPath = `${path}.actions[${index}]`;
+    assertUnknownKeys(
+      protocolObject(action, actionPath),
+      CONTEXT_MENU_ACTION_FIELDS,
+      actionPath,
+      'context menu action key'
+    );
+    assertKey(action.actionKey, `${actionPath}.actionKey`);
+    if (actionKeys.has(action.actionKey))
+      fail(`${actionPath}.actionKey`, 'must be unique within the menu');
+    actionKeys.add(action.actionKey);
+    if (typeof action.title !== 'string' || !action.title.trim())
+      fail(`${actionPath}.title`, 'must be a non-blank string');
+    assertText(action.title, `${actionPath}.title`);
+    for (const field of ['iosSystemImage', 'icon'] as const) {
+      if (action[field] !== undefined)
+        assertKey(action[field], `${actionPath}.${field}`);
+    }
+    for (const flag of ['destructive', 'disabled'] as const) {
+      if (action[flag] !== undefined && typeof action[flag] !== 'boolean')
+        fail(`${actionPath}.${flag}`, 'must be boolean');
+    }
+  });
+}
+
 function assertMarketRow(row: MarketRow, path: string): void {
   assertWebMarketTable(row.webTable, `${path}.webTable`);
   assertMarketMetrics(row.metrics, `${path}.metrics`);
@@ -2104,6 +2165,8 @@ function assertRow(
     fail(`${path}.groupId`, 'is required when groupPosition is present');
   }
   assertRowStyle(row, path);
+  if ('contextMenu' in row)
+    assertContextMenu(row.contextMenu, `${path}.contextMenu`);
   assertVisual(row, path);
 
   switch (row.type) {
@@ -2732,10 +2795,11 @@ const COMMON_ROW_FIELDS = [
   'type',
   'style',
 ];
+const CONTENT_ROW_FIELDS = [...COMMON_ROW_FIELDS, 'contextMenu'];
 
 const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
   identity: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'contentHeight',
     'longPressActionKey',
     'titleMatch',
@@ -2764,7 +2828,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
   ],
   walletGroup: [...COMMON_ROW_FIELDS, 'parent', 'children', 'draggable'],
   rail: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'visual',
     'title',
     'status',
@@ -2772,7 +2836,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'draggable',
   ],
   activity: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'leading',
     'hideLeading',
     'secondaryLeading',
@@ -2790,7 +2854,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'footerActions',
   ],
   message: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'presentation',
     'unread',
     'leading',
@@ -2801,7 +2865,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'thumbnail',
   ],
   dataRow: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'tableColumns',
     'leading',
     'columns',
@@ -2814,7 +2878,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'favoriteActive',
   ],
   market: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'tableColumns',
     'variant',
     'webTable',
@@ -2835,7 +2899,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'diagnostics',
   ],
   mediaTile: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'variant',
     'media',
     'image',
@@ -2847,7 +2911,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'closeActionKey',
   ],
   metricCard: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'variant',
     'title',
     'value',
@@ -2916,10 +2980,11 @@ const COMMON_PATCH_FIELDS = [
   'separator',
   'style',
 ];
+const CONTENT_PATCH_FIELDS = [...COMMON_PATCH_FIELDS, 'contextMenu'];
 
 const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
   identity: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'contentHeight',
     'longPressActionKey',
     'titleMatch',
@@ -2943,9 +3008,9 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'badges',
     'trailing',
   ],
-  rail: [...COMMON_PATCH_FIELDS, 'title', 'visual', 'status', 'badge'],
+  rail: [...CONTENT_PATCH_FIELDS, 'title', 'visual', 'status', 'badge'],
   activity: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'presentation',
     'leading',
     'title',
@@ -2963,7 +3028,7 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'footerActions',
   ],
   message: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'presentation',
     'title',
     'unread',
@@ -2973,7 +3038,7 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'thumbnail',
   ],
   dataRow: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'tableColumns',
     'leading',
     'badges',
@@ -2986,7 +3051,7 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'favoriteActive',
   ],
   market: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'tableColumns',
     'longPressActionKey',
     'subtitleSegments',
@@ -3005,7 +3070,7 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'diagnostics',
   ],
   mediaTile: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'title',
     'subtitle',
     'badge',
@@ -3016,7 +3081,7 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'closeActionKey',
   ],
   metricCard: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'title',
     'subtitle',
     'visual',
@@ -4441,6 +4506,48 @@ function sanitizeMarketMetrics(value: unknown): unknown {
   });
 }
 
+/** Keeps the valid, uniquely keyed entries; a menu without one is dropped. */
+function sanitizeContextMenu(value: unknown): unknown {
+  if (!isRecord(value) || !Array.isArray(value.actions)) return undefined;
+  const actionKeys = new Set<string>();
+  const actions: Record<string, unknown>[] = [];
+  for (const action of value.actions) {
+    if (actions.length === MAX_CONTEXT_MENU_ACTIONS) break;
+    if (!isRecord(action)) continue;
+    const { actionKey, title } = action;
+    if (
+      typeof actionKey !== 'string' ||
+      !actionKey.trim() ||
+      actionKey.length > MAX_KEY_LENGTH ||
+      actionKeys.has(actionKey) ||
+      typeof title !== 'string' ||
+      !title.trim() ||
+      title.length > MAX_TEXT_LENGTH
+    )
+      continue;
+    actionKeys.add(actionKey);
+    const next: Record<string, unknown> = { actionKey, title };
+    for (const field of ['iosSystemImage', 'icon'] as const) {
+      const value = action[field];
+      if (
+        typeof value === 'string' &&
+        value.trim() &&
+        value.length <= MAX_KEY_LENGTH
+      )
+        next[field] = value;
+    }
+    for (const flag of ['destructive', 'disabled'] as const) {
+      if (typeof action[flag] === 'boolean') next[flag] = action[flag];
+    }
+    actions.push(next);
+  }
+  if (actions.length === 0) return undefined;
+  const menu: Record<string, unknown> = { actions };
+  if (typeof value.title === 'string' && value.title.length <= MAX_TEXT_LENGTH)
+    menu.title = value.title;
+  return menu;
+}
+
 function sanitizeRowForProduction(row: RowModel): RowModel {
   const object = protocolObject(row, 'row');
   const fields = ROW_FIELDS[row.type];
@@ -4467,10 +4574,11 @@ function sanitizeRowForProduction(row: RowModel): RowModel {
         sanitizeRowForProduction(child as RowModel)
       );
     else {
-      const normalized =
-        row.type === 'market' && field === 'metrics'
-          ? sanitizeMarketMetrics(value)
-          : sanitizeDecoration(value, field);
+      let normalized: unknown;
+      if (row.type === 'market' && field === 'metrics')
+        normalized = sanitizeMarketMetrics(value);
+      else if (field === 'contextMenu') normalized = sanitizeContextMenu(value);
+      else normalized = sanitizeDecoration(value, field);
       if (normalized === undefined) delete next[field];
       else next[field] = normalized;
     }
@@ -4778,6 +4886,9 @@ function assertPatchChanges(patch: PatchValues, index: number): void {
   // OneKey patch: partial balance updates retain a valid, current accessibility label.
   if ('accessibilityLabel' in patch.changes) {
     assertText(patch.changes.accessibilityLabel, `${path}.accessibilityLabel`);
+  }
+  if ('contextMenu' in patch.changes) {
+    assertContextMenu(patch.changes.contextMenu, `${path}.contextMenu`);
   }
   // OneKey patch: partial updates may refer to an existing height but still require a valid policy.
   if (

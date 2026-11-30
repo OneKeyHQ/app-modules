@@ -2487,6 +2487,112 @@ rendering is unchanged. Consumer Web presentation permits its original SVG image
 sources without changing default native mapper output.
 
 
+### Native row context menu
+
+Status: implemented in source for iOS and Android, unreleased. Runtime
+acceptance is recorded under Conformance below; Web is out of scope.
+
+**Purpose.** A content row may declare a native long-press menu so the platform
+presents the menu itself (iOS: lifted row preview, blurred backdrop, system
+materials; Android: a themed popup surface) instead of the consumer drawing an
+overlay from a `longPressActionKey` anchor. The contract is the same for every
+content row, so a list adopts it with row data and an `onRowAction` case.
+
+**Public API.** `contextMenu?: NativeListContextMenu` on `identity`, `rail`,
+`activity`, `message`, `dataRow`, `mediaTile`, `metricCard` and `market` rows:
+
+- `title?: string` is an optional localized header (`MAX_TEXT_LENGTH`); iOS
+  shows it, Android does not.
+- `actions` holds 1–8 ordered entries. Each entry has a nonblank `actionKey`
+  (unique within the menu, key length bound), a nonblank localized `title`,
+  optional `iosSystemImage` (an SF Symbol name, iOS only), optional `icon` (a
+  NativeList icon name, Android only), optional `destructive` and optional
+  `disabled` (shown, not selectable).
+- `contextMenu` is a row field and a patch field of those types; a `null` patch
+  value clears it. `sectionHeader`, `action`, `buttonGroup`, `system` and
+  `walletGroup` rows do not have it. A row nested in a wallet group accepts the
+  data but presents no menu.
+- Choosing an enabled entry emits one `onRowAction` with the row's current
+  `rowKey`, the entry's `actionKey` and `sectionKey` when present. It carries no
+  anchor: the menu is native and needs no consumer positioning.
+
+**Validation.** Development rejects the field on other row types, unknown
+menu/entry keys, an empty or oversized entry list, blank keys or titles,
+duplicate action keys, a blank `iosSystemImage` or `icon` and non-boolean flags,
+in snapshots and patches. Production keeps the first eight valid, uniquely keyed
+entries with their valid optional fields and drops a menu that keeps none.
+
+**Precedence.** One long press has one owner:
+
+- A nested control (button, badge, accessory, reorder handle) keeps a long press
+  that starts on it.
+- A draggable row keeps the long press that starts a reorder: with
+  `reorderActivation: 'row'` it presents no menu; with `'handle'` the menu opens
+  from the rest of the row.
+- Otherwise a presented menu replaces the row's `longPressActionKey`.
+
+**Platform contract.**
+
+| Platform | Behavior |
+| --- | --- |
+| iOS 16+ | `UICollectionView` context menu for a press-enabled, non-retiring content row with at least one presentable entry. That row's `longPressActionKey` recognizer does not begin, so one gesture never produces both. |
+| iOS 15 | `contextMenu` is ignored; `longPressActionKey` behaves as before. |
+| Android | The row's platform long click (system timeout, touch slop, haptic feedback, accessibility long press) opens a focusable popup next to the row: below it when it fits, otherwise above, centered on the touch (row center for a keyboard or accessibility long press). Colors come from the snapshot theme (`background`, `primaryText`, `icon`, `negative`); dark themes lift the surface tone instead of relying on shadow. The row keeps its pressed fill while the menu is open, and `longPressActionKey` is not emitted for that row. Back and outside touches dismiss without an action. |
+| Web | `contextMenu` is ignored; `longPressActionKey` and `webTable.contextMenuActionKey` are unchanged. |
+
+A consumer that already uses `longPressActionKey` keeps sending it beside
+`contextMenu`, so a binary without this support, or a platform that ignores the
+menu, still opens the consumer's own menu.
+
+**Lifecycle.** The menu is identified by row key. Data updates (patches and
+snapshot replacements) keep an open menu while its row is still present, still
+offers a presentable menu and keeps its renderer; quote and content updates
+refresh the row in place (on iOS the lifted preview is live). A removed row, a
+row that no longer offers a menu, a renderer change (its cell is reloaded) and
+disposal close it; on Android, list scrolling and window detachment also close
+it. When an entry is chosen, the action runs after the menu closes and only if
+the row is still in the list and still offers that entry enabled.
+
+On iOS the preview is the row's own cell. An edge-to-edge row lifts as a rounded
+card inset by 8pt; a narrower row (a padded row, card or grid tile) lifts in its
+own bounds. Both use the row's resting corner radius, or 16pt without one. The
+fill behind the cell is its resting background, so a pressed highlight never
+shows behind the card, and a see-through row lifts over the list's `background`.
+While the menu is open a dark fill rises one tone, like the system's elevated
+backgrounds, because a shadow alone does not separate the card from a dark,
+dimmed page; light fills do not change. A cell that is offscreen or now bound to
+another key yields no preview and the system fades instead.
+
+Known gap: inside OneKey's collapsible pager iOS logs "Presenting view controller
+... from detached view controller ... is not supported" for each menu and warns
+that this will become a hard exception in a future release. On iOS 26.5, 27.0
+and 27.1 it is a log and the menu works. The pager source never adds its page
+view controllers to a parent, which matches that warning; the fix belongs to the
+pager's view-controller containment.
+
+**Conformance.**
+
+- Source: iOS `NativeListItem.supportsContextMenu`, `RNCNativeListView.swift`
+  (`contextMenuConfigurationForItemsAt`, highlight/dismissal previews, display
+  tracking, `nativeContextMenuStaysOpen`, `performNativeContextMenuAction`,
+  long-press gate) and the resting and lifted appearance in
+  `NativeListRendererCell`; Android `NativeListItem.supportsContextMenu`,
+  `NativeListContextMenu.kt`, `NativeListView.showContextMenu` /
+  `reconcileContextMenu` and the base row's long click in
+  `NativeListRendererRowView`; shared `validation.ts` (`assertContextMenu`,
+  `sanitizeContextMenu`).
+- Automated: `validation.test.ts` (*native row context menu*) covers every
+  content row, the rejected row types, both validation modes and patches;
+  `NativeListContextMenuTests.swift` covers entry filtering, row eligibility,
+  reorder and nested-control precedence, emitted payloads, stale and disabled
+  entries, menu retention across data updates, configuration identity and
+  preview shape and fill; `NativeListContextMenuActionsTest.kt` covers Android
+  entry filtering and row eligibility.
+- Runtime: OneKey Favorites list on iOS simulators and an Android API 36
+  emulator (see the consumer change for evidence). Device haptics and screen
+  reader access remain to be checked on hardware.
+
+
 ### Web ordered image fallback sources
 
 ImageSource.fallbackUris is an optional Web-only ordered continuation after uri.
