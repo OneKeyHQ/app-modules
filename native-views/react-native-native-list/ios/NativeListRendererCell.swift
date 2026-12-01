@@ -56,6 +56,13 @@ class NativeListRendererCell: NativeListRowHost {
     _ item: NativeListItem, theme: [String: Any]?, layout: String, itemIndex: Int?
   ) -> UIColor { nativeListColor(theme, "rowBackground", "#FFFFFF") }
   private(set) var selectedState = false
+  /// The fill and corners without the pressed state, for lifted context-menu previews.
+  private(set) var restingBackgroundColor: UIColor?
+  private(set) var restingCornerRadius: CGFloat = 0
+  /// Set while the system context menu shows this cell as its lifted preview.
+  var isLiftedForContextMenu = false {
+    didSet { if isLiftedForContextMenu != oldValue { applyAppearance() } }
+  }
   // Last applied list-level inputs; compared structurally (no serialization/hashing per bind).
   // The layout direction is an input because renderers resolve start/end alignment at bind.
   private var boundInputs:
@@ -195,9 +202,12 @@ class NativeListRendererCell: NativeListRowHost {
     if let color = rowFill as? String {
       background = UIColor(nativeListHex: color, fallback: background)
     }
+    restingBackgroundColor = background
     contentView.backgroundColor =
-      isHighlighted && pressChangesBackground
-      ? pressedBackground(theme) : background
+      isLiftedForContextMenu
+      ? nativeListLiftedColor(background)
+      : isHighlighted && pressChangesBackground
+        ? pressedBackground(theme) : background
     contentView.alpha =
       CGFloat(container.double("opacity", default: item.data.double("opacity", default: 1)))
       * (item.data.bool("disabled") ? 0.5 : 1)
@@ -211,6 +221,7 @@ class NativeListRendererCell: NativeListRowHost {
       : grouped
         ? listStyle?.double("groupCornerRadius", default: Double(groupCornerRadius))
           ?? Double(groupCornerRadius) : 0
+    restingCornerRadius = CGFloat(container.double("cornerRadius", default: fallbackRadius))
     let radius = CGFloat(
       container.double(
         "cornerRadius", default: pressedRadius ?? fallbackRadius))
@@ -264,11 +275,26 @@ class NativeListRendererCell: NativeListRowHost {
     if item != nil { onBindingInvalidated?(self, bindingEpoch) }
     bindingEpoch &+= 1
     item = nil
+    restingBackgroundColor = nil
+    restingCornerRadius = 0
+    isLiftedForContextMenu = false
     boundInputs = nil
     recycleContent()
     fullWidthBackground.removeFromSuperlayer()
     isHighlighted = false
   }
+}
+
+/// A dark fill one tone up, like the system's elevated backgrounds: on a dark, dimmed page a
+/// shadow alone does not separate a lifted card. Light fills keep their color.
+func nativeListLiftedColor(_ color: UIColor) -> UIColor {
+  var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+  guard nativeListIsDark(color),
+        color.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return color }
+  let lift: CGFloat = 0.08
+  return UIColor(
+    red: red + (1 - red) * lift, green: green + (1 - green) * lift,
+    blue: blue + (1 - blue) * lift, alpha: alpha)
 }
 
 /// Type-aware structural equality for bridged JSON values, matching the former

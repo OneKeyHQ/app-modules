@@ -21,6 +21,12 @@ The style changes the row allocation without changing its internal slot order.
 Declaring `sectionKey` never makes a business
 template the owner of sections or the indexed bar.
 
+Content rows (`identity`, `rail`, `activity`, `message`, `dataRow`, `mediaTile`,
+`metricCard`, `market`) also accept an optional `contextMenu` (1–8 entries). It
+opens a native long-press menu on iOS 16+ (system context menu) and Android
+(themed popup) and replaces `longPressActionKey` there; Web keeps the long-press
+action ([SPEC](SPEC.md#native-row-context-menu)).
+
 | Type | Purpose | Fixed structure |
 | --- | --- | --- |
 | [identity](#identity) | Asset, account, wallet or network | Leading visual + identity text + trailing accessories; named selector variants |

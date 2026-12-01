@@ -28,6 +28,12 @@ internal abstract class NativeListRowHost(context: ThemedReactContext, val fonts
     null
   var onBindingInvalidated: ((NativeListRowHost, Long) -> Unit)? = null
 
+  /**
+   * Opens the row's native context menu at a screen x; false leaves the long press unhandled.
+   * Only the adapter's rows have it, so rows nested in a wallet group present no menu.
+   */
+  var onContextMenu: ((NativeListItem, NativeListActionOrigin, Float) -> Boolean)? = null
+
   abstract fun bind(
     item: NativeListItem,
     theme: JSONObject?,
