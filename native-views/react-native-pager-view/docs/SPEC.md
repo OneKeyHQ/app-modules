@@ -1616,16 +1616,18 @@ Status: Implemented; unit/DOM verified.
 enforcing native-parity defaults without introducing new public props:
 
 - **Offscreen page isolation (default on)**: Inactive page wrappers are marked
-  `aria-hidden="true"`, `pointerEvents="none"`, and DOM `inert` on mount and on
-  every page change so offscreen inputs (`autoFocus` or `Tab` navigation) cannot
+  `aria-hidden="true"`, `pointerEvents="none"`, and DOM `inert` before descendants
+  can autofocus on mount and on every page change so offscreen inputs cannot
   steal focus or scroll the clipped `overflow: hidden` container. Leaving a page
   blurs `document.activeElement` when focus resides inside the departing page.
 - **Axis-locked touch swiping and cancellation (default on)**: Touch swipes
   switch pages only when the primary-axis displacement meets the threshold
   (`>= 40px`) and strictly dominates the cross-axis displacement
   (`|primary| > |cross|`), preventing diagonal vertical list scrolling from
-  triggering horizontal page switches. `onTouchCancel` clears the active touch
-  gesture and returns `pageScrollState` to `"idle"`.
+  triggering horizontal page switches. The pager measures the same contact
+  from the browser's `touches` and `changedTouches` lists. Touch cancellation,
+  a second contact, or disabling scrolling during the gesture clears it and
+  returns `pageScrollState` to `"idle"`.
 - **`keyboardDismissMode="on-drag"` on Web**: `onTouchStart` does not eagerly
   call `Keyboard.dismiss()` before an actual swipe commits; `Keyboard.dismiss()`
   fires when a touch swipe switches pages.
@@ -1637,5 +1639,10 @@ enforcing native-parity defaults without introducing new public props:
   transitions use `cubic-bezier(0.2, 0, 0, 1)` over 240 ms and honor
   `prefers-reduced-motion: reduce` by settling immediately without animation.
   When animated, `onPageScrollStateChanged("idle")` fires once when the
-  `transform` transition finishes (or on a bounded fallback timeout) and is
-  cleaned up on unmount or superseded transitions.
+  track's `transform` transition finishes (or on a 272 ms fallback timeout).
+  If removing pages makes the selected index invalid or leaves the pager empty
+  during settlement, it clamps the selection without animation and emits one
+  terminal `"idle"`.
+  An empty pager resets the index to zero. Starting a new drag or selecting
+  another page supersedes the old settlement. Unmount clears its timer and
+  removes the track listener.

@@ -5,81 +5,12 @@ import { PagerView } from '../../../native-views/react-native-pager-view/src/Pag
 
 const mockKeyboardDismiss = jest.fn();
 
-jest.mock('react-native', () => {
-  const react = require('react') as typeof React;
-  return {
-    Platform: { OS: 'web' },
-    I18nManager: { isRTL: false },
-    Keyboard: {
-      dismiss: (...args: unknown[]) => mockKeyboardDismiss(...args),
-    },
-    StyleSheet: { create: (styles: unknown) => styles },
-    View: react.forwardRef(function MockView(
-      {
-        children,
-        style,
-        testID,
-        pointerEvents,
-        accessibilityElementsHidden,
-        onTouchStart,
-        onTouchEnd,
-        onTouchCancel,
-        onTransitionEnd,
-        ...props
-      }: React.PropsWithChildren<{
-        style?: unknown;
-        testID?: string;
-        pointerEvents?: string;
-        accessibilityElementsHidden?: boolean;
-        onTouchStart?: (event: unknown) => void;
-        onTouchEnd?: (event: unknown) => void;
-        onTouchCancel?: () => void;
-        onTransitionEnd?: (event: unknown) => void;
-      }>,
-      ref: React.Ref<HTMLDivElement>,
-    ) {
-      const merged = Object.assign(
-        {},
-        ...(Array.isArray(style) ? style : [style]).filter(
-          (value) => value && typeof value === 'object',
-        ),
-      ) as Record<string, unknown>;
-      const domStyle: Record<string, string | number> = {};
-      if (typeof merged.width === 'string' || typeof merged.width === 'number') {
-        domStyle.width = merged.width;
-      }
-      if (typeof merged.height === 'string' || typeof merged.height === 'number') {
-        domStyle.height = merged.height;
-      }
-      if (typeof merged.transitionDuration === 'string') {
-        domStyle.transitionDuration = merged.transitionDuration;
-      }
-      if (typeof merged.transitionTimingFunction === 'string') {
-        domStyle.transitionTimingFunction = merged.transitionTimingFunction;
-      }
-      return (
-        <div
-          {...props}
-          ref={ref}
-          style={domStyle}
-          data-testid={testID}
-          data-pointer-events={pointerEvents}
-          data-accessibility-hidden={
-            accessibilityElementsHidden === undefined
-              ? undefined
-              : String(accessibilityElementsHidden)
-          }
-          onTouchStart={onTouchStart as unknown as React.TouchEventHandler<HTMLDivElement>}
-          onTouchEnd={onTouchEnd as unknown as React.TouchEventHandler<HTMLDivElement>}
-          onTouchCancel={onTouchCancel}
-          onTransitionEnd={onTransitionEnd as unknown as React.TransitionEventHandler<HTMLDivElement>}
-        >
-          {children}
-        </div>
-      );
-    }),
-  };
-});
+jest.mock('react-native', () => ({
+  ...jest.requireActual('react-native-web'),
+  Keyboard: { dismiss: () => mockKeyboardDismiss() },
+}));
+
+const { TextInput } = jest.requireActual<typeof import('react-native')>('react-native-web');
 
 const { JSDOM } = require('jsdom') as {
   JSDOM: new (html: string, options: { url: string }) => {
@@ -118,13 +49,22 @@ function installMatchMedia(matches: boolean) {
 function dispatchTouch(
   element: Element,
   type: 'touchstart' | 'touchend' | 'touchcancel',
-  coords?: { pageX: number; pageY: number },
+  ...contacts: { pageX: number; pageY: number }[]
 ) {
-  const event = new domWindow.Event(type, { bubbles: true, cancelable: true });
-  if (coords) {
-    Object.defineProperty(event, 'pageX', { value: coords.pageX });
-    Object.defineProperty(event, 'pageY', { value: coords.pageY });
-  }
+  const touches = contacts.map((coords, identifier) => ({ identifier, target: element, ...coords }));
+  element.dispatchEvent(
+    new domWindow.TouchEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      touches: type === 'touchstart' ? touches : [],
+      changedTouches: touches,
+    } as TouchEventInit),
+  );
+}
+
+function dispatchTransitionEnd(element: Element, propertyName: string) {
+  const event = new domWindow.Event('transitionend', { bubbles: true });
+  Object.defineProperty(event, 'propertyName', { value: propertyName });
   element.dispatchEvent(event);
 }
 
@@ -191,13 +131,13 @@ describe('PagerView.web parity', () => {
     const page1Wrapper = btn1.parentElement!.parentElement as HTMLDivElement;
 
     expect(page0Wrapper.hasAttribute('inert')).toBe(false);
-    expect(page0Wrapper.getAttribute('aria-hidden')).toBe('false');
-    expect(page0Wrapper.getAttribute('data-pointer-events')).toBe('auto');
+    expect(page0Wrapper.getAttribute('aria-hidden')).toBeNull();
+    expect(page0Wrapper.style.pointerEvents).toBe('auto');
     expect(page0Wrapper.style.height).toBe('100%');
 
     expect(page1Wrapper.hasAttribute('inert')).toBe(true);
     expect(page1Wrapper.getAttribute('aria-hidden')).toBe('true');
-    expect(page1Wrapper.getAttribute('data-pointer-events')).toBe('none');
+    expect(page1Wrapper.style.pointerEvents).toBe('none');
     expect(page1Wrapper.style.height).toBe('100%');
 
     btn0.focus();
@@ -210,63 +150,126 @@ describe('PagerView.web parity', () => {
     expect(domWindow.document.activeElement).not.toBe(btn0);
     expect(page0Wrapper.hasAttribute('inert')).toBe(true);
     expect(page0Wrapper.getAttribute('aria-hidden')).toBe('true');
-    expect(page0Wrapper.getAttribute('data-pointer-events')).toBe('none');
+    expect(page0Wrapper.style.pointerEvents).toBe('none');
     expect(page1Wrapper.hasAttribute('inert')).toBe(false);
-    expect(page1Wrapper.getAttribute('aria-hidden')).toBe('false');
-    expect(page1Wrapper.getAttribute('data-pointer-events')).toBe('auto');
+    expect(page1Wrapper.getAttribute('aria-hidden')).toBeNull();
+    expect(page1Wrapper.style.pointerEvents).toBe('auto');
   });
 
-  it('locks touch swipes to the dominant axis, handles touchcancel, and only dismisses keyboard on actual swipe', () => {
+  it('marks inactive pages inert before React Native Web TextInput autofocus runs', () => {
+    const focus = jest.spyOn(domWindow.HTMLElement.prototype, 'focus').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      autofocusAttempts.push(this.closest('[inert]') !== null);
+    });
+    const autofocusAttempts: boolean[] = [];
+    try {
+      act(() => {
+        root.render(
+          <PagerView>
+            <TextInput key="p0" autoFocus />
+            <TextInput key="p1" autoFocus />
+          </PagerView>,
+        );
+      });
+      expect(autofocusAttempts).toEqual([false, true]);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it.each(['horizontal', 'vertical'] as const)(
+    'locks %s swipes to the dominant axis and only dismisses the keyboard on a page change',
+    (orientation) => {
+      const point = (primary: number, cross: number) =>
+        orientation === 'horizontal'
+          ? { pageX: primary, pageY: cross }
+          : { pageX: cross, pageY: primary };
+      const onPageSelected = jest.fn();
+      const scrollStates: string[] = [];
+
+      act(() => {
+        root.render(
+          <PagerView
+            initialPage={0}
+            orientation={orientation}
+            keyboardDismissMode="on-drag"
+            onPageSelected={onPageSelected}
+            onPageScrollStateChanged={(e) => scrollStates.push(e.nativeEvent.pageScrollState)}
+          >
+            <div key="p0">Page 0</div>
+            <div key="p1">Page 1</div>
+          </PagerView>,
+        );
+      });
+
+      const track = container.firstElementChild!.firstElementChild as HTMLDivElement;
+
+      // A diagonal swipe dominated by the cross-axis cannot change pages.
+      act(() => {
+        dispatchTouch(track, 'touchstart', point(200, 100));
+      });
+      expect(mockKeyboardDismiss).not.toHaveBeenCalled();
+
+      act(() => {
+        dispatchTouch(track, 'touchend', point(140, 300));
+      });
+      expect(onPageSelected).not.toHaveBeenCalled();
+      expect(mockKeyboardDismiss).not.toHaveBeenCalled();
+      expect(scrollStates).toEqual(['dragging', 'idle']);
+
+      // touchcancel must reset state to idle cleanly.
+      scrollStates.length = 0;
+      act(() => {
+        dispatchTouch(track, 'touchstart', point(200, 100));
+        dispatchTouch(track, 'touchcancel');
+      });
+      expect(scrollStates).toEqual(['dragging', 'idle']);
+
+      // A swipe along the primary axis switches pages and dismisses the keyboard.
+      scrollStates.length = 0;
+      act(() => {
+        dispatchTouch(track, 'touchstart', point(200, 100));
+        dispatchTouch(track, 'touchend', point(120, 110));
+      });
+      expect(mockKeyboardDismiss).toHaveBeenCalledTimes(1);
+      expect(onPageSelected).toHaveBeenCalledWith(
+        expect.objectContaining({ nativeEvent: { position: 1 } }),
+      );
+    },
+  );
+
+  it('cancels the active drag when a second touch starts or scrolling is disabled', () => {
+    const pagerRef = React.createRef<PagerView>();
     const onPageSelected = jest.fn();
     const scrollStates: string[] = [];
+    act(() => root.render(
+      <PagerView
+        ref={pagerRef}
+        onPageSelected={onPageSelected}
+        onPageScrollStateChanged={(e) => scrollStates.push(e.nativeEvent.pageScrollState)}
+      >
+        <div key="p0">Page 0</div>
+        <div key="p1">Page 1</div>
+      </PagerView>,
+    ));
 
+    const track = container.firstElementChild!.firstElementChild!;
+    const start = { pageX: 200, pageY: 100 };
+    const end = { pageX: 120, pageY: 100 };
     act(() => {
-      root.render(
-        <PagerView
-          initialPage={0}
-          keyboardDismissMode="on-drag"
-          onPageSelected={onPageSelected}
-          onPageScrollStateChanged={(e) => scrollStates.push(e.nativeEvent.pageScrollState)}
-        >
-          <div key="p0">Page 0</div>
-          <div key="p1">Page 1</div>
-        </PagerView>,
-      );
+      dispatchTouch(track, 'touchstart', start);
+      dispatchTouch(track, 'touchstart', start, { pageX: 150, pageY: 100 });
+      dispatchTouch(track, 'touchend', end);
+
+      dispatchTouch(track, 'touchstart', start);
+      pagerRef.current?.setScrollEnabled(false);
+      pagerRef.current?.setScrollEnabled(true);
+      dispatchTouch(track, 'touchend', end);
     });
 
-    const track = container.firstElementChild!.firstElementChild as HTMLDivElement;
-
-    // Diagonal vertical scroll (|dy| > |dx| even though |dx| >= 40) must NOT switch pages or dismiss keyboard.
-    act(() => {
-      dispatchTouch(track, 'touchstart', { pageX: 200, pageY: 100 });
-    });
-    expect(mockKeyboardDismiss).not.toHaveBeenCalled();
-
-    act(() => {
-      dispatchTouch(track, 'touchend', { pageX: 140, pageY: 300 });
-    });
     expect(onPageSelected).not.toHaveBeenCalled();
-    expect(mockKeyboardDismiss).not.toHaveBeenCalled();
-    expect(scrollStates).toEqual(['dragging', 'idle']);
-
-    // touchcancel must reset state to idle cleanly.
-    scrollStates.length = 0;
-    act(() => {
-      dispatchTouch(track, 'touchstart', { pageX: 200, pageY: 100 });
-      dispatchTouch(track, 'touchcancel');
-    });
-    expect(scrollStates).toEqual(['dragging', 'idle']);
-
-    // Dominant horizontal swipe must dismiss keyboard and switch pages.
-    scrollStates.length = 0;
-    act(() => {
-      dispatchTouch(track, 'touchstart', { pageX: 200, pageY: 100 });
-      dispatchTouch(track, 'touchend', { pageX: 120, pageY: 110 });
-    });
-    expect(mockKeyboardDismiss).toHaveBeenCalledTimes(1);
-    expect(onPageSelected).toHaveBeenCalledWith(
-      expect.objectContaining({ nativeEvent: { position: 1 } }),
-    );
+    expect(scrollStates).toEqual(['dragging', 'idle', 'dragging', 'idle']);
   });
 
   it('settles animated transitions on transitionend or fallback timer and honors prefers-reduced-motion', () => {
@@ -307,9 +310,12 @@ describe('PagerView.web parity', () => {
     });
     expect(scrollStates).toEqual(['settling']);
     act(() => {
-      const transitionEvent = new domWindow.Event('transitionend', { bubbles: true });
-      Object.defineProperty(transitionEvent, 'propertyName', { value: 'transform' });
-      track.dispatchEvent(transitionEvent);
+      dispatchTransitionEnd(track.firstElementChild!, 'transform');
+      dispatchTransitionEnd(track, 'opacity');
+    });
+    expect(scrollStates).toEqual(['settling']);
+    act(() => {
+      dispatchTransitionEnd(track, 'transform');
     });
     expect(scrollStates).toEqual(['settling', 'idle']);
     act(() => {
@@ -326,4 +332,36 @@ describe('PagerView.web parity', () => {
     expect(track.style.transitionDuration).toBe('0ms');
     expect(scrollStates).toEqual(['idle']);
   });
+
+  it.each([0, 1])('emits one idle when the destination is removed and %i pages remain', (count) => {
+    const scrollStates: string[] = [];
+    const pagerRef = React.createRef<PagerView>();
+    const pages = [<div key="p0">Page 0</div>, <div key="p1">Page 1</div>];
+    const render = (children: React.ReactNode) => (
+      <PagerView
+        ref={pagerRef}
+        onPageScrollStateChanged={(e) => scrollStates.push(e.nativeEvent.pageScrollState)}
+      >
+        {children}
+      </PagerView>
+    );
+
+    act(() => root.render(render(pages)));
+    act(() => pagerRef.current?.setPage(1));
+    expect(scrollStates).toEqual(['settling']);
+    act(() => root.render(render(pages.slice(0, count))));
+    expect(scrollStates).toEqual(['settling', 'idle']);
+
+    const track = container.firstElementChild!.firstElementChild!;
+    act(() => {
+      dispatchTransitionEnd(track, 'transform');
+      jest.runOnlyPendingTimers();
+    });
+    expect(scrollStates).toEqual(['settling', 'idle']);
+
+    act(() => root.render(render(pages)));
+    expect(track.firstElementChild!.hasAttribute('inert')).toBe(false);
+    expect(track.lastElementChild!.hasAttribute('inert')).toBe(true);
+  });
+
 });
