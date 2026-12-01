@@ -2995,6 +2995,9 @@ updates and subsequent explicit scroll commands remain available. Enabling
 scrolling again resumes user input from the settled offset. Native views
 apply the change on the UI thread. The lock cancels an unfinished refresh or
 section-index gesture, while an already accepted refresh remains active. On Web
-it covers the list-owned slot viewport as well as the internal viewport, and
-the pager respects the viewport lock when forwarding header gestures. An
+it covers the list-owned slot viewport as well as the internal viewport.
+The slot viewport scrolls vertically and reserves its vertical scrollbar
+gutter when locked, so classic scrollbars do not change its width, visible
+height, or bottom offset. The pager respects the viewport lock when
+forwarding header gestures. An
 external owner supplied through `webScrollHost` remains controlled by its caller.

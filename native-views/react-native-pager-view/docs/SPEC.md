@@ -1620,6 +1620,10 @@ external owner keeps its dimensions, styles and scroll position on tab
 selection and handles route restoration. Tab changes are immediate in
 this mode. The pager reserves only the page extent needed to keep the current
 ancestor offset valid and gives back that extent when the caller scrolls back.
+If a selected page fits in the viewport or ends above the pinned chrome,
+the pager moves its body below that chrome without changing the ancestor
+offset. The alignment is included in page viewport measurements, and the
+leading space gives way as the caller scrolls back.
 An explicit sticky height occupies space in the normal flow, and a controlled
 toolbar follows the settled selected page. Explicit page-top and relative
 header commands use the pager's actual origin inside the scroll owner.

@@ -692,7 +692,15 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
         {webScrollHost === undefined ? (
           <View
             ref={setScrollHostRef}
-            style={{ position: 'absolute', inset: 0, overflow: 'scroll' }}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              // Slot lists support vertical scrolling. Reserving its gutter
+              // keeps wrapping and the bottom offset stable during locking.
+              overflowX: 'hidden',
+              overflowY: 'scroll',
+              scrollbarGutter: 'stable',
+            } as never}
           >
             {scrollContent}
           </View>

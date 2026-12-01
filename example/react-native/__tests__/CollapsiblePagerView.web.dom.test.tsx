@@ -30,12 +30,12 @@ jest.mock('react-native', () => {
       ref: React.Ref<HTMLDivElement>,
     ) {
       const merged = Object.assign({}, ...(Array.isArray(_style) ? _style : [_style]).filter(value => value && typeof value === 'object')) as {
-        transitionProperty?: string; width?: string; minHeight?: number; height?: number; overflow?: string; transform?: Array<{ translateX?: string }>;
+        transitionProperty?: string; width?: string; minHeight?: number; height?: number; overflow?: string; overflowX?: string; overflowY?: string; paddingTop?: number; scrollbarGutter?: string; transform?: Array<{ translateX?: string }>;
       };
       const trackStyle = merged.transitionProperty === 'transform' ? {
         transform: `matrix(1, 0, 0, 1, ${Number.parseFloat(merged.transform?.[0]?.translateX ?? '0') / 100 * Number.parseFloat(merged.width ?? '100') / 100 * 390}, 0)`,
       } : undefined;
-      return <div {...props} style={{ ...trackStyle, minHeight: merged.minHeight, height: merged.height, overflow: merged.overflow }} data-testid={testID} ref={ref}>{children}</div>;
+      return <div {...props} style={{ ...trackStyle, minHeight: merged.minHeight, height: merged.height, overflow: merged.overflow, overflowX: merged.overflowX, overflowY: merged.overflowY, paddingTop: merged.paddingTop, scrollbarGutter: merged.scrollbarGutter }} data-testid={testID} ref={ref}>{children}</div>;
     }),
   };
 });
@@ -1390,49 +1390,90 @@ test('locks the list-owned slot viewport without changing a supplied scroll owne
   );
   await act(async () => root.render(render(true)));
   const owned = container.querySelector<HTMLElement>('[data-testid="owned-slot-list"]')!.firstElementChild as HTMLElement;
-  expect(owned.style.overflow).toBe('scroll');
+  expect(owned.style.overflowX).toBe('hidden');
+  expect(owned.style.overflowY).toBe('scroll');
+  expect(owned.style.scrollbarGutter).toBe('stable');
   owned.scrollTop = 200;
 
   await act(async () => root.render(render(false)));
-  expect(owned.style.overflow).toBe('hidden');
+  expect(owned.style.overflowX).toBe('hidden');
+  expect(owned.style.overflowY).toBe('hidden');
+  expect(owned.style.scrollbarGutter).toBe('stable');
   expect(owned.scrollTop).toBe(200);
   expect(container.style.overflow).toBe('auto');
 
   await act(async () => root.render(render(true)));
-  expect(owned.style.overflow).toBe('scroll');
+  expect(owned.style.overflowX).toBe('hidden');
+  expect(owned.style.overflowY).toBe('scroll');
   expect(owned.scrollTop).toBe(200);
 });
 
-test('keeps enough external scroll extent for the active offset on a shorter tab', async () => {
+test('positions a short external tab below the pinned header without losing the owner offset', async () => {
   const pager = React.createRef<CollapsiblePagerView>();
-  Object.defineProperties(container, {
-    clientHeight: { value: 400 },
-    scrollHeight: { value: 1940 },
-  });
+  Object.defineProperty(container, 'clientHeight', { value: 400 });
   jest.spyOn(container, 'getBoundingClientRect').mockReturnValue(new window.DOMRect(0, 0, 500, 400));
   container.scrollTop = 900;
   await act(async () => {
     root.render(
-      <CollapsiblePagerView ref={pager} externalScrollHost={container} header={null} stickyHeader={null}>
-        <div key="A" data-testid="long-tab">Long tab</div>
-        <div key="B">Short tab</div>
+      <CollapsiblePagerView ref={pager} externalScrollHost={container} header={null} stickyHeaderHeight={40}
+        stickyHeader={<div data-testid="pinned-chrome" />}>
+        <div key="A" data-testid="long-tab"><SnapshotProbe pageKey="A" /></div>
+        <div key="B" data-testid="short-tab"><SnapshotProbe pageKey="B" /></div>
       </CollapsiblePagerView>,
     );
   });
-  const track = container.querySelector('[data-testid="long-tab"]')!.parentElement!.parentElement!;
+  const longHost = container.querySelector('[data-testid="long-tab"]')!.parentElement!;
+  const shortHost = container.querySelector('[data-testid="short-tab"]')!.parentElement!;
+  const chrome = container.querySelector('[data-testid="pinned-chrome"]')!.parentElement!;
+  jest.spyOn(chrome, 'getBoundingClientRect').mockReturnValue(new window.DOMRect(0, 0, 500, 40));
+  const track = longHost.parentElement!;
+  const padding = () => Number.parseFloat(track.style.paddingTop) || 0;
+  let shortHeight = 200;
+  const activeHeight = () => shortHost.getAttribute('aria-hidden') === 'true' ? 1600 : shortHeight;
+  const trackHeight = () => Math.max(Number.parseFloat(track.style.minHeight) || 0, padding() + activeHeight());
+  Object.defineProperty(container, 'scrollHeight', { get: () => 340 + trackHeight() });
   jest.spyOn(track, 'getBoundingClientRect').mockImplementation(
-    () => new window.DOMRect(0, 340 - container.scrollTop, 500, 1600),
+    () => new window.DOMRect(0, 340 - container.scrollTop, 500, trackHeight()),
+  );
+  jest.spyOn(longHost, 'getBoundingClientRect').mockImplementation(
+    () => new window.DOMRect(0, 340 - container.scrollTop + padding(), 500, 1600),
+  );
+  jest.spyOn(shortHost, 'getBoundingClientRect').mockImplementation(
+    () => new window.DOMRect(0, 340 - container.scrollTop + padding(), 500, shortHeight),
   );
 
   await act(async () => pager.current?.setPage(1));
   await flushFrames();
   expect(track.style.minHeight).toBe('960px');
+  expect(shortHost.getBoundingClientRect().top).toBe(40);
+  expect(latestSnapshot('B')?.height).toBe(360);
+  expect(latestSnapshot('B')?.scrollTop).toBe(0);
   expect(container.scrollTop).toBe(900);
 
+  shortHeight = 1500;
+  await act(async () => resizeCallbacks.forEach(callback => callback([], {} as ResizeObserver)));
+  await flushFrames();
+  expect(track.style.paddingTop).toBe('0px');
+  expect(container.scrollTop).toBe(900);
+  shortHeight = 200;
+  await act(async () => resizeCallbacks.forEach(callback => callback([], {} as ResizeObserver)));
+  await flushFrames();
+  expect(shortHost.getBoundingClientRect().top).toBe(40);
+
+  await act(async () => pager.current?.setPage(0));
+  await flushFrames();
+  expect(track.style.paddingTop).toBe('0px');
+  expect(container.scrollTop).toBe(900);
+  expect(latestSnapshot('A')?.scrollTop).toBe(600);
+
+  await act(async () => pager.current?.setPage(1));
+  await flushFrames();
   container.scrollTop = 400;
   await act(async () => container.dispatchEvent(new window.Event('scroll')));
   await flushFrames();
   expect(track.style.minHeight).toBe('460px');
+  expect(track.style.paddingTop).toBe('100px');
+  expect(shortHost.getBoundingClientRect().top).toBe(40);
 });
 
 test('adds relative header scroll to the actually collapsed amount in external mode', async () => {

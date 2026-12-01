@@ -780,11 +780,11 @@ describe('web row style', () => {
       viewport.scrollTop = 60;
       list.setUserScrollEnabled(false);
       external.setUserScrollEnabled(false);
-      expect(viewport.style.overflow).toBe('hidden');
+      expect(viewport.style.overflowY).toBe('hidden');
       expect(viewport.scrollTop).toBe(60);
       expect(owner.style.overflowY).toBe('auto');
       list.setUserScrollEnabled(true);
-      expect(viewport.style.overflow).toBe('');
+      expect(viewport.style.overflowY).toBe('');
       expect(viewport.scrollTop).toBe(60);
     } finally {
       list.destroy();

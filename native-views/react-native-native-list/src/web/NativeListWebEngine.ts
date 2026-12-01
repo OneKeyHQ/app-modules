@@ -1991,7 +1991,7 @@ export class NativeListWebEngine {
   private readonly ownsRefresh: boolean;
   private readonly ownsScrollViewport: boolean;
   private userScrollEnabled = true;
-  private viewportOverflowBeforeLock = '';
+  private viewportOverflowBeforeLock = { x: '', y: '' };
   private indexPointerId: number | undefined;
 
   setUserScrollEnabled(enabled: boolean) {
@@ -2000,10 +2000,15 @@ export class NativeListWebEngine {
     const viewport = this.externalScrollHost ?? this.viewport;
     viewport.toggleAttribute('data-native-list-scroll-locked', !enabled);
     if (enabled) {
-      viewport.style.overflow = this.viewportOverflowBeforeLock;
+      viewport.style.overflowX = this.viewportOverflowBeforeLock.x;
+      viewport.style.overflowY = this.viewportOverflowBeforeLock.y;
     } else {
-      this.viewportOverflowBeforeLock = viewport.style.overflow;
-      viewport.style.overflow = 'hidden';
+      this.viewportOverflowBeforeLock = {
+        x: viewport.style.overflowX,
+        y: viewport.style.overflowY,
+      };
+      viewport.style.overflowX = 'hidden';
+      viewport.style.overflowY = 'hidden';
       const pointerId = this.indexPointerId;
       this.indexPointerId = undefined;
       if (pointerId !== undefined && this.indexRail.hasPointerCapture?.(pointerId)) {
