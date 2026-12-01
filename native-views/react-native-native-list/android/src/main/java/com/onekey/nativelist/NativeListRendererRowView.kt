@@ -3,6 +3,7 @@ package com.margelo.nitro.nativelist
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.PointF
 import android.graphics.drawable.GradientDrawable
 import android.view.MotionEvent
 import android.view.View
@@ -50,6 +51,21 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
   protected open fun onRowTouch(event: MotionEvent) {}
 
   protected open fun consumesRowClick() = false
+
+  /** Whether the renderer has its own long press, for a row that presents no context menu. */
+  protected open fun handlesLongClick(item: NativeListItem) = false
+
+  protected open fun onLongClickAction(): Boolean = false
+
+  /** The long press opened this row's context menu and no longer belongs to the row. */
+  protected open fun onContextMenuShown() {}
+
+  /** Keeps the pressed fill while this row's native context menu is open. */
+  internal fun setContextMenuOpen(open: Boolean) {
+    if (contextMenuOpen == open) return
+    contextMenuOpen = open
+    appearance()
+  }
 
   protected fun setTouchPressed(value: Boolean) {
     touchPressed = value
@@ -143,6 +159,11 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
   private var inputSignature = ""
   private var explicitHeight: Int? = null
   private var touchPressed = false
+  // The touch a long press would start from; keyboard and accessibility long presses have none.
+  private var touchActive = false
+  private var touchX = 0f
+  private var touchY = 0f
+  private var contextMenuOpen = false
   private var reorderActive = false
   private val separator = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -167,8 +188,16 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
         ?.takeIf { it.isRowPressEnabled }
         ?.let { onRowPress?.invoke(it, NativeListActionOrigin(this, this, bindingEpoch, "row")) }
     }
+    // The platform long click owns the native menu: system timeout, touch slop, haptic
+    // feedback and the accessibility long-press action.
+    setOnLongClickListener { showNativeContextMenu() || onLongClickAction() }
+    isLongClickable = false
     setOnTouchListener { _, event ->
       val wasPressed = touchPressed
+      touchActive = event.actionMasked == MotionEvent.ACTION_DOWN ||
+        event.actionMasked == MotionEvent.ACTION_MOVE
+      touchX = event.x
+      touchY = event.y
       when (event.actionMasked) {
         MotionEvent.ACTION_DOWN -> touchPressed = current?.isRowPressEnabled == true
         // Legacy: leaving the row clears the pressed highlight before release.
@@ -183,6 +212,29 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
       if (touchPressed != wasPressed) appearance()
       false
     }
+  }
+
+  private fun showNativeContextMenu(): Boolean {
+    val item = current ?: return false
+    if (!isEnabled || reorderActive || nativeListContextMenuActions(item).isEmpty()) return false
+    val showMenu = onContextMenu ?: return false
+    // Without a touch point the menu centers on the row.
+    val pointX = if (touchActive) touchX else width / 2f
+    val pointY = if (touchActive) touchY else height / 2f
+    val window = IntArray(2).also(::getLocationInWindow)
+    val screen = IntArray(2).also(::getLocationOnScreen)
+    val origin = NativeListActionOrigin(
+      this,
+      this,
+      bindingEpoch,
+      "row",
+      windowPointPixels = PointF(window[0] + pointX, window[1] + pointY),
+    )
+    if (!showMenu(item, origin, screen[0] + pointX)) return false
+    onContextMenuShown()
+    // The rest of this gesture must not scroll the list out from under the menu.
+    parent?.requestDisallowInterceptTouchEvent(true)
+    return true
   }
 
   override fun bind(
@@ -222,6 +274,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
       if (update == NativeListRendererUpdate.REPLACE) {
         recycleContent()
         touchPressed = false
+        contextMenuOpen = false
       }
       bindContent(item, theme, layout, checkboxState)
       inputSignature = signature
@@ -261,6 +314,8 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     isEnabled = !item.json.optBoolean("disabled")
     isClickable = item.isWholeRowInteractive
     isFocusable = isClickable
+    isLongClickable = handlesLongClick(item) ||
+      (onContextMenu != null && nativeListContextMenuActions(item).isNotEmpty())
     if (!isEnabled) touchPressed = false
     bindSelectionContent(item, checkboxState)
     appearance()
@@ -311,7 +366,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
 
   protected open fun appearance() {
     val item = current ?: return
-    val pressed = touchPressed || reorderActive
+    val pressed = touchPressed || reorderActive || contextMenuOpen
     pressContent(pressed)
     val container = item.json.optJSONObject("style")?.optJSONObject("container") ?: JSONObject()
     val showSelected =
@@ -429,6 +484,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     tag = null
     inputSignature = ""
     touchPressed = false
+    contextMenuOpen = false
     reorderActive = false
     recycleContent()
   }

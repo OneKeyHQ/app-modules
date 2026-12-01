@@ -47,6 +47,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
   private var currentTheme: JSONObject? = null
   private var longPressPoint: PointF? = null
   private var longPressPointEpoch = -1L
+  private var contentEpoch = -1L
   private val paintDefaults = mutableMapOf<TextView, Int>()
 
   override fun onRowTouch(event: MotionEvent) {
@@ -184,6 +185,28 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     return true
   }
 
+  override fun handlesLongClick(item: NativeListItem) =
+    item.json.optString("longPressActionKey").isNotEmpty()
+
+  override fun onLongClickAction(): Boolean {
+    val item = currentItem ?: return false
+    val actionKey = item.json.optString("longPressActionKey")
+    val point = longPressPoint
+    if (actionKey.isEmpty() || !isEnabled || !item.isRowPressEnabled ||
+      bindingEpoch != contentEpoch || (longPressPointEpoch == contentEpoch && point == null)
+    ) return false
+    val windowPoint = point?.takeIf { longPressPointEpoch == contentEpoch }?.let {
+      val location = IntArray(2)
+      getLocationInWindow(location)
+      PointF(location[0] + it.x, location[1] + it.y)
+    }
+    onAction?.invoke(item, actionKey, null,
+      NativeListActionOrigin(this, this, bindingEpoch, "row", windowPointPixels = windowPoint))
+    longPressPoint = null
+    longPressPointEpoch = -1L
+    return true
+  }
+
   override fun bindContent(
     item: NativeListItem,
     theme: JSONObject?,
@@ -194,33 +217,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     longPressPoint = null
     longPressPointEpoch = -1L
     currentItem = item
-    val longPressActionKey = item.json.optString("longPressActionKey")
-    val boundEpoch = bindingEpoch
-    setOnLongClickListener(
-      if (longPressActionKey.isNotEmpty())
-        OnLongClickListener {
-          val actionItem = currentItem ?: return@OnLongClickListener false
-          val point = longPressPoint
-          if (!isEnabled || !actionItem.isRowPressEnabled || actionItem.key != item.key ||
-            bindingEpoch != boundEpoch ||
-            (longPressPointEpoch == boundEpoch && point == null)) false
-          else {
-            val windowPoint = point?.takeIf { longPressPointEpoch == boundEpoch }?.let {
-              val location = IntArray(2)
-              getLocationInWindow(location)
-              PointF(location[0] + it.x, location[1] + it.y)
-            }
-            onAction?.invoke(actionItem, longPressActionKey, null,
-              NativeListActionOrigin(this, this, bindingEpoch, "row",
-                windowPointPixels = windowPoint))
-            longPressPoint = null
-            longPressPointEpoch = -1L
-            true
-          }
-        }
-      else null
-    )
-    isLongClickable = longPressActionKey.isNotEmpty()
+    contentEpoch = bindingEpoch
     currentTheme = theme
     removeAllViews()
     mainColumn.removeAllViews()

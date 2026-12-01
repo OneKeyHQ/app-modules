@@ -523,6 +523,43 @@ export type RowBase = Readonly<{
   separator?: boolean;
 }>;
 
+/** One entry of a row's native context menu. */
+export type NativeListContextMenuAction = Readonly<{
+  /** Emitted as `RowActionEvent.actionKey` when the entry is chosen. */
+  actionKey: string;
+  /** Localized entry title. */
+  title: string;
+  /** iOS SF Symbol name; other platforms ignore it. */
+  iosSystemImage?: string;
+  /** NativeList icon name drawn on Android; iOS uses `iosSystemImage`. */
+  icon?: string;
+  destructive?: boolean;
+  /** Shown but not selectable. */
+  disabled?: boolean;
+}>;
+
+/**
+ * Native long-press menu for a row: the system context menu on iOS 16+ and a
+ * themed popup menu on Android; see the SPEC for the platform contract.
+ */
+export type NativeListContextMenu = Readonly<{
+  /** Optional localized menu header. */
+  title?: string;
+  /** 1...8 ordered entries. */
+  actions: readonly NativeListContextMenuAction[];
+}>;
+
+/** Content rows, which can open a native long-press menu. */
+type ContentRowBase = RowBase &
+  Readonly<{
+    /**
+     * Native long-press menu. Where the platform presents it (iOS 16+ and
+     * Android), it replaces the row's `longPressActionKey`; elsewhere it is
+     * ignored, as it is on rows nested in a wallet group.
+     */
+    contextMenu?: NativeListContextMenu;
+  }>;
+
 /** One run of an identity title line; see docs/SPEC.md. */
 export type IdentityTitleSegment = Readonly<{
   text: string;
@@ -536,7 +573,7 @@ export type IdentityTitleSegment = Readonly<{
   maxWidthRatio?: number;
 }>;
 
-export type IdentityRow = RowBase &
+export type IdentityRow = ContentRowBase &
   Readonly<{
     type: 'identity';
     /** Opt in to content-based height; explicit row/container height still wins. */
@@ -605,7 +642,7 @@ export type WalletGroupRow = RowBase &
     style?: WalletGroupRowStyle;
   }>;
 
-export type RailRow = RowBase &
+export type RailRow = ContentRowBase &
   Readonly<{
     type: 'rail';
     visual: LeadingVisual;
@@ -626,7 +663,7 @@ export type ActivityAmount = Readonly<{
   secondaryTextSegments?: readonly ValueTextSegment[];
 }>;
 
-export type ActivityRow = RowBase &
+export type ActivityRow = ContentRowBase &
   Readonly<{
     type: 'activity';
     leading: LeadingVisual;
@@ -661,7 +698,7 @@ export type ActivityRow = RowBase &
     style?: ActivityRowStyle;
   }>;
 
-export type MessageRow = RowBase &
+export type MessageRow = ContentRowBase &
   Readonly<{
     type: 'message';
     /** Draws only top and bottom container borders when a border is supplied. */
@@ -737,7 +774,7 @@ export type NativeListTableColumn = Pick<
       }>
   );
 
-export type DataRow = RowBase &
+export type DataRow = ContentRowBase &
   Readonly<{
     type: 'dataRow';
     tableColumns?: readonly NativeListTableColumn[];
@@ -836,7 +873,7 @@ export type WebMarketTablePresentation = Readonly<{
 }>;
 
 /** Native Market quote row. All values are already localized/formatted strings. */
-export type MarketRow = RowBase &
+export type MarketRow = ContentRowBase &
   Readonly<{
     type: 'market';
     tableColumns?: readonly NativeListTableColumn[];
@@ -881,7 +918,7 @@ export type MarketRow = RowBase &
     style?: MarketRowStyle;
   }>;
 
-export type MediaTileRow = RowBase &
+export type MediaTileRow = ContentRowBase &
   Readonly<{
     type: 'mediaTile';
     variant: 'gallery' | 'browserPreview';
@@ -909,7 +946,7 @@ export type MetricValue = Readonly<{
   visual?: LeadingVisual;
 }>;
 
-export type MetricCardRow = RowBase &
+export type MetricCardRow = ContentRowBase &
   Readonly<{
     type: 'metricCard';
     variant?: 'standard' | 'activity' | 'performance';
@@ -1169,6 +1206,7 @@ type CommonPatchFields =
   | 'pressDisabled'
   | 'accessibilityLabel'
   | 'style';
+type ContentPatchFields = CommonPatchFields | 'contextMenu';
 
 /** Null removes optional fields; undefined leaves the existing value unchanged. */
 export type PatchClearableChanges<Row, Keys extends keyof Row> = Readonly<{
@@ -1181,7 +1219,7 @@ export type RowPatch =
       key: string;
       changes: PatchClearableChanges<
         IdentityRow,
-        | CommonPatchFields
+        | ContentPatchFields
         | 'title'
         | 'titleSuffixes'
         | 'titleIcon'
@@ -1211,7 +1249,7 @@ export type RowPatch =
       key: string;
       changes: PatchClearableChanges<
         RailRow,
-        CommonPatchFields | 'title' | 'status' | 'badge' | 'visual'
+        ContentPatchFields | 'title' | 'status' | 'badge' | 'visual'
       >;
     }>
   | Readonly<{
@@ -1219,7 +1257,7 @@ export type RowPatch =
       key: string;
       changes: PatchClearableChanges<
         ActivityRow,
-        | CommonPatchFields
+        | ContentPatchFields
         | 'title'
         | 'description'
         | 'status'
@@ -1242,7 +1280,7 @@ export type RowPatch =
       key: string;
       changes: PatchClearableChanges<
         MessageRow,
-        | CommonPatchFields
+        | ContentPatchFields
         | 'unread'
         | 'title'
         | 'body'
@@ -1257,7 +1295,7 @@ export type RowPatch =
       key: string;
       changes: PatchClearableChanges<
         DataRow,
-        | CommonPatchFields
+        | ContentPatchFields
         | 'tableColumns'
         | 'leading'
         | 'columns'
@@ -1275,7 +1313,7 @@ export type RowPatch =
       key: string;
       changes: PatchClearableChanges<
         MarketRow,
-        | CommonPatchFields
+        | ContentPatchFields
         | 'tableColumns'
         | 'leadingAction'
         | 'leading'
@@ -1300,7 +1338,7 @@ export type RowPatch =
       key: string;
       changes: PatchClearableChanges<
         MediaTileRow,
-        | CommonPatchFields
+        | ContentPatchFields
         | 'image'
         | 'imageState'
         | 'media'
@@ -1316,7 +1354,7 @@ export type RowPatch =
       key: string;
       changes: PatchClearableChanges<
         MetricCardRow,
-        | CommonPatchFields
+        | ContentPatchFields
         | 'variant'
         | 'title'
         | 'value'

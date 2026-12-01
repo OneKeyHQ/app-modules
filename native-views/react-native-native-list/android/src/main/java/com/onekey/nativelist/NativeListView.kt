@@ -2104,6 +2104,7 @@ class NativeListView(
   private val actionAnchorInstanceId = UUID.randomUUID().toString()
   private var actionAnchorCounter = 0L
   private var actionAnchor: ActionAnchorRecord? = null
+  private var contextMenu: ContextMenuRecord? = null
   private var lastLayoutWidth = -1
   private var lastLayoutHeight = -1
   private var lastLayoutDirection = layoutDirection
@@ -2204,6 +2205,7 @@ class NativeListView(
     adapter.onRowPress = ::handleRowPress
     adapter.onAction = ::handleAction
     adapter.onBindingInvalidated = ::handleBindingInvalidated
+    adapter.onContextMenu = ::showContextMenu
     adapter.checkboxState = ::resolveCheckboxState
     stickyHeaderView.onRowPress = ::handleRowPress
     stickyHeaderView.onAction = ::handleAction
@@ -2242,6 +2244,7 @@ class NativeListView(
           RecyclerView.SCROLL_STATE_DRAGGING -> {
             sectionIndexProgrammaticScroll = false
             invalidateActionAnchor("scroll")
+            dismissContextMenu()
             if (
               keyboardDismissMode == NativeListKeyboardDismissMode.ON_DRAG &&
               (layoutManager.orientation == RecyclerView.HORIZONTAL || pagerGestureIsVertical)
@@ -2274,7 +2277,10 @@ class NativeListView(
         updateSidecarPosition()
         if (structuralTail != null) updateStructuralTailWindow()
         emitScrollPositionThresholdIfNeeded(resync = dx == 0 && dy == 0)
-        if (dx != 0 || dy != 0) invalidateActionAnchor("scroll")
+        if (dx != 0 || dy != 0) {
+          invalidateActionAnchor("scroll")
+          dismissContextMenu()
+        }
         syncSectionIndexToVisibleRows()
         scheduleVisibleEvent()
         checkEndReached()
@@ -2385,6 +2391,8 @@ class NativeListView(
   }
 
   override fun onDetachedFromWindow() {
+    // The menu window must not outlive the host window it was shown from.
+    dismissContextMenu()
     val disclosureId = activeDisclosureTransitionId
     if (structuralTail != null) {
       discardStructuralTail()
@@ -2427,6 +2435,7 @@ class NativeListView(
       return
     }
     invalidateActionAnchor("snapshot")
+    reconcileContextMenu(next.items)
     val previous = config
     val transition = next.structuralTransition
     val isNewTransition = transition != null && transition.id != consumedStructuralTransitionId
@@ -2954,6 +2963,7 @@ class NativeListView(
       return
     }
     if (!marketQuoteOnly) invalidateActionAnchor("snapshot")
+    reconcileContextMenu(nextItems)
     val next = current.copy(items = nextItems, selectedKeys = selected)
     if (structuralTail != null && updatePrefixTailSnapshot(current, next)) return
     val heldTailEpoch = if (structuralTail != null) holdStructuralTailUntilListCommit() else null
@@ -3477,6 +3487,7 @@ class NativeListView(
     stopReorderRelayoutLoop()
     invalidateActionAnchor("destroy")
     actionAnchor = null
+    dismissContextMenu()
     pendingScrollRequest = null
     visibleEventScheduled = false
     layoutManager.onChildLaidOut = null
@@ -3944,6 +3955,87 @@ class NativeListView(
     item.sectionKey?.let { payload.put("sectionKey", it) }
     origin?.let(::createActionAnchor)?.let { payload.put("anchor", it) }
     emit(ROW_ACTION, payload)
+  }
+
+  private class ContextMenuRecord(
+    val popup: NativeListContextMenuPopup,
+    val rowKey: String,
+    val rendererKey: NativeListRendererKey,
+    val ownerRow: WeakReference<NativeListRendererRowView>,
+  )
+
+  /** Opens a row's native context menu; false leaves the long press unhandled. */
+  private fun showContextMenu(
+    item: NativeListItem,
+    origin: NativeListActionOrigin,
+    touchXOnScreen: Float,
+  ): Boolean {
+    if (disposed || !isAttachedToWindow || !isOriginValid(origin)) return false
+    val current = config ?: return false
+    val actions = nativeListContextMenuActions(item)
+    // A row whose own long press starts a reorder keeps that gesture.
+    if (actions.isEmpty() ||
+      (current.reorderable && !current.reorderFromHandleOnly && item.isReorderable)) return false
+    dismissContextMenu()
+    invalidateActionAnchor("rebind")
+    val row = origin.ownerRowView
+    val location = IntArray(2).also(row::getLocationOnScreen)
+    val rowOnScreen = Rect(location[0], location[1], location[0] + row.width, location[1] + row.height)
+    val ownerRow = row as? NativeListRendererRowView
+    val popup = NativeListContextMenuPopup(
+      this,
+      current.theme,
+      fonts,
+      actions,
+      onSelect = { actionKey -> performContextMenuAction(item.key, actionKey) },
+      onDismissed = { closed ->
+        val record = contextMenu
+        if (record != null && record.popup === closed) {
+          contextMenu = null
+          record.ownerRow.get()?.setContextMenuOpen(false)
+        }
+      },
+    )
+    contextMenu = ContextMenuRecord(popup, item.key, item.rendererKey, WeakReference(ownerRow))
+    ownerRow?.setContextMenuOpen(true)
+    popup.show(rowOnScreen, touchXOnScreen)
+    return true
+  }
+
+  /** The row can change while its menu is open; only an entry it still offers enabled emits. */
+  private fun performContextMenuAction(rowKey: String, actionKey: String) {
+    if (disposed) return
+    val item = config?.items?.firstOrNull { it.key == rowKey } ?: return
+    val offered = nativeListContextMenuActions(item).any {
+      it.opt("actionKey") == actionKey && !it.optBoolean("disabled", false)
+    }
+    if (offered) handleAction(item, actionKey, null, null)
+  }
+
+  /**
+   * Data updates keep an open menu while its row still offers one through the same renderer;
+   * a removed row, a row that no longer offers a menu, or a renderer change closes it. This runs
+   * before `config` takes the update, so a choice still waiting for the menu to leave is dropped:
+   * running it here would check it against the rows being replaced.
+   */
+  private fun reconcileContextMenu(items: List<NativeListItem>) {
+    val record = contextMenu ?: return
+    val item = items.firstOrNull { it.key == record.rowKey }
+    if (item == null || item.rendererKey != record.rendererKey ||
+      nativeListContextMenuActions(item).isEmpty()) {
+      takeContextMenu()?.cancel()
+    }
+  }
+
+  private fun dismissContextMenu() {
+    takeContextMenu()?.dismiss(animated = false)
+  }
+
+  private fun takeContextMenu(): NativeListContextMenuPopup? {
+    val record = contextMenu ?: return null
+    contextMenu = null
+    record.ownerRow.get()?.setContextMenuOpen(false)
+    return record.popup
   }
 
   private fun createActionAnchor(origin: NativeListActionOrigin): JSONObject? {

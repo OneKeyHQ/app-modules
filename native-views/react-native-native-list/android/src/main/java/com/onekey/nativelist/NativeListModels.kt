@@ -277,6 +277,13 @@ internal data class NativeListItem(
       pressDisabled = json.optBoolean("pressDisabled", false),
     )
 
+  /**
+   * Content rows can present a native `contextMenu`; headers, actions, buttons, system rows and
+   * composite wallet groups cannot.
+   */
+  val supportsContextMenu: Boolean
+    get() = isRowPressEnabled && (type == "market" || type in SELECTABLE_TYPES)
+
   val isReorderable: Boolean
     get() {
       if (json.optBoolean("disabled", false)) return false

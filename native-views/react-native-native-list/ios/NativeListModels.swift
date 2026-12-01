@@ -42,6 +42,12 @@ struct NativeListItem {
       (type != "system" || data.string("variant") == "retry")
   }
 
+  /// Content rows can present a native `contextMenu`; headers, actions, buttons, system rows
+  /// and composite wallet groups cannot.
+  var supportsContextMenu: Bool {
+    isRowPressEnabled && (type == "market" || Self.selectableTypes.contains(type))
+  }
+
   var isReorderable: Bool {
     guard !data.bool("disabled") else { return false }
     if type == "rail", data.bool("draggable") { return true }
