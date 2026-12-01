@@ -43,6 +43,11 @@ type State = Readonly<{
   animateTransition: boolean;
 }>;
 
+const TRANSITION_DURATION_MS = 240;
+const TRANSITION_SETTLE_FALLBACK_MS = TRANSITION_DURATION_MS + 32;
+const TRANSITION_TIMING_FUNCTION = "cubic-bezier(0.2, 0, 0, 1)";
+const SWIPE_THRESHOLD_PX = 40;
+
 const pageIndex = (value: number) => {
   const index = Math.trunc(value);
   return Number.isFinite(index) ? index : null;
@@ -53,6 +58,46 @@ const clampedPageIndex = (value: number, pageCount: number) =>
     Math.max(0, pageIndex(value) ?? 0),
     Math.max(0, pageCount - 1)
   );
+
+const asHtmlElement = (node: unknown): HTMLElement | null => {
+  if (
+    typeof HTMLElement !== "undefined" &&
+    node instanceof HTMLElement
+  ) {
+    return node;
+  }
+  if (
+    node &&
+    typeof node === "object" &&
+    "setAttribute" in node &&
+    "removeAttribute" in node &&
+    "contains" in node
+  ) {
+    return node as HTMLElement;
+  }
+  return null;
+};
+
+const applyPageInert = (element: HTMLElement, isInert: boolean) => {
+  if ("inert" in element) {
+    (element as HTMLElement & { inert: boolean }).inert = isInert;
+  }
+  if (isInert) {
+    element.setAttribute("inert", "");
+  } else {
+    element.removeAttribute("inert");
+  }
+};
+
+const prefersReducedMotion = (): boolean => {
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+};
 
 /**
  * Web fallback for the ordinary PagerView API. All pages stay mounted, matching
@@ -69,19 +114,45 @@ export class PagerView extends React.Component<PagerViewProps, State> {
 
   private pointerStart: Readonly<{ x: number; y: number }> | null = null;
   private scrollEnabled = this.props.scrollEnabled ?? true;
+  private pageNodes = new Map<number, HTMLElement>();
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingSettle = false;
+  private trackNode: HTMLElement | null = null;
 
-  componentDidUpdate(previousProps: PagerViewProps) {
+  componentDidMount() {
+    this.syncPageInert();
+  }
+
+  componentDidUpdate(previousProps: PagerViewProps, previousState: State) {
     if (previousProps.scrollEnabled !== this.props.scrollEnabled) {
       this.scrollEnabled = this.props.scrollEnabled ?? true;
     }
 
     const pageCount = this.pages().length;
     if (pageCount > 0 && this.state.selectedPage >= pageCount) {
+      this.clearSettleTimer();
+      this.pendingSettle = false;
       this.setState({
         selectedPage: pageCount - 1,
         animateTransition: false,
       });
+      return;
     }
+
+    if (
+      previousState.selectedPage !== this.state.selectedPage ||
+      previousProps.children !== this.props.children
+    ) {
+      this.syncPageInert();
+    }
+  }
+
+  componentWillUnmount() {
+    this.clearSettleTimer();
+    this.pendingSettle = false;
+    this.pointerStart = null;
+    this.pageNodes.clear();
+    this.trackNode = null;
   }
 
   public setPage = (selectedPage: number) => {
@@ -104,6 +175,72 @@ export class PagerView extends React.Component<PagerViewProps, State> {
     return React.Children.toArray(this.props.children);
   }
 
+  private clearSettleTimer() {
+    if (this.settleTimer !== null) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+  }
+
+  private finishSettling = () => {
+    if (!this.pendingSettle) return;
+    this.pendingSettle = false;
+    this.clearSettleTimer();
+    this.props.onPageScrollStateChanged?.(
+      this.nativeEvent<PageScrollStateChangedNativeEventData>({
+        pageScrollState: "idle",
+      })
+    );
+  };
+
+  private setTrackNode = (node: unknown) => {
+    this.trackNode = asHtmlElement(node);
+  };
+
+  private setPageNode = (index: number, node: unknown) => {
+    const element = asHtmlElement(node);
+    if (element) {
+      this.pageNodes.set(index, element);
+      applyPageInert(element, index !== this.state.selectedPage);
+    } else {
+      this.pageNodes.delete(index);
+    }
+  };
+
+  private syncPageInert() {
+    this.pageNodes.forEach((element, index) => {
+      applyPageInert(element, index !== this.state.selectedPage);
+    });
+  }
+
+  private blurDepartingPageFocus(departingIndex: number) {
+    if (typeof document === "undefined") return;
+    const activeElement = asHtmlElement(document.activeElement);
+    if (!activeElement) return;
+    const departingNode = this.pageNodes.get(departingIndex);
+    if (departingNode?.contains(activeElement)) {
+      activeElement.blur();
+    }
+  }
+
+  private onTrackTransitionEnd = (event: {
+    target?: unknown;
+    propertyName?: string;
+  }) => {
+    if (!this.pendingSettle) return;
+    if (
+      this.trackNode &&
+      event.target &&
+      event.target !== this.trackNode
+    ) {
+      return;
+    }
+    if (event.propertyName && event.propertyName !== "transform") {
+      return;
+    }
+    this.finishSettling();
+  };
+
   private selectPage(selectedPage: number, animated: boolean) {
     const pageCount = this.pages().length;
     const position = pageIndex(selectedPage);
@@ -116,13 +253,19 @@ export class PagerView extends React.Component<PagerViewProps, State> {
       return;
     }
 
+    const previousPage = this.state.selectedPage;
+    const shouldAnimate = animated && !prefersReducedMotion();
+    this.clearSettleTimer();
+    this.pendingSettle = shouldAnimate;
+    this.blurDepartingPageFocus(previousPage);
+
     this.props.onPageScrollStateChanged?.(
       this.nativeEvent<PageScrollStateChangedNativeEventData>({
-        pageScrollState: animated ? "settling" : "idle",
+        pageScrollState: shouldAnimate ? "settling" : "idle",
       })
     );
     this.setState(
-      { selectedPage: position, animateTransition: animated },
+      { selectedPage: position, animateTransition: shouldAnimate },
       () => {
         this.props.onPageScroll?.(
           this.nativeEvent<PagerViewOnPageScrollEventData>({
@@ -133,11 +276,11 @@ export class PagerView extends React.Component<PagerViewProps, State> {
         this.props.onPageSelected?.(
           this.nativeEvent<PagerViewOnPageSelectedEventData>({ position })
         );
-        if (animated) {
-          this.props.onPageScrollStateChanged?.(
-            this.nativeEvent<PageScrollStateChangedNativeEventData>({
-              pageScrollState: "idle",
-            })
+        if (shouldAnimate) {
+          this.clearSettleTimer();
+          this.settleTimer = setTimeout(
+            this.finishSettling,
+            TRANSITION_SETTLE_FALLBACK_MS
           );
         }
       }
@@ -150,10 +293,19 @@ export class PagerView extends React.Component<PagerViewProps, State> {
       x: event.nativeEvent.pageX,
       y: event.nativeEvent.pageY,
     };
-    if (this.props.keyboardDismissMode === "on-drag") Keyboard.dismiss();
     this.props.onPageScrollStateChanged?.(
       this.nativeEvent<PageScrollStateChangedNativeEventData>({
         pageScrollState: "dragging",
+      })
+    );
+  };
+
+  private onTouchCancel = () => {
+    if (!this.pointerStart) return;
+    this.pointerStart = null;
+    this.props.onPageScrollStateChanged?.(
+      this.nativeEvent<PageScrollStateChangedNativeEventData>({
+        pageScrollState: "idle",
       })
     );
   };
@@ -164,16 +316,23 @@ export class PagerView extends React.Component<PagerViewProps, State> {
     if (!start || !this.scrollEnabled) return;
 
     const vertical = this.props.orientation === "vertical";
-    const delta = vertical
-      ? event.nativeEvent.pageY - start.y
-      : event.nativeEvent.pageX - start.x;
+    const dx = event.nativeEvent.pageX - start.x;
+    const dy = event.nativeEvent.pageY - start.y;
+    const primaryDelta = vertical ? dy : dx;
+    const crossDelta = vertical ? dx : dy;
+    const isAxisDominant = Math.abs(primaryDelta) > Math.abs(crossDelta);
     const isRTL =
       !vertical &&
       (this.props.layoutDirection === "rtl" ||
         ((!this.props.layoutDirection ||
           this.props.layoutDirection === "locale") &&
           I18nManager.isRTL));
-    const direction = Math.abs(delta) >= 40 ? (delta < 0 ? 1 : -1) : 0;
+    const direction =
+      isAxisDominant && Math.abs(primaryDelta) >= SWIPE_THRESHOLD_PX
+        ? primaryDelta < 0
+          ? 1
+          : -1
+        : 0;
     const next = this.state.selectedPage + (isRTL ? -direction : direction);
     if (
       direction === 0 ||
@@ -186,6 +345,9 @@ export class PagerView extends React.Component<PagerViewProps, State> {
         })
       );
       return;
+    }
+    if (this.props.keyboardDismissMode === "on-drag") {
+      Keyboard.dismiss();
     }
     this.selectPage(next, true);
   };
@@ -232,6 +394,7 @@ export class PagerView extends React.Component<PagerViewProps, State> {
     return (
       <View {...viewProps} style={[styles.root, style]}>
         <View
+          ref={this.setTrackNode}
           style={[
             styles.track,
             vertical ? styles.verticalTrack : styles.horizontalTrack,
@@ -242,26 +405,47 @@ export class PagerView extends React.Component<PagerViewProps, State> {
               transform,
               transitionProperty: "transform",
               transitionDuration: this.state.animateTransition
-                ? "240ms"
+                ? `${TRANSITION_DURATION_MS}ms`
                 : "0ms",
+              transitionTimingFunction: TRANSITION_TIMING_FUNCTION,
             } as never,
           ]}
           onTouchStart={this.onTouchStart}
           onTouchEnd={this.onTouchEnd}
+          onTouchCancel={this.onTouchCancel}
+          {...({ onTransitionEnd: this.onTrackTransitionEnd } as Record<
+            string,
+            unknown
+          >)}
         >
-          {pages.map((page, index) => (
-            <View
-              key={React.isValidElement(page) ? page.key ?? index : index}
-              style={[
-                styles.page,
-                vertical
-                  ? { height: pageExtent, paddingVertical: pageMargin / 2 }
-                  : { width: pageExtent, paddingHorizontal: pageMargin / 2 },
-              ]}
-            >
-              {page}
-            </View>
-          ))}
+          {pages.map((page, index) => {
+            const isActive = index === this.state.selectedPage;
+            return (
+              <View
+                key={React.isValidElement(page) ? page.key ?? index : index}
+                ref={(node) => this.setPageNode(index, node)}
+                pointerEvents={isActive ? "auto" : "none"}
+                aria-hidden={!isActive}
+                accessibilityElementsHidden={!isActive}
+                style={[
+                  styles.page,
+                  vertical
+                    ? {
+                        width: "100%",
+                        height: pageExtent,
+                        paddingVertical: pageMargin / 2,
+                      }
+                    : {
+                        width: pageExtent,
+                        height: "100%",
+                        paddingHorizontal: pageMargin / 2,
+                      },
+                ]}
+              >
+                {page}
+              </View>
+            );
+          })}
         </View>
       </View>
     );

@@ -1607,3 +1607,35 @@ tab bar. Swiping the pages still moves the pages; only the tab bar snaps.
 `contentMaxWidth` and `indicatorAnimationEnabled` travel to native code inside the existing
 `nativeTabBarConfig` JSON (colors through `processColor`), so the codegen props
 and native component schema stay the same. Existing variants keep their defaults.
+
+## Web ordinary PagerView parity
+
+Status: Implemented; unit/DOM verified.
+
+`PagerView` on Web (`src/PagerView.web.tsx`) keeps all child pages mounted while
+enforcing native-parity defaults without introducing new public props:
+
+- **Offscreen page isolation (default on)**: Inactive page wrappers are marked
+  `aria-hidden="true"`, `pointerEvents="none"`, and DOM `inert` on mount and on
+  every page change so offscreen inputs (`autoFocus` or `Tab` navigation) cannot
+  steal focus or scroll the clipped `overflow: hidden` container. Leaving a page
+  blurs `document.activeElement` when focus resides inside the departing page.
+- **Axis-locked touch swiping and cancellation (default on)**: Touch swipes
+  switch pages only when the primary-axis displacement meets the threshold
+  (`>= 40px`) and strictly dominates the cross-axis displacement
+  (`|primary| > |cross|`), preventing diagonal vertical list scrolling from
+  triggering horizontal page switches. `onTouchCancel` clears the active touch
+  gesture and returns `pageScrollState` to `"idle"`.
+- **`keyboardDismissMode="on-drag"` on Web**: `onTouchStart` does not eagerly
+  call `Keyboard.dismiss()` before an actual swipe commits; `Keyboard.dismiss()`
+  fires when a touch swipe switches pages.
+- **Full cross-axis page sizing (default on)**: Horizontal page wrappers declare
+  explicit `height: "100%"` (and vertical page wrappers `width: "100%"`) so
+  nested `flex: 1` scroll containers (such as `NativeList`) establish a definite
+  viewport extent in WebKit and Electron.
+- **Transition timing and reduced motion (default on)**: Animated page
+  transitions use `cubic-bezier(0.2, 0, 0, 1)` over 240 ms and honor
+  `prefers-reduced-motion: reduce` by settling immediately without animation.
+  When animated, `onPageScrollStateChanged("idle")` fires once when the
+  `transform` transition finishes (or on a bounded fallback timeout) and is
+  cleaned up on unmount or superseded transitions.
