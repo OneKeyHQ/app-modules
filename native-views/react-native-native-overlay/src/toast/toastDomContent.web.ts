@@ -1,5 +1,9 @@
 /* cspell:ignore dasharray dashoffset */
+import { TOAST_GEOMETRY } from './toastMotion';
+import { createStatusTile, updateStatusTile } from './toastStatusTile.web';
+
 import type {
+  IOverlayMessageToast,
   IOverlayToastAction,
   IOverlayToastIcon,
   IOverlayToastSpec,
@@ -9,14 +13,12 @@ import type {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-// The card geometry of the layouts this replaces.
-const MESSAGE_ICON_GAP = 8;
-const MESSAGE_TEXT_GAP = 4;
-const NOTIFICATION_GAP = 8;
-const NOTIFICATION_TEXT_GAP = 2;
-const ACTIONS_PADDING_TOP = 12;
-const ACTIONS_PADDING_END = 2;
-const ACTIONS_PADDING_BOTTOM = 2;
+const MESSAGE_ICON_GAP = TOAST_GEOMETRY.contentGap;
+const MESSAGE_TEXT_GAP = TOAST_GEOMETRY.textGap;
+const NOTIFICATION_GAP = TOAST_GEOMETRY.contentGap;
+const NOTIFICATION_TEXT_GAP = TOAST_GEOMETRY.textGap;
+// With the column gap, the action row sits 12 below the text.
+const ACTIONS_PADDING_TOP = 12 - TOAST_GEOMETRY.textGap;
 
 export type IToastContentEvent =
   | { type: 'action'; actionId: string }
@@ -31,7 +33,22 @@ function element(tag: string, marker: string): HTMLElement {
   return node;
 }
 
+/** Whether the single action may try the title row; layout decides whether it fits. */
+function shouldUseInlineAction(spec: IOverlayMessageToast): boolean {
+  if (spec.actions?.length !== 1) {
+    return false;
+  }
+  if ((spec.actionsAlign ?? 'right') !== 'right') {
+    return false;
+  }
+  const [action] = spec.actions;
+  return !!action && !action.marginHorizontal && !action.marginVertical;
+}
+
 function createIcon(icon: IOverlayToastIcon): Element {
+  if (icon.kind === 'status') {
+    return createStatusTile(icon);
+  }
   if (icon.kind === 'image') {
     const image = document.createElement('img');
     image.setAttribute('data-okt-image', '');
@@ -54,7 +71,6 @@ function createIcon(icon: IOverlayToastIcon): Element {
   svg.setAttribute('focusable', 'false');
   svg.style.color = icon.color;
   if (icon.kind === 'spinner') {
-    // The indeterminate ring of the activity indicator this replaces.
     svg.setAttribute('data-okt-spinner', '');
     svg.style.color = '';
     svg.setAttribute('viewBox', '0 0 32 32');
@@ -172,8 +188,16 @@ function createParagraph(
   return paragraph;
 }
 
-function createParagraphs(text: IOverlayToastText, emit: IEmit): HTMLElement {
+function createParagraphs(
+  text: IOverlayToastText,
+  emit: IEmit,
+  role?: 'data-okt-title' | 'data-okt-message'
+): HTMLElement {
   const container = element('div', 'data-okt-paragraphs');
+  if (role) {
+    container.setAttribute(role, '');
+    container.setAttribute('data-okt-line-height', String(text.lineHeight));
+  }
   text.paragraphs.forEach((runs) =>
     container.append(createParagraph(text, runs, emit))
   );
@@ -212,8 +236,11 @@ function createAction(action: IOverlayToastAction, emit: IEmit): HTMLElement {
   if (action.fontFamily) {
     style.fontFamily = action.fontFamily;
   }
-  style.padding = `${action.paddingVertical}px ${action.paddingHorizontal}px`;
-  style.borderRadius = `${action.borderRadius}px`;
+  style.setProperty(
+    '--okt-action-padding',
+    `${action.paddingVertical}px ${action.paddingHorizontal}px`
+  );
+  style.setProperty('--okt-action-radius', `${action.borderRadius}px`);
   style.borderWidth = `${action.borderWidth ?? 0}px`;
   if (action.marginHorizontal || action.marginVertical) {
     style.margin = `${action.marginVertical ?? 0}px ${
@@ -224,7 +251,6 @@ function createAction(action: IOverlayToastAction, emit: IEmit): HTMLElement {
     style.opacity = String(action.disabledOpacity);
   }
   button.addEventListener('click', (event) => {
-    // A press on an action never reaches the row under it.
     event.stopPropagation();
     if (!action.disabled) {
       emit({ type: 'action', actionId: action.id });
@@ -236,12 +262,11 @@ function createAction(action: IOverlayToastAction, emit: IEmit): HTMLElement {
 function createActions(
   actions: IOverlayToastAction[],
   align: 'left' | 'right',
-  padding: string,
   emit: IEmit
 ): HTMLElement {
   const row = element('div', 'data-okt-actions');
   row.style.justifyContent = align === 'left' ? 'flex-start' : 'flex-end';
-  row.style.padding = padding;
+  row.style.paddingTop = `${ACTIONS_PADDING_TOP}px`;
   actions.forEach((action) => row.append(createAction(action, emit)));
   return row;
 }
@@ -249,10 +274,13 @@ function createActions(
 /** Builds the body of one card. The caller owns the card element. */
 export function buildToastContent(
   spec: IOverlayToastSpec,
-  emit: IEmit
+  emit: IEmit,
+  previous?: HTMLElement,
+  statusMotion?: 'enter' | 'settle'
 ): HTMLElement {
   if (spec.layout === 'notification') {
     const row = element('div', 'data-okt-row');
+    row.setAttribute('data-okt-layout', 'notification');
     row.style.flex = '1 1 auto';
     row.style.gap = `${NOTIFICATION_GAP}px`;
     if (spec.pressable) {
@@ -284,6 +312,12 @@ export function buildToastContent(
     const badge = element('div', 'data-okt-badge');
     badge.style.width = `${spec.badgeSize}px`;
     badge.style.height = `${spec.badgeSize}px`;
+    // A badge taller than the title line reaches into the padding, so the
+    // title keeps its distance from the top edge.
+    const titleLine = spec.title?.lineHeight ?? spec.badgeSize;
+    if (spec.badgeSize > titleLine) {
+      badge.style.marginTop = `${(titleLine - spec.badgeSize) / 2}px`;
+    }
     badge.style.backgroundColor = spec.badgeColor;
     badge.append(createIcon(spec.icon));
     const column = element('div', 'data-okt-col');
@@ -297,12 +331,7 @@ export function buildToastContent(
     });
     if (spec.actions?.length) {
       column.append(
-        createActions(
-          spec.actions,
-          spec.actionsAlign ?? 'right',
-          `${ACTIONS_PADDING_TOP}px 0 0 0`,
-          emit
-        )
+        createActions(spec.actions, spec.actionsAlign ?? 'right', emit)
       );
     }
     row.append(badge, column);
@@ -319,33 +348,133 @@ export function buildToastContent(
     return row;
   }
 
-  const root = element('div', 'data-okt-root');
-  const row = element('div', 'data-okt-row');
-  if (spec.icon) {
-    row.style.gap = `${MESSAGE_ICON_GAP}px`;
-    const box = element('div', 'data-okt-icon-box');
-    box.append(createIcon(spec.icon));
-    row.append(box);
-  }
+  const icon = spec.statusIcon ?? spec.icon;
   const column = element('div', 'data-okt-col');
+  column.setAttribute('data-okt-message-col', '');
   column.style.gap = `${MESSAGE_TEXT_GAP}px`;
+  if (!icon) {
+    column.setAttribute('data-okt-no-icon', '');
+  }
   if (spec.title) {
-    column.append(createParagraphs(spec.title, emit));
+    column.append(createParagraphs(spec.title, emit, 'data-okt-title'));
   }
   if (spec.message) {
-    column.append(createParagraphs(spec.message, emit));
+    column.append(createParagraphs(spec.message, emit, 'data-okt-message'));
   }
   if (spec.actions?.length) {
-    column.append(
-      createActions(
-        spec.actions,
-        spec.actionsAlign ?? 'right',
-        `${ACTIONS_PADDING_TOP}px ${ACTIONS_PADDING_END}px ${ACTIONS_PADDING_BOTTOM}px 0`,
-        emit
-      )
+    const actions = createActions(
+      spec.actions,
+      spec.actionsAlign ?? 'right',
+      emit
     );
+    const button = actions.firstElementChild;
+    if (shouldUseInlineAction(spec) && button instanceof HTMLElement) {
+      button.setAttribute('data-okt-inline-candidate', '');
+    }
+    column.append(actions);
+  }
+
+  if (icon?.kind === 'status' && previous?.hasAttribute('data-okt-root')) {
+    const row = previous.querySelector<HTMLElement>(':scope > [data-okt-row]');
+    const tile = row?.querySelector<HTMLElement>(
+      ':scope > [data-okt-icon-box] > [data-okt-status-tile]'
+    );
+    const iconBox = tile?.parentElement;
+    if (row && tile && iconBox) {
+      updateStatusTile(tile, icon, statusMotion === 'settle');
+      if (statusMotion === 'settle') {
+        column.setAttribute('data-okt-content-swap', '');
+      }
+      while (iconBox.nextSibling) {
+        iconBox.nextSibling.remove();
+      }
+      row.style.gap = `${MESSAGE_ICON_GAP}px`;
+      row.append(column);
+      return previous;
+    }
+  }
+  const root = element('div', 'data-okt-root');
+  const row = element('div', 'data-okt-row');
+  row.style.gap = `${MESSAGE_ICON_GAP}px`;
+  if (icon) {
+    const box = element('div', 'data-okt-icon-box');
+    box.append(
+      icon.kind === 'status'
+        ? createStatusTile(icon, statusMotion === 'enter')
+        : createIcon(icon)
+    );
+    if (statusMotion === 'settle' && icon.kind !== 'status') {
+      // A loading card reaching its result: the icon pops in, the text fades.
+      box.setAttribute('data-okt-icon-settle', '');
+      column.setAttribute('data-okt-content-swap', '');
+    }
+    row.append(box);
   }
   row.append(column);
   root.append(row);
   return root;
+}
+
+/**
+ * Puts a single action in the title row when it only takes room the text
+ * leaves empty: at most `inlineActionMaxWidth` wide, the title still on one
+ * line beside it, and the message wrapping exactly as it does without it.
+ * Otherwise the action stays in the row under the text. Returns the action
+ * when moving it dropped its keyboard focus.
+ */
+export function layoutMessageAction(content: HTMLElement) {
+  const button = content.querySelector<HTMLElement>(
+    '[data-okt-inline-candidate]'
+  );
+  const row = button?.closest<HTMLElement>('[data-okt-row]');
+  const actions = row?.querySelector<HTMLElement>('[data-okt-actions]');
+  const column = actions?.parentElement;
+  if (!button || !row || !actions || !column) {
+    return;
+  }
+  const title = column.querySelector<HTMLElement>(':scope > [data-okt-title]');
+  const message = column.querySelector<HTMLElement>(
+    ':scope > [data-okt-message]'
+  );
+  const first = title ?? message;
+  const lineHeight = Number(first?.getAttribute('data-okt-line-height')) || 0;
+
+  const focused = document.activeElement === button;
+  const placeInline = (inline: boolean) => {
+    button.toggleAttribute('data-okt-inline-action', inline);
+    button.style.marginBlock = '';
+    const parent = inline ? row : actions;
+    if (button.parentElement !== parent) {
+      parent.append(button);
+    }
+    actions.hidden = inline;
+  };
+
+  // The copy without the action beside it, then with it, measured without
+  // line clamps: a clamped text never looks taller.
+  column.setAttribute('data-okt-measuring', '');
+  placeInline(false);
+  const messageAlone = message?.offsetHeight ?? 0;
+  placeInline(true);
+  // An action never takes the title row of a card without text.
+  const fits =
+    first !== null &&
+    lineHeight > 0 &&
+    button.offsetWidth <= TOAST_GEOMETRY.inlineActionMaxWidth &&
+    column.clientWidth >= TOAST_GEOMETRY.inlineTextMinWidth &&
+    first.offsetHeight < lineHeight * 1.5 &&
+    (!message || message === first || message.offsetHeight <= messageAlone);
+  column.removeAttribute('data-okt-measuring');
+  if (fits) {
+    // Centre the action on the first text line; it reaches into the content
+    // inset instead of making the row taller.
+    if (lineHeight) {
+      button.style.marginBlock = `${(lineHeight - button.offsetHeight) / 2}px`;
+    }
+  } else {
+    placeInline(false);
+  }
+  return focused && document.activeElement === document.body
+    ? button
+    : undefined;
 }

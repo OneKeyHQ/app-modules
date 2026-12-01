@@ -1,19 +1,30 @@
 import ObjectiveC
 import UIKit
 
-// The card geometry of the layouts this replaces.
+// Keep in step with `TOAST_GEOMETRY` (src/toast/toastMotion.ts) and Android's `ToastMetrics`.
 private enum ToastMetrics {
   static let cardPaddingHorizontal: CGFloat = 16
+  /// The content box keeps `contentInset` of the 16 vertical padding, so an
+  /// action centred on a text line can reach into it without being clipped.
   static let cardPaddingVertical: CGFloat = 12
-  static let cardRadius: CGFloat = 8
+  static let contentInset: CGFloat = 4
+  static let cardRadius: CGFloat = 16
   static let messageIconGap: CGFloat = 8
   static let messageTextGap: CGFloat = 4
+  static let noIconPaddingStart: CGFloat = 0
+  /// A single action leaves the title row when wider (Android Snackbar's inline limit).
+  static let inlineActionMaxWidth: CGFloat = 128
+  static let inlineTextMinWidth: CGFloat = 120
   static let notificationGap: CGFloat = 8
-  static let notificationTextGap: CGFloat = 2
+  static let notificationTextGap: CGFloat = 4
   static let actionsGap: CGFloat = 8
-  static let actionsPaddingTop: CGFloat = 12
-  static let actionsPaddingEnd: CGFloat = 2
-  static let actionsPaddingBottom: CGFloat = 2
+  /// With the text gap, the action row sits 12 below the text.
+  static let actionsPaddingTop: CGFloat = 8
+  /// Touch area around an action: this tall, at least this wide, and only
+  /// `touchSlopX` wider than the action so neighbours never overlap.
+  static let touchTargetHeight: CGFloat = 44
+  static let touchTargetMinWidth: CGFloat = 44
+  static let touchSlopX: CGFloat = 2
 }
 
 private func pixelCeil(_ value: CGFloat) -> CGFloat {
@@ -66,7 +77,8 @@ private final class ToastIconView: UIView {
   private var spinner: UIActivityIndicatorView?
   private var task: URLSessionDataTask?
   private var requested = false
-  let icon: NativeOverlayToastIcon
+  private(set) var icon: NativeOverlayToastIcon
+  private(set) var statusTile: ToastStatusTileView?
 
   init(icon: NativeOverlayToastIcon) {
     self.icon = icon
@@ -85,12 +97,23 @@ private final class ToastIconView: UIView {
       indicator.center = CGPoint(x: bounds.midX, y: bounds.midY)
       addSubview(indicator)
       spinner = indicator
+    case let .status(status):
+      let tile = ToastStatusTileView(status: status)
+      tile.frame = bounds
+      tile.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      addSubview(tile)
+      statusTile = tile
     case let .image(uri, _, radius):
       imageView.layer.cornerRadius = radius
       load(uri)
     case .named:
       break
     }
+  }
+
+  func applyStatus(_ status: NativeOverlayToastStatus, settle: Bool) {
+    icon = .status(status)
+    statusTile?.apply(status, settle: settle)
   }
 
   @available(*, unavailable)
@@ -224,6 +247,24 @@ final class ToastTextLabel: UIView {
     return pixelCeil(layout(width: width).height) + textBoxSlack
   }
 
+  /// The height the whole text needs, ignoring `numberOfLines`, so a layout
+  /// decision can tell a narrower column would truncate more of it.
+  func unclampedHeight(width: CGFloat) -> CGFloat {
+    guard storage.length > 0 else { return 0 }
+    let lines = container.maximumNumberOfLines
+    container.maximumNumberOfLines = 0
+    defer {
+      container.maximumNumberOfLines = lines
+      layoutManager.invalidateLayout(
+        forCharacterRange: NSRange(location: 0, length: storage.length), actualCharacterRange: nil
+      )
+    }
+    layoutManager.invalidateLayout(
+      forCharacterRange: NSRange(location: 0, length: storage.length), actualCharacterRange: nil
+    )
+    return pixelCeil(layout(width: width).height) + textBoxSlack
+  }
+
   override func draw(_ rect: CGRect) {
     guard storage.length > 0 else { return }
     _ = layout(width: bounds.width)
@@ -269,6 +310,14 @@ private final class ToastActionButton: UIControl {
   let action: NativeOverlayToastAction
   private let label = UILabel()
   private var iconView: ToastIconView?
+  var reduceMotion = false {
+    didSet {
+      if reduceMotion && !oldValue {
+        layer.removeAllAnimations()
+        transform = .identity
+      }
+    }
+  }
 
   init(action: NativeOverlayToastAction) {
     self.action = action
@@ -306,6 +355,11 @@ private final class ToastActionButton: UIControl {
       backgroundColor = isHighlighted
         ? (action.pressedBackgroundColor ?? action.backgroundColor)
         : action.backgroundColor
+      guard !reduceMotion else { return }
+      let scale: CGFloat = isHighlighted ? 0.95 : 1
+      UIView.animate(withDuration: 0.12) {
+        self.transform = CGAffineTransform(scaleX: scale, y: scale)
+      }
     }
   }
 
@@ -314,8 +368,9 @@ private final class ToastActionButton: UIControl {
 
   /// The button's border box.
   var fittedSize: CGSize {
-    CGSize(
-      width: labelWidth + iconExtent + 2 * (action.paddingHorizontal + action.borderWidth),
+    let padX = action.paddingHorizontal
+    return CGSize(
+      width: labelWidth + iconExtent + 2 * (padX + action.borderWidth),
       height: max(action.lineHeight + textBoxSlack, action.icon?.size ?? 0)
         + 2 * (action.paddingVertical + action.borderWidth)
     )
@@ -324,7 +379,8 @@ private final class ToastActionButton: UIControl {
   override func layoutSubviews() {
     super.layoutSubviews()
     layer.cornerRadius = min(action.borderRadius, bounds.height / 2)
-    var x = action.paddingHorizontal + action.borderWidth
+    let padX = action.paddingHorizontal
+    var x = padX + action.borderWidth
     if let iconView, let icon = action.icon {
       iconView.frame = CGRect(
         x: x, y: (bounds.height - icon.size) / 2, width: icon.size, height: icon.size
@@ -337,50 +393,188 @@ private final class ToastActionButton: UIControl {
     )
   }
 
-  // The tertiary button's negative margins shrink its row; keep the whole
-  // pill touchable.
+  // A 44 tall touch area centred on the drawn 28, at least 44 wide.
   override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-    bounds.insetBy(dx: -4, dy: -4).contains(point)
+    let dy = max(0, (ToastMetrics.touchTargetHeight - bounds.height) / 2)
+    let dx = max(ToastMetrics.touchSlopX, (ToastMetrics.touchTargetMinWidth - bounds.width) / 2)
+    return bounds.insetBy(dx: -dx, dy: -dy).contains(point)
+  }
+}
+
+/// The clipped content box. Actions' touch areas may reach past its edges
+/// into the card padding; touches that hit nothing inside fall through to
+/// the card as before.
+private final class ToastContentView: UIView {
+  override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+    bounds.insetBy(
+      dx: -ToastMetrics.cardPaddingHorizontal, dy: -ToastMetrics.cardPaddingVertical
+    ).contains(point)
+  }
+
+  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    let hit = super.hitTest(point, with: event)
+    return hit === self ? nil : hit
+  }
+}
+
+private final class ToastStackExpansionElement: UIAccessibilityElement {
+  var onExpand: (() -> Bool)?
+
+  override func accessibilityActivate() -> Bool {
+    onExpand?() ?? false
   }
 }
 
 /// One toast card, drawn with UIKit from a spec.
 final class NativeOverlayToastCardView: UIView {
+  static let horizontalPadding = ToastMetrics.cardPaddingHorizontal
   private(set) var spec: NativeOverlayToastSpec
   var onAction: ((String) -> Void)?
   var onLink: ((String) -> Void)?
   var onPress: (() -> Void)?
 
   private let surface = UIView()
-  private let content = UIView()
-  private var layoutBlocks: [(CGFloat) -> CGFloat] = []
+  private let contactShadow = UIView()
+  private let outline = UIView()
+  private let content = ToastContentView()
+  private var messageStatusIcon: ToastIconView?
+  private var layoutBlocks: [(CGFloat, CGFloat?) -> CGFloat] = []
+  private weak var stackExpansionAnchor: UIView?
+  private lazy var stackExpansionElement: ToastStackExpansionElement = {
+    let element = ToastStackExpansionElement(accessibilityContainer: self)
+    element.accessibilityLabel = "Expand notifications"
+    element.accessibilityTraits = .button
+    element.onExpand = { [weak self] in
+      guard let self, self.canExpandStack, let onPress = self.onPress else { return false }
+      onPress()
+      return true
+    }
+    return element
+  }()
+  private var bodyHidden = false
+  var canExpandStack = false {
+    didSet {
+      guard canExpandStack != oldValue else { return }
+      updateAccessibilityActions()
+    }
+  }
+  private(set) var naturalSize: CGSize = .zero
 
-  init(spec: NativeOverlayToastSpec, cardColor: UIColor) {
+  init(spec: NativeOverlayToastSpec, cardColor: UIColor, cardBorderColor: UIColor? = nil) {
     self.spec = spec
     super.init(frame: .zero)
     surface.layer.cornerRadius = ToastMetrics.cardRadius
-    surface.layer.shadowColor = UIColor(red: 0x18 / 255, green: 0x18 / 255, blue: 0x21 / 255, alpha: 1).cgColor
-    surface.layer.shadowOffset = CGSize(width: 0, height: 3)
-    surface.layer.shadowOpacity = 0.15
-    surface.layer.shadowRadius = 4.65
+    surface.layer.cornerCurve = .continuous
+    surface.layer.shadowColor = UIColor.black.cgColor
+    // A layer casts one shadow, so the tight contact shadow has its own view.
+    contactShadow.isUserInteractionEnabled = false
+    contactShadow.layer.shadowColor = UIColor.black.cgColor
+    contactShadow.layer.shadowOffset = CGSize(width: 0, height: 1)
+    contactShadow.layer.shadowRadius = 1.5
+    addSubview(contactShadow)
     addSubview(surface)
+    // The 1 px ring sits outside the card, as Web's `0 0 0 1px` box-shadow.
+    outline.isUserInteractionEnabled = false
+    outline.layer.cornerRadius = ToastMetrics.cardRadius + 1
+    outline.layer.cornerCurve = .continuous
+    outline.layer.borderWidth = 1
+    addSubview(outline)
     content.clipsToBounds = true
     surface.addSubview(content)
-    apply(spec: spec, cardColor: cardColor)
+    apply(spec: spec, cardColor: cardColor, cardBorderColor: cardBorderColor)
   }
 
   @available(*, unavailable)
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  func apply(spec: NativeOverlayToastSpec, cardColor: UIColor) {
+  func apply(
+    spec: NativeOverlayToastSpec,
+    cardColor: UIColor,
+    cardBorderColor: UIColor? = nil,
+    settleStatus: Bool = false
+  ) {
+    let retained: ToastIconView?
+    if spec.layout == .message, case let .status(status)? = spec.icon, let messageStatusIcon {
+      messageStatusIcon.applyStatus(status, settle: settleStatus)
+      retained = messageStatusIcon
+    } else {
+      cancelStatusMotion()
+      retained = nil
+    }
+    messageStatusIcon = nil
+    stackExpansionAnchor = nil
     self.spec = spec
     surface.backgroundColor = cardColor
+    outline.layer.borderColor = (cardBorderColor ?? UIColor(white: 0, alpha: 0.06)).cgColor
+    // As Web: a soft shadow plus a tight contact shadow that keeps the edge
+    // crisp, which a collapsed stack's back cards rely on. Light: 0 4 12 at
+    // 8% + 0 1 3 at 4%. Dark: 0 6 20 at 45% + 0 1 3 at 30%.
+    var white: CGFloat = 1
+    cardColor.getWhite(&white, alpha: nil)
+    let dark = white < 0.5
+    surface.layer.shadowOffset = CGSize(width: 0, height: dark ? 6 : 4)
+    surface.layer.shadowRadius = dark ? 10 : 6
+    surface.layer.shadowOpacity = dark ? 0.45 : 0.08
+    contactShadow.layer.shadowOpacity = dark ? 0.3 : 0.04
     accessibilityIdentifier = spec.testID
-    content.subviews.forEach { $0.removeFromSuperview() }
+    content.subviews.forEach { view in
+      if view !== retained { view.removeFromSuperview() }
+    }
     layoutBlocks = []
     switch spec.layout {
-    case .message: buildMessage()
+    case .message: buildMessage(statusIcon: retained)
     case .notification: buildNotification()
+    }
+    // A loading card reaching its result with a plain icon: the new icon pops
+    // in on the glyph spring while the rest crossfades.
+    let settledIcon = settleStatus && retained == nil && spec.layout == .message
+      ? content.subviews.first { $0 is ToastIconView } : nil
+    if let settledIcon {
+      let pop = CASpringAnimation(keyPath: "transform.scale")
+      pop.mass = 1
+      pop.stiffness = 920
+      pop.damping = 40
+      pop.fromValue = 0.6
+      pop.toValue = 1
+      pop.duration = pop.settlingDuration
+      settledIcon.layer.add(pop, forKey: "settle-pop")
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = 0
+      fade.toValue = 1
+      fade.duration = 0.16
+      fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
+      settledIcon.layer.add(fade, forKey: "settle-fade")
+    }
+    if settleStatus, let anchor = retained ?? settledIcon {
+      let swapped = content.subviews.filter { $0 !== anchor }.map { ($0, $0.alpha) }
+      swapped.forEach { view, _ in
+        view.alpha = 0
+        view.transform = CGAffineTransform(translationX: 0, y: 3)
+      }
+      let animator = UIViewPropertyAnimator(
+        duration: 0.16,
+        timingParameters: UICubicTimingParameters(
+          controlPoint1: CGPoint(x: 0.2, y: 0), controlPoint2: CGPoint(x: 0, y: 1)
+        )
+      )
+      animator.addAnimations {
+        swapped.forEach { view, restingAlpha in
+          view.alpha = restingAlpha
+          view.transform = .identity
+        }
+      }
+      animator.startAnimation()
+    }
+    updateAccessibilityActions()
+  }
+
+  private func updateAccessibilityActions() {
+    if canExpandStack {
+      let visibleElements: [Any] = content.subviews.filter(\.isAccessibilityElement)
+      accessibilityElements = visibleElements + [stackExpansionElement]
+      updateStackExpansionFrame()
+    } else {
+      accessibilityElements = nil
     }
     if spec.pressable {
       accessibilityCustomActions = [
@@ -393,6 +587,69 @@ final class NativeOverlayToastCardView: UIView {
     } else {
       accessibilityCustomActions = nil
     }
+  }
+
+  private func updateStackExpansionFrame() {
+    guard canExpandStack else { return }
+    let visibleContent = content.convert(content.bounds, to: self).intersection(bounds)
+    if let anchor = stackExpansionAnchor {
+      let frame = anchor.convert(anchor.bounds, to: self).intersection(visibleContent)
+      if !frame.isEmpty {
+        stackExpansionElement.accessibilityFrameInContainerSpace = frame
+        return
+      }
+    }
+    stackExpansionElement.accessibilityFrameInContainerSpace = CGRect(
+      x: bounds.minX, y: bounds.minY,
+      width: min(ToastMetrics.cardPaddingHorizontal, bounds.width), height: bounds.height
+    )
+  }
+
+  func setBodyHidden(_ hidden: Bool, animated: Bool) {
+    guard hidden != bodyHidden else { return }
+    bodyHidden = hidden
+    accessibilityElementsHidden = hidden
+    content.isUserInteractionEnabled = !hidden
+    let targetAlpha: CGFloat = hidden ? 0 : 1
+    if animated {
+      UIView.animate(withDuration: 0.24, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+        self.content.alpha = targetAlpha
+      }
+    } else {
+      content.alpha = targetAlpha
+    }
+  }
+
+  func applyDisplayHeight(_ height: CGFloat) {
+    let clamped = max(height, 0)
+    let size = CGSize(width: naturalSize.width, height: clamped)
+    bounds.size = size
+    surface.frame = CGRect(origin: .zero, size: size)
+    let shape = UIBezierPath(roundedRect: surface.bounds, cornerRadius: ToastMetrics.cardRadius).cgPath
+    surface.layer.shadowPath = shape
+    contactShadow.frame = surface.frame
+    contactShadow.layer.shadowPath = shape
+    outline.frame = surface.frame.insetBy(dx: -1, dy: -1)
+    content.frame = CGRect(
+      x: ToastMetrics.cardPaddingHorizontal,
+      y: ToastMetrics.cardPaddingVertical,
+      width: max(size.width - 2 * ToastMetrics.cardPaddingHorizontal, 0),
+      height: max(clamped - 2 * ToastMetrics.cardPaddingVertical, 0)
+    )
+    updateStackExpansionFrame()
+  }
+
+  func animateMessageStatusEntrance() { messageStatusIcon?.statusTile?.enter() }
+
+  func animateMessageStatusRing() { messageStatusIcon?.statusTile?.startRing() }
+
+  func cancelStatusMotion() { messageStatusIcon?.statusTile?.cancelMotion() }
+
+  func setReducedMotion(_ reduced: Bool) {
+    for case let button as ToastActionButton in content.subviews {
+      button.reduceMotion = reduced
+    }
+    if reduced { cancelStatusMotion() }
   }
 
   @objc private func handleAccessibilityPressAction() -> Bool {
@@ -465,38 +722,87 @@ final class NativeOverlayToastCardView: UIView {
     return ToastMetrics.actionsPaddingTop + rowHeight + paddingBottom
   }
 
-  private func buildMessage() {
-    let iconView = spec.icon.map(ToastIconView.init(icon:))
-    iconView.map(content.addSubview)
+  /// Whether the single action may try the title row; layout decides whether it fits.
+  private func shouldUseInlineAction() -> Bool {
+    guard spec.actions.count == 1, !spec.actionsAlignLeft, let action = spec.actions.first else {
+      return false
+    }
+    return action.marginHorizontal == 0 && action.marginVertical == 0
+  }
+
+  private func buildMessage(statusIcon: ToastIconView?) {
+    let iconView = statusIcon ?? spec.icon.map(ToastIconView.init(icon:))
+    if statusIcon == nil { iconView.map(content.addSubview) }
+    if iconView?.statusTile != nil { messageStatusIcon = iconView }
+    stackExpansionAnchor = iconView
     let titleLabels = makeLabels(spec.title)
     let messageLabels = makeLabels(spec.message)
     let buttons = makeButtons()
+    let inlineCandidate = shouldUseInlineAction()
     let iconSize = spec.icon?.size ?? 0
-    layoutBlocks.append { [weak self] width in
+    // The icon and an action in the title row centre on the first text line.
+    let firstLine = (titleLabels.isEmpty ? spec.message : spec.title)?.lineHeight ?? iconSize
+    let inset = ToastMetrics.contentInset
+    layoutBlocks.append { [weak self] width, _ in
       guard let self else { return 0 }
-      iconView?.frame = CGRect(x: 0, y: 0, width: iconSize, height: iconSize)
-      let x = iconView == nil ? 0 : iconSize + ToastMetrics.messageIconGap
-      let columnWidth = max(width - x, 0)
-      var y: CGFloat = 0
-      var hasBlock = false
-      for labels in [titleLabels, messageLabels] where !labels.isEmpty {
-        if hasBlock { y += ToastMetrics.messageTextGap }
-        hasBlock = true
-        for label in labels {
-          let height = label.fittedHeight(width: columnWidth)
-          label.frame = CGRect(x: x, y: y, width: columnWidth, height: height)
-          y += height
+      // Measured without line clamps: a clamped text never looks taller.
+      func height(_ labels: [ToastTextLabel], _ width: CGFloat) -> CGFloat {
+        labels.reduce(0) { $0 + $1.unclampedHeight(width: width) }
+      }
+      let startX = iconView == nil ? ToastMetrics.noIconPaddingStart : iconSize + ToastMetrics.messageIconGap
+      let fullWidth = max(width - startX, 0)
+      var columnWidth = fullWidth
+      var inlineButton: ToastActionButton?
+      // The title row takes the action only in room the text leaves empty: at
+      // most 128 wide, the first text still one line, the message wrapping as
+      // it does without the action.
+      if inlineCandidate, let button = buttons.first {
+        let fitted = button.fittedSize
+        let inlineWidth = fullWidth - fitted.width - ToastMetrics.messageIconGap
+        let firstLabels = titleLabels.isEmpty ? messageLabels : titleLabels
+        let restLabels = titleLabels.isEmpty ? [] : messageLabels
+        if fitted.width <= ToastMetrics.inlineActionMaxWidth,
+           inlineWidth >= ToastMetrics.inlineTextMinWidth,
+           !firstLabels.isEmpty,
+           height(firstLabels, inlineWidth) < firstLine * 1.5,
+           height(restLabels, inlineWidth) <= height(restLabels, fullWidth) + 0.5 {
+          inlineButton = button
+          columnWidth = inlineWidth
         }
       }
-      if !buttons.isEmpty {
-        if hasBlock { y += ToastMetrics.messageTextGap }
+      var y = inset
+      for label in titleLabels {
+        let labelHeight = label.fittedHeight(width: columnWidth)
+        label.frame = CGRect(x: startX, y: y, width: columnWidth, height: labelHeight)
+        y += labelHeight
+      }
+      if !titleLabels.isEmpty && !messageLabels.isEmpty { y += ToastMetrics.messageTextGap }
+      for label in messageLabels {
+        let labelHeight = label.fittedHeight(width: columnWidth)
+        label.frame = CGRect(x: startX, y: y, width: columnWidth, height: labelHeight)
+        y += labelHeight
+      }
+      if !buttons.isEmpty && inlineButton == nil {
+        if !titleLabels.isEmpty || !messageLabels.isEmpty { y += ToastMetrics.messageTextGap }
         y += self.layoutActions(
-          buttons, x: x, y: y, width: columnWidth,
-          paddingEnd: ToastMetrics.actionsPaddingEnd,
-          paddingBottom: ToastMetrics.actionsPaddingBottom
+          buttons, x: startX, y: y, width: columnWidth, paddingEnd: 0, paddingBottom: 0
         )
       }
-      return max(y, iconSize)
+      if let iconView {
+        let iconY = inset + (firstLine - iconSize) / 2
+        iconView.frame = CGRect(x: 0, y: iconY, width: iconSize, height: iconSize)
+        y = max(y, iconY + iconSize)
+      }
+      if let button = inlineButton {
+        // Centred on the first line, reaching into the content inset.
+        let fitted = button.fittedSize
+        button.frame = CGRect(
+          x: width - fitted.width, y: inset + (firstLine - fitted.height) / 2,
+          width: fitted.width, height: fitted.height
+        )
+        button.setNeedsLayout()
+      }
+      return y + inset
     }
   }
 
@@ -506,6 +812,7 @@ final class NativeOverlayToastCardView: UIView {
     badge.layer.cornerRadius = spec.badgeSize / 2
     badge.isUserInteractionEnabled = false
     content.addSubview(badge)
+    stackExpansionAnchor = badge
     let iconView = spec.icon.map(ToastIconView.init(icon:))
     iconView.map(badge.addSubview)
     let titleLabels = makeLabels(spec.title)
@@ -516,9 +823,14 @@ final class NativeOverlayToastCardView: UIView {
     let badgeSize = spec.badgeSize
     let iconSize = spec.icon?.size ?? 0
     let imageSize = spec.image?.size ?? 0
-    layoutBlocks.append { [weak self] width in
+    let titleLine = spec.title?.lineHeight ?? badgeSize
+    let inset = ToastMetrics.contentInset
+    layoutBlocks.append { [weak self] width, _ in
       guard let self else { return 0 }
-      badge.frame = CGRect(x: 0, y: 0, width: badgeSize, height: badgeSize)
+      // A badge taller than the title line reaches into the inset, so the
+      // title keeps its distance from the top edge.
+      let badgeY = inset + min(0, (titleLine - badgeSize) / 2)
+      badge.frame = CGRect(x: 0, y: badgeY, width: badgeSize, height: badgeSize)
       iconView?.frame = CGRect(
         x: (badgeSize - iconSize) / 2, y: (badgeSize - iconSize) / 2,
         width: iconSize, height: iconSize
@@ -526,8 +838,8 @@ final class NativeOverlayToastCardView: UIView {
       let x = badgeSize + ToastMetrics.notificationGap
       let trailing = imageView == nil ? 0 : imageSize + ToastMetrics.notificationGap
       let columnWidth = max(width - x - trailing, 0)
-      imageView?.frame = CGRect(x: width - imageSize, y: 0, width: imageSize, height: imageSize)
-      var y: CGFloat = 0
+      imageView?.frame = CGRect(x: width - imageSize, y: inset, width: imageSize, height: imageSize)
+      var y = inset
       var count = 0
       for label in titleLabels + messageLabels {
         if count > 0 { y += ToastMetrics.notificationTextGap }
@@ -542,31 +854,28 @@ final class NativeOverlayToastCardView: UIView {
           buttons, x: x, y: y, width: columnWidth, paddingEnd: 0, paddingBottom: 0
         )
       }
-      return max(y, badgeSize, imageSize)
+      return max(y, badgeY + badgeSize, inset + imageSize) + inset
     }
   }
 
   /// Sizes the card for a content box of `contentWidth` and lays its content
-  /// out. Returns the card's size.
+  /// out. Returns the card's natural size. Pass `applyBounds: false` when the
+  /// caller will animate height via `applyDisplayHeight(_:)`.
   @discardableResult
-  func layoutCard(contentWidth: CGFloat, contentMaxHeight: CGFloat?) -> CGSize {
-    var height = layoutBlocks.reduce(CGFloat(0)) { $0 + $1(contentWidth) }
-    if let contentMaxHeight, contentMaxHeight > 0 {
-      height = min(height, contentMaxHeight)
-    }
+  func layoutCard(contentWidth: CGFloat, contentMaxHeight: CGFloat?, applyBounds: Bool = true) -> CGSize {
+    let heightCap = contentMaxHeight.flatMap { $0 > 0 ? $0 : nil }
+    let naturalHeight = layoutBlocks.reduce(CGFloat(0)) { $0 + $1(contentWidth, heightCap) }
+    let height = min(naturalHeight, heightCap ?? naturalHeight)
     let size = CGSize(
       width: contentWidth + 2 * ToastMetrics.cardPaddingHorizontal,
       height: height + 2 * ToastMetrics.cardPaddingVertical
     )
-    bounds.size = size
-    surface.frame = CGRect(origin: .zero, size: size)
-    surface.layer.shadowPath = UIBezierPath(
-      roundedRect: surface.bounds, cornerRadius: ToastMetrics.cardRadius
-    ).cgPath
-    content.frame = CGRect(
-      x: ToastMetrics.cardPaddingHorizontal, y: ToastMetrics.cardPaddingVertical,
-      width: contentWidth, height: height
-    )
+    naturalSize = size
+    if applyBounds || bounds.size == .zero || bounds.width != size.width {
+      applyDisplayHeight(size.height)
+    } else {
+      updateStackExpansionFrame()
+    }
     return size
   }
 }

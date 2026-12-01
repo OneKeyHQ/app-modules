@@ -1337,7 +1337,8 @@ Future work (better to have):
 
 - VoiceOver / TalkBack cross-window modality, verified on device.
 - Screen-reader toasts: the native toaster announces each card's text when
-  it appears (§5.14); the lifetime is not yet extended, and the host should
+  it appears, and again when a card on screen is shown under a new
+  generation (a loading card settling in place) (§5.14); the lifetime is not yet extended, and the host should
   its timer instead.
 
 Known gaps:
@@ -1403,6 +1404,33 @@ only React piece is `OverlayToastHost`, which attaches the renderer.
   Pressing one does not dismiss the toast.
 - `show` with an id that is on screen updates that card and restarts its
   lifetime; `update` redraws it (theme or layout change) without restarting.
+- A message icon may use `kind: 'status'` with `status` set to `success`,
+  `error`, `warning`, `info`, or `loading`. The caller supplies `color`
+  for the glyph, `backgroundColor` for its rounded tile, and `size` for
+  the tile edge. The centered glyph occupies half the tile edge. The optional
+  message `statusIcon` takes precedence over `icon`. Callers can supply both
+  so older renderers still show the fallback `icon`.
+- A status tile fades and settles into place near the end of the card
+  entrance. Its glyph pops independently with a small overshoot.
+  Success draws one continuous check from the short leg to the long leg.
+  Error draws two simultaneous diagonals from their upper ends.
+  Warning and info draw downward stems and reveal their stationary dots
+  with the glyph pop. Loading rotates a ring with a dimmer track and a
+  brighter quarter arc.
+- Showing success or error under the same id as a message loading status
+  keeps the card and tile in place. Once the loading glyph is visible, it
+  fades and shrinks from its current state for about 140 ms. The tile
+  interpolates its background color and bumps once, and the result glyph
+  pops and draws after the outgoing glyph's departure. If the loading
+  glyph has yet to appear, the result appears without waiting for either
+  departure or the rest of the card entrance.
+- A redraw or theme change with the same generation and status preserves
+  the tile and any in-flight glyph motion. Dismissal cancels status motion.
+  Reduced motion shows the full resting glyph and tile immediately, with a
+  static loading ring, following `respectReducedMotion`. Named icons,
+  custom spinners, images, notification badges, and action icons retain
+  their existing renderer behavior. A status icon used in a badge or action
+  uses its resting appearance.
 - A toast leaves the list when its renderer reports `close`, after the exit.
   With no renderer attached a dismissal removes it at once. At most 20 toasts
   are kept; older ones are dropped without animation.
@@ -1421,6 +1449,9 @@ with two string props (`toasts`, `config`: JSON) and one direct event
 level window from `NativeOverlayWindowManager`, Android in a layer at the
 bottom of the host's `toast` level container, so custom toast entries stay
 above them. Web has no bridge: the DOM renderer subscribes to the store.
+The JSON serializer attaches the shared status glyph recipe to every status
+icon. Web and both native renderers use the same 24-unit centerlines, dot,
+stroke widths, and loading ring geometry.
 
 Named icons come from `@onekeyfe/react-native-image`'s native registry,
 reached at runtime (Objective-C runtime on iOS, reflection on Android) so this
@@ -1432,21 +1463,169 @@ Web draws an SVG `<use>` of the `href` the caller supplies.
 
 ### Platform behaviour
 
-Each platform keeps the look and motion of the renderer it replaced.
+All platforms share one card geometry (status: Implemented in source
+2026-11-27, OK-67971; not yet runtime verified on devices): text sits `16`
+from every card edge, of which the content box keeps a `4` inset so an action
+centred on a text line can reach into it unclipped; `8` between icon and
+text, `4` between title and message, `12` above a lower action row; card
+radius `12 px` on Web and `16 pt/dp` on iOS and Android. A one-line card with
+a 20 icon and a 28 action is `52` tall. The `36` status tile remains supported
+for callers that send `statusIcon`; OneKey now sends a plain 20 named icon.
+Motion keeps the unified springs (`card` stiffness/damping `460/36`, `tile` `620/50`,
+`glyph` `920/40`; swipe exit `200 ms` `cubic-bezier(0.32, 0.72, 0, 1)`;
+non-interactive exit `190 ms` `cubic-bezier(0.2, 0, 0, 1)`).
 
 | Behaviour | Web | iOS / Android |
 | --- | --- | --- |
-| Position | Per toast or toaster; default bottom-right | Always top-centre |
-| Stack | Newest in front, 3 visible. Hover or tap to expand multiple cards. An outside press clears tap expansion. | Oldest at the top, newest under it, 8 pt apart, all visible |
-| Card | 356 px wide, 16 px padding, themed surface and border, close button | Content box from `contentWidth` plus 16 / 12 pt padding, 8 pt radius, shadow |
-| Enter / exit | 400 ms transform and opacity transition; exit 200 ms | 300 ms quadratic ease-in-out slide from above the top edge, with opacity |
-| `close` reported | 200 ms after the exit starts | 1000 ms after the exit starts |
-| Timer pause | While the stack is hovered, expanded, or has an active press. When the pause ends, timers restart with the full lifetime. | While a card is pressed; resuming continues the remaining time |
-| Swipe | Away from the anchored edge (down on bottom groups, up on top groups). Once a vertical swipe starts, only vertical displacement counts. Release dismisses at 20 px or above 0.11 px/ms. | Up; 32 pt, or 12 pt at 600 pt/s; dragging down moves a quarter as far |
-| Top obstruction | Inline `top` on top groups, 220 ms | The whole stack translates, 220 ms |
+| Position | Per toast or toaster; default bottom-right. At viewport widths up to `600 px`, every position uses a horizontally centered lane with equal insets of at least `16 px`, enlarged equally to respect horizontal safe areas. The top or bottom anchor still applies. | Always top-centre |
+| Stack | Newest in front, 3 visible, `10 px` gap, depth scale `1 - 0.05 * i` with back bodies faded. Hover or tap to expand multiple cards. An outside press clears tap expansion. | Newest in front, 3 visible, `10 pt/dp` peek, depth scale `1 - 0.05 * i` with collapsed back heights matched to front card and back bodies faded (`240 ms`). Tap stack to expand; an outside tap passes through and collapses the stack. |
+| Card | Fills the available lane up to `356 px` at every viewport width, `12 px 16 px` surface padding plus a `4 px` content inset, `12 px` radius + `1 px` outer ring (`box-shadow`) + `0 4 12 / 8%` and `0 1 3 / 4%` shadows (dark: `0 6 20 / 45%` and `0 1 3 / 30%`), corner close button revealed by mouse/pen hover or keyboard focus and absent on a loading card | Content box from `contentWidth` plus `16 pt/dp` padding. Caps outer width at `596 pt/dp` and fits the available area with at least `16 pt/dp` side insets in standard window sizes. Uses a `16 pt/dp` continuous radius + `1 px` hairline ring in the configured border color. iOS draws the ring outside the card (as Web's `0 0 0 1px`) and two shadows, as Web: `0 4 r6 / 8%` + `0 1 r1.5 / 4%` on light cards, `0 6 r10 / 45%` + `0 1 r1.5 / 30%` on dark ones; with one soft shadow and an inner border the back cards of a collapsed stack read as grey bands without an edge. Android keeps its elevation |
+| Enter / exit | Unit-mass spring (`460/36`) with `0.96 -> 1` scale + `220 ms` ease-out opacity; horizontal swipe exit slides off-side (`200 ms` `cubic-bezier(0.32, 0.72, 0, 1)`, scale `0.98`, opacity `0`); a touch stack dismissal leaves past the anchored edge with the same curve (see stack gestures); non-interactive exit (`timeout`, `programmatic`, `close`) dissolves gently (`190 ms` `cubic-bezier(0.2, 0, 0, 1)`: front/expanded drifts `16 px` toward the anchored edge and scales to `0.95`; collapsed back drifts `12 px` and scales to `0.90`) | Unit-mass spring (`460/36`) with `0.96 -> 1` scale + `220 ms` ease-out opacity; horizontal swipe exit slides off-side (`200 ms` `cubic-bezier(0.32, 0.72, 0, 1)`, scale `0.98`, opacity `0`); a stack dismissal leaves past the top edge with the same curve (see stack gestures); non-interactive exit (`timeout`, `programmatic`) dissolves gently (`190 ms` `cubic-bezier(0.2, 0, 0, 1)`: front/expanded drifts `-16 pt/dp` and scales to `0.95`; collapsed back drifts `-12 pt/dp` and scales to `0.90`) |
+| Message status entrance & settle | Tile at `110 ms` (`620/50` spring), glyph pop at `155 ms` (`920/40` spring), `180 ms` stroke draw at `210 ms` (~`390 ms` total); settle crossfades text/actions over `160 ms` `cubic-bezier(0.2, 0, 0, 1)` (`translateY 3 -> 0`). A plain `icon` or `image` that replaces a `spinner` (or a `loading` status) under a new generation pops in instead: scale `0.6 -> 1` on the glyph spring with opacity over `160 ms`, and the text crossfades the same way. Plain icons do not animate on entrance or on redraws without a loading predecessor. | Same spring parameters, stroke draw, tile bump/tint, and `160 ms` content crossfade (`CASpringAnimation` on iOS, analytical spring step response on Android), including the plain-icon pop after loading |
+| `close` reported | `200 ms` after the exit starts, or immediately with reduced motion | `220 ms` after the exit starts, or immediately with reduced motion |
+| Timer pause | While the stack is hovered, expanded, or has an active press. When the pause ends, timers restart with the full lifetime. | While a card is pressed or the stack is expanded; resuming continues the remaining time |
+| Swipe | Mouse and pen: horizontal (left or right) across all viewports. Once a horizontal swipe starts (`|dx| > |dy|`), only horizontal displacement counts and opacity attenuates down to `0.35`. Release dismisses at `64 px`, or `20 px` at `0.5 px/ms`, exiting to the dragged side while remaining cards promote vertically on the card spring. Touch: the stack gestures below, with the anchored edge of the card's lane (top or bottom) as the dismiss direction. | The stack gestures below, with the top edge as the dismiss direction. Horizontal: front card (collapsed) or any visible card (expanded); `64 pt/dp`, or `20 pt/dp` at `500 pt/dp/s`; card follows 1:1 on X with opacity attenuating down to `0.35`; exits to the dragged side (`200 ms`) while remaining cards promote vertically on the card spring; settle-back uses the card spring |
+| Top obstruction | Top groups animate the inset in 220 ms | Cards translate within the full-window touch stage, 220 ms |
 | Reduced motion | Transitions off (media query) | Every animation is instant |
 
-On Web, the card captures the pointer after recognizing a swipe. Ordinary
+#### Stack gestures (Implemented; runtime verified on simulators before the 2026-11-27 card geometry and the 2026-11-30 fixes below; Web touch device run pending)
+
+A banner moves off toward the edge it is anchored to, and a list item moves
+off sideways. A collapsed stack, including a single toast, is handled as one
+banner. An expanded stack is a list. The direction therefore follows the
+expanded state, which the user changes, and never the number of toasts,
+which changes on its own. These gestures apply to iOS, Android and touch input
+on Web. Web mouse and pen input keeps the horizontal swipe only, since hovering
+expands a stack before it can be dragged.
+
+The axis locks once the drag passes the start threshold, by the larger of
+`|dx|` and `|dy|`. The direction toward the anchored edge is the "dismiss
+direction" (up for a top anchor, down for a bottom anchor).
+
+| Stack state | Toward the anchored edge | Away from the anchored edge | Horizontal |
+| --- | --- | --- | --- |
+| Collapsed, one or more toasts | Every active card in the stack follows 1:1. Release dismisses all of them at `45` (Sonner's swipe threshold), or `20` at `500 /s` moving toward the edge. | Rubber band (`1 - 1/(d·0.55/dim + 1)`, `dim 70`), back cards spreading `35%` more per depth (up to two). Release at `40`, or at `500 /s` away from the edge, expands a stack of two or more cards. A single toast settles back. | Front card only, as before |
+| Expanded | Every visible card follows at half the drag distance. Release at `50`, or at `500 /s`, collapses the stack. | Rubber band (`dim 30`), settles back | The dragged card, as before |
+
+- A stack dismissal reports `dismiss('swipe')`, then `close('swipe')`, for
+  every card that was active when the drag began, newest first. Cards shown
+  during the drag are not part of it.
+- Each dismissed card keeps its depth scale and, for collapsed back cards,
+  its faded body, and moves past the anchored edge using the swipe exit curve
+  (`200 ms` `cubic-bezier(0.32, 0.72, 0, 1)`, opacity to `0`). The group
+  leaves together, so no card moves into the front slot during the exit.
+- Movement against the locked direction is damped with the same rubber band
+  (`dim 30`) and never dismisses.
+- While a card is being dragged, toasts shown for the first time wait. They
+  enter once the drag ends, after any dismissal it caused, so a new card
+  never takes the dragged card's slot mid-gesture. Updates, redraws and
+  dismissals of cards already on screen still apply at once. A deferred
+  toast hidden before the drag ends reports `close('programmatic')` without
+  being drawn.
+- Lifetimes stay paused during the drag because the card is pressed.
+- Only cards that accept swipes start a drag: the front card of a collapsed
+  stack and every visible card of an expanded stack. A touch on a collapsed
+  back card still only expands the stack.
+- On Android the actions of a hidden or collapsed back card cannot take
+  keyboard focus.
+- One drag at a time. A card whose drag is refused because another card owns
+  one stays a press for the rest of its gesture and never moves or ends the
+  owner's drag. On Android a second finger on the dragged card cancels the
+  drag (the cards settle) and the rest of that gesture neither drags nor taps.
+- A release ends the slot's drag state before the presenter handles it, and
+  deferred toasts enter on the next main-thread turn, so a release raised from
+  inside a layout pass never re-enters it.
+- A vertical drag offset is kept in window units and reprojected whenever a
+  card's slot scale changes mid-drag (pane rescale), as horizontal drags are.
+- A card closed in code or moved to another lane during a stack drag leaves
+  the drag: its offset is released and it plays its own exit. If a dismissed
+  card's callback shows a later card of the same drag again, the new toast
+  stays and only the cards still on their original generation leave.
+- Web: the exit keeps what the stack showed at release. Cards past the
+  visible three stay transparent, and collapsed back cards keep their rendered
+  height while the front card leaves. A sideways swipe ended by blur or
+  removal still lets deferred toasts in. A successful touch collapse also
+  clears a parked mouse hover, so the stack collapses; the next mouse move can
+  expand it again.
+
+In a browser viewport that reports two segments along an axis, a left or right
+anchor chooses the matching side and a centered anchor chooses the leading
+segment in the document's current computed text direction. Top and bottom
+anchors choose the corresponding row of segments.
+Web positions that resolve to the same lane share a stack. Moving a card
+between lanes remeasures its content at the destination width. In Android
+windows that report a separating display feature, the toaster chooses the
+wider side of a vertical fold, using the leading side for ties, and the upper
+side of a horizontal fold. The native anchor remains
+top-center within that area. iOS and windows with no reported separator use the
+available window bounds. Insets, resizing and posture changes recalculate the
+placement without restarting toast lifetimes. On Web and Android, a
+horizontal fold limits the settled stack to the space between its anchor
+(after any obstruction shift) and the hinge-facing edge of its pane. If the
+stack exceeds this budget, its cards and gaps scale together so every action
+stays in the pane. On Web, cards with no remaining pane space are excluded
+from pointer input, keyboard focus and the accessibility tree until space returns.
+
+A single message action (right-aligned, no margins) takes the title row
+only in room the text leaves empty, measured at layout time on every
+platform: the action is at most `128` wide (Android Snackbar's inline limit),
+the text column beside it is at least `120`, the first text (title, or the
+message when there is no title) stays on one line beside it, and the message
+takes no more lines than it does without the action. Text is measured without its
+`numberOfLines` clamp, so a clamp never hides extra wrapping, and a card with
+no title or message never puts its action in the title row. It is centred on the first text
+line and reaches into the content inset. Otherwise it stays in the lower row.
+Notification actions always use the lower row. Buttons keep the caller's
+padding and radius in either place. Disabled actions keep their configured
+opacity through settlement. Touch input gets a hit area centred on each
+action: `44` tall on iOS and coarse-pointer Web, `48 dp` on Android, at least
+`44` wide, and only `2` wider than the action so neighbours `8` apart never
+overlap. iOS routes these touches through the clipped content box; Android
+routes them through one card-level `TouchDelegate`; Web uses a pseudo-element
+(clipped by the content box when the action sits at its edge). The previous
+character-count rule (label ≤ 16, message ≤ 72, text column ≥ 96) and the
+content-height-cap exception are removed.
+
+Native collapsed back cards accept taps in their visible bounds to expand
+the stack. Movement past the drag threshold does not expand a back card.
+On all platforms, a swipe is cancelled when the card loses swipe eligibility. The
+front card exposes an accessibility action to expand a collapsed stack. On
+iOS the expansion control is a separate accessibility element alongside the
+front card's visible text, links and action buttons. Its focus frame uses
+the visible part of the status icon or badge, or the card's leading inset
+if the icon or badge is absent or fully clipped. Removing a toast clears
+its press and timer before synchronizing survivors.
+
+The Web close control stays keyboard- and screen-reader-accessible on
+visible toasts on touch browsers. The hidden control is transparent to
+pointer input. Cards beyond the display limit are excluded from focus and
+the accessibility tree until they become visible. While the stack is
+collapsed, the hidden bodies of back cards are also excluded. After the
+stack layout updates, focus on a lane that no longer contains active cards
+follows its cards to a destination lane. Focus inside a newly collapsed body
+moves to its visible shell if focus has stayed with the toast. The shell keeps its
+close button accessible. Enabling Reduce Motion
+finalizes mounted status animations and keeps loading rings static. On Web
+it also completes in-flight exits with their original dismissal reasons.
+Restoring motion resumes the loading ring. iOS action buttons use
+color-only press feedback while motion reduction is active.
+
+On Web, the card, tile and glyph springs are generated from the shared
+`TOAST_MOTION` spring definitions via `springToCssLinear`. Stroke reveal and
+the result tile bump (`[1, 1.07, 1]` over `260 ms`) use
+`cubic-bezier(0, 0, 0.58, 1)`, the outgoing glyph uses `90 ms`
+`cubic-bezier(0.42, 0, 1, 1)`, and tile/glyph colors transition over `140 ms`
+with `cubic-bezier(0.4, 0, 0.2, 1)`. The status loading ring completes one
+turn every `850 ms` on every platform.
+
+On Web, the card captures the pointer after recognizing a swipe. Flick speed
+uses input event timestamps from the last 80 ms, including movement before
+the swipe locks. Android measures both swipe velocity and displacement in
+window coordinates. While an eligible Android card is held during a pane
+resize, its visible horizontal displacement continues to match the input.
+The short flick must be moving toward its exit side on every platform.
+Holding the card still and then moving it slowly below the
+distance threshold settles it back in place. Ordinary
 clicks and taps activate the pressable row, buttons, or links through their
 own handlers. Each press ends independently on release or cancellation.
 Card removal, reuse, or repositioning clears its presses, and window blur
@@ -1465,13 +1644,51 @@ Divergences from the renderers replaced:
 
 ### Verification
 
+- 2026-11-30 (OK-67971), source and unit level only: the stack gestures
+  were merged onto the redesigned card, the review findings above were
+  fixed, the collapsed-stack dismiss distance became `45`, and plain icons
+  pop in after loading. Jest passes (181 tests, including new cases for the
+  Web fixes and the plain-icon settle), the Chromium suite passes (26), and
+  the iOS card sources typecheck with `swiftc -typecheck`. The iOS toaster
+  (imports React) and all Android sources were not compiled; no device or
+  simulator run covers these changes yet.
+- 2026-11-27 card redesign (OK-67971), source-complete only: the Chromium
+  suite `tests/browser/overlayToast.test.cjs` passes (26 tests, updated for
+  the new geometry and title-row rule) and the iOS sources typecheck with
+  `swiftc -typecheck`. Android sources and the updated
+  `NativeOverlayToastCardLayoutTest` were not compiled. No device or
+  simulator run covers the new geometry, title-row rule or touch areas yet.
+
+- Stack gestures (2026-11-26): built into app-monorepo and run on an iPhone
+  17 Pro simulator (iOS 26.0) with injected swipes and toasts shown through
+  `$Toast` over Metro's inspector. Verified: a single toast dismissed by an
+  upward swipe; pulling a collapsed stack of three down expanded it; a
+  horizontal swipe on the expanded middle card closed only that card; pushing
+  the expanded stack up collapsed it without closing any card; a slow 30 pt
+  push settled back; an upward swipe on a collapsed stack closed every card
+  together; a toast shown 0.8 s into that swipe entered after release and
+  stayed. The same seven cases passed in app-monorepo on a Pixel 7 emulator
+  (Android API 35, 420 dpi) with `adb shell input swipe`; the APK's dex was
+  checked for the new drag classes first. Web touch cases are covered by
+  `overlayToast.web.test.ts`; Android axis locking by
+  `NativeOverlayToastCardLayoutTest`. Not exercised yet: a touch browser,
+  physical devices, VoiceOver/TalkBack, reduced motion, iPad, tablets and
+  foldables, and the top obstruction shift.
+- The shared toast geometry was checked with the same specs in Chromium,
+  in a UIKit harness on iPhone 16 (iOS 26.0), and through the Fabric toaster
+  host on Pixel 7 (Android API 35). The cases cover light and dark card
+  styling, inline and lower-row action placement, and the expanded stack.
+  The native harnesses exercise their respective renderers in isolation
+  from the OneKey app.
 - Web: `src/__tests__/overlayToast.web.test.ts` covers the store and the DOM
   renderer. In app-monorepo, 13 scenarios in three captures (wide dark, narrow
   dark, wide light) matched the previous renderer's card boxes, text line
   rects, icon and button boxes and computed styles within 0.5 px.
 - Web pointer regression: `tests/browser/overlayToast.test.cjs` exercises
   browser-generated mouse clicks, touch taps, mixed input, and swipes in
-  Chromium. Run from the package with `node --test tests/browser/overlayToast.test.cjs`.
+  Chromium. Status motion checks in the suite cover ordered entrance, stroke
+  direction, same-id settlement, redraw, cancellation, and reduced motion.
+  Run from the package with `node --test tests/browser/overlayToast.test.cjs`.
   Make `esbuild` and `playwright-core` available via `NODE_PATH` or the local
   install, and set `CHROMIUM_EXECUTABLE_PATH` if using a system Chrome.
 - iOS: built into app-monorepo and run on an iPhone 17 Pro simulator (iOS
