@@ -128,6 +128,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       webScrollHost: _webScrollHost,
       webStickyInset: _webStickyInset,
       webSectionIndexContainerRef: _webSectionIndexContainerRef,
+      scrollEnabled = true,
       keyboardDismissMode = 'none',
       keyboardShouldPersistTaps = 'never',
       onRowAction,
@@ -847,6 +848,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
         }
         topOverlayHeight={hasTopOverlay ? topOverlayHeight : 0}
         scrollPositionThresholdsJson={scrollPositionThresholdsJson}
+        scrollEnabled={scrollEnabled}
         keyboardDismissMode={keyboardDismissMode}
         keyboardShouldPersistTaps={normalizedKeyboardShouldPersistTaps}
       >

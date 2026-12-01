@@ -762,6 +762,36 @@ describe('web row style', () => {
     }
   );
 
+  test('locks the list viewport in place and leaves an external owner alone', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const owner = document.createElement('div');
+    const standalone = document.createElement('div');
+    const embedded = document.createElement('div');
+    document.body.append(owner, standalone);
+    owner.append(embedded);
+    owner.style.overflowY = 'auto';
+    const data = snapshot({ kind: 'linear' }, []);
+    const list = new NativeListWebEngine(standalone, data, {}, false);
+    const external = new NativeListWebEngine(embedded, data, {}, false, null, '{}', {
+      scrollHost: owner,
+    });
+    const viewport = standalone.querySelector<HTMLElement>('.ok-native-list-viewport')!;
+    try {
+      viewport.scrollTop = 60;
+      list.setUserScrollEnabled(false);
+      external.setUserScrollEnabled(false);
+      expect(viewport.style.overflow).toBe('hidden');
+      expect(viewport.scrollTop).toBe(60);
+      expect(owner.style.overflowY).toBe('auto');
+      list.setUserScrollEnabled(true);
+      expect(viewport.style.overflow).toBe('');
+      expect(viewport.scrollTop).toBe(60);
+    } finally {
+      list.destroy();
+      external.destroy();
+    }
+  });
+
   test('renders and updates whitespace keys without changing action identity', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');

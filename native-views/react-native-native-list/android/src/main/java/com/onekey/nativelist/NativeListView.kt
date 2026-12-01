@@ -210,7 +210,20 @@ class NativeListView(
   var keyboardDismissMode = NativeListKeyboardDismissMode.NONE
   var keyboardShouldPersistTaps = NativeListKeyboardShouldPersistTaps.NEVER
   private val density = resources.displayMetrics.density
+  private var userScrollEnabled = true
   private val recyclerView = object : RecyclerView(context) {
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+      userScrollEnabled && super.onInterceptTouchEvent(event)
+
+    override fun onTouchEvent(event: MotionEvent): Boolean =
+      userScrollEnabled && super.onTouchEvent(event)
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean =
+      userScrollEnabled && super.onGenericMotionEvent(event)
+
+    override fun fling(velocityX: Int, velocityY: Int): Boolean =
+      userScrollEnabled && super.fling(velocityX, velocityY)
+
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
       if (isLayoutSuppressed) {
         setMeasuredDimension(measuredWidth, measuredHeight)
@@ -2165,6 +2178,9 @@ class NativeListView(
         }
       }
     }
+    refreshLayout.setOnChildScrollUpCallback { _, _ ->
+      !userScrollEnabled || recyclerView.canScrollVertically(-1)
+    }
     refreshLayout.addView(
       recyclerView,
       LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
@@ -3432,6 +3448,20 @@ class NativeListView(
     } else {
       manager.width - manager.paddingLeft - manager.paddingRight
     }
+
+  fun setUserScrollEnabled(enabled: Boolean) {
+    if (userScrollEnabled == enabled) return
+    if (!enabled) {
+      val now = SystemClock.uptimeMillis()
+      val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+      refreshLayout.dispatchTouchEvent(cancel)
+      cancel.recycle()
+      recyclerView.stopScroll()
+      recyclerView.stopNestedScroll(ViewCompat.TYPE_TOUCH)
+      recyclerView.stopNestedScroll(ViewCompat.TYPE_NON_TOUCH)
+    }
+    userScrollEnabled = enabled
+  }
 
   fun setRefreshing(refreshing: Boolean) {
     refreshLayout.isRefreshing = refreshing

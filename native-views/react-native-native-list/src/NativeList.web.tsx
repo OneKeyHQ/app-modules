@@ -100,6 +100,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       sidecarLayout,
       topOverlay: _topOverlay,
       topScrollEdgeEffect: _topScrollEdgeEffect,
+      scrollEnabled = true,
       webScrollHost,
       webStickyInset: inputStickyInset = 0,
       scrollPositionThresholds: _scrollPositionThresholds,
@@ -353,10 +354,12 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
     const scrollOptionsRef = useRef({
       stickyInset: webStickyInset,
       ownsRefresh: webScrollHost === undefined,
+      scrollEnabled,
     });
     scrollOptionsRef.current = {
       stickyInset: webStickyInset,
       ownsRefresh: webScrollHost === undefined,
+      scrollEnabled,
     };
 
     useEffect(() => {
@@ -385,6 +388,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       if (!engine) return;
       host.style.height = '';
       engineRef.current = engine;
+      engine.setUserScrollEnabled(scrollOptionsRef.current.scrollEnabled);
       appliedSnapshotRef.current = snapshotRef.current;
       const initial = initialScrollRef.current;
       if (initial && !didApplyInitialScroll.current) {
@@ -407,6 +411,10 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       contentBounds,
       useSlotLayout,
     ]);
+
+    useLayoutEffect(() => {
+      engineRef.current?.setUserScrollEnabled(scrollEnabled);
+    }, [scrollEnabled]);
 
     useEffect(() => {
       engineRef.current?.setStickyInset(webStickyInset);

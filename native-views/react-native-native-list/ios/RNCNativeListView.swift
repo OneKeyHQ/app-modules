@@ -2008,6 +2008,15 @@ final class NativeListView: UIView {
     }
   }
 
+  func setUserScrollEnabled(_ enabled: Bool) {
+    guard collectionView.isScrollEnabled != enabled else { return }
+    let offset = collectionView.contentOffset
+    collectionView.isScrollEnabled = enabled
+    if !enabled {
+      collectionView.setContentOffset(offset, animated: false)
+    }
+  }
+
   func setRefreshing(_ refreshing: Bool) {
     guard var current = config else { return }
     current.refreshing = refreshing

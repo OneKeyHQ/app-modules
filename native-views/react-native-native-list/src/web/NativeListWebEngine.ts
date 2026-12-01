@@ -1988,6 +1988,20 @@ export type NativeListWebScrollOptions = Readonly<{
 export class NativeListWebEngine {
   private readonly externalScrollHost: HTMLElement | undefined;
   private readonly ownsRefresh: boolean;
+  private userScrollEnabled = true;
+
+  setUserScrollEnabled(enabled: boolean) {
+    if (this.externalScrollHost || enabled === this.userScrollEnabled) return;
+    this.userScrollEnabled = enabled;
+    this.viewport.style.overflow = enabled ? '' : 'hidden';
+    if (!enabled) {
+      this.pullStartY = undefined;
+      this.pullDistance = 0;
+      this.refreshIndicator.style.removeProperty('transform');
+      this.updateRefreshIndicator();
+    }
+  }
+
   private readonly pullTarget: HTMLElement;
   private readonly contentBounds: HTMLElement | undefined;
   private externalStickyInset: number;
@@ -5489,6 +5503,7 @@ export class NativeListWebEngine {
 
   private handlePullStart = (event: PointerEvent) => {
     if (
+      !this.userScrollEnabled ||
       this.pointerReorder?.pointerId === event.pointerId ||
       !this.snapshot.capabilities?.pullToRefresh ||
       (!!this.externalScrollHost && !this.ownsRefresh) ||

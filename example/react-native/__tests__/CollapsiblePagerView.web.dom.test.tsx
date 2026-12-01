@@ -1337,3 +1337,43 @@ describe('physical font owner mounted DOM regression', () => {
     }
   });
 });
+
+
+test('keeps a single external scroll owner across tabs', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  container.scrollTop = 245;
+  container.style.overflowY = 'auto';
+  await act(async () => {
+    root.render(
+      <CollapsiblePagerView
+        testID="external-pager"
+        ref={pager}
+        externalScrollHost={container}
+        header={null}
+        stickyHeader={null}
+        pageRetentionDistance={1}
+      >
+        <div key="A"><SnapshotProbe pageKey="A" /></div>
+        <div key="B"><SnapshotProbe pageKey="B" /></div>
+      </CollapsiblePagerView>,
+    );
+  });
+  await flushFrames();
+  expect(latestSnapshot('A')?.owner).toBe(container);
+  expect(latestSnapshot('B')?.owner).toBeNull();
+  expect(container.style.paddingTop).toBe('');
+
+  await act(async () => pager.current?.setPage(1));
+  await flushFrames();
+  expect(latestSnapshot('A')?.owner).toBeNull();
+  expect(latestSnapshot('B')?.owner).toBe(container);
+  expect(container.scrollTop).toBe(245);
+  expect(container.style.overflowY).toBe('auto');
+
+  const element = container.querySelector('[data-testid="external-pager"]')!;
+  jest.spyOn(element, 'getBoundingClientRect').mockReturnValue(
+    new window.DOMRect(0, -100, 500, 400),
+  );
+  await act(async () => pager.current?.scrollToPageTop({ animated: false }));
+  expect(container.scrollTop).toBe(145);
+});

@@ -1607,3 +1607,16 @@ tab bar. Swiping the pages still moves the pages; only the tab bar snaps.
 `contentMaxWidth` and `indicatorAnimationEnabled` travel to native code inside the existing
 `nativeTabBarConfig` JSON (colors through `processColor`), so the codegen props
 and native component schema stay the same. Existing variants keep their defaults.
+
+
+## Web pager with an external scroll owner — Implemented
+
+`externalScrollHost` is an optional Web-only ancestor DOM element. Undefined
+retains the self-scrolling pager. Null renders the pager in the document flow
+while waiting for its owner's ref. The active page uses the ancestor viewport
+and its measured sticky chrome. Inactive pages retain their mounted state
+according to the retention policy and contribute no scroll extent. The
+external owner keeps its dimensions, styles and scroll position on tab
+selection and handles route restoration. Tab changes are immediate in
+this mode. Explicit page-top scrolling targets the pager's origin inside
+that owner. Ordinary self-scrolling pager behavior remains unchanged.
