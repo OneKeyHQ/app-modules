@@ -1618,5 +1618,9 @@ and its measured sticky chrome. Inactive pages retain their mounted state
 according to the retention policy and contribute no scroll extent. The
 external owner keeps its dimensions, styles and scroll position on tab
 selection and handles route restoration. Tab changes are immediate in
-this mode. Explicit page-top scrolling targets the pager's origin inside
-that owner. Ordinary self-scrolling pager behavior remains unchanged.
+this mode. The pager reserves only the page extent needed to keep the current
+ancestor offset valid and gives back that extent when the caller scrolls back.
+An explicit sticky height occupies space in the normal flow, and a controlled
+toolbar follows the settled selected page. Explicit page-top and relative
+header commands use the pager's actual origin inside the scroll owner.
+Ordinary self-scrolling pager behavior remains unchanged.

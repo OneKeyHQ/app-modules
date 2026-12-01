@@ -8,6 +8,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.soloader.OpenSourceMergedSoMapping
 import com.facebook.react.uimanager.ThemedReactContext
@@ -201,6 +204,31 @@ class NativeListSectionIndexReparentingTest : InstrumentationTestCase() {
     }
     instrumentation.waitForIdleSync()
     onMain { assertSingleParent(rail, window, content) }
+  }
+
+  fun testLockCancelsAnUnreleasedNestedPullButKeepsAnExplicitRefresh() {
+    onMain {
+      val config = JSONObject(snapshot(generation = 2))
+      config.getJSONObject("capabilities").put("pullToRefresh", true)
+      list.applySnapshot(config.toString())
+      val recycler = field<RecyclerView>(list, "recyclerView")
+      val refresh = field<SwipeRefreshLayout>(list, "refreshLayout")
+      assertTrue(recycler.startNestedScroll(ViewCompat.SCROLL_AXIS_VERTICAL, ViewCompat.TYPE_TOUCH))
+      recycler.dispatchNestedScroll(0, 0, 0, -1000, null, ViewCompat.TYPE_TOUCH)
+      assertFalse(refresh.isRefreshing)
+
+      list.setUserScrollEnabled(false)
+      assertFalse(refresh.isRefreshing)
+      assertFalse(recycler.hasNestedScrollingParent(ViewCompat.TYPE_TOUCH))
+      assertFalse(rail().isEnabled)
+
+      list.setRefreshing(true)
+      list.setUserScrollEnabled(true)
+      list.setUserScrollEnabled(false)
+      assertTrue(refresh.isRefreshing)
+      list.setUserScrollEnabled(true)
+      assertTrue(rail().isEnabled)
+    }
   }
 
   private fun assertSingleParent(rail: View, expected: ViewGroup, previous: ViewGroup) {

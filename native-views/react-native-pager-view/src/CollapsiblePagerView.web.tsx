@@ -93,6 +93,7 @@ export interface CollapsiblePagerViewProps
 type State = {
   selectedPage: number;
   animateTransition: boolean;
+  externalTrackMinHeight: number;
 };
 
 type ConfiguredScrollElement = Readonly<{
@@ -193,6 +194,7 @@ export class CollapsiblePagerView extends React.PureComponent<
       React.Children.toArray(this.props.children).length
     ),
     animateTransition: true,
+    externalTrackMinHeight: 0,
   };
 
   private root: HTMLElement | null = null;
@@ -318,6 +320,12 @@ export class CollapsiblePagerView extends React.PureComponent<
     _previousState: State,
     routeSnapshot: WebRouteTarget | null,
   ) {
+    if (
+      previousProps.externalScrollHost !== this.props.externalScrollHost &&
+      this.state.externalTrackMinHeight > 0
+    ) {
+      this.setState({ externalTrackMinHeight: 0 });
+    }
     if (routeSnapshot) {
       const record = this.ownerRecords.get(routeSnapshot.key);
       if (
@@ -592,7 +600,17 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private onPageScroll = (key: string, top: number) => {
-    if (this.props.isActive !== false) this.lastRawTops.set(key, top);
+    if (this.props.isActive === false) return;
+    this.lastRawTops.set(key, top);
+    if (
+      this.state.externalTrackMinHeight > 0 &&
+      key === this.pages().map(pageKey)[this.state.selectedPage]
+    ) {
+      const requiredHeight = this.requiredExternalTrackHeight();
+      if (requiredHeight < this.state.externalTrackMinHeight) {
+        this.setState({ externalTrackMinHeight: requiredHeight });
+      }
+    }
   };
 
   private onPageGeometryChange = (key: string) => {
@@ -617,10 +635,12 @@ export class CollapsiblePagerView extends React.PureComponent<
 
   public scrollHeaderBy = (delta: number) => {
     if (!Number.isFinite(delta)) return;
-    const offset = Math.min(
-      this.headerHeight,
-      Math.max(0, this.sharedHeaderOffset + delta)
-    );
+    const external = this.props.externalScrollHost;
+    const origin = external ? this.externalPagerOrigin(external) : undefined;
+    const current = external && origin !== undefined
+      ? Math.min(this.headerHeight, Math.max(0, external.scrollTop - origin))
+      : this.sharedHeaderOffset;
+    const offset = Math.min(this.headerHeight, Math.max(0, current + delta));
     this.scrollCurrentPageToTop(offset, false);
   };
 
@@ -696,12 +716,29 @@ export class CollapsiblePagerView extends React.PureComponent<
       this.takeOverVerticalScroll();
   };
 
+  private externalPagerOrigin(owner: HTMLElement) {
+    if (!this.root || !owner.contains(this.root)) return undefined;
+    return owner.scrollTop + this.root.getBoundingClientRect().top -
+      owner.getBoundingClientRect().top - owner.clientTop;
+  }
+
+  private requiredExternalTrackHeight() {
+    const owner = this.props.externalScrollHost;
+    const track = this.track;
+    if (!owner || !track || !owner.contains(track) || owner.scrollTop <= 0) return 0;
+    const scrollportTop = owner.getBoundingClientRect().top + owner.clientTop;
+    const trackRect = track.getBoundingClientRect();
+    const trackEnd = owner.scrollTop + trackRect.bottom - scrollportTop;
+    const followingHeight = Math.max(0, owner.scrollHeight - trackEnd);
+    return Math.max(0, Math.ceil(scrollportTop + owner.clientHeight - trackRect.top - followingHeight));
+  }
+
   private scrollCurrentPageToTop(offset: number, animated: boolean) {
     const external = this.props.externalScrollHost;
     if (external !== undefined) {
-      if (!this.root || !external?.contains(this.root)) return;
-      const top = external.scrollTop + this.root.getBoundingClientRect().top -
-        external.getBoundingClientRect().top - external.clientTop;
+      if (!external) return;
+      const top = this.externalPagerOrigin(external);
+      if (top === undefined) return;
       scrollElementTo(external, {
         top: Math.max(0, top + offset),
         behavior: animated ? "smooth" : "instant",
@@ -833,6 +870,10 @@ export class CollapsiblePagerView extends React.PureComponent<
   }
 
   private readTabProgress() {
+    if (this.props.externalScrollHost !== undefined) {
+      this.tabProgress = this.state.selectedPage;
+      return this.tabProgress;
+    }
     const track = this.track;
     const width = this.root?.getBoundingClientRect().width ?? 0;
     if (!track?.isConnected || width <= 0) return null;
@@ -1095,6 +1136,10 @@ export class CollapsiblePagerView extends React.PureComponent<
 
   private scrollOverlayOwner(owner: HTMLElement, delta: number, event: Event) {
     if (!event.cancelable) return;
+    if (owner.hasAttribute("data-native-list-scroll-locked")) {
+      event.preventDefault();
+      return;
+    }
     const EventConstructor = owner.ownerDocument.defaultView?.Event;
     if (EventConstructor)
       owner.dispatchEvent(
@@ -1464,7 +1509,11 @@ export class CollapsiblePagerView extends React.PureComponent<
       this.tabProgress = position;
     }
     this.setState(
-      { selectedPage: position, animateTransition: animated },
+      {
+        selectedPage: position,
+        animateTransition: animated,
+        externalTrackMinHeight: this.requiredExternalTrackHeight(),
+      },
       () => {
         if (animated) this.startTabProgressFrames();
         this.scheduleScrollConfiguration();
@@ -2039,7 +2088,9 @@ export class CollapsiblePagerView extends React.PureComponent<
           }}
           style={[
             external ? styles.externalSticky : styles.sticky,
-            !external ? { top: this.headerHeight, height: this.stickyHeaderHeight } : undefined,
+            external
+              ? { height: this.hasExplicitStickyHeaderHeight ? this.stickyHeaderHeight : undefined }
+              : { top: this.headerHeight, height: this.stickyHeaderHeight },
             collapseAnimation,
           ]}
         >
@@ -2049,7 +2100,9 @@ export class CollapsiblePagerView extends React.PureComponent<
         </View>
         <View
           ref={this.setTrack}
-          style={external ? undefined : trackStyle}
+          style={external
+            ? [styles.externalTrack, { minHeight: this.state.externalTrackMinHeight }]
+            : trackStyle}
           onTouchStart={external ? undefined : this.onTouchStart}
           onTouchMove={external ? undefined : this.onTouchMove}
           onTouchEnd={external ? undefined : this.onTouchEnd}
@@ -2101,6 +2154,9 @@ const styles = StyleSheet.create({
     position: "relative",
     flexShrink: 0,
   },
+  externalTrack: {
+    overflowAnchor: "none",
+  } as never,
   externalSticky: {
     position: "sticky",
     top: 0,

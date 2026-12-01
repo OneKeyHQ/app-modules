@@ -792,6 +792,31 @@ describe('web row style', () => {
     }
   });
 
+  test('blocks section index input on a locked list', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const engine = new NativeListWebEngine(host, snapshot({ kind: 'sectioned' }, [
+      { type: 'sectionHeader', key: 'a', sectionKey: 'a', indexTitle: 'A', title: 'A' },
+      { type: 'sectionHeader', key: 'b', sectionKey: 'b', indexTitle: 'B', title: 'B' },
+    ]), {}, false);
+    const scrollToIndex = jest.spyOn(engine, 'scrollToIndex').mockImplementation(() => {});
+    const previousElement = global.Element;
+    global.Element = document.defaultView!.Element;
+    try {
+      const button = host.querySelector<HTMLElement>('[data-section-entry-index="1"]')!;
+      engine.setUserScrollEnabled(false);
+      button.click();
+      expect(scrollToIndex).not.toHaveBeenCalled();
+      engine.setUserScrollEnabled(true);
+      button.click();
+      expect(scrollToIndex).toHaveBeenCalledWith(1, expect.objectContaining({ animated: false }));
+    } finally {
+      engine.destroy();
+      global.Element = previousElement;
+    }
+  });
+
   test('renders and updates whitespace keys without changing action identity', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');

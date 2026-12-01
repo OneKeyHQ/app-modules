@@ -381,6 +381,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
             {
               scrollHost: resolvedScrollHost as HTMLElement | undefined,
               contentBounds: contentBounds ?? undefined,
+              ownsScrollViewport: webScrollHost === undefined,
               ...scrollOptionsRef.current,
             }
           )
@@ -410,6 +411,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       resolvedScrollHost,
       contentBounds,
       useSlotLayout,
+      webScrollHost,
     ]);
 
     useLayoutEffect(() => {
