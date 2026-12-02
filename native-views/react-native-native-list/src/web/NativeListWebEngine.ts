@@ -1983,11 +1983,44 @@ export type NativeListWebScrollOptions = Readonly<{
   contentBounds?: HTMLElement;
   stickyInset?: number;
   ownsRefresh?: boolean;
+  ownsScrollViewport?: boolean;
 }>;
 
 export class NativeListWebEngine {
   private readonly externalScrollHost: HTMLElement | undefined;
   private readonly ownsRefresh: boolean;
+  private readonly ownsScrollViewport: boolean;
+  private userScrollEnabled = true;
+  private viewportOverflowBeforeLock = { x: '', y: '' };
+  private indexPointerId: number | undefined;
+
+  setUserScrollEnabled(enabled: boolean) {
+    if (!this.ownsScrollViewport || enabled === this.userScrollEnabled) return;
+    this.userScrollEnabled = enabled;
+    const viewport = this.externalScrollHost ?? this.viewport;
+    viewport.toggleAttribute('data-native-list-scroll-locked', !enabled);
+    if (enabled) {
+      viewport.style.overflowX = this.viewportOverflowBeforeLock.x;
+      viewport.style.overflowY = this.viewportOverflowBeforeLock.y;
+    } else {
+      this.viewportOverflowBeforeLock = {
+        x: viewport.style.overflowX,
+        y: viewport.style.overflowY,
+      };
+      viewport.style.overflowX = 'hidden';
+      viewport.style.overflowY = 'hidden';
+      const pointerId = this.indexPointerId;
+      this.indexPointerId = undefined;
+      if (pointerId !== undefined && this.indexRail.hasPointerCapture?.(pointerId)) {
+        this.indexRail.releasePointerCapture(pointerId);
+      }
+      this.pullStartY = undefined;
+      this.pullDistance = 0;
+      this.refreshIndicator.style.removeProperty('transform');
+      this.updateRefreshIndicator();
+    }
+  }
+
   private readonly pullTarget: HTMLElement;
   private readonly contentBounds: HTMLElement | undefined;
   private externalStickyInset: number;
@@ -2181,6 +2214,8 @@ export class NativeListWebEngine {
         'webScrollHost must be an ancestor HTMLElement in the same document'
       );
     this.ownsRefresh = scrollOptions.ownsRefresh === true;
+    this.ownsScrollViewport =
+      scrollOptions.ownsScrollViewport ?? !scrollOptions.scrollHost;
     if (
       scrollOptions.scrollHost &&
       snapshot.layout.orientation === 'horizontal'
@@ -3262,6 +3297,7 @@ export class NativeListWebEngine {
 
   destroy() {
     if (this.destroyed) return;
+    this.setUserScrollEnabled(true);
     this.cancelStructuralAnimation();
     this.pressedHelpElement = undefined;
     this.invalidateActionAnchor('destroy');
@@ -5413,6 +5449,7 @@ export class NativeListWebEngine {
   }
 
   private selectIndexPosition(position: number) {
+    if (!this.userScrollEnabled) return;
     const activeKey = this.sectionIndexEntries.find(
       (entry) => entry.position === position
     )?.key;
@@ -5453,17 +5490,21 @@ export class NativeListWebEngine {
   }
 
   private handleIndexPointer = (event: PointerEvent) => {
+    if (!this.userScrollEnabled) return;
     if (event.type === 'pointermove' && event.buttons === 0) return;
     const entry = this.sectionIndexEntryAtEvent(event);
     if (!entry) return;
     event.preventDefault();
     if (event.type === 'pointerdown') {
+      this.indexPointerId = event.pointerId;
       this.indexRail.setPointerCapture?.(event.pointerId);
     }
     this.selectIndexPosition(entry.position);
   };
 
   private handleIndexPointerEnd = (event: PointerEvent) => {
+    if (this.indexPointerId === event.pointerId) this.indexPointerId = undefined;
+    if (!this.userScrollEnabled) return;
     if (event.type === 'pointerup') {
       const entry = this.sectionIndexEntryAtEvent(event);
       if (entry) this.selectIndexPosition(entry.position);
@@ -5489,6 +5530,7 @@ export class NativeListWebEngine {
 
   private handlePullStart = (event: PointerEvent) => {
     if (
+      !this.userScrollEnabled ||
       this.pointerReorder?.pointerId === event.pointerId ||
       !this.snapshot.capabilities?.pullToRefresh ||
       (!!this.externalScrollHost && !this.ownsRefresh) ||

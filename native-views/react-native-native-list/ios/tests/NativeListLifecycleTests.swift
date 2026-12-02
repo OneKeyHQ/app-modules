@@ -215,6 +215,34 @@ final class NativeListLifecycleTests: XCTestCase {
     view.removeFromSuperview()
   }
 
+  func testUserScrollLockRetainsOffsetAndAllowsExplicitScrolling() throws {
+    let view = try makeScrollingList()
+    let window = UIWindow(frame: view.frame)
+    let controller = UIViewController()
+    window.rootViewController = controller
+    controller.view.addSubview(view)
+    window.isHidden = false
+    window.layoutIfNeeded()
+    view.layoutIfNeeded()
+    drainMainQueue()
+    defer {
+      view.dispose()
+      view.removeFromSuperview()
+      window.isHidden = true
+      window.rootViewController = nil
+    }
+    let list = try XCTUnwrap(view.subviews.compactMap { $0 as? UICollectionView }.first)
+    list.setContentOffset(CGPoint(x: 0, y: 240), animated: false)
+    view.setUserScrollEnabled(false)
+    XCTAssertFalse(list.isScrollEnabled)
+    XCTAssertEqual(list.contentOffset.y, 240, accuracy: 0.01)
+    view.scrollToOffset(360, animated: false)
+    XCTAssertEqual(list.contentOffset.y, 360, accuracy: 0.01)
+    view.setUserScrollEnabled(true)
+    XCTAssertTrue(list.isScrollEnabled)
+    XCTAssertEqual(list.contentOffset.y, 360, accuracy: 0.01)
+  }
+
   func testInvalidCommandsPreserveAcceptedAnimationCompletion() throws {
     for invalid in 0..<3 {
       let view = try makeScrollingList()

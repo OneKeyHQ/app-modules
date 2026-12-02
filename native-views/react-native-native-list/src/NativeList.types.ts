@@ -139,6 +139,8 @@ export type NativeListRef = Readonly<{
 export type NativeListProps = Omit<ViewProps, 'children'> &
   Readonly<{
     snapshot: NativeListSnapshot;
+    /** Enables user scrolling when the list owns its viewport. Defaults to true. */
+    scrollEnabled?: boolean;
     /** Container-owned scroll content. Never rendered as a data row. */
     listHeader?: ReactNode;
     listFooter?: ReactNode;

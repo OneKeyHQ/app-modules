@@ -762,6 +762,61 @@ describe('web row style', () => {
     }
   );
 
+  test('locks the list viewport in place and leaves an external owner alone', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const owner = document.createElement('div');
+    const standalone = document.createElement('div');
+    const embedded = document.createElement('div');
+    document.body.append(owner, standalone);
+    owner.append(embedded);
+    owner.style.overflowY = 'auto';
+    const data = snapshot({ kind: 'linear' }, []);
+    const list = new NativeListWebEngine(standalone, data, {}, false);
+    const external = new NativeListWebEngine(embedded, data, {}, false, null, '{}', {
+      scrollHost: owner,
+    });
+    const viewport = standalone.querySelector<HTMLElement>('.ok-native-list-viewport')!;
+    try {
+      viewport.scrollTop = 60;
+      list.setUserScrollEnabled(false);
+      external.setUserScrollEnabled(false);
+      expect(viewport.style.overflowY).toBe('hidden');
+      expect(viewport.scrollTop).toBe(60);
+      expect(owner.style.overflowY).toBe('auto');
+      list.setUserScrollEnabled(true);
+      expect(viewport.style.overflowY).toBe('');
+      expect(viewport.scrollTop).toBe(60);
+    } finally {
+      list.destroy();
+      external.destroy();
+    }
+  });
+
+  test('blocks section index input on a locked list', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const engine = new NativeListWebEngine(host, snapshot({ kind: 'sectioned' }, [
+      { type: 'sectionHeader', key: 'a', sectionKey: 'a', indexTitle: 'A', title: 'A' },
+      { type: 'sectionHeader', key: 'b', sectionKey: 'b', indexTitle: 'B', title: 'B' },
+    ]), {}, false);
+    const scrollToIndex = jest.spyOn(engine, 'scrollToIndex').mockImplementation(() => {});
+    const previousElement = global.Element;
+    global.Element = document.defaultView!.Element;
+    try {
+      const button = host.querySelector<HTMLElement>('[data-section-entry-index="1"]')!;
+      engine.setUserScrollEnabled(false);
+      button.click();
+      expect(scrollToIndex).not.toHaveBeenCalled();
+      engine.setUserScrollEnabled(true);
+      button.click();
+      expect(scrollToIndex).toHaveBeenCalledWith(1, expect.objectContaining({ animated: false }));
+    } finally {
+      engine.destroy();
+      global.Element = previousElement;
+    }
+  });
+
   test('renders and updates whitespace keys without changing action identity', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');

@@ -2984,3 +2984,20 @@ changing cell keys, order, widths or alignment requires a structural snapshot.
 The table takes precedence over webTable. Without it, existing templates and
 their limits apply. Runtime acceptance requires narrow/wide comparisons,
 recycling, inline actions and real native builds on both mobile platforms.
+
+
+### User scroll lock — Implemented
+
+`scrollEnabled` defaults to true. Setting it to false on a list that owns
+its viewport stops its current drag or momentum in place and prevents new
+user-driven scrolling and pull-to-refresh gestures. Row taps, snapshot
+updates and subsequent explicit scroll commands remain available. Enabling
+scrolling again resumes user input from the settled offset. Native views
+apply the change on the UI thread. The lock cancels an unfinished refresh or
+section-index gesture, while an already accepted refresh remains active. On Web
+it covers the list-owned slot viewport as well as the internal viewport.
+The slot viewport scrolls vertically and reserves its vertical scrollbar
+gutter when locked, so classic scrollbars do not change its width, visible
+height, or bottom offset. The pager respects the viewport lock when
+forwarding header gestures. An
+external owner supplied through `webScrollHost` remains controlled by its caller.

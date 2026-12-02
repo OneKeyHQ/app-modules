@@ -2008,6 +2008,18 @@ final class NativeListView: UIView {
     }
   }
 
+  func setUserScrollEnabled(_ enabled: Bool) {
+    guard collectionView.isScrollEnabled != enabled else { return }
+    let offset = collectionView.contentOffset
+    collectionView.isScrollEnabled = enabled
+    sectionIndexView.isEnabled = enabled
+    if !enabled {
+      if sectionIndexScrubbing { sectionIndexView.cancelTracking(with: nil) }
+      finishSectionIndexInteraction(immediately: true)
+      collectionView.setContentOffset(offset, animated: false)
+    }
+  }
+
   func setRefreshing(_ refreshing: Bool) {
     guard var current = config else { return }
     current.refreshing = refreshing
@@ -2666,7 +2678,8 @@ final class NativeListView: UIView {
   }
 
   private func selectSectionIndex(_ index: Int, interacting: Bool) {
-    guard let entry = sectionIndexEntries[safe: index] else { return }
+    guard collectionView.isScrollEnabled,
+          let entry = sectionIndexEntries[safe: index] else { return }
     let changed = sectionIndexView.activeIndex != index
     sectionIndexScrubbing = interacting
     sectionIndexView.setActiveIndex(index)

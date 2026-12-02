@@ -79,6 +79,7 @@ export interface CollapsiblePagerViewProps
   stickyHeaderHeight?: number;
   stickyHeaderHeights?: readonly number[];
   isActive?: boolean;
+  externalScrollHost?: HTMLElement | null;
   topOverlay?: React.ReactNode;
   topScrollEdgeEffect?: `${ScrollEdgeEffect}`;
   topOverlayColorScheme?: "light" | "dark";
@@ -92,6 +93,8 @@ export interface CollapsiblePagerViewProps
 type State = {
   selectedPage: number;
   animateTransition: boolean;
+  externalTrackMinHeight: number;
+  externalPageOffset: number;
 };
 
 type ConfiguredScrollElement = Readonly<{
@@ -192,10 +195,13 @@ export class CollapsiblePagerView extends React.PureComponent<
       React.Children.toArray(this.props.children).length
     ),
     animateTransition: true,
+    externalTrackMinHeight: 0,
+    externalPageOffset: 0,
   };
 
   private root: HTMLElement | null = null;
   private track: HTMLElement | null = null;
+  private externalSelectionTop: number | undefined;
   private tabProgress: number | null = null;
   private tabProgressFrame: number | null = null;
   private tabProgressGeneration = 0;
@@ -317,6 +323,12 @@ export class CollapsiblePagerView extends React.PureComponent<
     _previousState: State,
     routeSnapshot: WebRouteTarget | null,
   ) {
+    if (previousProps.externalScrollHost !== this.props.externalScrollHost) {
+      this.externalSelectionTop = undefined;
+      if (this.state.externalTrackMinHeight || this.state.externalPageOffset) {
+        this.setState({ externalTrackMinHeight: 0, externalPageOffset: 0 });
+      }
+    }
     if (routeSnapshot) {
       const record = this.ownerRecords.get(routeSnapshot.key);
       if (
@@ -498,6 +510,10 @@ export class CollapsiblePagerView extends React.PureComponent<
 
   private syncPageOwner(index: number) {
     const key = this.pages().map(pageKey)[index];
+    if (this.props.externalScrollHost !== undefined) {
+      if (key) this.pageBridges.get(key)?.setOwner(this.pageScrollElement(index) ?? null);
+      return;
+    }
     const element = this.pageScrollElement(index);
     if (!key || !element) return;
     const identity = element.getAttribute("data-collapsible-pager-scroll-key") ?? key;
@@ -515,6 +531,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   }
 
   private captureRouteTarget(previousProps: CollapsiblePagerViewProps) {
+    if (previousProps.externalScrollHost !== undefined) return null;
     const index = this.state.selectedPage;
     const oldKey = React.Children.toArray(previousProps.children).map(pageKey)[index];
     const key = this.configuredScrollElement?.key ?? oldKey;
@@ -586,11 +603,35 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private onPageScroll = (key: string, top: number) => {
-    if (this.props.isActive !== false) this.lastRawTops.set(key, top);
+    if (this.props.isActive === false) return;
+    this.lastRawTops.set(key, top);
+    if (
+      !this.props.externalScrollHost ||
+      key !== this.pages().map(pageKey)[this.state.selectedPage]
+    ) return;
+    if (top !== this.externalSelectionTop) this.externalSelectionTop = undefined;
+    const { externalTrackMinHeight, externalPageOffset } = this.state;
+    const minHeight = externalTrackMinHeight
+      ? Math.min(externalTrackMinHeight, this.requiredExternalTrackHeight())
+      : 0;
+    const offset = externalPageOffset
+      ? Math.min(externalPageOffset, this.externalVisiblePageGeometry()?.gap ?? 0)
+      : 0;
+    if (minHeight !== externalTrackMinHeight || offset !== externalPageOffset) {
+      this.setState({ externalTrackMinHeight: minHeight, externalPageOffset: offset });
+    }
   };
 
   private onPageGeometryChange = (key: string) => {
     if (this.routeTarget?.key === key) this.restoreScrollPosition();
+    const owner = this.props.externalScrollHost;
+    if (
+      owner &&
+      this.externalSelectionTop === owner.scrollTop &&
+      key === this.pages().map(pageKey)[this.state.selectedPage]
+    ) {
+      this.alignShortExternalPage();
+    }
   };
 
   private onPageUserInput = (key: string) => {
@@ -611,10 +652,12 @@ export class CollapsiblePagerView extends React.PureComponent<
 
   public scrollHeaderBy = (delta: number) => {
     if (!Number.isFinite(delta)) return;
-    const offset = Math.min(
-      this.headerHeight,
-      Math.max(0, this.sharedHeaderOffset + delta)
-    );
+    const external = this.props.externalScrollHost;
+    const origin = external ? this.externalPagerOrigin(external) : undefined;
+    const current = external && origin !== undefined
+      ? Math.min(this.headerHeight, Math.max(0, external.scrollTop - origin))
+      : this.sharedHeaderOffset;
+    const offset = Math.min(this.headerHeight, Math.max(0, current + delta));
     this.scrollCurrentPageToTop(offset, false);
   };
 
@@ -690,7 +733,62 @@ export class CollapsiblePagerView extends React.PureComponent<
       this.takeOverVerticalScroll();
   };
 
+  private externalPagerOrigin(owner: HTMLElement) {
+    if (!this.root || !owner.contains(this.root)) return undefined;
+    return owner.scrollTop + this.root.getBoundingClientRect().top -
+      owner.getBoundingClientRect().top - owner.clientTop;
+  }
+
+  private externalVisiblePageGeometry() {
+    const owner = this.props.externalScrollHost;
+    const track = this.track;
+    const page = this.pageHosts.get(this.state.selectedPage);
+    if (!owner || !track || !page || !owner.contains(track)) return undefined;
+    const viewportTop = owner.getBoundingClientRect().top + owner.clientTop;
+    const viewportBottom = viewportTop + owner.clientHeight;
+    const chromeBottom = this.stickySlot?.getBoundingClientRect().bottom ?? viewportTop;
+    const visibleTop = Math.min(viewportBottom, Math.max(viewportTop, chromeBottom));
+    const trackTop = track.getBoundingClientRect().top;
+    return {
+      gap: Math.max(0, Math.ceil(visibleTop - trackTop)),
+      visibleHeight: viewportBottom - visibleTop,
+      pageHeight: page.getBoundingClientRect().height,
+    };
+  }
+
+  private alignShortExternalPage() {
+    const geometry = this.externalVisiblePageGeometry();
+    if (!geometry || geometry.visibleHeight <= 0) return;
+    const { gap, pageHeight, visibleHeight } = geometry;
+    const offset = pageHeight <= Math.max(gap, visibleHeight) ? gap : 0;
+    if (offset !== this.state.externalPageOffset) {
+      this.setState({ externalPageOffset: offset });
+    }
+  }
+
+  private requiredExternalTrackHeight() {
+    const owner = this.props.externalScrollHost;
+    const track = this.track;
+    if (!owner || !track || !owner.contains(track) || owner.scrollTop <= 0) return 0;
+    const scrollportTop = owner.getBoundingClientRect().top + owner.clientTop;
+    const trackRect = track.getBoundingClientRect();
+    const trackEnd = owner.scrollTop + trackRect.bottom - scrollportTop;
+    const followingHeight = Math.max(0, owner.scrollHeight - trackEnd);
+    return Math.max(0, Math.ceil(scrollportTop + owner.clientHeight - trackRect.top - followingHeight));
+  }
+
   private scrollCurrentPageToTop(offset: number, animated: boolean) {
+    const external = this.props.externalScrollHost;
+    if (external !== undefined) {
+      if (!external) return;
+      const top = this.externalPagerOrigin(external);
+      if (top === undefined) return;
+      scrollElementTo(external, {
+        top: Math.max(0, top + offset),
+        behavior: animated ? "smooth" : "instant",
+      });
+      return;
+    }
     if (this.horizontalTouch || this.transitionTimer !== null) return;
     const element = this.pageScrollElement(this.state.selectedPage);
     const key = this.pages().map(pageKey)[this.state.selectedPage];
@@ -816,6 +914,10 @@ export class CollapsiblePagerView extends React.PureComponent<
   }
 
   private readTabProgress() {
+    if (this.props.externalScrollHost !== undefined) {
+      this.tabProgress = this.state.selectedPage;
+      return this.tabProgress;
+    }
     const track = this.track;
     const width = this.root?.getBoundingClientRect().width ?? 0;
     if (!track?.isConnected || width <= 0) return null;
@@ -998,6 +1100,13 @@ export class CollapsiblePagerView extends React.PureComponent<
   }
 
   private pageScrollElement(index: number) {
+    if (this.props.externalScrollHost !== undefined) {
+      const owner = this.props.externalScrollHost;
+      const pageHost = this.pageHosts.get(index);
+      return index === this.state.selectedPage && pageHost && owner?.contains(pageHost)
+        ? owner
+        : undefined;
+    }
     const pageHost = this.pageHosts.get(index);
     return (
       pageHost?.querySelector<HTMLElement>("[data-collapsible-pager-scroll]") ??
@@ -1071,6 +1180,10 @@ export class CollapsiblePagerView extends React.PureComponent<
 
   private scrollOverlayOwner(owner: HTMLElement, delta: number, event: Event) {
     if (!event.cancelable) return;
+    if (owner.hasAttribute("data-native-list-scroll-locked")) {
+      event.preventDefault();
+      return;
+    }
     const EventConstructor = owner.ownerDocument.defaultView?.Event;
     if (EventConstructor)
       owner.dispatchEvent(
@@ -1087,6 +1200,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   }
 
   private onOverlayWheel = (event: WheelEvent) => {
+    if (this.props.externalScrollHost !== undefined) return;
     const target = this.overlayTarget(event);
     const owner = this.pageScrollElement(this.state.selectedPage);
     if (
@@ -1114,6 +1228,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private onOverlayTouchStart = (event: TouchEvent) => {
+    if (this.props.externalScrollHost !== undefined) return;
     const target = this.overlayTarget(event);
     const owner = this.pageScrollElement(this.state.selectedPage);
     const touch = event.touches.length === 1 ? event.touches[0] : null;
@@ -1230,6 +1345,13 @@ export class CollapsiblePagerView extends React.PureComponent<
 
   private configureActiveScrollElement = () => {
     this.configureFrame = null;
+    if (this.props.externalScrollHost !== undefined) {
+      this.restoreConfiguredScrollElement();
+      for (const index of this.mountedPages()) this.syncPageOwner(index);
+      const key = this.pages().map(pageKey)[this.state.selectedPage];
+      if (key) this.pageBridges.get(key)?.requestMeasure();
+      return;
+    }
     const element = this.pageScrollElement(this.state.selectedPage);
     if (!element) return;
     this.synchronizeScrollOwnerIdentity(this.state.selectedPage);
@@ -1323,7 +1445,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private syncFallbackHeader = () => {
-    if (this.cssTimelineSupported) return;
+    if (this.cssTimelineSupported || this.props.externalScrollHost !== undefined) return;
     const top = this.configuredScrollElement?.element.scrollTop ?? 0;
     const collapse = Math.min(
       Math.max(top, 0),
@@ -1371,6 +1493,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private savePageOffset(index: number) {
+    if (this.props.externalScrollHost !== undefined) return;
     const configured =
       index === this.state.selectedPage ? this.configuredScrollElement : null;
     const key = configured?.key ?? this.pages().map(pageKey)[index];
@@ -1392,6 +1515,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   }
 
   private restorePageOffset(index: number) {
+    if (this.props.externalScrollHost !== undefined) return;
     const key = this.pages().map(pageKey)[index];
     const scrollElement = this.pageScrollElement(index);
     if (!key || !scrollElement) return;
@@ -1403,7 +1527,8 @@ export class CollapsiblePagerView extends React.PureComponent<
     this.syncFallbackHeader();
   }
 
-  private selectPage(selectedPage: number, animated: boolean) {
+  private selectPage(selectedPage: number, shouldAnimate: boolean) {
+    const animated = shouldAnimate && this.props.externalScrollHost === undefined;
     const pages = this.pages();
     const position = pageIndex(selectedPage);
     if (
@@ -1427,9 +1552,16 @@ export class CollapsiblePagerView extends React.PureComponent<
       this.finishPageTransition();
       this.tabProgress = position;
     }
+    this.externalSelectionTop = this.props.externalScrollHost?.scrollTop;
     this.setState(
-      { selectedPage: position, animateTransition: animated },
+      {
+        selectedPage: position,
+        animateTransition: animated,
+        externalTrackMinHeight: this.requiredExternalTrackHeight(),
+        externalPageOffset: 0,
+      },
       () => {
+        if (this.externalSelectionTop !== undefined) this.alignShortExternalPage();
         if (animated) this.startTabProgressFrames();
         this.scheduleScrollConfiguration();
         const restore = () => {
@@ -1896,6 +2028,15 @@ export class CollapsiblePagerView extends React.PureComponent<
       config.toolbar !== undefined ? React.createElement("div", { ref: this.setToolbarSlot, className: "ok-pager-toolbar-slot", style: { flexShrink: 0, width: reservedWidth, height: "100%", position: "relative" } }) : null));
   }
 
+  private getExternalViewport = (key: string) => {
+    const index = this.pages().map(pageKey).indexOf(key);
+    const page = this.pageHosts.get(index)?.getBoundingClientRect();
+    return {
+      page,
+      stickyBottom: this.stickySlot?.getBoundingClientRect().bottom,
+    };
+  };
+
   render() {
     const {
       children: _children,
@@ -1909,6 +2050,7 @@ export class CollapsiblePagerView extends React.PureComponent<
       topScrollEdgeEffect: _topScrollEdgeEffect,
       topOverlayColorScheme: _topOverlayColorScheme,
       externalTopOverlayTag: _externalTopOverlayTag,
+      externalScrollHost,
       headerHeight: _headerHeight,
       stickyHeaderHeight: _stickyHeaderHeight,
       stickyHeaderHeights: _stickyHeaderHeights,
@@ -1930,7 +2072,8 @@ export class CollapsiblePagerView extends React.PureComponent<
     const keys = pages.map(pageKey);
     const retained = new Set(this.mountedPages(pages.length));
     const pageWidth = pages.length > 0 ? `${100 / pages.length}%` : "100%";
-    const collapseAnimation = this.cssTimelineSupported
+    const external = externalScrollHost !== undefined;
+    const collapseAnimation = this.cssTimelineSupported && !external
       ? ({
           "--ok-collapsible-header-height": `${Math.max(
             0,
@@ -1965,8 +2108,8 @@ export class CollapsiblePagerView extends React.PureComponent<
         {...viewProps}
         ref={this.setRoot}
         style={[
-          styles.root,
-          this.cssTimelineSupported
+          external ? styles.externalRoot : styles.root,
+          this.cssTimelineSupported && !external
             ? ({ timelineScope: this.timelineName } as never)
             : undefined,
           style,
@@ -1977,8 +2120,8 @@ export class CollapsiblePagerView extends React.PureComponent<
             this.headerSlot = webElement(node);
           }}
           style={[
-            styles.header,
-            { height: this.headerHeight },
+            external ? undefined : styles.header,
+            !external || this.hasExplicitHeaderHeight ? { height: this.headerHeight } : undefined,
             collapseAnimation,
           ]}
         >
@@ -1991,11 +2134,10 @@ export class CollapsiblePagerView extends React.PureComponent<
             this.stickySlot = webElement(node);
           }}
           style={[
-            styles.sticky,
-            {
-              top: this.headerHeight,
-              height: this.stickyHeaderHeight,
-            },
+            external ? styles.externalSticky : styles.sticky,
+            external
+              ? { height: this.hasExplicitStickyHeaderHeight ? this.stickyHeaderHeight : undefined }
+              : { top: this.headerHeight, height: this.stickyHeaderHeight },
             collapseAnimation,
           ]}
         >
@@ -2005,11 +2147,16 @@ export class CollapsiblePagerView extends React.PureComponent<
         </View>
         <View
           ref={this.setTrack}
-          style={trackStyle}
-          onTouchStart={this.onTouchStart}
-          onTouchMove={this.onTouchMove}
-          onTouchEnd={this.onTouchEnd}
-          onTouchCancel={this.onTouchCancel}
+          style={external
+            ? [styles.externalTrack, {
+              minHeight: this.state.externalTrackMinHeight,
+              paddingTop: this.state.externalPageOffset,
+            }]
+            : trackStyle}
+          onTouchStart={external ? undefined : this.onTouchStart}
+          onTouchMove={external ? undefined : this.onTouchMove}
+          onTouchEnd={external ? undefined : this.onTouchEnd}
+          onTouchCancel={external ? undefined : this.onTouchCancel}
         >
           {pages.map((page, index) => (
             <View
@@ -2023,7 +2170,9 @@ export class CollapsiblePagerView extends React.PureComponent<
                   this.pageHosts.delete(index);
                 }
               }}
-              style={[styles.page, { width: pageWidth }]}
+              style={external
+                ? { display: index === this.state.selectedPage ? "flex" : "none" }
+                : [styles.page, { width: pageWidth }]}
               aria-hidden={index !== this.state.selectedPage}
             >
               {retained.has(index) ? (
@@ -2033,6 +2182,7 @@ export class CollapsiblePagerView extends React.PureComponent<
                   isRouteActive={this.props.isActive !== false}
                   headerHeight={this.headerHeight}
                   stickyHeaderHeight={this.stickyHeaderHeight}
+                  getExternalViewport={external ? this.getExternalViewport : undefined}
                   onBridge={this.onPageBridge}
                   onGeometryChange={this.onPageGeometryChange}
                   onScroll={this.onPageScroll}
@@ -2050,6 +2200,19 @@ export class CollapsiblePagerView extends React.PureComponent<
 }
 
 const styles = StyleSheet.create({
+  externalRoot: {
+    position: "relative",
+    flexShrink: 0,
+  },
+  externalTrack: {
+    boxSizing: "border-box",
+    overflowAnchor: "none",
+  } as never,
+  externalSticky: {
+    position: "sticky",
+    top: 0,
+    zIndex: 4,
+  } as never,
   root: {
     flex: 1,
     overflow: "clip",

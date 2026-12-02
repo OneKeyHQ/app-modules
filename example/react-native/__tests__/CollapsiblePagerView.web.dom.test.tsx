@@ -30,12 +30,12 @@ jest.mock('react-native', () => {
       ref: React.Ref<HTMLDivElement>,
     ) {
       const merged = Object.assign({}, ...(Array.isArray(_style) ? _style : [_style]).filter(value => value && typeof value === 'object')) as {
-        transitionProperty?: string; width?: string; transform?: Array<{ translateX?: string }>;
+        transitionProperty?: string; width?: string; minHeight?: number; height?: number; overflow?: string; overflowX?: string; overflowY?: string; paddingTop?: number; scrollbarGutter?: string; transform?: Array<{ translateX?: string }>;
       };
       const trackStyle = merged.transitionProperty === 'transform' ? {
         transform: `matrix(1, 0, 0, 1, ${Number.parseFloat(merged.transform?.[0]?.translateX ?? '0') / 100 * Number.parseFloat(merged.width ?? '100') / 100 * 390}, 0)`,
       } : undefined;
-      return <div {...props} style={trackStyle} data-testid={testID} ref={ref}>{children}</div>;
+      return <div {...props} style={{ ...trackStyle, minHeight: merged.minHeight, height: merged.height, overflow: merged.overflow, overflowX: merged.overflowX, overflowY: merged.overflowY, paddingTop: merged.paddingTop, scrollbarGutter: merged.scrollbarGutter }} data-testid={testID} ref={ref}>{children}</div>;
     }),
   };
 });
@@ -1336,4 +1336,231 @@ describe('physical font owner mounted DOM regression', () => {
       }
     }
   });
+});
+
+
+test('keeps a single external scroll owner across tabs', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  container.scrollTop = 245;
+  container.style.overflowY = 'auto';
+  await act(async () => {
+    root.render(
+      <CollapsiblePagerView
+        testID="external-pager"
+        ref={pager}
+        externalScrollHost={container}
+        header={null}
+        stickyHeader={null}
+        pageRetentionDistance={1}
+      >
+        <div key="A"><SnapshotProbe pageKey="A" /></div>
+        <div key="B"><SnapshotProbe pageKey="B" /></div>
+      </CollapsiblePagerView>,
+    );
+  });
+  await flushFrames();
+  expect(latestSnapshot('A')?.owner).toBe(container);
+  expect(latestSnapshot('B')?.owner).toBeNull();
+  expect(container.style.paddingTop).toBe('');
+
+  await act(async () => pager.current?.setPage(1));
+  await flushFrames();
+  expect(latestSnapshot('A')?.owner).toBeNull();
+  expect(latestSnapshot('B')?.owner).toBe(container);
+  expect(container.scrollTop).toBe(245);
+  expect(container.style.overflowY).toBe('auto');
+
+  const element = container.querySelector('[data-testid="external-pager"]')!;
+  jest.spyOn(element, 'getBoundingClientRect').mockReturnValue(
+    new window.DOMRect(0, -100, 500, 400),
+  );
+  await act(async () => pager.current?.scrollToPageTop({ animated: false }));
+  expect(container.scrollTop).toBe(145);
+});
+
+
+test('locks the list-owned slot viewport without changing a supplied scroll owner', async () => {
+  const snapshot: NativeListSnapshot = { schemaVersion: 1, generation: 1, layout: { kind: 'linear' }, rows: [] };
+  container.style.overflow = 'auto';
+  const render = (scrollEnabled: boolean) => (
+    <>
+      <WebNativeList testID="owned-slot-list" snapshot={snapshot} listHeader={<div>Header</div>} scrollEnabled={scrollEnabled} />
+      <WebNativeList testID="external-slot-list" snapshot={snapshot} listHeader={<div>Header</div>} webScrollHost={container} scrollEnabled={scrollEnabled} />
+    </>
+  );
+  await act(async () => root.render(render(true)));
+  const owned = container.querySelector<HTMLElement>('[data-testid="owned-slot-list"]')!.firstElementChild as HTMLElement;
+  expect(owned.style.overflowX).toBe('hidden');
+  expect(owned.style.overflowY).toBe('scroll');
+  expect(owned.style.scrollbarGutter).toBe('stable');
+  owned.scrollTop = 200;
+
+  await act(async () => root.render(render(false)));
+  expect(owned.style.overflowX).toBe('hidden');
+  expect(owned.style.overflowY).toBe('hidden');
+  expect(owned.style.scrollbarGutter).toBe('stable');
+  expect(owned.scrollTop).toBe(200);
+  expect(container.style.overflow).toBe('auto');
+
+  await act(async () => root.render(render(true)));
+  expect(owned.style.overflowX).toBe('hidden');
+  expect(owned.style.overflowY).toBe('scroll');
+  expect(owned.scrollTop).toBe(200);
+});
+
+test('positions a short external tab below the pinned header without losing the owner offset', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  Object.defineProperty(container, 'clientHeight', { value: 400 });
+  jest.spyOn(container, 'getBoundingClientRect').mockReturnValue(new window.DOMRect(0, 0, 500, 400));
+  container.scrollTop = 900;
+  await act(async () => {
+    root.render(
+      <CollapsiblePagerView ref={pager} externalScrollHost={container} header={null} stickyHeaderHeight={40}
+        stickyHeader={<div data-testid="pinned-chrome" />}>
+        <div key="A" data-testid="long-tab"><SnapshotProbe pageKey="A" /></div>
+        <div key="B" data-testid="short-tab"><SnapshotProbe pageKey="B" /></div>
+      </CollapsiblePagerView>,
+    );
+  });
+  const longHost = container.querySelector('[data-testid="long-tab"]')!.parentElement!;
+  const shortHost = container.querySelector('[data-testid="short-tab"]')!.parentElement!;
+  const chrome = container.querySelector('[data-testid="pinned-chrome"]')!.parentElement!;
+  jest.spyOn(chrome, 'getBoundingClientRect').mockReturnValue(new window.DOMRect(0, 0, 500, 40));
+  const track = longHost.parentElement!;
+  const padding = () => Number.parseFloat(track.style.paddingTop) || 0;
+  let shortHeight = 200;
+  const activeHeight = () => shortHost.getAttribute('aria-hidden') === 'true' ? 1600 : shortHeight;
+  const trackHeight = () => Math.max(Number.parseFloat(track.style.minHeight) || 0, padding() + activeHeight());
+  Object.defineProperty(container, 'scrollHeight', { get: () => 340 + trackHeight() });
+  jest.spyOn(track, 'getBoundingClientRect').mockImplementation(
+    () => new window.DOMRect(0, 340 - container.scrollTop, 500, trackHeight()),
+  );
+  jest.spyOn(longHost, 'getBoundingClientRect').mockImplementation(
+    () => new window.DOMRect(0, 340 - container.scrollTop + padding(), 500, 1600),
+  );
+  jest.spyOn(shortHost, 'getBoundingClientRect').mockImplementation(
+    () => new window.DOMRect(0, 340 - container.scrollTop + padding(), 500, shortHeight),
+  );
+
+  await act(async () => pager.current?.setPage(1));
+  await flushFrames();
+  expect(track.style.minHeight).toBe('960px');
+  expect(shortHost.getBoundingClientRect().top).toBe(40);
+  expect(latestSnapshot('B')?.height).toBe(360);
+  expect(latestSnapshot('B')?.scrollTop).toBe(0);
+  expect(container.scrollTop).toBe(900);
+
+  shortHeight = 1500;
+  await act(async () => resizeCallbacks.forEach(callback => callback([], {} as ResizeObserver)));
+  await flushFrames();
+  expect(track.style.paddingTop).toBe('0px');
+  expect(container.scrollTop).toBe(900);
+  shortHeight = 200;
+  await act(async () => resizeCallbacks.forEach(callback => callback([], {} as ResizeObserver)));
+  await flushFrames();
+  expect(shortHost.getBoundingClientRect().top).toBe(40);
+
+  await act(async () => pager.current?.setPage(0));
+  await flushFrames();
+  expect(track.style.paddingTop).toBe('0px');
+  expect(container.scrollTop).toBe(900);
+  expect(latestSnapshot('A')?.scrollTop).toBe(600);
+
+  await act(async () => pager.current?.setPage(1));
+  await flushFrames();
+  container.scrollTop = 400;
+  await act(async () => container.dispatchEvent(new window.Event('scroll')));
+  await flushFrames();
+  expect(track.style.minHeight).toBe('460px');
+  expect(track.style.paddingTop).toBe('100px');
+  expect(shortHost.getBoundingClientRect().top).toBe(40);
+});
+
+test('adds relative header scroll to the actually collapsed amount in external mode', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  container.scrollTop = 420;
+  await act(async () => {
+    root.render(
+      <CollapsiblePagerView testID="relative-pager" ref={pager} externalScrollHost={container} header={<div />} headerHeight={200} stickyHeader={null}>
+        <div key="A">Page</div>
+      </CollapsiblePagerView>,
+    );
+  });
+  const element = container.querySelector('[data-testid="relative-pager"]')!;
+  jest.spyOn(element, 'getBoundingClientRect').mockImplementation(
+    () => new window.DOMRect(0, 300 - container.scrollTop, 500, 400),
+  );
+
+  await act(async () => pager.current?.scrollHeaderBy(30));
+  expect(container.scrollTop).toBe(450);
+  await act(async () => pager.current?.scrollHeaderBy(100));
+  expect(container.scrollTop).toBe(500);
+});
+
+
+test('allows the controlled toolbar on a settled non-first external page', async () => {
+  const onPress = jest.fn();
+  const render = (selectedKey: string) => (
+    <CollapsiblePagerView
+      initialPage={1}
+      externalScrollHost={container}
+      header={null}
+      stickyHeader={null}
+      nativeTabBar={{
+        controlled: true,
+        selectedKey,
+        items: [{ key: 'A', title: 'A' }, { key: 'B', title: 'B' }],
+        toolbar: { B: { iconName: 'Copy3Outline', testID: 'external-toolbar', accessibilityLabel: 'Page B tools' } },
+      }}
+      onNativeToolbarPress={onPress}
+    >
+      {makePage('A')}{makePage('B')}
+    </CollapsiblePagerView>
+  );
+
+  await act(async () => root.render(render('B')));
+  await flushFrames();
+  const toolbar = container.querySelector<HTMLButtonElement>('[data-testid="external-toolbar"]')!;
+  expect(toolbar.disabled).toBe(false);
+  await act(async () => toolbar.click());
+  expect(onPress).toHaveBeenCalledTimes(1);
+});
+
+test('reserves an explicit sticky height in the external pager flow', async () => {
+  await act(async () => {
+    root.render(
+      <CollapsiblePagerView externalScrollHost={container} header={null} stickyHeaderHeight={56}
+        stickyHeader={<div data-testid="absolute-sticky" style={{ position: 'absolute', height: 56 }} />}>
+        {makePage('A')}
+      </CollapsiblePagerView>,
+    );
+  });
+  const header = container.querySelector('[data-testid="absolute-sticky"]')!;
+  expect(header.parentElement?.style.height).toBe('56px');
+});
+
+test('blocks header wheel input against a locked NativeList while allowing explicit scrolling', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  const snapshot: NativeListSnapshot = { schemaVersion: 1, generation: 1, layout: { kind: 'linear' }, rows: [] };
+  const render = (scrollEnabled: boolean) => (
+    <CollapsiblePagerView ref={pager} headerHeight={100} stickyHeaderHeight={0}
+      header={<div data-testid="locked-list-header" />} stickyHeader={null}>
+      <div key="A"><WebNativeList snapshot={snapshot} scrollEnabled={scrollEnabled} /></div>
+    </CollapsiblePagerView>
+  );
+  await act(async () => root.render(render(false)));
+  await flushFrames();
+  const viewport = container.querySelector<HTMLElement>('.ok-native-list-viewport')!;
+  Object.defineProperties(viewport, { clientHeight: { value: 300 }, scrollHeight: { value: 1200 } });
+  viewport.scrollTop = 100;
+  const wheel = () => new window.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 30 });
+  const header = container.querySelector('[data-testid="locked-list-header"]')!;
+  await act(async () => header.dispatchEvent(wheel()));
+  expect(viewport.scrollTop).toBe(100);
+  await act(async () => pager.current?.scrollHeaderToOffset(60));
+  await flushFrames();
+  expect(viewport.scrollTop).toBe(60);
+  await act(async () => root.render(render(true)));
+  await act(async () => header.dispatchEvent(wheel()));
+  expect(viewport.scrollTop).toBe(90);
 });

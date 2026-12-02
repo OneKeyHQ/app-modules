@@ -100,6 +100,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       sidecarLayout,
       topOverlay: _topOverlay,
       topScrollEdgeEffect: _topScrollEdgeEffect,
+      scrollEnabled = true,
       webScrollHost,
       webStickyInset: inputStickyInset = 0,
       scrollPositionThresholds: _scrollPositionThresholds,
@@ -353,10 +354,12 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
     const scrollOptionsRef = useRef({
       stickyInset: webStickyInset,
       ownsRefresh: webScrollHost === undefined,
+      scrollEnabled,
     });
     scrollOptionsRef.current = {
       stickyInset: webStickyInset,
       ownsRefresh: webScrollHost === undefined,
+      scrollEnabled,
     };
 
     useEffect(() => {
@@ -378,6 +381,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
             {
               scrollHost: resolvedScrollHost as HTMLElement | undefined,
               contentBounds: contentBounds ?? undefined,
+              ownsScrollViewport: webScrollHost === undefined,
               ...scrollOptionsRef.current,
             }
           )
@@ -385,6 +389,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       if (!engine) return;
       host.style.height = '';
       engineRef.current = engine;
+      engine.setUserScrollEnabled(scrollOptionsRef.current.scrollEnabled);
       appliedSnapshotRef.current = snapshotRef.current;
       const initial = initialScrollRef.current;
       if (initial && !didApplyInitialScroll.current) {
@@ -406,7 +411,12 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       resolvedScrollHost,
       contentBounds,
       useSlotLayout,
+      webScrollHost,
     ]);
+
+    useLayoutEffect(() => {
+      engineRef.current?.setUserScrollEnabled(scrollEnabled);
+    }, [scrollEnabled]);
 
     useEffect(() => {
       engineRef.current?.setStickyInset(webStickyInset);
@@ -682,7 +692,15 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
         {webScrollHost === undefined ? (
           <View
             ref={setScrollHostRef}
-            style={{ position: 'absolute', inset: 0, overflow: 'scroll' }}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              // Slot lists support vertical scrolling. Reserving its gutter
+              // keeps wrapping and the bottom offset stable during locking.
+              overflowX: 'hidden',
+              overflowY: 'scroll',
+              scrollbarGutter: 'stable',
+            } as never}
           >
             {scrollContent}
           </View>

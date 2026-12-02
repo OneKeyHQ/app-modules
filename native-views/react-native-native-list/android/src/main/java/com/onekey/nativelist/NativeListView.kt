@@ -210,7 +210,22 @@ class NativeListView(
   var keyboardDismissMode = NativeListKeyboardDismissMode.NONE
   var keyboardShouldPersistTaps = NativeListKeyboardShouldPersistTaps.NEVER
   private val density = resources.displayMetrics.density
+  private var userScrollEnabled = true
   private val recyclerView = object : RecyclerView(context) {
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+      (userScrollEnabled || event.actionMasked == MotionEvent.ACTION_CANCEL) &&
+        super.onInterceptTouchEvent(event)
+
+    override fun onTouchEvent(event: MotionEvent): Boolean =
+      (userScrollEnabled || event.actionMasked == MotionEvent.ACTION_CANCEL) &&
+        super.onTouchEvent(event)
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean =
+      userScrollEnabled && super.onGenericMotionEvent(event)
+
+    override fun fling(velocityX: Int, velocityY: Int): Boolean =
+      userScrollEnabled && super.fling(velocityX, velocityY)
+
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
       if (isLayoutSuppressed) {
         setMeasuredDimension(measuredWidth, measuredHeight)
@@ -2165,6 +2180,9 @@ class NativeListView(
         }
       }
     }
+    refreshLayout.setOnChildScrollUpCallback { _, _ ->
+      !userScrollEnabled || recyclerView.canScrollVertically(-1)
+    }
     refreshLayout.addView(
       recyclerView,
       LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
@@ -3433,6 +3451,29 @@ class NativeListView(
       manager.width - manager.paddingLeft - manager.paddingRight
     }
 
+  fun setUserScrollEnabled(enabled: Boolean) {
+    if (userScrollEnabled == enabled) return
+    userScrollEnabled = enabled
+    if (!enabled) {
+      val wasRefreshing = refreshLayout.isRefreshing
+      val now = SystemClock.uptimeMillis()
+      val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+      refreshLayout.dispatchTouchEvent(cancel)
+      if (sectionIndexScrubbing) sectionIndexView.dispatchTouchEvent(cancel)
+      cancel.recycle()
+      recyclerView.stopScroll()
+      recyclerView.stopNestedScroll(ViewCompat.TYPE_TOUCH)
+      recyclerView.stopNestedScroll(ViewCompat.TYPE_NON_TOUCH)
+      // SwipeRefreshLayout may accept a pending pull while ending nested scroll.
+      // Cancel only that newly accepted refresh before its animation can notify.
+      if (!wasRefreshing && refreshLayout.isRefreshing) {
+        refreshLayout.isRefreshing = false
+      }
+      finishSectionIndexInteraction(immediately = true)
+    }
+    sectionIndexView.isEnabled = enabled
+  }
+
   fun setRefreshing(refreshing: Boolean) {
     refreshLayout.isRefreshing = refreshing
     config = config?.copy(refreshing = refreshing)
@@ -3664,6 +3705,7 @@ class NativeListView(
   }
 
   private fun selectSectionIndex(index: Int, interacting: Boolean) {
+    if (!userScrollEnabled) return
     val entry = sectionIndexEntries.getOrNull(index) ?: return
     val changed = sectionIndexView.activeIndex != index
     sectionIndexScrubbing = interacting
