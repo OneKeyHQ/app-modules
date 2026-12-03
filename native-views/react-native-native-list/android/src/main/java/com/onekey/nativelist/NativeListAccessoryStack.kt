@@ -37,6 +37,7 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
   private val trailingIcons = List(2) { OneKeyIconView(context) }
   private val checkbox = OneKeyCheckboxView(context)
   private val spinner = ProgressBar(context)
+  private val legacyOrder: List<View> = trailingViews + trailingIcons + listOf(checkbox, spinner)
   private var boundCheckboxData: JSONObject? = null
   private val semanticValueViews = mutableListOf<TextView>()
   private val segmentedValuePairs = mutableMapOf<TextView, JSONObject>()
@@ -107,10 +108,7 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
   init {
     orientation = VERTICAL
     gravity = Gravity.END or Gravity.CENTER_VERTICAL
-    trailingViews.forEach { addView(it) }
-    trailingIcons.forEach { addView(it) }
-    addView(checkbox)
-    addView(spinner)
+    legacyOrder.forEach { addView(it) }
   }
 
   fun bind(
@@ -143,13 +141,24 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
     }
     val kinds =
       (0 until descriptors.length()).map { descriptors.getJSONObject(it).optString("kind") }
+    val explicitDirection = nativeListExplicitTrailingDirection(style) != null
+    val descriptorOrder = if (explicitDirection) mutableListOf<View>() else null
+    val gap = if (style.has("trailingGap")) styleDp(style.optDouble("trailingGap")) else null
     orientation = if (horizontal) HORIZONTAL else VERTICAL
     gravity = Gravity.END or Gravity.CENTER_VERTICAL
     // Legacy: trailing text uses primaryText, never the selector checkbox fill.
     trailingViews.forEach { it.setTextColor(primaryText) }
-    bindAccessories(item, descriptors, theme, checkboxState)
-    if (horizontal && "checkbox" in kinds)
-      (checkbox.layoutParams as LayoutParams).marginStart = dp(12)
+    bindAccessories(item, descriptors, theme, checkboxState, descriptorOrder)
+    setControlOrder(descriptorOrder)
+    if (horizontal && "checkbox" in kinds) {
+      val params = checkbox.layoutParams as LayoutParams
+      val visible = descriptorOrder?.filter { it.visibility != GONE }
+      if (gap == null && visible != null && visible.firstOrNull() === checkbox) {
+        if (visible.size > 1) params.marginEnd = dp(12)
+      } else {
+        params.marginStart = dp(12)
+      }
+    }
     for ((index, key) in listOf("value", "valueSecondary").withIndex()) {
       style.optJSONObject(key)?.let { value ->
         semanticValueViews.getOrNull(index)?.let { view ->
@@ -160,16 +169,13 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
         }
       }
     }
-    val direction = style.optString("trailingDirection")
-    val alignsExplicitly = direction == "horizontal" || direction == "vertical"
-    val gap = if (style.has("trailingGap")) styleDp(style.optDouble("trailingGap")) else null
-    if (alignsExplicitly || gap != null) {
+    if (explicitDirection || gap != null) {
       var previous = false
       for (i in 0 until childCount) {
         val v = getChildAt(i)
         if (v.visibility != GONE) {
           val params = v.layoutParams as LayoutParams
-          if (alignsExplicitly)
+          if (explicitDirection)
             params.gravity = if (horizontal) Gravity.CENTER_VERTICAL else Gravity.END
           if (gap != null) {
             val margin = if (previous) gap else 0
@@ -190,6 +196,14 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
       if ((0 until childCount).any { getChildAt(it).visibility != GONE }) VISIBLE else GONE
 
     } finally { iconUpdate.finish() }
+  }
+
+  private fun setControlOrder(descriptorOrder: List<View>?) {
+    val ordered = descriptorOrder?.distinct()
+    val order = if (ordered == null) legacyOrder else ordered + legacyOrder.filterNot { it in ordered }
+    if (order.indices.any { getChildAt(it) !== order[it] }) {
+      order.forEach(::bringChildToFront)
+    }
   }
 
   fun updateSelection(
@@ -308,15 +322,16 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
 
   private fun bindAccessories(
     item: NativeListItem,
-    accessories: JSONArray?,
+    accessories: JSONArray,
     theme: JSONObject?,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
+    descriptorOrder: MutableList<View>?,
   ) {
-    if (accessories == null) return
     var textIndex = 0
     for (index in 0 until minOf(2, accessories.length())) {
       val accessory = accessories.getJSONObject(index)
-      when (accessory.optString("kind")) {
+      val actionSlot = if (descriptorOrder == null) textIndex else index
+      val control = when (accessory.optString("kind")) {
         "button" -> {
           if (textIndex !in trailingViews.indices) continue
           val view = trailingViews[textIndex]
@@ -393,6 +408,7 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
               }
           }
           textIndex++
+          view
         }
         "value" -> {
           showTrailing(
@@ -402,7 +418,7 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
           )
           semanticValueViews.add(trailingViews[textIndex])
           applyValueSegments(trailingViews[textIndex], accessory.optJSONArray("textSegments"))
-          textIndex++
+          trailingViews[textIndex++]
         }
         "valuePair" -> {
           showTrailingValuePair(textIndex, accessory, theme)
@@ -421,15 +437,21 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
             }
           }
           segmentedValuePairs[trailingViews[textIndex]] = accessory
-          semanticValueViews.add(trailingViews[textIndex++])
+          val view = trailingViews[textIndex++]
+          semanticValueViews.add(view)
+          view
         }
-        "checkbox" -> bindCheckbox(item, accessory, checkboxState)
+        "checkbox" -> {
+          bindCheckbox(item, accessory, checkboxState)
+          if (accessory.optBoolean("loading")) spinner else checkbox
+        }
         "radio" ->
           showTrailing(
             textIndex++,
             if (accessory.optBoolean("checked")) "●" else "○",
             true,
             accessory.optString("actionKey").takeUnless { accessory.optBoolean("disabled", false) },
+            actionSlot = actionSlot,
           )
         "switch" ->
           showTrailing(
@@ -437,6 +459,7 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
             if (accessory.optBoolean("value")) "ON" else "OFF",
             true,
             accessory.optString("actionKey").takeUnless { accessory.optBoolean("disabled", false) },
+            actionSlot = actionSlot,
           )
         "chevron" ->
           showTrailingIcon(
@@ -447,12 +470,12 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
               if (optString("actionKey").isEmpty()) put("actionKey", "press")
             },
             theme,
+            actionSlot,
           )
-        "menu" -> showTrailingMenu(textIndex++, accessory.optString("actionKey"))
+        "menu" -> showTrailingMenu(textIndex++, accessory.optString("actionKey"), actionSlot)
         "drag" -> {
-          val handleIndex = textIndex++
           showTrailingIcon(
-            handleIndex,
+            textIndex++,
             item,
             // ListItem draws the handle as a medium tertiary IconButton.
             JSONObject(accessory.toString()).apply {
@@ -460,14 +483,16 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
               put("buttonStyle", "tertiary")
             },
             theme,
-          )
-          trailingIcons.getOrNull(handleIndex)?.setTag(R.id.onekey_native_list_reorder_handle, true)
+            actionSlot,
+          )?.apply { setTag(R.id.onekey_native_list_reorder_handle, true) }
         }
-        "icon" -> showTrailingIcon(textIndex++, item, accessory, theme)
-        "spinner" -> spinner.visibility = VISIBLE
+        "icon" -> showTrailingIcon(textIndex++, item, accessory, theme, actionSlot)
+        "spinner" -> spinner.apply { visibility = VISIBLE }
         "progress" ->
           showTrailing(textIndex++, "${(accessory.optDouble("value") * 100).toInt()}%", false)
+        else -> null
       }
+      if (control != null) descriptorOrder?.add(control)
     }
   }
 
@@ -561,8 +586,9 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
     primary: Boolean,
     actionKey: String? = null,
     textColor: Int? = null,
-  ) {
-    if (index !in trailingViews.indices || value.isEmpty()) return
+    actionSlot: Int = index,
+  ): NativeListTextView? {
+    if (index !in trailingViews.indices || value.isEmpty()) return null
     val view = trailingViews[index]
     view.maxLines = 1
     view.text = value
@@ -580,9 +606,10 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
       view.setOnClickListener {
         (tag as? NativeListItem)
           ?.takeUnless { item -> item.json.optBoolean("disabled", false) }
-          ?.let { item -> emitAction(item, clickActionKey, null, view, "trailingAccessory", index) }
+          ?.let { item -> emitAction(item, clickActionKey, null, view, "trailingAccessory", actionSlot) }
       }
     }
+    return view
   }
 
   private fun showTrailingValuePair(index: Int, accessory: JSONObject, theme: JSONObject?) {
@@ -693,10 +720,8 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
     view.text = value
   }
 
-  private fun showTrailingMenu(index: Int, actionKey: String) {
-    showTrailing(index, "⋮", true, actionKey)
-    if (index !in trailingViews.indices) return
-    trailingViews[index].apply {
+  private fun showTrailingMenu(index: Int, actionKey: String, actionSlot: Int): View? =
+    showTrailing(index, "⋮", true, actionKey, actionSlot = actionSlot)?.apply {
       gravity = Gravity.CENTER
       textSize = sp(20f)
       layoutParams =
@@ -705,7 +730,6 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
             marginStart = dp(8)
         }
     }
-  }
 
   private fun accessoryTextColor(tone: String, defaultTone: String, theme: JSONObject?): Int =
     when (tone.ifEmpty { defaultTone }) {
@@ -720,8 +744,9 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
     item: NativeListItem,
     data: JSONObject,
     theme: JSONObject?,
-  ) {
-    if (index !in trailingIcons.indices) return
+    actionSlot: Int,
+  ): OneKeyIconView? {
+    if (index !in trailingIcons.indices) return null
     val icon = trailingIcons[index]
     icon.iconName = data.optString("name")
     icon.tintColor = safeColor(data.optString("tintColor"), iconSubduedColor)
@@ -817,9 +842,10 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
     val actionKey = data.optString("actionKey")
     if (icon.isEnabled && actionKey.isNotEmpty()) {
       icon.setOnClickListener {
-        emitAction(item, actionKey, null, icon, "trailingAccessory", index)
+        emitAction(item, actionKey, null, icon, "trailingAccessory", actionSlot)
       }
     }
+    return icon
   }
 
   private fun applyValueSegments(

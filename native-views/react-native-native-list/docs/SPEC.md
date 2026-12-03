@@ -226,13 +226,15 @@ Status: implemented in the iOS, Android and Web renderers.
 stack to `'horizontal'` or `'vertical'` on iOS, Android and Web. Horizontal
 accessories align on a shared vertical centerline. Vertical accessories align
 at the trailing edge. The explicit direction takes precedence over legacy
-layout rules, regardless of icon names or accessory kinds. Accessory order,
-internal layout, actions and drag activation stay independent. The same stack
-geometry applies to measurement and rendering. `style.trailingGap` overrides
+layout rules, regardless of icon names or accessory kinds. In explicit layouts,
+controls follow the `trailing` descriptor order on both axes. A loading
+checkbox keeps the position of its descriptor. Accessory internal layout,
+action slots and drag activation stay independent. Title measurement uses the
+actual accessory stack width in explicit layouts. `style.trailingGap` overrides
 the stack spacing along the chosen axis. In the absence of a gap override,
 the renderer uses its default spacing for that axis.
 
-Omitting the field retains each platform's existing layout and spacing for
+Omitting the field retains each platform's existing layout, spacing and order for
 all accessories. This includes the native horizontal layouts for
 `value` + `checkbox`, `valuePair` + `menu`, `valuePair` + a `DotVerSolid`
 icon with `actionKey: 'menu'`, `valuePair` + `chevron`, an actionless
@@ -245,8 +247,8 @@ clearing the style restores legacy behavior when the new style omits the
 direction. The field uses the existing JSON transport.
 
 Focused conformance checks cover both directions, omission and restoration
-after updates, independent icon/drag actions, and spacing and measurement
-along the selected axis.
+after updates, mixed-control order and loading placement, independent action
+slots and drag actions, and spacing and measurement along the selected axis.
 
 ### Message layout and leading fallback visuals
 

@@ -551,8 +551,8 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
   }
 
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-    val ratio = currentItem?.json?.optJSONObject("style")
-      ?.optDouble("leadingContentMaxWidthRatio", Double.NaN) ?: Double.NaN
+    val style = currentItem?.json?.optJSONObject("style")
+    val ratio = style?.optDouble("leadingContentMaxWidthRatio", Double.NaN) ?: Double.NaN
     titleLine.leadingTextMaxWidth =
       if (ratio.isFinite() && ratio > 0.0 && ratio <= 1.0 && leadingFrame.parent === this) {
         val inner = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight)
@@ -612,6 +612,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     if (
       item.hasExplicitHeight &&
         item.json.optString("presentation") == "networkSelector" &&
+        nativeListExplicitTrailingDirection(style) == null &&
         trailingColumn.hasCheckbox &&
         trailingColumn.parent === this
     ) {
@@ -788,7 +789,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
           trailingStyle,
           sourceScale,
           checkboxState,
-          horizontal = trailingStyle.optString("trailingDirection") != "vertical",
+          horizontal = nativeListExplicitTrailingDirection(trailingStyle) != "vertical",
         )
       }
       return
@@ -1023,7 +1024,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
               actionKey = accessory.optString("actionKey"),
             )
           },
-          trailingDirection = trailingStyle.optString("trailingDirection"),
+          trailingDirection = nativeListExplicitTrailingDirection(trailingStyle).orEmpty(),
         ),
     )
     trailingColumn.endInset?.let { setPadding(paddingLeft, paddingTop, it, paddingBottom) }
