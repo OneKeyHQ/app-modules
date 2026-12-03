@@ -5111,17 +5111,32 @@ describe.each([true, false])(
     });
 
     if (!development) {
-      it('omits only the invalid theme colors in production', () => {
+      it('keeps a named text color on a dark list in production', () => {
+        // Web resolves a missing text color to its dark default, which would
+        // hide the titles on this background.
+        const dark = {
+          ...theme,
+          rowBackground: '#111111',
+          primaryText: 'white',
+          accent: 'rgba(255, 255, 255, 0.93)',
+          separator: 'rgba(255, 255, 255, 0.13)',
+        };
+        expect(validateSnapshot({ ...snapshot(), theme: dark }).theme).toEqual(
+          dark
+        );
+      });
+
+      it('still omits a background that is not hex in production', () => {
         const accepted = validateSnapshot({
           ...snapshot(),
-          theme: { ...theme, separator: 'red', accent: 'rgba(0,0,0,1)' },
+          theme: { ...theme, subduedBackground: 'red' },
         });
         expect(accepted.theme).toEqual({
           ...theme,
-          separator: undefined,
-          accent: undefined,
+          subduedBackground: undefined,
         });
-        expect(accepted.theme).not.toHaveProperty('separator');
+        expect(accepted.theme).not.toHaveProperty('subduedBackground');
+        expect(accepted.theme?.separator).toBe('#ffffff22');
       });
 
       it('omits list style values outside their bounds in production', () => {

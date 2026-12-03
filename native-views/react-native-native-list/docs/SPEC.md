@@ -1059,10 +1059,13 @@ square of 1...40 logical units. Image headers are string dictionaries, never
 interpreted as geometry. Unsafe object graphs are rejected before normalization.
 
 The snapshot `theme` and `listStyle` follow their own contracts, not row
-decoration rules. Production keeps every `#RRGGBB`/`#RRGGBBAA` theme color,
-including `separator` (a color here, unlike a row's boolean `separator`), and
-keeps `listStyle.groupCornerRadius` and the separator style's `inset` and
-`color` within their development bounds; only invalid values are omitted.
+decoration rules. Production applies the decoration color rules to the theme:
+a `*Background` value must be `#RRGGBB` or `#RRGGBBAA`, and the other theme
+colors keep their format, so Web themes may use CSS colors such as `white`.
+`theme.separator` is a color (unlike a row's boolean `separator`) and is kept
+like the other theme colors. Production keeps `listStyle.groupCornerRadius` and
+the separator style's `inset` and `color` within their development bounds.
+Only invalid values are omitted.
 Before this rule, production dropped `theme.separator` and the whole list
 style, so native renderers drew the `#E0E0E0` fallback for wallet-group
 borders and row separators while development showed the theme color.

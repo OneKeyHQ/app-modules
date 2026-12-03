@@ -4696,18 +4696,19 @@ function isBoundedStyleNumber(value: unknown, max: number): value is number {
   );
 }
 
-// The theme and the list style are list-level maps with contracts of their
-// own, so row decoration rules do not apply to them: a row's boolean
-// `separator` flag says nothing about the theme's `separator` color.
+// The theme keeps the decoration color rules: a `*Background` must be hex,
+// and the other colors keep their format, so Web themes can use CSS colors
+// such as `white`. Only `separator` is set aside, because those rules read
+// that name as a row's boolean flag; in the theme it is a color.
 function sanitizeThemeForProduction(
   theme: NativeListTheme
 ): NativeListTheme | undefined {
   if (!isRecord(theme)) return undefined;
-  const next: Record<string, string> = {};
-  Object.entries(theme).forEach(([key, value]) => {
-    if (typeof value === 'string' && HEX_COLOR_PATTERN.test(value))
-      next[key] = value;
-  });
+  const { separator, ...colors } = theme;
+  const next = {
+    ...(sanitizeDecoration(colors, 'theme') as Record<string, unknown>),
+  };
+  if (typeof separator === 'string') next.separator = separator;
   return next as NativeListTheme;
 }
 
