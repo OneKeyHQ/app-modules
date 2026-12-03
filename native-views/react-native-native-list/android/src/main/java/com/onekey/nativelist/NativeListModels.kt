@@ -198,7 +198,9 @@ internal fun nativeListIdentityTrailingIsHorizontal(
     (kinds == listOf("icon", "icon") &&
       first.name == "PencilOutline" &&
       second.name == "DragOutline") ||
-    (kinds == listOf("icon", "drag") && first.name == "PencilOutline")
+    (kinds == listOf("icon", "drag") &&
+      (first.name == "PencilOutline" ||
+        (first.name == "DeleteOutline" && first.actionKey.isNotEmpty())))
 }
 
 internal fun resolveNativeListSelectorBackgroundColor(

@@ -119,12 +119,13 @@ function appendAccessories(
     'ok-native-list-accessories'
   );
 
-  // ListItem's rename + drag pair sits in <XStack gap="$6">; iOS and Android
-  // lay the same pair out natively.
+  // ListItem spaces the action and drag handle by 24px.
   if (
     accessories.length === 2 &&
     accessories[0].kind === 'icon' &&
-    accessories[0].name === 'PencilOutline' &&
+    (accessories[0].name === 'PencilOutline' ||
+      (accessories[0].name === 'DeleteOutline' &&
+        !!accessories[0].actionKey)) &&
     accessories[1].kind === 'drag'
   )
     container.style.gap = '24px';

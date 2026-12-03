@@ -222,8 +222,11 @@ Identity trailing accessories stack vertically, except for the pairs every
 platform lays out side by side: `value` + `checkbox`, `valuePair` + `menu`,
 `valuePair` + an `icon` named `DotVerSolid` whose `actionKey` is `menu`,
 `valuePair` + `chevron`, a `RefreshCcwOutline` icon without an action key +
-`chevron`, and a `PencilOutline` icon followed by a `DragOutline` icon or a
-`drag` accessory. iOS decides this in
+`chevron`, a `PencilOutline` icon followed by a `DragOutline` icon or a
+`drag` accessory, and an actionable `DeleteOutline` icon followed by a
+`drag` accessory. The delete and drag controls share a centerline and use the
+same default spacing as rename and drag. The delete action and drag activation
+remain independent. iOS decides this in
 `configureTrailingStack`; Android in `nativeListIdentityTrailingIsHorizontal`
 (JVM test `NativeListIdentityTrailingAxisTest`). The `valuePair` + menu-icon
 pair is the Swap token selector's balance column and row menu; stacking it

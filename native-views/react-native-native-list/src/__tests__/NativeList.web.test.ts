@@ -9190,7 +9190,10 @@ describe('ListItem parity styles', () => {
     ).not.toThrow();
   });
 
-  it('spaces the rename + drag pair like ListItem on Web', () => {
+  it.each([
+    ['PencilOutline', 'rename'],
+    ['DeleteOutline', 'remove'],
+  ])('spaces %s and the drag handle like ListItem on Web', (name, actionKey) => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');
     document.body.append(host);
@@ -9199,7 +9202,7 @@ describe('ListItem parity styles', () => {
       linear([
         siteRow({
           trailing: [
-            { kind: 'icon', name: 'PencilOutline', actionKey: 'rename' },
+            { kind: 'icon', name, actionKey },
             { kind: 'drag' },
           ],
         }),

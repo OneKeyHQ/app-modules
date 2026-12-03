@@ -921,6 +921,23 @@ final class NativeListLifecycleTests: XCTestCase {
     XCTAssertEqual(missingRects[0].midY, missingRects[1].midY, accuracy: 1)
     XCTAssertEqual(missingRects[1].minX - missingRects[0].maxX, 12, accuracy: 0.5)
     XCTAssertEqual(missingRects[1].maxX, cell.bounds.maxX - 12, accuracy: 0.5)
+    let remove: [String: Any] = ["key": "remove", "type": "identity",
+      "title": "NEAR", "height": 56,
+      "leading": ["kind": "token", "fallbackIcon": ["name": "CryptoCoinOutline"]],
+      "trailing": [
+        ["kind": "icon", "name": "DeleteOutline", "actionKey": "remove",
+          "buttonStyle": "tertiary"],
+        ["kind": "drag"],
+      ]]
+    try bind(remove, height: 56)
+    XCTAssertEqual(trailing.axis, .horizontal)
+    let removeControls = trailing.arrangedSubviews.filter { !$0.isHidden }
+    XCTAssertEqual(removeControls.count, 2)
+    let removeRects = removeControls.map { $0.convert($0.bounds, to: cell) }
+    XCTAssertTrue(removeRects.allSatisfy { $0.minY >= 0 && $0.maxY <= 56 })
+    XCTAssertEqual(removeRects[0].midY, removeRects[1].midY, accuracy: 1)
+    XCTAssertLessThan(removeRects[0].maxX, removeRects[1].minX)
+
     try bind(detail, height: 60)
     XCTAssertEqual(trailing.axis, .horizontal)
     try bind(["key": "plain", "type": "identity", "title": "Plain", "height": 56,
