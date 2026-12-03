@@ -237,6 +237,8 @@ the renderer uses its default spacing for that axis.
 On Android, explicitly horizontal accessories keep disjoint hit regions.
 The renderer increases an inter-control gap only when the controls' margins
 would otherwise make their hit regions overlap.
+On Web, explicitly vertical stacks keep icon control hit regions disjoint
+and use the configured stack gap between their button frames.
 
 Omitting the field retains each platform's existing layout, spacing and order for
 all accessories. This includes the native horizontal layouts for

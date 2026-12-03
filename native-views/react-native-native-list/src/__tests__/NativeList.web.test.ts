@@ -9262,6 +9262,47 @@ describe('ListItem parity styles', () => {
     }
   });
 
+  it('cancels vertical icon overhang only when trailing accessories stack', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const row = siteRow({
+      height: 112,
+      trailing: [
+        {
+          kind: 'icon',
+          name: 'PencilOutline',
+          actionKey: 'rename',
+          buttonStyle: 'tertiary',
+        },
+        {
+          kind: 'icon',
+          name: 'DeleteOutline',
+          actionKey: 'remove',
+          buttonStyle: 'tertiary',
+        },
+      ],
+      style: { trailingDirection: 'vertical' },
+    });
+    const engine = new NativeListWebEngine(host, linear([row]), {}, false);
+    const iconMargins = () =>
+      Array.from(
+        host.querySelectorAll<HTMLElement>(
+          '.ok-native-list-accessories > .ok-native-list-icon-button'
+        ),
+        (button) => button.style.marginBlock
+      );
+    try {
+      expect(iconMargins()).toEqual(['0px', '0px']);
+      engine.applyPatches([
+        { type: 'identity', key: row.key, changes: { style: null } },
+      ]);
+      expect(iconMargins()).toEqual(['', '']);
+    } finally {
+      engine.destroy();
+    }
+  });
+
   it('insets a bordered leading image by the border on Web', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');

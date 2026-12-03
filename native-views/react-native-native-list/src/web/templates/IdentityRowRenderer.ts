@@ -164,6 +164,13 @@ function appendAccessories(
   let valueIndex = 0;
   accessories.forEach((accessory, slot) => {
     const element = primitives.accessory(row.key, accessory, slot);
+    if (
+      direction === 'vertical' &&
+      element.classList.contains('ok-native-list-icon-button')
+    ) {
+      // Keep the icon hit targets from overlapping along the stack.
+      element.style.marginBlock = '0px';
+    }
     if (accessory.kind === 'value' || accessory.kind === 'valuePair') {
       tagSlot(element, valueIndex++ === 0 ? 'value' : 'valueSecondary');
     }
