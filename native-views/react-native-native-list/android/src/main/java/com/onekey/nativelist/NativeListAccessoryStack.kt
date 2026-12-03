@@ -170,7 +170,7 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
       }
     }
     if (explicitDirection || gap != null) {
-      var previous = false
+      var previous: LayoutParams? = null
       for (i in 0 until childCount) {
         val v = getChildAt(i)
         if (v.visibility != GONE) {
@@ -178,10 +178,14 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
           if (explicitDirection)
             params.gravity = if (horizontal) Gravity.CENTER_VERTICAL else Gravity.END
           if (gap != null) {
-            val margin = if (previous) gap else 0
+            val margin = if (previous != null) gap else 0
             if (horizontal) params.marginStart = margin else params.topMargin = margin
           }
-          previous = true
+          if (explicitDirection && horizontal && previous != null) {
+            // Keep source icon outsets from crossing into the adjacent control's hit area.
+            params.marginStart = maxOf(params.marginStart, -previous.marginEnd)
+          }
+          previous = params
         }
       }
     }

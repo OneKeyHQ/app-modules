@@ -234,6 +234,10 @@ actual accessory stack width in explicit layouts. `style.trailingGap` overrides
 the stack spacing along the chosen axis. In the absence of a gap override,
 the renderer uses its default spacing for that axis.
 
+On Android, explicitly horizontal accessories keep disjoint hit regions.
+The renderer increases an inter-control gap only when the controls' margins
+would otherwise make their hit regions overlap.
+
 Omitting the field retains each platform's existing layout, spacing and order for
 all accessories. This includes the native horizontal layouts for
 `value` + `checkbox`, `valuePair` + `menu`, `valuePair` + a `DotVerSolid`
@@ -248,7 +252,8 @@ direction. The field uses the existing JSON transport.
 
 Focused conformance checks cover both directions, omission and restoration
 after updates, mixed-control order and loading placement, independent action
-slots and drag actions, and spacing and measurement along the selected axis.
+slots and drag actions, neighboring icon hit routing, and spacing and
+measurement along the selected axis.
 
 ### Message layout and leading fallback visuals
 

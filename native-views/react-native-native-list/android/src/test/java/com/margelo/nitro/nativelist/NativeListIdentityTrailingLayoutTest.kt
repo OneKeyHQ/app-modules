@@ -1,6 +1,9 @@
 package com.margelo.nitro.nativelist
 
 import android.app.Activity
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.MarginLayoutParams
 import android.widget.FrameLayout
@@ -20,6 +23,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -103,6 +107,52 @@ class NativeListIdentityTrailingLayoutTest {
     assertTrue(loading[0] is ProgressBar)
     assertSame(controls[1], loading[1])
     assertTrue(loading[0].right <= loading[1].left)
+  }
+
+  @Test
+  fun tapsNearAdjacentGlyphEdgesTriggerOnlyTheIntendedAction() {
+    val rename = JSONObject(icon.toString()).put("buttonStyle", "tertiary")
+    val remove = JSONObject("""
+      {"kind":"icon","name":"DeleteOutline","actionKey":"remove","buttonStyle":"tertiary"}
+    """)
+    val accessories = listOf(rename, remove)
+
+    for (gap in listOf(null, 0, 24)) {
+      val stack = bind(accessories, "horizontal", gap)
+      val (first, second) = visibleControls(stack)
+      val actions = mutableListOf<Pair<String, Int?>>()
+      stack.onAction = { key, _, slot, _ -> actions.add(key to slot) }
+      val inset = (first.width - NativeListScale.dp(row.resources, 24)) / 2f
+
+      tap(row, stack.left + first.right - inset - 1, stack.top + (first.top + first.bottom) / 2f)
+      assertEquals("Gap $gap, first glyph", listOf("rename" to 0), actions)
+      tap(row, stack.left + second.left + inset + 1, stack.top + (second.top + second.bottom) / 2f)
+      assertEquals("Gap $gap, second glyph", listOf("rename" to 0, "remove" to 1), actions)
+      assertTrue(first.right <= second.left)
+    }
+
+    val legacy = bind(accessories)
+    val (first, second) = visibleControls(legacy)
+    assertEquals(LinearLayout.VERTICAL, legacy.orientation)
+    assertTrue(first.bottom <= second.top)
+    val legacyPair = bind(listOf(rename, JSONObject().put("kind", "drag")))
+    val (edit, drag) = visibleControls(legacyPair)
+    assertEquals(LinearLayout.HORIZONTAL, legacyPair.orientation)
+    assertEquals(NativeListScale.dp(row.resources, 24) - 2 * NativeListScale.dp(row.resources, 7),
+      drag.left - edit.right)
+  }
+
+  private fun tap(target: View, x: Float, y: Float) {
+    val down = SystemClock.uptimeMillis()
+    for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+      val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+      try {
+        assertTrue(target.dispatchTouchEvent(event))
+      } finally {
+        event.recycle()
+      }
+    }
+    shadowOf(Looper.getMainLooper()).idle()
   }
 
   private fun bind(
