@@ -257,7 +257,7 @@ Each cell describes the same public contract on **Web + iOS + Android**.
 
 | Template | Semantic text roles | Local box/image properties |
 | --- | --- | --- |
-| `identity` | title, subtitle, tertiary, badge, value, valueSecondary | padding, leadingGap, lineGap, titleBadgeGap, trailingGap, image |
+| `identity` | title, subtitle, tertiary, badge, value, valueSecondary | padding, leadingGap, lineGap, titleBadgeGap, trailingGap, trailingDirection, image |
 | `walletGroup` | None; members own their identity styles | padding |
 | `rail` | title, badge, status | padding, leadingGap, titleBadgeGap, trailingGap, image |
 | `activity` | title, description, status, primaryAmount, secondaryAmount | padding, leadingGap, lineGap, titleBadgeGap, trailingGap, image |
@@ -274,6 +274,10 @@ Each cell describes the same public contract on **Web + iOS + Android**.
 visual, gap and title content to a finite fraction in `(0, 1]` of the row's
 inner width. Omission retains the existing width behavior. This lets a
 same-row trailing text button keep its own space while long titles truncate.
+
+`identity.style.trailingDirection` selects a horizontal or vertical accessory
+stack. Omission preserves the platform's legacy layout. See
+[Identity trailing accessory direction](SPEC.md#identity-trailing-accessory-direction).
 
 Market additionally exposes `titleBadgeLayout: inline`, `contentTrailingGap`,
 `subtitleTrailingPadding`, `changeWidth`, `changeHeight`, `changeCornerRadius`, preserving

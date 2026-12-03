@@ -5,11 +5,28 @@ final class NativeListIdentityCell: NativeListRendererCell {
     !["walletSidebar", "networkSelector"].contains(item.data.string("presentation"))
   }
   private class func configureTrailingStack(
-    _ stack: NativeListAccessoryStack, descriptors: [[String: Any]]
+    _ stack: NativeListAccessoryStack, descriptors: [[String: Any]], style: [String: Any],
+    walletSidebar: Bool = false
   ) {
     stack.axis = .vertical
     stack.alignment = .trailing
     stack.spacing = 2
+    switch style.string("trailingDirection") {
+    case "horizontal":
+      stack.axis = .horizontal
+      stack.alignment = .center
+      stack.spacing = 10
+      return
+    case "vertical":
+      return
+    default:
+      if walletSidebar {
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 8
+        return
+      }
+    }
     if descriptors.contains(where: { $0.string("kind") == "checkbox" })
       && descriptors.contains(where: { $0.string("kind") == "value" })
     {
@@ -78,7 +95,7 @@ final class NativeListIdentityCell: NativeListRendererCell {
       let leadingGap = CGFloat(style.double("leadingGap", default: 12))
       let accessories = item.data.dictionaries("trailing")
       let trailing = NativeListAccessoryStack(frame: .zero)
-      configureTrailingStack(trailing, descriptors: accessories)
+      configureTrailingStack(trailing, descriptors: accessories, style: style)
       trailing.bind(
         item, descriptors: accessories, theme: theme, style: style,
         defaultSpacing: trailing.spacing, checkboxState: { _, _, fallback in fallback }, fonts: fonts)
@@ -673,13 +690,13 @@ final class NativeListIdentityCell: NativeListRendererCell {
       }
       let accessories = item.data.dictionaries("trailing")
       if !accessories.isEmpty {
-        trailingStack.axis = .horizontal
-        trailingStack.alignment = .center
-        trailingStack.spacing = 8
+        let style = item.data.dictionary("style") ?? [:]
+        Self.configureTrailingStack(
+          trailingStack, descriptors: accessories, style: style, walletSidebar: true)
         root.addArrangedSubview(trailingStack)
         trailingStack.bind(
-          item, descriptors: accessories, theme: theme,
-          style: item.data.dictionary("style") ?? [:], defaultSpacing: 8,
+          item, descriptors: accessories, theme: theme, style: style,
+          defaultSpacing: trailingStack.spacing,
           checkboxState: checkboxState, fonts: fonts)
       }
       return
@@ -898,9 +915,10 @@ final class NativeListIdentityCell: NativeListRendererCell {
     }
     root.addArrangedSubview(trailingStack)
     let accessories = item.data.dictionaries("trailing")
-    Self.configureTrailingStack(trailingStack, descriptors: accessories)
+    let style = item.data.dictionary("style") ?? [:]
+    Self.configureTrailingStack(trailingStack, descriptors: accessories, style: style)
     trailingStack.bind(
-      item, descriptors: accessories, theme: theme, style: item.data.dictionary("style") ?? [:],
+      item, descriptors: accessories, theme: theme, style: style,
       defaultSpacing: trailingStack.spacing, checkboxState: checkboxState, fonts: fonts)
     // Legacy kept the (possibly empty) trailing stack arranged, so the text column always
     // ends 12 points before the trailing edge inset.

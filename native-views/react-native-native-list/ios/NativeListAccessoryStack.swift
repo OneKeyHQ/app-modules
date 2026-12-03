@@ -272,7 +272,11 @@ final class NativeListAccessoryStack: UIStackView {
     accessoryButtons.forEach {
       $0.setTitleColor(nativeListColor(theme, "primaryText", "#202020"), for: .normal)
     }
-    bindAccessories(item, descriptors, theme, checkboxState)
+    let direction = style.string("trailingDirection")
+    let descriptorOrder = bindAccessories(
+      item, descriptors, theme, checkboxState,
+      usesDescriptorOrder: direction == "horizontal" || direction == "vertical")
+    setControlOrder(descriptorOrder)
     for (index, key) in ["value", "valueSecondary"].enumerated() {
       if let value = style.dictionary(key), semanticValueButtons.indices.contains(index) {
         applyStyledButton(semanticValueButtons[index], value)
@@ -370,16 +374,32 @@ final class NativeListAccessoryStack: UIStackView {
   @objc private func checkboxPressed() {
     if let action = checkboxAction { onAction?(action.0, checkboxButton, nil, action.1) }
   }
+
+  private func setControlOrder(_ descriptorOrder: [UIView]) {
+    var order = descriptorOrder
+    let legacyOrder: [UIView] = accessoryButtons + [checkboxButton, spinner]
+    order.append(contentsOf: legacyOrder.filter { view in
+      !descriptorOrder.contains(where: { $0 === view })
+    })
+    for (index, view) in order.enumerated() where arrangedSubviews[index] !== view {
+      removeArrangedSubview(view)
+      insertArrangedSubview(view, at: index)
+    }
+  }
+
   private func bindAccessories(
     _ item: NativeListItem,
     _ accessories: [[String: Any]],
     _ theme: [String: Any]?,
-    _ checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String
-  ) {
+    _ checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
+    usesDescriptorOrder: Bool
+  ) -> [UIView] {
     var textIndex = 0
+    var ordered: [UIView] = []
     for (slot, accessory) in accessories.prefix(2).enumerated() {
       let controlIndex = textIndex
-      switch accessory.string("kind") {
+      let kind = accessory.string("kind")
+      switch kind {
       case "button":
         showAccessory(
           textIndex, accessory.string("label"),
@@ -474,8 +494,19 @@ final class NativeListAccessoryStack: UIStackView {
         textIndex += 1
       default: break
       }
-      if textIndex > controlIndex { accessoryButtons[controlIndex].tag = slot }
+      if textIndex > controlIndex {
+        let button = accessoryButtons[controlIndex]
+        button.tag = slot
+        if usesDescriptorOrder { ordered.append(button) }
+      } else if usesDescriptorOrder {
+        if kind == "checkbox", !accessory.bool("loading") {
+          if !ordered.contains(checkboxButton) { ordered.append(checkboxButton) }
+        } else if kind == "checkbox" || kind == "spinner" {
+          if !ordered.contains(spinner) { ordered.append(spinner) }
+        }
+      }
     }
+    return ordered
   }
 
   private func bindCheckbox(

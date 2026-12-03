@@ -218,17 +218,47 @@ legacy iOS asset comparisons, shared alpha semantics and real Web/Electron
 source/lib consumers. This is not full App, balance, transaction or signed
 release acceptance.
 
-Identity trailing accessories stack vertically, except for the pairs every
-platform lays out side by side: `value` + `checkbox`, `valuePair` + `menu`,
-`valuePair` + an `icon` named `DotVerSolid` whose `actionKey` is `menu`,
-`valuePair` + `chevron`, a `RefreshCcwOutline` icon without an action key +
-`chevron`, and a `PencilOutline` icon followed by a `DragOutline` icon or a
-`drag` accessory. iOS decides this in
-`configureTrailingStack`; Android in `nativeListIdentityTrailingIsHorizontal`
-(JVM test `NativeListIdentityTrailingAxisTest`). The `valuePair` + menu-icon
-pair is the Swap token selector's balance column and row menu; stacking it
-clipped both inside the fixed 60dp row on Android.
+### Identity trailing accessory direction
 
+Status: implemented in the iOS, Android and Web renderers.
+
+`identity.style.trailingDirection` optionally sets the outer trailing accessory
+stack to `'horizontal'` or `'vertical'` on iOS, Android and Web. Horizontal
+accessories align on a shared vertical centerline. Vertical accessories align
+at the trailing edge. The explicit direction takes precedence over legacy
+layout rules, regardless of icon names or accessory kinds. In explicit layouts,
+controls follow the `trailing` descriptor order on both axes. A loading
+checkbox keeps the position of its descriptor. Accessory internal layout,
+action slots and drag activation stay independent. Title measurement uses the
+actual accessory stack width in explicit layouts. `style.trailingGap` overrides
+the stack spacing along the chosen axis. In the absence of a gap override,
+the renderer uses its default spacing for that axis.
+
+On Android, explicitly horizontal accessories keep disjoint hit regions.
+The renderer increases an inter-control gap only when the controls' margins
+would otherwise make their hit regions overlap. Tertiary icon action anchors
+continue to use the centered glyph slot when spacing changes.
+On Web, explicitly vertical stacks keep icon control hit regions disjoint
+and use the configured stack gap between their button frames.
+
+Omitting the field retains each platform's existing layout, spacing and order for
+all accessories. This includes the native horizontal layouts for
+`value` + `checkbox`, `valuePair` + `menu`, `valuePair` + a `DotVerSolid`
+icon with `actionKey: 'menu'`, `valuePair` + `chevron`, an actionless
+`RefreshCcwOutline` icon + `chevron`, and `PencilOutline` followed by
+`DragOutline` or a `drag` accessory.
+
+The field belongs to the Identity style in snapshots and row-style patches.
+The detailed validator accepts only the two direction strings. Replacing or
+clearing the style restores legacy behavior when the new style omits the
+direction. The field uses the existing JSON transport.
+
+Focused conformance checks cover both directions, omission and restoration
+after updates, mixed-control order and loading placement, independent action
+slots and drag actions, neighboring icon hit routing, and spacing and
+measurement along the selected axis.
+
+### Message layout and leading fallback visuals
 
 A `message` row may opt into `bodyLines: 0`; its complete body wraps within its
 existing text area and determines natural height unless an explicit row or

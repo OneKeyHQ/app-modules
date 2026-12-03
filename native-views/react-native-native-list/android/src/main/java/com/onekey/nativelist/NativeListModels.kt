@@ -173,6 +173,9 @@ internal data class NativeListTrailingDescriptor(
   val actionKey: String = "",
 )
 
+internal fun nativeListExplicitTrailingDirection(style: JSONObject?): String? =
+  style?.optString("trailingDirection")?.takeIf { it == "horizontal" || it == "vertical" }
+
 /**
  * Identity trailing accessories stack vertically unless they form one of the
  * pairs every platform lays out side by side. The `valuePair` + `DotVerSolid`
@@ -182,7 +185,12 @@ internal data class NativeListTrailingDescriptor(
  */
 internal fun nativeListIdentityTrailingIsHorizontal(
   accessories: List<NativeListTrailingDescriptor>,
+  trailingDirection: String = "",
 ): Boolean {
+  when (trailingDirection) {
+    "horizontal" -> return true
+    "vertical" -> return false
+  }
   val kinds = accessories.map { it.kind }
   if (kinds.containsAll(listOf("value", "checkbox"))) return true
   if (accessories.size != 2) return false

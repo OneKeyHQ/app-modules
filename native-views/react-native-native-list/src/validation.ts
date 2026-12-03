@@ -282,7 +282,7 @@ const TEXT_STYLE_KEYS_BY_ROW_TYPE: Readonly<
 const EXTRA_STYLE_KEYS_BY_ROW_TYPE: Readonly<
   Partial<Record<RowModel['type'], readonly string[]>>
 > = {
-  identity: ['leadingContentMaxWidthRatio'],
+  identity: ['leadingContentMaxWidthRatio', 'trailingDirection'],
   market: [
     'titleBadgeLayout',
     'contentTrailingGap',
@@ -565,7 +565,8 @@ function assertRowStyle(row: RowModel, path: string): void {
   if (row.type === 'market') return;
   assertBoxStyle(style as RowBoxStyle, `${path}.style`);
   if (row.type === 'identity') {
-    const ratio = (style as IdentityRow['style'])?.leadingContentMaxWidthRatio;
+    const { leadingContentMaxWidthRatio: ratio, trailingDirection } =
+      style as NonNullable<IdentityRow['style']>;
     if (
       ratio !== undefined &&
       (!Number.isFinite(ratio) || ratio <= 0 || ratio > 1)
@@ -574,6 +575,12 @@ function assertRowStyle(row: RowModel, path: string): void {
         `${path}.style.leadingContentMaxWidthRatio`,
         'must be within (0, 1]'
       );
+    if (
+      trailingDirection !== undefined &&
+      trailingDirection !== 'horizontal' &&
+      trailingDirection !== 'vertical'
+    )
+      fail(`${path}.style.trailingDirection`, 'must be horizontal or vertical');
   }
   if (row.type === 'sectionHeader') {
     const sectionStyle = style as Extract<
@@ -4309,6 +4316,13 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
     if (
       key === 'leadingContentMaxWidthRatio' &&
       (typeof item !== 'number' || item <= 0 || item > 1)
+    )
+      continue;
+    if (
+      field === 'style' &&
+      key === 'trailingDirection' &&
+      item !== 'horizontal' &&
+      item !== 'vertical'
     )
       continue;
     const normalized = sanitizeDecoration(

@@ -9190,28 +9190,114 @@ describe('ListItem parity styles', () => {
     ).not.toThrow();
   });
 
-  it('spaces the rename + drag pair like ListItem on Web', () => {
+  it('applies, updates and clears the explicit trailing direction on Web', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');
     document.body.append(host);
+    const onRowAction = jest.fn();
+    const row = siteRow({
+      trailing: [
+        { kind: 'icon', name: 'PencilOutline', actionKey: 'rename' },
+        { kind: 'drag' },
+      ],
+    });
     const engine = new NativeListWebEngine(
       host,
-      linear([
-        siteRow({
-          trailing: [
-            { kind: 'icon', name: 'PencilOutline', actionKey: 'rename' },
-            { kind: 'drag' },
-          ],
-        }),
-      ]),
-      {},
+      linear([row]),
+      { onRowAction },
       false
     );
-    try {
-      const accessories = host.querySelector<HTMLElement>(
+    const accessories = () =>
+      host.querySelector<HTMLElement>(
         '[data-native-list-row-key="site"] .ok-native-list-accessories'
+      )!;
+    const setStyle = (style: IdentityRow['style'] | null) =>
+      engine.applyPatches([
+        { type: 'identity', key: row.key, changes: { style } },
+      ]);
+    const previousElement = global.Element;
+    global.Element = document.defaultView!.Element;
+    try {
+      expect(accessories().style.flexDirection).toBe('');
+      expect(accessories().style.gap).toBe('24px');
+
+      setStyle({ trailingDirection: 'vertical', trailingGap: 6 });
+      expect(accessories().style.flexDirection).toBe('column');
+      expect(accessories().style.alignItems).toBe('flex-end');
+      expect(accessories().style.gap).toBe('6px');
+
+      engine.applyPatches([
+        {
+          type: 'identity',
+          key: row.key,
+          changes: {
+            style: { trailingDirection: 'horizontal', trailingGap: 14 },
+            trailing: [
+              { kind: 'icon', name: 'DeleteOutline', actionKey: 'remove' },
+              { kind: 'drag' },
+            ],
+          },
+        },
+      ]);
+      expect(accessories().style.flexDirection).toBe('row');
+      expect(accessories().style.alignItems).toBe('center');
+      expect(accessories().style.gap).toBe('14px');
+      expect(
+        accessories().querySelector('[data-native-list-reorder-handle]')
+      ).not.toBeNull();
+      accessories()
+        .querySelector<HTMLElement>('[data-native-list-action="remove"]')!
+        .click();
+      expect(onRowAction).toHaveBeenCalledWith(
+        expect.objectContaining({ rowKey: row.key, actionKey: 'remove' })
       );
-      expect(accessories?.style.gap).toBe('24px');
+
+      setStyle(null);
+      expect(accessories().style.flexDirection).toBe('');
+      expect(accessories().style.alignItems).toBe('');
+      expect(accessories().style.gap).toBe('');
+    } finally {
+      engine.destroy();
+      global.Element = previousElement;
+    }
+  });
+
+  it('cancels vertical icon overhang only when trailing accessories stack', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const row = siteRow({
+      height: 112,
+      trailing: [
+        {
+          kind: 'icon',
+          name: 'PencilOutline',
+          actionKey: 'rename',
+          buttonStyle: 'tertiary',
+        },
+        {
+          kind: 'icon',
+          name: 'DeleteOutline',
+          actionKey: 'remove',
+          buttonStyle: 'tertiary',
+        },
+      ],
+      style: { trailingDirection: 'vertical' },
+    });
+    const engine = new NativeListWebEngine(host, linear([row]), {}, false);
+    const iconMargins = () =>
+      Array.from(
+        host.querySelectorAll<HTMLElement>(
+          '.ok-native-list-accessories > .ok-native-list-icon-button'
+        ),
+        (button) => button.style.marginBlock
+      );
+    try {
+      expect(iconMargins()).toEqual(['0px', '0px']);
+      engine.applyPatches([
+        { type: 'identity', key: row.key, changes: { style: null } },
+      ]);
+      expect(iconMargins()).toEqual(['', '']);
     } finally {
       engine.destroy();
     }

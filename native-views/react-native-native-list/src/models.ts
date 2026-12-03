@@ -211,6 +211,7 @@ type TemplateBoxStyle<T extends keyof typeof ROW_BOX_STYLE_KEYS_BY_TYPE> = Pick<
 export type IdentityRowStyle = TemplateBoxStyle<'identity'> &
   Readonly<{
     leadingContentMaxWidthRatio?: number;
+    trailingDirection?: 'horizontal' | 'vertical';
     title?: NativeListTextStyle;
     subtitle?: NativeListTextStyle;
     tertiary?: NativeListTextStyle;
