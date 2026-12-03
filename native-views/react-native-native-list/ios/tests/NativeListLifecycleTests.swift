@@ -921,14 +921,18 @@ final class NativeListLifecycleTests: XCTestCase {
     XCTAssertEqual(missingRects[0].midY, missingRects[1].midY, accuracy: 1)
     XCTAssertEqual(missingRects[1].minX - missingRects[0].maxX, 12, accuracy: 0.5)
     XCTAssertEqual(missingRects[1].maxX, cell.bounds.maxX - 12, accuracy: 0.5)
-    let remove: [String: Any] = ["key": "remove", "type": "identity",
-      "title": "NEAR", "height": 56,
+    var remove: [String: Any] = ["key": "remove", "type": "identity",
+      "title": "NEAR", "height": 100,
       "leading": ["kind": "token", "fallbackIcon": ["name": "CryptoCoinOutline"]],
       "trailing": [
         ["kind": "icon", "name": "DeleteOutline", "actionKey": "remove",
           "buttonStyle": "tertiary"],
         ["kind": "drag"],
       ]]
+    try bind(remove, height: 100)
+    XCTAssertEqual(trailing.axis, .vertical)
+    remove["height"] = 56
+    remove["style"] = ["trailingDirection": "horizontal"]
     try bind(remove, height: 56)
     XCTAssertEqual(trailing.axis, .horizontal)
     let removeControls = trailing.arrangedSubviews.filter { !$0.isHidden }
@@ -937,6 +941,32 @@ final class NativeListLifecycleTests: XCTestCase {
     XCTAssertTrue(removeRects.allSatisfy { $0.minY >= 0 && $0.maxY <= 56 })
     XCTAssertEqual(removeRects[0].midY, removeRects[1].midY, accuracy: 1)
     XCTAssertLessThan(removeRects[0].maxX, removeRects[1].minX)
+
+    var rename = remove
+    rename["trailing"] = [
+      ["kind": "icon", "name": "PencilOutline", "actionKey": "rename",
+        "buttonStyle": "tertiary"],
+      ["kind": "drag"],
+    ]
+    rename["height"] = 100
+    rename["style"] = ["trailingDirection": "vertical", "trailingGap": 6]
+    try bind(rename, height: 100)
+    XCTAssertEqual(trailing.axis, .vertical)
+    XCTAssertEqual(trailing.spacing, 6)
+    rename.removeValue(forKey: "style")
+    try bind(rename, height: 100)
+    XCTAssertEqual(trailing.axis, .horizontal)
+    XCTAssertEqual(trailing.spacing, 10)
+
+    remove.removeValue(forKey: "height")
+    remove["contentHeight"] = "auto"
+    let fonts = NativeListFontFamilies()
+    let horizontalHeight = try XCTUnwrap(NativeListIdentityCell.measure(
+      try NativeListItem(data: remove), width: 386, theme: nil, layout: "linear", fonts: fonts))
+    remove["style"] = ["trailingDirection": "vertical"]
+    let verticalHeight = try XCTUnwrap(NativeListIdentityCell.measure(
+      try NativeListItem(data: remove), width: 386, theme: nil, layout: "linear", fonts: fonts))
+    XCTAssertGreaterThan(verticalHeight, horizontalHeight)
 
     try bind(detail, height: 60)
     XCTAssertEqual(trailing.axis, .horizontal)

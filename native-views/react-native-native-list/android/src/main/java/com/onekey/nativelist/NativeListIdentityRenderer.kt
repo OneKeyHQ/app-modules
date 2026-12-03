@@ -779,15 +779,16 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
         }
       val accessories = item.json.optJSONArray("trailing") ?: JSONArray()
       if (accessories.length() > 0) {
+        val trailingStyle = item.json.optJSONObject("style") ?: JSONObject()
         addView(trailingColumn, wrap().apply { topMargin = dp(4) })
         trailingColumn.bind(
           item,
           accessories,
           theme,
-          item.json.optJSONObject("style") ?: JSONObject(),
+          trailingStyle,
           sourceScale,
           checkboxState,
-          horizontal = true,
+          horizontal = trailingStyle.optString("trailingDirection") != "vertical",
         )
       }
       return
@@ -996,6 +997,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     }
     addView(trailingColumn, wrap())
     val accessories = item.json.optJSONArray("trailing") ?: JSONArray()
+    val trailingStyle = item.json.optJSONObject("style") ?: JSONObject()
     if (
       item.hasExplicitHeight &&
         item.json.optString("presentation") == "networkSelector" &&
@@ -1008,7 +1010,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
       item,
       accessories,
       theme,
-      item.json.optJSONObject("style") ?: JSONObject(),
+      trailingStyle,
       sourceScale,
       checkboxState,
       horizontal =
@@ -1020,7 +1022,8 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
               name = accessory.optString("name"),
               actionKey = accessory.optString("actionKey"),
             )
-          }
+          },
+          trailingDirection = trailingStyle.optString("trailingDirection"),
         ),
     )
     trailingColumn.endInset?.let { setPadding(paddingLeft, paddingTop, it, paddingBottom) }

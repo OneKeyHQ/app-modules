@@ -119,19 +119,27 @@ function appendAccessories(
     'ok-native-list-accessories'
   );
 
-  // ListItem spaces the action and drag handle by 24px.
-  if (
+  const direction = row.style?.trailingDirection;
+  if (direction === 'horizontal') {
+    container.style.flexDirection = 'row';
+    container.style.alignItems = 'center';
+  } else if (direction === 'vertical') {
+    container.style.flexDirection = 'column';
+    container.style.alignItems = 'flex-end';
+    container.style.gap = '2px';
+  } else if (
     accessories.length === 2 &&
     accessories[0].kind === 'icon' &&
-    (accessories[0].name === 'PencilOutline' ||
-      (accessories[0].name === 'DeleteOutline' &&
-        !!accessories[0].actionKey)) &&
+    accessories[0].name === 'PencilOutline' &&
     accessories[1].kind === 'drag'
-  )
+  ) {
+    // ListItem's legacy rename and drag spacing.
     container.style.gap = '24px';
+  }
 
   if (
-    row &&
+    direction !== 'horizontal' &&
+    direction !== 'vertical' &&
     hasExplicitRowHeight(row) &&
     'presentation' in row &&
     row.presentation === 'networkSelector'
@@ -604,6 +612,7 @@ const ROW_BOX_STYLE_KEYS: ReadonlySet<string> = new Set([
   'lineGap',
   'titleBadgeGap',
   'trailingGap',
+  'trailingDirection',
   'image',
 ]);
 function applyIdentityStyle(body: HTMLElement, row: IdentityRow) {

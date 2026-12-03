@@ -3091,6 +3091,34 @@ describe('NativeList style contract', () => {
     );
   });
 
+  it.each(['horizontal', 'vertical'] as const)(
+    'keeps the %s identity trailing direction in snapshots and patches',
+    (trailingDirection) => {
+      const style = { trailingDirection, trailingGap: 8 };
+      expect(validateSnapshot(styled(style)).rows[0]).toMatchObject({ style });
+      expect(
+        validatePatches([
+          { type: 'identity', key: 'btc', changes: { style } },
+        ])[0]
+      ).toMatchObject({ changes: { style } });
+    }
+  );
+
+  it('rejects invalid or out-of-template trailing directions', () => {
+    expect(() =>
+      validateSnapshot(styled({ trailingDirection: 'diagonal' }))
+    ).toThrow('style.trailingDirection: must be horizontal or vertical');
+    expect(() =>
+      validatePatches([
+        {
+          type: 'dataRow',
+          key: 'btc',
+          changes: { style: { trailingDirection: 'vertical' } },
+        },
+      ] as unknown as RowPatch[])
+    ).toThrow('style.trailingDirection');
+  });
+
   it.each([
     ['title', null],
     ['title', 'large'],

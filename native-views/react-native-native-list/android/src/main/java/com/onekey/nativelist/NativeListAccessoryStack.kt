@@ -160,15 +160,21 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
         }
       }
     }
-    if (style.has("trailingGap")) {
+    val direction = style.optString("trailingDirection")
+    val alignsExplicitly = direction == "horizontal" || direction == "vertical"
+    val gap = if (style.has("trailingGap")) styleDp(style.optDouble("trailingGap")) else null
+    if (alignsExplicitly || gap != null) {
       var previous = false
       for (i in 0 until childCount) {
         val v = getChildAt(i)
         if (v.visibility != GONE) {
           val params = v.layoutParams as LayoutParams
-          if (orientation == HORIZONTAL)
-            params.marginStart = if (previous) styleDp(style.optDouble("trailingGap")) else 0
-          else params.topMargin = if (previous) styleDp(style.optDouble("trailingGap")) else 0
+          if (alignsExplicitly)
+            params.gravity = if (horizontal) Gravity.CENTER_VERTICAL else Gravity.END
+          if (gap != null) {
+            val margin = if (previous) gap else 0
+            if (horizontal) params.marginStart = margin else params.topMargin = margin
+          }
           previous = true
         }
       }

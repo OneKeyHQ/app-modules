@@ -182,7 +182,12 @@ internal data class NativeListTrailingDescriptor(
  */
 internal fun nativeListIdentityTrailingIsHorizontal(
   accessories: List<NativeListTrailingDescriptor>,
+  trailingDirection: String = "",
 ): Boolean {
+  when (trailingDirection) {
+    "horizontal" -> return true
+    "vertical" -> return false
+  }
   val kinds = accessories.map { it.kind }
   if (kinds.containsAll(listOf("value", "checkbox"))) return true
   if (accessories.size != 2) return false
@@ -198,9 +203,7 @@ internal fun nativeListIdentityTrailingIsHorizontal(
     (kinds == listOf("icon", "icon") &&
       first.name == "PencilOutline" &&
       second.name == "DragOutline") ||
-    (kinds == listOf("icon", "drag") &&
-      (first.name == "PencilOutline" ||
-        (first.name == "DeleteOutline" && first.actionKey.isNotEmpty())))
+    (kinds == listOf("icon", "drag") && first.name == "PencilOutline")
 }
 
 internal fun resolveNativeListSelectorBackgroundColor(
