@@ -1058,6 +1058,16 @@ existing placeholders, and positive title-image dimensions are clamped to a
 square of 1...40 logical units. Image headers are string dictionaries, never
 interpreted as geometry. Unsafe object graphs are rejected before normalization.
 
+The snapshot `theme` and `listStyle` follow their own contracts, not row
+decoration rules. Production keeps every `#RRGGBB`/`#RRGGBBAA` theme color,
+including `separator` (a color here, unlike a row's boolean `separator`), and
+keeps `listStyle.groupCornerRadius` and the separator style's `inset` and
+`color` within their development bounds; only invalid values are omitted.
+Before this rule, production dropped `theme.separator` and the whole list
+style, so native renderers drew the `#E0E0E0` fallback for wallet-group
+borders and row separators while development showed the theme color.
+Acceptance: `validation.test.ts` checks both environments.
+
 Shared image URI validation accepts the entire `onekey-avatar:` scheme,
 case-insensitively, in snapshots and row patches on iOS, Android and Web. It does
 not restrict the host, version, path, query string or fragment, and preserves the

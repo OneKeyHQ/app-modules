@@ -5068,3 +5068,71 @@ describe.each([true, false])(
     });
   }
 );
+
+describe.each([true, false])(
+  'list-level theme and list style in development=%s',
+  (development) => {
+    const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+    let original: boolean;
+    beforeEach(() => {
+      original = environment.__DEV__;
+      environment.__DEV__ = development;
+    });
+    afterEach(() => {
+      environment.__DEV__ = original;
+    });
+
+    const theme: NativeListTheme = {
+      background: '#191919',
+      rowBackground: '#191919',
+      rowSelectedBackground: '#ffffff1b',
+      subduedBackground: '#191919',
+      primaryText: '#ffffffed',
+      secondaryText: '#ffffffaf',
+      separator: '#ffffff22',
+      accent: '#ffffffed',
+      positive: '#46fea5d4',
+      negative: '#ff9592',
+    };
+
+    it('keeps every valid theme color, including the separator', () => {
+      // Rows use `separator` as a boolean; the theme uses it as a color.
+      expect(validateSnapshot({ ...snapshot(), theme }).theme).toEqual(theme);
+    });
+
+    it('keeps a valid list style separator and group corner radius', () => {
+      const listStyle = {
+        groupCornerRadius: 12,
+        separator: { inset: 16, color: '#ffffff22' },
+      };
+      expect(
+        validateSnapshot({ ...snapshot(), theme, listStyle }).listStyle
+      ).toEqual(listStyle);
+    });
+
+    if (!development) {
+      it('omits only the invalid theme colors in production', () => {
+        const accepted = validateSnapshot({
+          ...snapshot(),
+          theme: { ...theme, separator: 'red', accent: 'rgba(0,0,0,1)' },
+        });
+        expect(accepted.theme).toEqual({
+          ...theme,
+          separator: undefined,
+          accent: undefined,
+        });
+        expect(accepted.theme).not.toHaveProperty('separator');
+      });
+
+      it('omits list style values outside their bounds in production', () => {
+        const listStyle = {
+          groupCornerRadius: 41,
+          separator: { inset: -1, color: 'red' },
+        };
+        expect(
+          validateSnapshot({ ...snapshot(), theme, listStyle }).listStyle
+        ).toEqual({ separator: {} });
+      });
+    }
+  }
+);
