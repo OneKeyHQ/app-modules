@@ -236,7 +236,8 @@ the renderer uses its default spacing for that axis.
 
 On Android, explicitly horizontal accessories keep disjoint hit regions.
 The renderer increases an inter-control gap only when the controls' margins
-would otherwise make their hit regions overlap.
+would otherwise make their hit regions overlap. Tertiary icon action anchors
+continue to use the centered glyph slot when spacing changes.
 On Web, explicitly vertical stacks keep icon control hit regions disjoint
 and use the configured stack gap between their button frames.
 

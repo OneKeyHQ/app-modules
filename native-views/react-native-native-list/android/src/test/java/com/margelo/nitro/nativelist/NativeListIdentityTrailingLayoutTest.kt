@@ -121,13 +121,18 @@ class NativeListIdentityTrailingLayoutTest {
       val stack = bind(accessories, "horizontal", gap)
       val (first, second) = visibleControls(stack)
       val actions = mutableListOf<Pair<String, Int?>>()
-      stack.onAction = { key, _, slot, _ -> actions.add(key to slot) }
+      val anchorInsets = mutableListOf<Int>()
+      row.onAction = { _, key, _, origin ->
+        actions.add(key to origin?.slot)
+        anchorInsets.add(requireNotNull(origin).anchorInsetPixels)
+      }
       val inset = (first.width - NativeListScale.dp(row.resources, 24)) / 2f
 
       tap(row, stack.left + first.right - inset - 1, stack.top + (first.top + first.bottom) / 2f)
       assertEquals("Gap $gap, first glyph", listOf("rename" to 0), actions)
       tap(row, stack.left + second.left + inset + 1, stack.top + (second.top + second.bottom) / 2f)
       assertEquals("Gap $gap, second glyph", listOf("rename" to 0, "remove" to 1), actions)
+      assertEquals("Gap $gap, glyph anchor insets", listOf(inset.toInt(), inset.toInt()), anchorInsets)
       assertTrue(first.right <= second.left)
     }
 

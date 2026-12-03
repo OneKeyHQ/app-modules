@@ -225,19 +225,27 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
     }
   }
 
-  fun anchorInset(view: View): Int =
+  fun anchorInset(view: View): Int {
+    val icon = trailingIcons.firstOrNull { it === view } ?: return 0
+    val item = tag as? NativeListItem ?: return 0
+    val params = icon.layoutParams as LayoutParams
+    val accountSelector = item.json.optString("presentation") == "accountSelector"
     if (
-      view in trailingIcons &&
-        (view.layoutParams as MarginLayoutParams).marginStart < 0 &&
-        ((tag as? NativeListItem)?.json?.optString("presentation") == "accountSelector" ||
-          (tag as? NativeListItem)?.json?.optJSONArray("trailing")?.let { trailing ->
-            (0 until trailing.length()).any { index ->
-              trailing.optJSONObject(index)?.optString("buttonStyle") == "tertiary"
-            }
-          } == true)
-    )
-      dp(7)
-    else 0
+      nativeListExplicitTrailingDirection(item.json.optJSONObject("style")) == "horizontal" &&
+        (accountSelector || params.width == dp(38))
+    ) {
+      // Spacing can change the margins without moving the glyph within its button.
+      val glyphSize = icon.glyphSizeDp ?: return 0
+      return ((params.width - dp(glyphSize)) / 2).coerceAtLeast(0)
+    }
+    if (params.marginStart >= 0) return 0
+    val hasTertiaryIcon = item.json.optJSONArray("trailing")?.let { trailing ->
+      (0 until trailing.length()).any { index ->
+        trailing.optJSONObject(index)?.optString("buttonStyle") == "tertiary"
+      }
+    } == true
+    return if (accountSelector || hasTertiaryIcon) dp(7) else 0
+  }
 
   fun reset() {
     bindingEpoch += 1
