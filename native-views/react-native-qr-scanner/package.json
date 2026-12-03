@@ -1,6 +1,6 @@
 {
   "name": "@onekeyfe/react-native-qr-scanner",
-  "version": "6.8.0-1",
+  "version": "6.9.0-1",
   "description": "react-native-qr-scanner",
   "main": "./lib/module/index.js",
   "types": "./lib/typescript/src/index.d.ts",
