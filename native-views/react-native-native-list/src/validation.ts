@@ -12,6 +12,7 @@ import type {
   NativeListListStyle,
   NativeListSnapshot,
   NativeListTextStyle,
+  NativeListTheme,
   NativeListTypographyToken,
   RowBoxStyle,
   RowModel,
@@ -606,6 +607,9 @@ function assertRowStyle(row: RowModel, path: string): void {
 
 const LIST_STYLE_KEYS: readonly string[] = ['separator', 'groupCornerRadius'];
 const SEPARATOR_STYLE_KEYS: readonly string[] = ['inset', 'color'];
+// Development asserts these bounds; production drops values outside them.
+const GROUP_CORNER_RADIUS_MAX = 40;
+const SEPARATOR_INSET_MAX = 64;
 
 function assertUnknownKeys(
   value: Record<string, unknown>,
@@ -640,7 +644,7 @@ function assertListStyle(
     listStyle.groupCornerRadius,
     `${path}.groupCornerRadius`,
     0,
-    40
+    GROUP_CORNER_RADIUS_MAX
   );
   const separator = listStyle.separator;
   if (separator === undefined) return;
@@ -657,7 +661,12 @@ function assertListStyle(
     `${path}.separator`,
     'separator style key'
   );
-  assertBoundedStyleNumber(separator.inset, `${path}.separator.inset`, 0, 64);
+  assertBoundedStyleNumber(
+    separator.inset,
+    `${path}.separator.inset`,
+    0,
+    SEPARATOR_INSET_MAX
+  );
   // Same format as every row style color; renderers parse it directly.
   if (
     separator.color !== undefined &&
@@ -4678,6 +4687,58 @@ function normalizeEmptyImages(value: unknown, field = ''): unknown {
   return changed ? next : value;
 }
 
+function isBoundedStyleNumber(value: unknown, max: number): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= max
+  );
+}
+
+// The theme keeps the decoration color rules: a `*Background` must be hex,
+// and the other colors keep their format, so Web themes can use CSS colors
+// such as `white`. Only `separator` is set aside, because those rules read
+// that name as a row's boolean flag; in the theme it is a color.
+function sanitizeThemeForProduction(
+  theme: NativeListTheme
+): NativeListTheme | undefined {
+  if (!isRecord(theme)) return undefined;
+  const { separator, ...colors } = theme;
+  const next = {
+    ...(sanitizeDecoration(colors, 'theme') as Record<string, unknown>),
+  };
+  if (typeof separator === 'string') next.separator = separator;
+  return next as NativeListTheme;
+}
+
+function sanitizeListStyleForProduction(
+  listStyle: NativeListListStyle
+): NativeListListStyle | undefined {
+  if (!isRecord(listStyle)) return undefined;
+  const next: {
+    groupCornerRadius?: number;
+    separator?: { inset?: number; color?: string };
+  } = {};
+  if (
+    isBoundedStyleNumber(listStyle.groupCornerRadius, GROUP_CORNER_RADIUS_MAX)
+  )
+    next.groupCornerRadius = listStyle.groupCornerRadius;
+  const separator = listStyle.separator;
+  if (isRecord(separator)) {
+    const style: { inset?: number; color?: string } = {};
+    if (isBoundedStyleNumber(separator.inset, SEPARATOR_INSET_MAX))
+      style.inset = separator.inset;
+    if (
+      typeof separator.color === 'string' &&
+      HEX_COLOR_PATTERN.test(separator.color)
+    )
+      style.color = separator.color;
+    next.separator = style;
+  }
+  return next;
+}
+
 function normalizeSnapshotForProduction(
   snapshot: NativeListSnapshot
 ): NativeListSnapshot {
@@ -4716,16 +4777,9 @@ function normalizeSnapshotForProduction(
         }
       : {}),
   };
-  if (snapshot.theme)
-    next.theme = sanitizeDecoration(
-      snapshot.theme,
-      'theme'
-    ) as NativeListSnapshot['theme'];
+  if (snapshot.theme) next.theme = sanitizeThemeForProduction(snapshot.theme);
   if (snapshot.listStyle)
-    next.listStyle = sanitizeDecoration(
-      snapshot.listStyle,
-      'style'
-    ) as NativeListSnapshot['listStyle'];
+    next.listStyle = sanitizeListStyleForProduction(snapshot.listStyle);
   if (snapshot.selection && Array.isArray(snapshot.selection.selectedKeys)) {
     const selectable = new Set(
       rows
