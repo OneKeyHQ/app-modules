@@ -506,7 +506,7 @@ internal class NativeListLeadingVisual(private val reactContext: ThemedReactCont
           override fun getOutline(view: View, outline: Outline) {
             if (index == 0 && style.optString("shape") == "circle" && !style.has("cornerRadius"))
               outline.setOval(0, 0, view.width, view.height)
-            else outline.setRoundRect(-inset, -inset, view.width + inset, view.height + inset, r)
+            else outline.setRoundRect(0, 0, view.width, view.height, nativeListInsetClipRadius(r, inset))
           }
         }
       slot.view.clipToOutline = true
@@ -571,3 +571,12 @@ internal class NativeListLeadingVisual(private val reactContext: ThemedReactCont
     overlaySlots.forEach { it.dispose() }
   }
 }
+
+/**
+ * A bordered main image is laid out inside the border, and a view's drawing
+ * never reaches past its own bounds, so its clip follows that inset box with
+ * the concentric inner radius. An outset clip would be cut by the square
+ * bounds and flatten the four sides of a circular image.
+ */
+internal fun nativeListInsetClipRadius(radius: Float, inset: Int): Float =
+  maxOf(0f, radius - inset)
