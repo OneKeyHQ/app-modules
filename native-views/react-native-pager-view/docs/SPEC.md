@@ -1241,21 +1241,32 @@ supplied `externalScrollHost`, including null, takes precedence.
 
 The pager renders one shared Header and sticky slot into a stable DOM host.
 The host follows the active vertical scroll owner on selection without
-remounting its React children. Before an owner is available the host is placed
-at the pager root. After unmount it is detached, and lifecycle reconnection
-attaches it again. The existing insets reserve space once, including when the
-scroll owner itself receives those insets.
+remounting its React children. Scroll containers inside the shared chrome are
+excluded from page-owner discovery. A focused control inside the shared chrome
+retains focus without scrolling the destination, including when the browser
+cannot move the host atomically. Before an owner is available the host is
+placed at the pager root. After unmount it is detached, and lifecycle
+reconnection attaches it again. The existing insets reserve space once,
+using inner-content padding with an explicit NativeScroller or the chrome
+host's normal flow height when the owner has no separate inset target.
 
 The host moves with the scroll owner until the Header has scrolled out. CSS
 sticky positioning then holds the sticky slot at the owner's top boundary.
 Vertical input over either slot goes to the enclosing scroll owner through
-normal browser scrolling. The current-page top commands, shared collapse
-offset, per-page body offsets, and route restoration retain their existing
-semantics. The existing minimum scroll range allows a short page to collapse
-the Header fully.
+normal browser scrolling. A vertical touch drag over the chrome that reaches
+the owner takes over its restored offset, even when horizontal paging is
+disabled. A nested scroller that can consume the drag retains its input. The
+current-page top commands, shared collapse offset, per-page body offsets,
+and route restoration retain their existing semantics. The existing minimum
+scroll range allows a short page to collapse the Header fully.
 
-Conformance covers host identity across page changes, content registration and
-insets, offset restoration, external owner precedence, and unmount cleanup.
+Programmatic page changes and horizontal swipe completion switch the body
+immediately in sticky mode, keeping the shared chrome stationary at the
+selection boundary. The overlay mode keeps its animated page transitions.
+
+Conformance covers host identity and focus across page changes, nested
+scroll containers, content registration and insets, touch offset restoration,
+transition timing, external owner precedence, and unmount cleanup.
 Browser acceptance checks the interval between the sticky slot and the page
 body during partial collapse, pinning at the collapse boundary, and subsequent
 page-body scrolling while the slot is pinned.
