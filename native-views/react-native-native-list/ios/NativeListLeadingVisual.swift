@@ -365,11 +365,15 @@ final class NativeListLeadingVisual: UIView {
     }
     for (index, slot) in slots.enumerated() {
       if index == 0 && bitmapBorderWidth > 0 {
+        // The slot is already inset by the border and clips to its own bounds,
+        // so the mask follows the inset box with the concentric inner radius.
+        // An outset mask would be cut by those square bounds and flatten the
+        // four sides of a circular image.
         let mask = slot.view.layer.mask as? CAShapeLayer ?? CAShapeLayer()
         mask.path =
           UIBezierPath(
-            roundedRect: slot.view.bounds.insetBy(dx: -bitmapBorderWidth, dy: -bitmapBorderWidth),
-            cornerRadius: radius
+            roundedRect: slot.view.bounds,
+            cornerRadius: max(0, radius - bitmapBorderWidth)
           ).cgPath
         slot.view.layer.mask = mask
         slot.view.layer.cornerRadius = 0

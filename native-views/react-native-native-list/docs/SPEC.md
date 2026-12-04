@@ -608,7 +608,11 @@ Android (rounded up to at least one pixel) and a fractional CSS border on Web.
 Web insets the main image into the bordered frame's content box, as iOS and
 Android do, and a sized `fallbackIcon` keeps its requested size there instead
 of shrinking to the content box.
-The image is inset by that border width. An overlay may optionally set
+The image is inset by that border width and clipped to the inset box with the
+concentric inner radius (frame radius minus border width), so a circular or
+rounded frame keeps a whole circular or rounded image inside the ring; it is
+never cut to the inset square. This applies to every renderer that draws a
+bordered leading visual, including Market token rows. An overlay may optionally set
 `fontWeight` to one of the existing text weight names
 (`regular | medium | semibold | bold`). This changes only overlay text;
 omission retains the current platform default. Setting and clearing the field
