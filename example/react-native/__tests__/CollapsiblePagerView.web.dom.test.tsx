@@ -30,10 +30,11 @@ jest.mock('react-native', () => {
       ref: React.Ref<HTMLDivElement>,
     ) {
       const merged = Object.assign({}, ...(Array.isArray(_style) ? _style : [_style]).filter(value => value && typeof value === 'object')) as {
-        transitionProperty?: string; width?: string; minHeight?: number; height?: number; overflow?: string; overflowX?: string; overflowY?: string; paddingTop?: number; scrollbarGutter?: string; transform?: Array<{ translateX?: string }>;
+        transitionProperty?: string; transitionDuration?: string; width?: string; minHeight?: number; height?: number; overflow?: string; overflowX?: string; overflowY?: string; paddingTop?: number; scrollbarGutter?: string; transform?: Array<{ translateX?: string }>;
       };
       const trackStyle = merged.transitionProperty === 'transform' ? {
         transform: `matrix(1, 0, 0, 1, ${Number.parseFloat(merged.transform?.[0]?.translateX ?? '0') / 100 * Number.parseFloat(merged.width ?? '100') / 100 * 390}, 0)`,
+        transitionDuration: merged.transitionDuration,
       } : undefined;
       return <div {...props} style={{ ...trackStyle, minHeight: merged.minHeight, height: merged.height, overflow: merged.overflow, overflowX: merged.overflowX, overflowY: merged.overflowY, paddingTop: merged.paddingTop, scrollbarGutter: merged.scrollbarGutter }} data-testid={testID} ref={ref}>{children}</div>;
     }),
@@ -1339,7 +1340,124 @@ describe('physical font owner mounted DOM regression', () => {
 });
 
 
-test('keeps a single external scroll owner across tabs', async () => {
+test('moves the same sticky header with the active owner and restores each tab offset', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  await act(async () => {
+    root.render(
+      <CollapsiblePagerView ref={pager} stickyHeaderInScroll pageRetentionDistance={1} scrollEnabled={false}
+        header={<button data-testid="header">Balance</button>} headerHeight={120}
+        stickyHeader={<div>Tabs</div>} stickyHeaderHeight={40}>
+        {['A', 'B'].map(makePage)}
+      </CollapsiblePagerView>,
+    );
+  });
+  const first = owner();
+  const second = container.querySelector<HTMLElement>('[data-collapsible-pager-scroll-key="B"]')!;
+  const firstContent = prepareOwner(first, () => 1200);
+  const secondContent = prepareOwner(second, () => 1000);
+  await flushFrames();
+
+  const chrome = container.querySelector<HTMLElement>('[data-collapsible-pager-scroll-chrome]')!;
+  const header = chrome.querySelector('[data-testid="header"]');
+  expect(header).not.toBeNull();
+  expect(first.firstElementChild).toBe(chrome);
+  expect(chrome.style.position).toBe('sticky');
+  expect(chrome.style.top).toBe('-120px');
+  expect(chrome.style.marginBottom).toBe('-160px');
+  expect(firstContent.style.paddingTop).toBe('calc(160px)');
+  expect(observedElements).toContain(firstContent);
+  expect(observedElements).not.toContain(chrome);
+
+  await act(async () => {
+    first.dispatchEvent(new window.WheelEvent('wheel', { deltaY: 20, bubbles: true }));
+    first.scrollTop = 420;
+    pager.current?.setPage(1);
+  });
+  expect(second.firstElementChild).toBe(chrome);
+  expect(chrome.querySelector('[data-testid="header"]')).toBe(header);
+  expect(firstContent.style.paddingTop).toBe('');
+  expect(secondContent.style.paddingTop).toBe('calc(160px)');
+  expect(second.scrollTop).toBe(120);
+  expect(chrome.closest<HTMLElement>('div[style*="transition-duration"]')?.style.transitionDuration).toBe('0ms');
+  await flushFrames();
+
+  const touch = (type: string, y: number) => new window.TouchEvent(type, {
+    bubbles: true, cancelable: true,
+    touches: [{ clientX: 20, clientY: y } as Touch],
+  });
+  await act(async () => {
+    header!.dispatchEvent(touch('touchstart', 140));
+    const move = touch('touchmove', 60);
+    header!.dispatchEvent(move);
+    expect(move.defaultPrevented).toBe(false);
+    second.scrollTop = 175;
+    pager.current?.setPageWithoutAnimation(0);
+  });
+  await flushFrames();
+  expect(first.firstElementChild).toBe(chrome);
+  expect(first.scrollTop).toBe(420);
+  await act(async () => pager.current?.setPage(1));
+  expect(second.scrollTop).toBe(175);
+
+  await act(async () => root.render(null));
+  expect(chrome.isConnected).toBe(false);
+  expect(secondContent.style.paddingTop).toBe('');
+});
+
+test('keeps the implicit owner and its insets when chrome contains its own scrollers', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  await act(async () => {
+    root.render(
+      <CollapsiblePagerView ref={pager} stickyHeaderInScroll header={<div>Balance</div>} headerHeight={120}
+        stickyHeader={<><div data-collapsible-pager-scroll="true" /><div className="ok-native-list-viewport" /></>}
+        stickyHeaderHeight={40}>
+        <div key="A"><SnapshotProbe pageKey="A" />Rows</div>
+        <div key="B"><SnapshotProbe pageKey="B" />Rows</div>
+      </CollapsiblePagerView>,
+    );
+  });
+  await flushFrames();
+  const active = container.querySelector<HTMLElement>('[data-collapsible-pager-active]')!;
+  const chrome = active.querySelector<HTMLElement>('[data-collapsible-pager-scroll-chrome]')!;
+  expect(active.firstElementChild).toBe(chrome);
+  expect(active.style.paddingTop).toBe('');
+  expect(chrome.style.height).toBe('160px');
+  expect(chrome.style.marginBottom).toBe('0px');
+  expect(latestSnapshot('A')?.owner).toBe(active);
+
+  await act(async () => pager.current?.setPage(1));
+  await flushFrames();
+  const nextOwner = container.querySelector<HTMLElement>('[data-collapsible-pager-active]')!;
+  expect(nextOwner).not.toBe(active);
+  expect(latestSnapshot('B')?.owner).toBe(nextOwner);
+  expect(nextOwner.firstElementChild).toBe(chrome);
+});
+
+test('restores chrome focus without scrolling when the previous owner is removed', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  Object.defineProperty(window.HTMLElement.prototype, 'moveBefore', { configurable: true, value: undefined });
+  await act(async () => {
+    root.render(
+      <CollapsiblePagerView ref={pager} stickyHeaderInScroll pageRetentionDistance={0}
+        header={null} headerHeight={0}
+        stickyHeader={<button onClick={() => pager.current?.setPage(1)}>Select B</button>} stickyHeaderHeight={40}>
+        {['A', 'B'].map(makePage)}
+      </CollapsiblePagerView>,
+    );
+  });
+  await flushFrames();
+  const first = owner();
+  const button = first.querySelector('button')!;
+  await act(async () => button.focus());
+  const focus = jest.spyOn(button, 'focus');
+  await act(async () => button.click());
+  expect(first.isConnected).toBe(false);
+  expect(owner().querySelector('button')).toBe(button);
+  expect(document.activeElement).toBe(button);
+  expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+});
+
+test('keeps a single external scroll owner across tabs when sticky mode is requested', async () => {
   const pager = React.createRef<CollapsiblePagerView>();
   container.scrollTop = 245;
   container.style.overflowY = 'auto';
@@ -1349,6 +1467,7 @@ test('keeps a single external scroll owner across tabs', async () => {
         testID="external-pager"
         ref={pager}
         externalScrollHost={container}
+        stickyHeaderInScroll
         header={null}
         stickyHeader={null}
         pageRetentionDistance={1}
@@ -1361,6 +1480,7 @@ test('keeps a single external scroll owner across tabs', async () => {
   await flushFrames();
   expect(latestSnapshot('A')?.owner).toBe(container);
   expect(latestSnapshot('B')?.owner).toBeNull();
+  expect(container.querySelector('[data-collapsible-pager-scroll-chrome]')).toBeNull();
   expect(container.style.paddingTop).toBe('');
 
   await act(async () => pager.current?.setPage(1));
