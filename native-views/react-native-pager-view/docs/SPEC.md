@@ -1206,7 +1206,7 @@ An empty adapter MUST reject transition starts and transition completion without
 
 ## Web parent-scroll owner identity
 
-Web Header and sticky overlays use the named scroll timeline only when the
+In the default Web overlay mode, Header and sticky overlays use the named scroll timeline only when the
 browser supports every CSS property needed for that linkage. Otherwise, the
 active scroll owner's offset drives the same clamped Header collapse in JS:
 `C = min(max(scrollTop, 0), max(headerHeight, 0))`. The fallback keeps the
@@ -1227,11 +1227,38 @@ Identity notifications and DOM owner listeners are internal implementation detai
 
 ### Web overlay input and keyed-page updates
 
-- Header and sticky slots remain overlays: overflow outside the sticky slot may remain visible without adding its portal height to page insets twice.
+- In overlay mode, overflow outside the sticky slot may remain visible without adding its portal height to page insets twice.
 - Vertical wheel or touch input over those overlays transfers only to the active page scroll owner when no nested scrollable consumes it. Horizontal controls, editable inputs, and ordinary button/tap behavior retain their own events. Input originating inside the page owner follows native scrolling once.
 - Reordering or removing keyed pages must save the previously configured key and owner, rather than resolving the old selected index against new children. Caller index synchronization preserves keyed body offsets and shared header collapse.
 - For an explicit NativeScroller, Pager chrome insets apply to the existing ScrollView content element, not its viewport. Insets taller than the available window cannot enlarge the scroll viewport. Existing owner/content padding is preserved and restored separately from Pager insets; direct NativeList/page-host fallback retains its prior layout path.
 - The Pager root clips without becoming a programmatically scrollable overflow box. Browser focus and descendant scrollIntoView cannot add a second horizontal page offset outside the selected-page transform.
+
+### Web sticky header in the scroll owner
+
+`stickyHeaderInScroll` is an optional Web-only boolean, read at mount and
+defaulting to false. It applies to the self-scrolling pager. An explicitly
+supplied `externalScrollHost`, including null, takes precedence.
+
+The pager renders one shared Header and sticky slot into a stable DOM host.
+The host follows the active vertical scroll owner on selection without
+remounting its React children. Before an owner is available the host is placed
+at the pager root. After unmount it is detached, and lifecycle reconnection
+attaches it again. The existing insets reserve space once, including when the
+scroll owner itself receives those insets.
+
+The host moves with the scroll owner until the Header has scrolled out. CSS
+sticky positioning then holds the sticky slot at the owner's top boundary.
+Vertical input over either slot goes to the enclosing scroll owner through
+normal browser scrolling. The current-page top commands, shared collapse
+offset, per-page body offsets, and route restoration retain their existing
+semantics. The existing minimum scroll range allows a short page to collapse
+the Header fully.
+
+Conformance covers host identity across page changes, content registration and
+insets, offset restoration, external owner precedence, and unmount cleanup.
+Browser acceptance checks the interval between the sticky slot and the page
+body during partial collapse, pinning at the collapse boundary, and subsequent
+page-body scrolling while the slot is pinned.
 
 ## Web page geometry and route restoration
 

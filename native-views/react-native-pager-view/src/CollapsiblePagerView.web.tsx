@@ -1,12 +1,13 @@
 import type { ScrollEdgeEffect } from "./ScrollEdgeEffect";
 import React from "react";
+import { createPortal } from "react-dom";
 import { createNamedIcon } from "@onekeyfe/react-native-image/icon/dom";
 import type { CollapsiblePagerNativeTabBarConfig, CollapsiblePagerToolbarItem, CollapsiblePagerToolbarPress, CollapsiblePagerViewOnNativeTabPressEvent } from "./CollapsiblePagerView";
 export type { CollapsiblePagerNativeTabBarConfig, CollapsiblePagerNativeTabBarItem, CollapsiblePagerNativeTabBarStyle, CollapsiblePagerToolbarItem, CollapsiblePagerToolbarPress } from "./CollapsiblePagerView";
 import { I18nManager, Platform, processColor, StyleSheet, View } from "react-native";
 import type * as ReactNative from "react-native";
 
-import { WebCollapsiblePagerPage } from "./WebCollapsiblePagerPage";
+import { getPagerScrollContent, WebCollapsiblePagerPage } from "./WebCollapsiblePagerPage";
 import type { WebCollapsiblePagerPageBridge } from "./WebCollapsiblePagerPage";
 
 export type OnPageScrollEventData = Readonly<{
@@ -80,6 +81,8 @@ export interface CollapsiblePagerViewProps
   stickyHeaderHeights?: readonly number[];
   isActive?: boolean;
   externalScrollHost?: HTMLElement | null;
+  /** Place the shared header inside the active scroll owner. Read at mount. */
+  stickyHeaderInScroll?: boolean;
   topOverlay?: React.ReactNode;
   topScrollEdgeEffect?: `${ScrollEdgeEffect}`;
   topOverlayColorScheme?: "light" | "dark";
@@ -211,6 +214,8 @@ export class CollapsiblePagerView extends React.PureComponent<
   private tabPill: HTMLElement | null = null;
   private headerSlot: HTMLElement | null = null;
   private stickySlot: HTMLElement | null = null;
+  private readonly stickyHeaderInScroll = this.props.stickyHeaderInScroll === true;
+  private scrollChromeHost: HTMLDivElement | null = null;
   private cssTimelineSupported = false;
   private overlayTouch: {
     owner: HTMLElement;
@@ -293,6 +298,10 @@ export class CollapsiblePagerView extends React.PureComponent<
     return null;
   }
 
+  private get usesStickyScrollChrome() {
+    return this.stickyHeaderInScroll && this.props.externalScrollHost === undefined;
+  }
+
   componentDidMount() {
     this.disposed = false;
     if (Platform.OS !== "web" || typeof document === "undefined")
@@ -300,7 +309,16 @@ export class CollapsiblePagerView extends React.PureComponent<
     if (!this.hasExplicitHeaderHeight) this.headerMeasured = false;
     if (!this.hasExplicitStickyHeaderHeight) this.stickyMeasured = false;
     this.observeChrome();
-    if (this.root) {
+    if (this.stickyHeaderInScroll && this.root) {
+      if (!this.scrollChromeHost) {
+        this.scrollChromeHost = this.root.ownerDocument.createElement("div");
+        this.scrollChromeHost.setAttribute("data-collapsible-pager-scroll-chrome", "");
+      }
+      if (this.usesStickyScrollChrome) {
+        this.positionScrollChrome();
+        this.forceUpdate();
+      }
+    } else if (this.root) {
       this.cssTimelineSupported = supportsScrollTimeline(
         this.root.ownerDocument
       );
@@ -387,6 +405,11 @@ export class CollapsiblePagerView extends React.PureComponent<
         if (this.routeTarget?.key === key) this.setRouteTarget(null);
       }
     }
+    if (
+      this.usesStickyScrollChrome && this.props.isActive !== false &&
+      ((this.headerContent && !this.headerMeasured) ||
+        (this.stickyContent && !this.stickyMeasured))
+    ) this.measureChrome();
     this.scheduleScrollConfiguration();
     this.syncFallbackHeader();
     this.notifyMountedPagesChanged();
@@ -423,6 +446,7 @@ export class CollapsiblePagerView extends React.PureComponent<
     }
     this.pageBridges.clear();
     this.restoreConfiguredScrollElement();
+    this.scrollChromeHost?.remove();
   }
 
   private setHeaderContent = (node: unknown) => {
@@ -460,32 +484,36 @@ export class CollapsiblePagerView extends React.PureComponent<
       return;
     this.chromeMeasureFrame = requestAnimationFrame(() => {
       this.chromeMeasureFrame = null;
-      const header = this.headerContent;
-      const sticky = this.stickyContent;
-      const nextHeader = header?.isConnected
-        ? Math.max(0, header.getBoundingClientRect().height)
-        : 0;
-      const nextSticky = sticky?.isConnected
-        ? Math.max(0, sticky.getBoundingClientRect().height)
-        : 0;
-      const headerChanged =
-        this.measuredHeaderHeight !== nextHeader ||
-        this.headerMeasured !== Boolean(header?.isConnected);
-      const stickyChanged =
-        this.measuredStickyHeight !== nextSticky ||
-        this.stickyMeasured !== Boolean(sticky?.isConnected);
-      this.measuredHeaderHeight = nextHeader;
-      this.measuredStickyHeight = nextSticky;
-      this.headerMeasured = Boolean(header?.isConnected);
-      this.stickyMeasured = Boolean(sticky?.isConnected);
-      this.syncToolbar();
-      this.syncTabColors();
-      if (headerChanged || stickyChanged) {
-        this.forceUpdate();
-        this.scheduleScrollConfiguration();
-      }
+      this.measureChrome();
     });
   };
+
+  private measureChrome() {
+    const header = this.headerContent;
+    const sticky = this.stickyContent;
+    const nextHeader = header?.isConnected
+      ? Math.max(0, header.getBoundingClientRect().height)
+      : 0;
+    const nextSticky = sticky?.isConnected
+      ? Math.max(0, sticky.getBoundingClientRect().height)
+      : 0;
+    const headerChanged =
+      this.measuredHeaderHeight !== nextHeader ||
+      this.headerMeasured !== Boolean(header?.isConnected);
+    const stickyChanged =
+      this.measuredStickyHeight !== nextSticky ||
+      this.stickyMeasured !== Boolean(sticky?.isConnected);
+    this.measuredHeaderHeight = nextHeader;
+    this.measuredStickyHeight = nextSticky;
+    this.headerMeasured = Boolean(header?.isConnected);
+    this.stickyMeasured = Boolean(sticky?.isConnected);
+    this.syncToolbar();
+    this.syncTabColors();
+    if (headerChanged || stickyChanged) {
+      this.forceUpdate();
+      this.scheduleScrollConfiguration();
+    }
+  }
 
   private onPageBridge = (key: string, bridge: WebCollapsiblePagerPageBridge | null) => {
     if (bridge) {
@@ -1136,15 +1164,17 @@ export class CollapsiblePagerView extends React.PureComponent<
       "ok-collapsible-pager-scroll-key-changed",
       this.onScrollOwnerIdentityChanged
     );
-    root?.addEventListener("wheel", this.onOverlayWheel, { passive: false });
-    root?.addEventListener("touchstart", this.onOverlayTouchStart, {
-      passive: true,
-    });
-    root?.addEventListener("touchmove", this.onOverlayTouchMove, {
-      passive: false,
-    });
-    root?.addEventListener("touchend", this.onOverlayTouchEnd);
-    root?.addEventListener("touchcancel", this.onOverlayTouchEnd);
+    if (!this.stickyHeaderInScroll) {
+      root?.addEventListener("wheel", this.onOverlayWheel, { passive: false });
+      root?.addEventListener("touchstart", this.onOverlayTouchStart, {
+        passive: true,
+      });
+      root?.addEventListener("touchmove", this.onOverlayTouchMove, {
+        passive: false,
+      });
+      root?.addEventListener("touchend", this.onOverlayTouchEnd);
+      root?.addEventListener("touchcancel", this.onOverlayTouchEnd);
+    }
   };
 
   private overlayTarget(event: Event) {
@@ -1307,6 +1337,37 @@ export class CollapsiblePagerView extends React.PureComponent<
     }
   }
 
+  private positionScrollChrome(owner?: HTMLElement, insetsOnOwner = false) {
+    const host = this.scrollChromeHost;
+    const parent = (owner ?? this.root) as (HTMLElement & {
+      moveBefore?: (node: Node, before: Node | null) => void;
+    }) | null;
+    if (!host || !parent) return;
+    const height = this.headerHeight + this.stickyHeaderHeight;
+    Object.assign(host.style, {
+      position: owner ? "sticky" : "absolute",
+      top: owner ? `${-this.headerHeight}px` : "0",
+      left: "0",
+      right: "0",
+      height: `${height}px`,
+      flex: "none",
+      alignSelf: "stretch",
+      // Keep the existing content insets. Start before them if they pad the owner itself.
+      marginTop: owner && insetsOnOwner ? `${-height}px` : "0",
+      marginBottom: owner && !insetsOnOwner ? `${-height}px` : "0",
+      overflowAnchor: "none",
+      pointerEvents: "none",
+      zIndex: "4",
+    });
+    if (host.parentElement === parent) return;
+    // Move the portal container as a unit to preserve its React children.
+    if (host.isConnected && parent.isConnected && typeof parent.moveBefore === "function") {
+      parent.moveBefore(host, parent.firstChild);
+    } else {
+      parent.prepend(host);
+    }
+  }
+
   private restoreConfiguredScrollElement() {
     const configured = this.configuredScrollElement;
     if (!configured) return;
@@ -1347,13 +1408,20 @@ export class CollapsiblePagerView extends React.PureComponent<
     this.configureFrame = null;
     if (this.props.externalScrollHost !== undefined) {
       this.restoreConfiguredScrollElement();
+      this.scrollChromeHost?.remove();
       for (const index of this.mountedPages()) this.syncPageOwner(index);
       const key = this.pages().map(pageKey)[this.state.selectedPage];
       if (key) this.pageBridges.get(key)?.requestMeasure();
       return;
     }
     const element = this.pageScrollElement(this.state.selectedPage);
-    if (!element) return;
+    if (!element) {
+      if (this.usesStickyScrollChrome) {
+        this.restoreConfiguredScrollElement();
+        this.positionScrollChrome();
+      }
+      return;
+    }
     this.synchronizeScrollOwnerIdentity(this.state.selectedPage);
     if (this.configuredScrollElement?.element !== element) {
       this.restoreConfiguredScrollElement();
@@ -1361,7 +1429,7 @@ export class CollapsiblePagerView extends React.PureComponent<
       const paddingTarget = element.hasAttribute(
         "data-collapsible-pager-scroll"
       )
-        ? webElement(element.firstElementChild) ?? element
+        ? webElement(getPagerScrollContent(element)) ?? element
         : element;
       const computedPaddingTop =
         element.ownerDocument.defaultView?.getComputedStyle(paddingTarget)
@@ -1407,7 +1475,7 @@ export class CollapsiblePagerView extends React.PureComponent<
       element.addEventListener("wheel", this.onQueuedTopWheel);
       element.addEventListener("pointerdown", this.onScrollbarPointerDown);
       element.addEventListener("keydown", this.onQueuedTopKey);
-      if (!this.cssTimelineSupported)
+      if (!this.usesStickyScrollChrome && !this.cssTimelineSupported)
         element.addEventListener("scroll", this.syncFallbackHeader, {
           passive: true,
         });
@@ -1433,11 +1501,15 @@ export class CollapsiblePagerView extends React.PureComponent<
       style.getPropertyValue(PAGER_STICKY_INSET) !== stickyInsetValue;
     paddingStyle.paddingTop = paddingTop;
     style.boxSizing = "border-box";
-    style.scrollTimelineName = this.timelineName;
-    style.scrollTimelineAxis = "block";
+    if (!this.usesStickyScrollChrome) {
+      style.scrollTimelineName = this.timelineName;
+      style.scrollTimelineAxis = "block";
+    }
     style.setProperty(PAGER_HEADER_INSET, headerInsetValue);
     style.setProperty(PAGER_STICKY_INSET, stickyInsetValue);
     element.setAttribute("data-collapsible-pager-active", "true");
+    if (this.usesStickyScrollChrome)
+      this.positionScrollChrome(element, this.configuredScrollElement?.paddingTarget === element);
     if (insetsChanged) this.notifyInsetsChanged(element);
     this.syncFallbackHeader();
     this.pageBridges.get(this.pages().map(pageKey)[this.state.selectedPage])?.requestMeasure();
@@ -1445,7 +1517,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private syncFallbackHeader = () => {
-    if (this.cssTimelineSupported || this.props.externalScrollHost !== undefined) return;
+    if (this.usesStickyScrollChrome || this.cssTimelineSupported || this.props.externalScrollHost !== undefined) return;
     const top = this.configuredScrollElement?.element.scrollTop ?? 0;
     const collapse = Math.min(
       Math.max(top, 0),
@@ -1457,7 +1529,21 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private scheduleScrollConfiguration() {
-    if (this.disposed || this.configureFrame !== null) return;
+    if (this.disposed) return;
+    const owner = this.usesStickyScrollChrome
+      ? this.pageScrollElement(this.state.selectedPage)
+      : undefined;
+    // Attach and size shared chrome before the new owner paints.
+    if (owner && (
+      this.configuredScrollElement?.element !== owner ||
+      owner.style.getPropertyValue(PAGER_HEADER_INSET) !== `${this.headerHeight}px` ||
+      owner.style.getPropertyValue(PAGER_STICKY_INSET) !== `${this.stickyHeaderHeight}px`
+    )) {
+      if (this.configureFrame !== null) cancelAnimationFrame(this.configureFrame);
+      this.configureActiveScrollElement();
+      return;
+    }
+    if (this.configureFrame !== null) return;
     if (typeof requestAnimationFrame === "function") {
       this.configureFrame = requestAnimationFrame(
         this.configureActiveScrollElement
@@ -1581,6 +1667,7 @@ export class CollapsiblePagerView extends React.PureComponent<
           }
           this.restorePageOffset(position);
         };
+        if (this.usesStickyScrollChrome) restore();
         if (typeof requestAnimationFrame === "function") {
           requestAnimationFrame(restore);
         } else {
@@ -2051,6 +2138,7 @@ export class CollapsiblePagerView extends React.PureComponent<
       topOverlayColorScheme: _topOverlayColorScheme,
       externalTopOverlayTag: _externalTopOverlayTag,
       externalScrollHost,
+      stickyHeaderInScroll: _stickyHeaderInScroll,
       headerHeight: _headerHeight,
       stickyHeaderHeight: _stickyHeaderHeight,
       stickyHeaderHeights: _stickyHeaderHeights,
@@ -2073,7 +2161,8 @@ export class CollapsiblePagerView extends React.PureComponent<
     const retained = new Set(this.mountedPages(pages.length));
     const pageWidth = pages.length > 0 ? `${100 / pages.length}%` : "100%";
     const external = externalScrollHost !== undefined;
-    const collapseAnimation = this.cssTimelineSupported && !external
+    const stickyScrollChrome = this.usesStickyScrollChrome;
+    const collapseAnimation = this.cssTimelineSupported && !external && !stickyScrollChrome
       ? ({
           "--ok-collapsible-header-height": `${Math.max(
             0,
@@ -2103,18 +2192,8 @@ export class CollapsiblePagerView extends React.PureComponent<
       },
     ] as never;
 
-    return (
-      <View
-        {...viewProps}
-        ref={this.setRoot}
-        style={[
-          external ? styles.externalRoot : styles.root,
-          this.cssTimelineSupported && !external
-            ? ({ timelineScope: this.timelineName } as never)
-            : undefined,
-          style,
-        ]}
-      >
+    const chrome = (
+      <>
         <View
           ref={(node) => {
             this.headerSlot = webElement(node);
@@ -2123,6 +2202,7 @@ export class CollapsiblePagerView extends React.PureComponent<
             external ? undefined : styles.header,
             !external || this.hasExplicitHeaderHeight ? { height: this.headerHeight } : undefined,
             collapseAnimation,
+            stickyScrollChrome ? styles.scrollChromeSlot : undefined,
           ]}
         >
           {this.hasExplicitHeaderHeight ? header : (
@@ -2139,12 +2219,31 @@ export class CollapsiblePagerView extends React.PureComponent<
               ? { height: this.hasExplicitStickyHeaderHeight ? this.stickyHeaderHeight : undefined }
               : { top: this.headerHeight, height: this.stickyHeaderHeight },
             collapseAnimation,
+            stickyScrollChrome ? styles.scrollChromeSlot : undefined,
           ]}
         >
           {this.hasExplicitStickyHeaderHeight ? <>{this.renderNativeTabBar()}{stickyHeader}</> : (
             <View ref={this.setStickyContent}>{this.renderNativeTabBar()}{stickyHeader}</View>
           )}
         </View>
+      </>
+    );
+
+    return (
+      <View
+        {...viewProps}
+        ref={this.setRoot}
+        style={[
+          external ? styles.externalRoot : styles.root,
+          this.cssTimelineSupported && !external && !stickyScrollChrome
+            ? ({ timelineScope: this.timelineName } as never)
+            : undefined,
+          style,
+        ]}
+      >
+        {stickyScrollChrome
+          ? this.scrollChromeHost && createPortal(chrome, this.scrollChromeHost)
+          : chrome}
         <View
           ref={this.setTrack}
           style={external
@@ -2233,6 +2332,9 @@ const styles = StyleSheet.create({
     zIndex: 4,
     overflow: "visible",
   } as never,
+  scrollChromeSlot: {
+    pointerEvents: "auto",
+  },
   track: {
     position: "absolute",
     inset: 0,
