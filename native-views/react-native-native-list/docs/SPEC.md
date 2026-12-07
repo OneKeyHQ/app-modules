@@ -1063,8 +1063,9 @@ decoration rules. Production applies the decoration color rules to the theme:
 a `*Background` value must be `#RRGGBB` or `#RRGGBBAA`, and the other theme
 colors keep their format, so Web themes may use CSS colors such as `white`.
 `theme.separator` is a color (unlike a row's boolean `separator`) and is kept
-like the other theme colors. Production keeps `listStyle.groupCornerRadius` and
-the separator style's `inset` and `color` within their development bounds.
+like the other theme colors. Production keeps `listStyle.groupCornerRadius`,
+`groupBorderWidth`, `groupBorderColor` and the separator style's `inset` and
+`color` within their development bounds.
 Only invalid values are omitted.
 Before this rule, production dropped `theme.separator` and the whole list
 style, so native renderers drew the `#E0E0E0` fallback for wallet-group
@@ -1280,8 +1281,8 @@ a JVM policy test (`NativeListPressPolicyTest`); iOS Simulator acceptance on the
 app's network selector is recorded in the changelog entry (2026-10-26). Android
 device acceptance pending.
 
-A trailing text accessory (`value`, `valuePair`, `progress`, and a `radio` or
-`switch` without an action key) is display only. It MUST NOT own touches: a tap
+A trailing text accessory (`value`, `valuePair`, `progress`, `badge`, and a
+`radio` or `switch` without an action key) is display only. It MUST NOT own touches: a tap
 on it is a row press, so the whole row, including its value column, is the hit
 area on iOS, Android and Web. Only a text accessory that carries an action key
 (`radio`, `switch`) handles its own tap and emits that action instead of the row
@@ -3044,3 +3045,25 @@ gutter when locked, so classic scrollbars do not change its width, visible
 height, or bottom offset. The pager respects the viewport lock when
 forwarding header gestures. An
 external owner supplied through `webScrollHost` remains controlled by its caller.
+
+## Trailing badge accessory and grouped history rows (2026-12-07)
+
+`TrailingAccessory` adds `{ kind: 'badge'; text; textColor?; backgroundColor? }`:
+a display-only chip matching the App's small `Badge` — 12/16 medium text, 2/8
+padding, radius 4 — drawn at the trailing edge of an identity or action row. The
+colors default to `strongBackground` and `secondaryText`; both must be `#RRGGBB`
+or `#RRGGBBAA`, the text is non-blank and within the text limit, and no other key
+(including `actionKey`) is accepted. It never owns touches. iOS reuses the
+accessory button with interaction disabled, Android the trailing `TextView`, Web a
+`span`. A row's title badges (`badges`) are unchanged.
+
+On Web an `activity` row in history mode (`presentation` or `amounts` set) keeps
+the Home history card chrome (8-point side margin, radius 12, a body 8 points
+shorter than the row) unless it is a `groupId` member. A grouped member fills its
+row and takes `style.horizontalPadding` / `verticalPadding` (defaults 12 / 8, 12
+in a table), as iOS and Android already do. Ungrouped rows render as before.
+
+`validation.test.ts` covers the new list style keys and the badge rules. Device
+acceptance: the app-monorepo Settings → Signature record screen on Web (Chrome),
+the iOS Simulator and an Android emulator.
+

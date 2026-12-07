@@ -149,6 +149,14 @@ const timelineStyle = (element: HTMLElement) =>
     scrollTimelineAxis: string;
   };
 
+// Layout height without ancestor transforms. A modal that is still scaling in
+// reports a scaled rect, and the header slot kept that height.
+function untransformedHeight(element: HTMLElement) {
+  const rect = element.getBoundingClientRect();
+  const scale = element.offsetWidth > 0 ? rect.width / element.offsetWidth : 1;
+  return Math.max(0, scale > 0 ? rect.height / scale : rect.height);
+}
+
 function scrollElementTo(element: HTMLElement, options: ScrollToOptions) {
   // RN Web decorates ScrollView nodes with a React Native scrollTo signature.
   const scrollTo: (options: ScrollToOptions) => void =
@@ -463,10 +471,10 @@ export class CollapsiblePagerView extends React.PureComponent<
       const header = this.headerContent;
       const sticky = this.stickyContent;
       const nextHeader = header?.isConnected
-        ? Math.max(0, header.getBoundingClientRect().height)
+        ? untransformedHeight(header)
         : 0;
       const nextSticky = sticky?.isConnected
-        ? Math.max(0, sticky.getBoundingClientRect().height)
+        ? untransformedHeight(sticky)
         : 0;
       const headerChanged =
         this.measuredHeaderHeight !== nextHeader ||

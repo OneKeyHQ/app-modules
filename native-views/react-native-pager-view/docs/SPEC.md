@@ -339,6 +339,12 @@ Dynamic header measurements clamp any in-flight target to the latest D.
 This command allows a focused input inside the shared header to move above a
 keyboard without replacing the pager's sole vertical scroll owner.
 
+On Web, the header and sticky slot heights are layout heights, independent of
+ancestor transforms: a measurement taken while a modal is still scaling in divides
+the rendered rect by the element's scale, so the slot keeps the header's real
+height (previously a 48 px header measured at 0.95 scale kept a 45.6 px slot and
+clipped the header).
+
 ## Independent NativeScroller migration
 
 Status: implemented in source. Both native builds pass. Android focused emulator

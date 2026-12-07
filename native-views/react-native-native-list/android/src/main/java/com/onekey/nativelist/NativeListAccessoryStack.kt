@@ -422,6 +422,38 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
           textIndex++
           view
         }
+        "badge" -> {
+          val view =
+            showTrailing(
+              textIndex,
+              accessory.optString("text"),
+              false,
+              textColor =
+                safeColor(
+                  accessory.optString("textColor").takeIf(String::isNotEmpty),
+                  color(theme, "secondaryText", "#0000009B"),
+                ),
+            ) ?: continue
+          // The App's small Badge: 12/16 medium text, 2/8 padding, radius 4.
+          view.textSize = sp(12f)
+          view.typeface = fonts.medium(context)
+          view.fontFeatureSettings = null
+          TextViewCompat.setLineHeight(view, dp(16))
+          view.gravity = Gravity.CENTER
+          view.setPadding(dp(8), dp(2), dp(8), dp(2))
+          view.background =
+            GradientDrawable().apply {
+              setColor(
+                safeColor(
+                  accessory.optString("backgroundColor").takeIf(String::isNotEmpty),
+                  color(theme, "strongBackground", "#0000000F"),
+                )
+              )
+              cornerRadius = dp(4).toFloat()
+            }
+          textIndex++
+          view
+        }
         "value" -> {
           showTrailing(
             textIndex,

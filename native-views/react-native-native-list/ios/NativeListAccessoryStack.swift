@@ -433,6 +433,29 @@ final class NativeListAccessoryStack: UIStackView {
         button.isEnabled = !item.data.bool("disabled") && !accessory.bool("disabled")
         button.alpha = button.isEnabled ? 1 : 0.4
         textIndex += 1
+      case "badge":
+        showAccessory(textIndex, accessory.string("text"))
+        if accessoryButtons.indices.contains(textIndex) {
+          let button = accessoryButtons[textIndex]
+          button.titleLabel?.font = nativeListFont(ofSize: 12, weight: .medium, fonts: fonts)
+          button.fixedTextLineHeight = 16
+          // fixedTextLineHeight adds one point per side: a 20-point chip, 8 points of
+          // horizontal padding, like the App's small Badge.
+          button.contentEdgeInsets = UIEdgeInsets(top: 1, left: 7, bottom: 1, right: 7)
+          button.layer.cornerRadius = 4
+          button.backgroundColor = UIColor(
+            nativeListHex: accessory.string("backgroundColor",
+              default: theme?["strongBackground"] as? String ?? "#F0F0F0"),
+            fallback: .clear)
+          button.normalBackgroundColor = button.backgroundColor ?? .clear
+          button.setTitleColor(
+            UIColor(
+              nativeListHex: accessory.string("textColor",
+                default: theme?["secondaryText"] as? String ?? "#646464"),
+              fallback: .darkGray),
+            for: .normal)
+        }
+        textIndex += 1
       case "value":
         showAccessory(textIndex, accessory.string("text"))
         semanticValueButtons.append(accessoryButtons[textIndex])
