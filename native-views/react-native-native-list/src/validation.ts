@@ -605,10 +605,16 @@ function assertRowStyle(row: RowModel, path: string): void {
   );
 }
 
-const LIST_STYLE_KEYS: readonly string[] = ['separator', 'groupCornerRadius'];
+const LIST_STYLE_KEYS: readonly string[] = [
+  'separator',
+  'groupCornerRadius',
+  'groupBorderWidth',
+  'groupBorderColor',
+];
 const SEPARATOR_STYLE_KEYS: readonly string[] = ['inset', 'color'];
 // Development asserts these bounds; production drops values outside them.
 const GROUP_CORNER_RADIUS_MAX = 40;
+const GROUP_BORDER_WIDTH_MAX = 4;
 const SEPARATOR_INSET_MAX = 64;
 
 function assertUnknownKeys(
@@ -646,6 +652,19 @@ function assertListStyle(
     0,
     GROUP_CORNER_RADIUS_MAX
   );
+  assertBoundedStyleNumber(
+    listStyle.groupBorderWidth,
+    `${path}.groupBorderWidth`,
+    0,
+    GROUP_BORDER_WIDTH_MAX
+  );
+  if (
+    listStyle.groupBorderColor !== undefined &&
+    (typeof listStyle.groupBorderColor !== 'string' ||
+      !HEX_COLOR_PATTERN.test(listStyle.groupBorderColor))
+  ) {
+    fail(`${path}.groupBorderColor`, 'must be #RRGGBB or #RRGGBBAA');
+  }
   const separator = listStyle.separator;
   if (separator === undefined) return;
   if (
@@ -1469,6 +1488,25 @@ function assertTrailingAccessories(
           value !== undefined &&
           (typeof value !== 'string' ||
             !/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value))
+        )
+          fail(`${accessoryPath}.${field}`, 'must be #RRGGBB or #RRGGBBAA');
+      }
+    }
+    if (accessory.kind === 'badge') {
+      assertUnknownKeys(
+        accessory as Record<string, unknown>,
+        ['kind', 'text', 'textColor', 'backgroundColor'],
+        accessoryPath,
+        'badge key'
+      );
+      if (typeof accessory.text !== 'string' || !accessory.text.trim())
+        fail(`${accessoryPath}.text`, 'must be non-blank');
+      assertText(accessory.text, `${accessoryPath}.text`);
+      for (const field of ['textColor', 'backgroundColor'] as const) {
+        const value = accessory[field];
+        if (
+          value !== undefined &&
+          (typeof value !== 'string' || !HEX_COLOR_PATTERN.test(value))
         )
           fail(`${accessoryPath}.${field}`, 'must be #RRGGBB or #RRGGBBAA');
       }
@@ -3751,6 +3789,7 @@ const ACCESSORY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   drag: ['kind', 'actionKey'],
   spinner: ['kind'],
   progress: ['kind', 'value'],
+  badge: ['kind', 'text', 'textColor', 'backgroundColor'],
 };
 
 const REQUIRED_ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
@@ -4407,6 +4446,7 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
       'icon',
       'spinner',
       'progress',
+      'badge',
     ].includes(next.kind as string) &&
     !('actionKey' in value)
   )
@@ -4718,12 +4758,21 @@ function sanitizeListStyleForProduction(
   if (!isRecord(listStyle)) return undefined;
   const next: {
     groupCornerRadius?: number;
+    groupBorderWidth?: number;
+    groupBorderColor?: string;
     separator?: { inset?: number; color?: string };
   } = {};
   if (
     isBoundedStyleNumber(listStyle.groupCornerRadius, GROUP_CORNER_RADIUS_MAX)
   )
     next.groupCornerRadius = listStyle.groupCornerRadius;
+  if (isBoundedStyleNumber(listStyle.groupBorderWidth, GROUP_BORDER_WIDTH_MAX))
+    next.groupBorderWidth = listStyle.groupBorderWidth;
+  if (
+    typeof listStyle.groupBorderColor === 'string' &&
+    HEX_COLOR_PATTERN.test(listStyle.groupBorderColor)
+  )
+    next.groupBorderColor = listStyle.groupBorderColor;
   const separator = listStyle.separator;
   if (isRecord(separator)) {
     const style: { inset?: number; color?: string } = {};

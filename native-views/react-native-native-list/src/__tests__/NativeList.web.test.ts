@@ -9121,6 +9121,72 @@ describe('NativeList web handle reorder and host icons', () => {
   });
 });
 
+describe('grouped row outlines', () => {
+  it('updates retained rows from list style and lets history rows inherit group corners', () => {
+    const { document } = new (require('jsdom').JSDOM)(
+      '<!doctype html><body></body>'
+    ).window;
+    const host: HTMLElement = document.createElement('div');
+    document.body.append(host);
+    const history: ActivityRow = {
+      type: 'activity',
+      key: 'history',
+      leading: { kind: 'icon', name: 'Document2Outline' },
+      title: 'History',
+      presentation: 'stacked',
+      groupId: 'card',
+      groupPosition: 'first',
+    };
+    const initial = validateSnapshot({
+      ...snapshot({ kind: 'linear' }, [
+        history,
+        {
+          ...history,
+          key: 'override',
+          groupPosition: 'last',
+          style: { container: { borderWidth: 0, cornerRadius: 4 } },
+        },
+        {
+          ...history,
+          key: 'ungrouped',
+          groupId: undefined,
+          groupPosition: undefined,
+        },
+      ]),
+      capabilities: {},
+    });
+    const engine = new NativeListWebEngine(host, initial, {}, false);
+    const item = (key: string) =>
+      host.querySelector<HTMLElement>(`[data-native-list-row-key="${key}"]`)!;
+    const body = (node: HTMLElement) =>
+      node.querySelector<HTMLElement>('.ok-native-list-history')!;
+    try {
+      const mounted = item('history');
+      const mountedBody = body(mounted);
+      const root = host.querySelector<HTMLElement>('.ok-native-list-root')!;
+      expect(root.dataset.groupBorderEnabled).toBe('false');
+      expect(mounted.dataset.groupBorder).toBe('true');
+      expect(mountedBody.style.borderRadius).toBe('');
+      expect(item('override').dataset.groupBorder).toBe('false');
+      expect(body(item('override')).style.borderRadius).toBe('4px');
+      expect(item('ungrouped').dataset.groupBorder).toBe('false');
+      expect(body(item('ungrouped')).style.borderRadius).toBe('12px');
+
+      engine.applySnapshot({
+        ...initial,
+        listStyle: { groupBorderWidth: 4, groupCornerRadius: 24 },
+      });
+      expect(body(item('history'))).toBe(mountedBody);
+      expect(root.dataset.groupBorderEnabled).toBe('true');
+      expect(root.style.getPropertyValue('--nl-group-border-width')).toBe('4px');
+      engine.applySnapshot(initial);
+      expect(root.dataset.groupBorderEnabled).toBe('false');
+    } finally {
+      engine.destroy();
+    }
+  });
+});
+
 describe('ListItem parity styles', () => {
   const { JSDOM } = require('jsdom') as {
     JSDOM: new (html: string) => {

@@ -3260,6 +3260,63 @@ describe('NativeList style contract', () => {
     ).toThrow('is not a separator style key');
   });
 
+  it('accepts the group outline and rejects malformed values', () => {
+    const withChrome = (listStyle: unknown): NativeListSnapshot =>
+      ({ ...snapshot(), listStyle } as NativeListSnapshot);
+    expect(
+      validateSnapshot(
+        withChrome({ groupBorderWidth: 0.5, groupBorderColor: '#0000001F' })
+      ).listStyle
+    ).toEqual({ groupBorderWidth: 0.5, groupBorderColor: '#0000001F' });
+    expect(() =>
+      validateSnapshot(withChrome({ groupBorderWidth: 5 }))
+    ).toThrow('groupBorderWidth');
+    expect(() =>
+      validateSnapshot(withChrome({ groupBorderColor: 'red' }))
+    ).toThrow('listStyle.groupBorderColor: must be #RRGGBB or #RRGGBBAA');
+  });
+
+  it('validates the trailing badge accessory', () => {
+    const withTrailing = (trailing: unknown): NativeListSnapshot =>
+      ({
+        ...snapshot(),
+        rows: [
+          {
+            type: 'identity',
+            key: 'badge',
+            leading: { kind: 'token' },
+            title: 'Address',
+            trailing,
+          },
+        ],
+      } as unknown as NativeListSnapshot);
+    expect(() =>
+      validateSnapshot(
+        withTrailing([
+          {
+            kind: 'badge',
+            text: 'PermitSingle',
+            textColor: '#0D74CE',
+            backgroundColor: '#E6F4FE',
+          },
+        ])
+      )
+    ).not.toThrow();
+    expect(() =>
+      validateSnapshot(withTrailing([{ kind: 'badge', text: ' ' }]))
+    ).toThrow('text: must be non-blank');
+    expect(() =>
+      validateSnapshot(
+        withTrailing([{ kind: 'badge', text: 'A', textColor: 'blue' }])
+      )
+    ).toThrow('textColor: must be #RRGGBB or #RRGGBBAA');
+    expect(() =>
+      validateSnapshot(
+        withTrailing([{ kind: 'badge', text: 'A', actionKey: 'press' }])
+      )
+    ).toThrow('is not a badge key');
+  });
+
   it('validates the separator color with the shared row color format', () => {
     const withChrome = (listStyle: unknown): NativeListSnapshot =>
       ({ ...snapshot(), listStyle } as NativeListSnapshot);

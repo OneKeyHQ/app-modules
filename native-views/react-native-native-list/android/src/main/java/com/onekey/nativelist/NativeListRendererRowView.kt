@@ -177,6 +177,23 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
 
   protected fun stylePx(value: Double) = (value * resources.displayMetrics.density).roundToInt()
 
+  /** `listStyle.groupBorderWidth` outline segment for a `groupId` card member, or null. */
+  private fun groupBorderDrawable(position: String, radius: Float, theme: JSONObject?) =
+    listStyle
+      ?.optDouble("groupBorderWidth", 0.0)
+      ?.takeIf { it > 0 && position in setOf("first", "middle", "last", "single") }
+      ?.let { width ->
+        val separator = theme?.optString("separator", "#0000001F") ?: "#0000001F"
+        NativeListGroupBorderDrawable(
+          position = position,
+          // Keep a hairline (one physical pixel) visible instead of rounding it to 0.
+          strokeWidth = maxOf(1f, (width * resources.displayMetrics.density).toFloat()),
+          radius = radius,
+          strokeColor =
+            color(listStyle?.optString("groupBorderColor").orEmpty().ifEmpty { separator }),
+        )
+      }
+
   protected fun color(value: String, fallback: Int = Color.TRANSPARENT) =
     runCatching { parseNativeListColor(value) }.getOrDefault(fallback)
 
@@ -426,7 +443,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
             color(container.optString("borderColor"), defaultBorderColor(theme)),
           )
         }
-      else null
+      else groupBorderDrawable(item.json.optString("groupPosition"), radius, theme)
     alpha =
       container.optDouble("opacity", item.json.optDouble("opacity", 1.0)).toFloat() *
         if (isEnabled) 1f else 0.5f
@@ -493,4 +510,76 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     recycle()
     disposeContent()
   }
+}
+
+/**
+ * One card member's outline: both sides, plus the top on `first`/`single` and the bottom
+ * on `last`/`single`. The stroke is inset by half its width so the row's outline clip
+ * never cuts it.
+ */
+internal class NativeListGroupBorderDrawable(
+  private val position: String,
+  private val strokeWidth: Float,
+  private val radius: Float,
+  strokeColor: Int,
+) : android.graphics.drawable.Drawable() {
+  private val paint =
+    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      color = strokeColor
+      this.strokeWidth = this@NativeListGroupBorderDrawable.strokeWidth
+    }
+  private val path = android.graphics.Path()
+
+  override fun draw(canvas: Canvas) {
+    val b = bounds
+    val h = strokeWidth / 2
+    val left = b.left + h
+    val right = b.right - h
+    val top = b.top + h
+    val bottom = b.bottom - h
+    val r = maxOf(0f, minOf(radius - h, (right - left) / 2, (bottom - top) / 2))
+    path.reset()
+    when (position) {
+      "single" ->
+        path.addRoundRect(
+          android.graphics.RectF(left, top, right, bottom), r, r,
+          android.graphics.Path.Direction.CW,
+        )
+      "first" -> {
+        path.moveTo(left, b.bottom.toFloat())
+        path.lineTo(left, top + r)
+        path.arcTo(android.graphics.RectF(left, top, left + 2 * r, top + 2 * r), 180f, 90f)
+        path.lineTo(right - r, top)
+        path.arcTo(android.graphics.RectF(right - 2 * r, top, right, top + 2 * r), 270f, 90f)
+        path.lineTo(right, b.bottom.toFloat())
+      }
+      "last" -> {
+        path.moveTo(left, b.top.toFloat())
+        path.lineTo(left, bottom - r)
+        path.arcTo(android.graphics.RectF(left, bottom - 2 * r, left + 2 * r, bottom), 180f, -90f)
+        path.lineTo(right - r, bottom)
+        path.arcTo(android.graphics.RectF(right - 2 * r, bottom - 2 * r, right, bottom), 90f, -90f)
+        path.lineTo(right, b.top.toFloat())
+      }
+      else -> {
+        path.moveTo(left, b.top.toFloat())
+        path.lineTo(left, b.bottom.toFloat())
+        path.moveTo(right, b.top.toFloat())
+        path.lineTo(right, b.bottom.toFloat())
+      }
+    }
+    canvas.drawPath(path, paint)
+  }
+
+  override fun setAlpha(alpha: Int) {
+    paint.alpha = alpha
+  }
+
+  override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+    paint.colorFilter = colorFilter
+  }
+
+  @Deprecated("Deprecated in Java")
+  override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
 }
