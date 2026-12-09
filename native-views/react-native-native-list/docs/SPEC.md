@@ -3074,6 +3074,7 @@ Group outlines follow the normalized group position even when a row template
 uses a different background shape. Changes to the list outline style apply to
 mounted rows and sticky headers with the same row data. On Web, keyboard focus
 remains visible above the group outline on actionable and reorderable rows.
+Each Web list applies its own outline settings, including when nested in a slot.
 
 `validation.test.ts` covers the new list style keys and the badge rules. Device
 acceptance: the app-monorepo Settings → Signature record screen on Web (Chrome),
