@@ -200,21 +200,81 @@ RCT_EXPORT_MODULE(JPushModule);
     }
 }
 
++ (nullable id)sanitizeJsonValue:(id)value {
+    if (value == nil || value == [NSNull null]) {
+        return [NSNull null];
+    }
+    if ([value isKindOfClass:[NSString class]]) {
+        return value;
+    }
+    if ([value isKindOfClass:[NSNumber class]]) {
+        double doubleVal = [(NSNumber *)value doubleValue];
+        if (isnan(doubleVal) || isinf(doubleVal)) {
+            return nil;
+        }
+        return value;
+    }
+    if ([value isKindOfClass:[NSDate class]]) {
+        return @((long long)([(NSDate *)value timeIntervalSince1970] * 1000.0));
+    }
+    if ([value isKindOfClass:[NSURL class]]) {
+        return [(NSURL *)value absoluteString] ?: @"";
+    }
+    if ([value isKindOfClass:[NSData class]]) {
+        return [(NSData *)value base64EncodedStringWithOptions:0];
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSArray *array = (NSArray *)value;
+        NSMutableArray *sanitized = [NSMutableArray arrayWithCapacity:array.count];
+        for (id item in array) {
+            id cleanItem = [self sanitizeJsonValue:item];
+            if (cleanItem != nil) {
+                [sanitized addObject:cleanItem];
+            }
+        }
+        return sanitized;
+    }
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)value;
+        NSMutableDictionary *sanitized = [NSMutableDictionary dictionaryWithCapacity:dict.count];
+        [dict enumerateKeysAndObjectsUsingBlock:^(id key, id obj, __unused BOOL *stop) {
+            NSString *strKey = [key isKindOfClass:[NSString class]] ? key : [key description];
+            id cleanObj = [self sanitizeJsonValue:obj];
+            if (strKey.length > 0 && cleanObj != nil) {
+                sanitized[strKey] = cleanObj;
+            }
+        }];
+        return sanitized;
+    }
+    return [value description];
+}
+
 + (NSString *)dictionaryToJsonString:(NSDictionary *)dict {
     if (![dict isKindOfClass:[NSDictionary class]] || dict.count == 0) {
         return @"{}";
     }
     @try {
-        if ([NSJSONSerialization isValidJSONObject:dict]) {
-            NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
-            if (data.length > 0) {
+        id candidate = [NSJSONSerialization isValidJSONObject:dict]
+            ? dict
+            : [self sanitizeJsonValue:dict];
+        if ([NSJSONSerialization isValidJSONObject:candidate]) {
+            NSError *error = nil;
+            NSData *data = [NSJSONSerialization dataWithJSONObject:candidate options:0 error:&error];
+            if (data.length > 0 && error == nil) {
                 NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
                 if (json.length > 0) {
                     return json;
                 }
+            } else if (error != nil) {
+                [JCOREConfiguration logWarn:[NSString stringWithFormat:@"Event JSON encoding failed code=%ld",
+                                             (long)error.code]];
             }
+        } else {
+            [JCOREConfiguration logWarn:@"Event JSON payload invalid after sanitization"];
         }
     } @catch (NSException *exception) {
+        [JCOREConfiguration logWarn:[NSString stringWithFormat:@"Event JSON encoding threw %@",
+                                     exception.name ?: @"NSException"]];
     }
     return @"{}";
 }
@@ -1104,17 +1164,31 @@ RCT_EXPORT_METHOD(setGeofeneceMaxCount:(NSDictionary *)params) {
     NSString *notificationEventType = [notificationName isEqualToString:J_APNS_NOTIFICATION_OPENED_EVENT]
         ? NOTIFICATION_OPENED
         : NOTIFICATION_ARRIVED;
-    id alertData = objectData[@"aps"][@"alert"];
-    NSString *badge = objectData[@"aps"][@"badge"] ? [objectData[@"aps"][@"badge"] stringValue] : @"";
-    NSString *sound = objectData[@"aps"][@"sound"] ?: @"";
+    NSDictionary *aps = [objectData[@"aps"] isKindOfClass:[NSDictionary class]] ? objectData[@"aps"] : nil;
+    id alertData = aps[@"alert"];
+    id rawBadge = aps[@"badge"];
+    NSString *badge = @"";
+    if ([rawBadge isKindOfClass:[NSNumber class]]) {
+        badge = [(NSNumber *)rawBadge stringValue];
+    } else if ([rawBadge isKindOfClass:[NSString class]]) {
+        badge = (NSString *)rawBadge;
+    }
+    id rawSound = aps[@"sound"];
+    NSString *sound = @"";
+    if ([rawSound isKindOfClass:[NSString class]]) {
+        sound = (NSString *)rawSound;
+    } else if ([rawSound isKindOfClass:[NSDictionary class]] &&
+               [rawSound[@"name"] isKindOfClass:[NSString class]]) {
+        sound = rawSound[@"name"];
+    }
 
     NSString *title = @"";
     NSString *content = @"";
     if ([alertData isKindOfClass:[NSString class]]) {
         content = alertData;
     } else if ([alertData isKindOfClass:[NSDictionary class]]) {
-        title = alertData[@"title"] ?: @"";
-        content = alertData[@"body"] ?: @"";
+        title = [alertData[@"title"] isKindOfClass:[NSString class]] ? alertData[@"title"] : @"";
+        content = [alertData[@"body"] isKindOfClass:[NSString class]] ? alertData[@"body"] : @"";
     }
     NSMutableDictionary *copyData = [NSMutableDictionary dictionaryWithDictionary:objectData];
     [copyData removeObjectForKey:@"_j_business"];
@@ -1175,15 +1249,22 @@ RCT_EXPORT_METHOD(setGeofeneceMaxCount:(NSDictionary *)params) {
     NSString *notificationEventType = [notificationName isEqualToString:J_LOCAL_NOTIFICATION_OPENED_EVENT]
         ? NOTIFICATION_OPENED
         : NOTIFICATION_ARRIVED;
-    NSString *messageID = objectData[MESSAGE_ID] ?: @"";
-    NSString *title = objectData[TITLE] ?: @"";
-    NSString *content = objectData[CONTENT] ?: @"";
-    if (objectData[EXTRAS]) {
+    NSDictionary *payloadData = objectData;
+    if (objectData[MESSAGE_ID] == nil && objectData[EXTRAS] == nil &&
+        [objectData[@"body"] isKindOfClass:[NSDictionary class]]) {
+        payloadData = objectData[@"body"];
+    }
+    NSString *messageID = [payloadData[MESSAGE_ID] isKindOfClass:[NSString class]]
+        ? payloadData[MESSAGE_ID]
+        : (payloadData[MESSAGE_ID] != nil ? [payloadData[MESSAGE_ID] description] : @"");
+    NSString *title = [payloadData[TITLE] isKindOfClass:[NSString class]] ? payloadData[TITLE] : @"";
+    NSString *content = [payloadData[CONTENT] isKindOfClass:[NSString class]] ? payloadData[CONTENT] : @"";
+    if (payloadData[EXTRAS]) {
         return @{
             MESSAGE_ID: messageID,
             TITLE: title,
             CONTENT: content,
-            EXTRAS: objectData[EXTRAS],
+            EXTRAS: payloadData[EXTRAS],
             NOTIFICATION_EVENT_TYPE: notificationEventType
         };
     }
