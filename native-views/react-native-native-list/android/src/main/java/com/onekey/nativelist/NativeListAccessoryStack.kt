@@ -119,6 +119,7 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
     sourceScale: Boolean,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
     horizontal: Boolean = false,
+    standaloneCheckbox: JSONObject? = null,
   ) {
     val iconUpdate = NativeListIconUpdate(this)
     try {
@@ -149,8 +150,9 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
     // Legacy: trailing text uses primaryText, never the selector checkbox fill.
     trailingViews.forEach { it.setTextColor(primaryText) }
     bindAccessories(item, descriptors, theme, checkboxState, descriptorOrder)
+    standaloneCheckbox?.let { bindCheckbox(item, it, checkboxState) }
     setControlOrder(descriptorOrder)
-    if (horizontal && "checkbox" in kinds) {
+    if (horizontal && (standaloneCheckbox != null || "checkbox" in kinds)) {
       val params = checkbox.layoutParams as LayoutParams
       val visible = descriptorOrder?.filter { it.visibility != GONE }
       if (gap == null && visible != null && visible.firstOrNull() === checkbox) {
@@ -213,12 +215,13 @@ internal class NativeListAccessoryStack(context: android.content.Context, val fo
   fun updateSelection(
     item: NativeListItem,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
+    standaloneCheckbox: JSONObject? = null,
   ) {
     tag = item
     if (boundCheckboxData != null) {
       val descriptors = item.json.optJSONArray("trailing")
       val latest =
-        (0 until (descriptors?.length() ?: 0))
+        standaloneCheckbox ?: (0 until (descriptors?.length() ?: 0))
           .mapNotNull { descriptors?.optJSONObject(it) }
           .lastOrNull { it.optString("kind") == "checkbox" } ?: item.json.optJSONObject("checkbox")
       latest?.let { bindCheckbox(item, it, checkboxState) }

@@ -443,7 +443,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
             color(container.optString("borderColor"), defaultBorderColor(theme)),
           )
         }
-      else groupBorderDrawable(position, radius, theme)
+      else groupBorderDrawable(item.json.optString("groupPosition"), radius, theme)
     alpha =
       container.optDouble("opacity", item.json.optDouble("opacity", 1.0)).toFloat() *
         if (isEnabled) 1f else 0.5f

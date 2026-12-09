@@ -689,6 +689,7 @@ targets. The stroke is inset by half its width; Android draws at least one physi
 pixel so a hairline (`StyleSheet.hairlineWidth`) stays visible. It defaults to the
 `separator` theme token, and a member's own `style.container.borderWidth` replaces
 it. Omitted or `0` draws nothing, so existing grouped lists are unchanged.
+On Web, the keyboard focus ring is drawn above the card outline.
 
 Every `listStyle` value is absent by default, and each platform keeps its own number
 as the fallback, so an untouched list renders exactly as before. On Web that required

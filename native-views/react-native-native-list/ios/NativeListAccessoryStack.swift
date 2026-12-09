@@ -250,7 +250,7 @@ final class NativeListAccessoryStack: UIStackView {
     _ item: NativeListItem, descriptors: [[String: Any]], theme: [String: Any]?,
     style: [String: Any], defaultSpacing: CGFloat = 2,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
-    fonts: NativeListFontFamilies
+    fonts: NativeListFontFamilies, standaloneCheckbox: [String: Any]? = nil
   ) {
     let iconUpdate = NativeListIconUpdate(self)
     defer { iconUpdate.finish() }
@@ -276,6 +276,9 @@ final class NativeListAccessoryStack: UIStackView {
     let descriptorOrder = bindAccessories(
       item, descriptors, theme, checkboxState,
       usesDescriptorOrder: direction == "horizontal" || direction == "vertical")
+    if let standaloneCheckbox {
+      bindCheckbox(item, standaloneCheckbox, checkboxState)
+    }
     setControlOrder(descriptorOrder)
     for (index, key) in ["value", "valueSecondary"].enumerated() {
       if let value = style.dictionary(key), semanticValueButtons.indices.contains(index) {
@@ -294,11 +297,13 @@ final class NativeListAccessoryStack: UIStackView {
 
   func updateSelection(
     _ item: NativeListItem,
-    checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String
+    checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
+    standaloneCheckbox: [String: Any]? = nil
   ) {
     currentItem = item
     if boundCheckboxData != nil,
-      let data = item.data.dictionaries("trailing").last(where: { $0.string("kind") == "checkbox" })
+      let data = standaloneCheckbox
+        ?? item.data.dictionaries("trailing").last(where: { $0.string("kind") == "checkbox" })
         ?? item.data.dictionary("checkbox")
     {
       bindCheckbox(item, data, checkboxState)

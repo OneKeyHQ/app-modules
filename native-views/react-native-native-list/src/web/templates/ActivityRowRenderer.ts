@@ -340,7 +340,7 @@ function bindHistory(
     padding: `${table ? 12 : 8}px 12px`,
     height:
       !table && !footer && row.height !== 60 ? 'calc(100% - 8px)' : '100%',
-    borderRadius: '12px',
+    borderRadius: row.groupPosition === undefined ? '12px' : '',
     gap: '8px',
   });
   // A `groupId` card member drops the floating history-card chrome and takes
@@ -350,7 +350,6 @@ function bindHistory(
       width: '100%',
       margin: '0',
       height: '100%',
-      borderRadius: '0',
       justifyContent: 'center',
       paddingInline: `${row.style?.horizontalPadding ?? 12}px`,
       paddingBlock: `${row.style?.verticalPadding ?? (table ? 12 : 8)}px`,

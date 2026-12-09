@@ -3057,11 +3057,23 @@ or `#RRGGBBAA`, the text is non-blank and within the text limit, and no other ke
 accessory button with interaction disabled, Android the trailing `TextView`, Web a
 `span`. A row's title badges (`badges`) are unchanged.
 
+An action row can display trailing badges with a standalone `checkbox`. Both
+badge slots remain available and selection updates preserve the checkbox's
+own target and action. On iOS and Android, the standalone checkbox retains its
+existing precedence over other trailing accessory kinds.
+
 On Web an `activity` row in history mode (`presentation` or `amounts` set) keeps
 the Home history card chrome (8-point side margin, radius 12, a body 8 points
 shorter than the row) unless it is a `groupId` member. A grouped member fills its
 row and takes `style.horizontalPadding` / `verticalPadding` (defaults 12 / 8, 12
-in a table), as iOS and Android already do. Ungrouped rows render as before.
+in a table), as iOS and Android already do. On Web its outer corners follow
+`groupCornerRadius` unless the row overrides `style.container.cornerRadius`.
+Ungrouped rows render as before.
+
+Group outlines follow the normalized group position even when a row template
+uses a different background shape. Changes to the list outline style apply to
+mounted rows and sticky headers with the same row data. On Web, keyboard focus
+remains visible above the group outline on actionable and reorderable rows.
 
 `validation.test.ts` covers the new list style keys and the badge rules. Device
 acceptance: the app-monorepo Settings → Signature record screen on Web (Chrome),

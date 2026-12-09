@@ -884,11 +884,13 @@ export const WEB_LIST_CSS = `
 .ok-native-list-item[data-group-position="first"]>.ok-native-list-row{border-radius:var(--nl-group-radius,12px) var(--nl-group-radius,12px) 0 0}
 .ok-native-list-item[data-group-position="last"]>.ok-native-list-row{border-radius:0 0 var(--nl-group-radius,12px) var(--nl-group-radius,12px)}
 .ok-native-list-item[data-group-position="single"]>.ok-native-list-row{border-radius:var(--nl-group-radius,12px)}
-.ok-native-list-item[data-group-border="true"]::before{content:"";position:absolute;inset:0;z-index:1;box-sizing:border-box;pointer-events:none;border:var(--nl-group-border-width,0) solid var(--nl-group-border-color,var(--nl-separator))}
+:where(.ok-native-list-root[data-group-border-enabled="true"]) .ok-native-list-item[data-group-border="true"]::before{content:"";position:absolute;inset:0;z-index:1;box-sizing:border-box;pointer-events:none;border:var(--nl-group-border-width,0) solid var(--nl-group-border-color,var(--nl-separator))}
 .ok-native-list-item[data-group-border="true"][data-group-position="first"]::before{border-bottom-width:0;border-radius:var(--nl-group-radius,12px) var(--nl-group-radius,12px) 0 0}
 .ok-native-list-item[data-group-border="true"][data-group-position="middle"]::before{border-top-width:0;border-bottom-width:0}
 .ok-native-list-item[data-group-border="true"][data-group-position="last"]::before{border-top-width:0;border-radius:0 0 var(--nl-group-radius,12px) var(--nl-group-radius,12px)}
 .ok-native-list-item[data-group-border="true"][data-group-position="single"]::before{border-radius:var(--nl-group-radius,12px)}
+.ok-native-list-root[data-group-border-enabled="true"] .ok-native-list-item[data-group-border="true"]:is([data-native-list-reorderable="true"],[data-native-list-row-press-enabled="true"]):focus-visible>:is(.ok-native-list-row,.ok-native-list-wallet-group){outline:none}
+.ok-native-list-root[data-group-border-enabled="true"] .ok-native-list-item[data-group-border="true"]:is([data-native-list-reorderable="true"],[data-native-list-row-press-enabled="true"]):focus-visible::before{outline:2px solid var(--nl-accent);outline-offset:-2px}
 .ok-native-list-standard{padding:8px 12px}.ok-native-list-network-row{padding:0 12px}.ok-native-list-wallet-row{padding:4px 8px;flex-direction:column;justify-content:center;gap:4px}.ok-native-list-account-row{padding:4px 12px;gap:8px}
 .ok-native-list-trailing-button{appearance:none;box-sizing:border-box;flex:0 0 auto;padding:4px 10px;border:1px solid transparent;border-radius:9999px;background:var(--nl-button-bg,var(--nl-strong));color:var(--nl-button-text,var(--nl-primary));font:500 14px/20px var(--nl-font-medium);white-space:nowrap;cursor:default}.ok-native-list-trailing-button:hover:not(:disabled){background:var(--nl-button-hover,var(--nl-strong))}.ok-native-list-trailing-button:active:not(:disabled){background:var(--nl-button-pressed,var(--nl-pressed))}.ok-native-list-trailing-button:focus-visible{outline:2px solid var(--nl-button-focus,var(--nl-accent))}.ok-native-list-trailing-button:disabled{opacity:.4;cursor:default}
 .ok-native-list-icon-button.ok-native-list-tertiary-icon{box-sizing:border-box;flex:0 0 38px;width:38px;height:38px;margin:-7px;padding:6px;border:1px solid transparent;border-radius:9999px;color:var(--nl-icon-subdued);background:transparent}.ok-native-list-icon-button.ok-native-list-tertiary-icon:hover:not(:disabled){background:var(--nl-hover)}.ok-native-list-icon-button.ok-native-list-tertiary-icon:active:not(:disabled){background:var(--nl-pressed)}.ok-native-list-icon-button.ok-native-list-tertiary-icon:disabled{opacity:.4;cursor:default}
@@ -3513,6 +3515,7 @@ export class NativeListWebEngine {
     const listStyle = this.snapshot.listStyle;
     const inset = listStyle?.separator?.inset;
     setData(this.root, 'separatorInset', inset !== undefined && inset > 0);
+    setData(this.root, 'groupBorderEnabled', (listStyle?.groupBorderWidth ?? 0) > 0);
     const chrome: Readonly<Record<string, string | undefined>> = {
       '--nl-separator-inset':
         inset === undefined ? undefined : String(inset) + 'px',
@@ -3931,10 +3934,8 @@ export class NativeListWebEngine {
     setData(
       element,
       'groupBorder',
-      (this.snapshot.listStyle?.groupBorderWidth ?? 0) > 0 &&
-        row.groupPosition !== undefined &&
-        (row.style as { container?: { borderWidth?: number } } | undefined)
-          ?.container?.borderWidth === undefined
+      row.groupPosition !== undefined &&
+        row.style?.container?.borderWidth === undefined
     );
     setData(
       element,
