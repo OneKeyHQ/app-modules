@@ -1218,6 +1218,29 @@ describe('web row style', () => {
     ).not.toBe('none');
   });
 
+  it('clips a bordered Market image to the inset box with the inner radius', () => {
+    const body = render({
+      type: 'market',
+      key: 'market-bordered-image',
+      variant: 'token',
+      title: 'Market',
+      leading: { kind: 'token', image, borderColor: '#1f1f1f' },
+      price: '$1',
+      change: { text: '+1%', tone: 'positive' },
+      style: {
+        image: { width: 32, height: 32, shape: 'circle', cornerRadius: 16 },
+      },
+    });
+    const visual = body.querySelector<HTMLElement>('.ok-native-list-visual')!;
+    expect(visual.style.borderWidth).toBe('1px');
+    expect(visual.style.boxSizing).toBe('border-box');
+    const bitmap = visual.querySelector<HTMLElement>(
+      '.ok-native-list-visual-main'
+    )!;
+    // The bitmap ends at the inset box, so an outset clip leaves flat sides.
+    expect(bitmap.style.clipPath).toBe('inset(0 round 15px)');
+  });
+
   it('keeps the compact Web quote when native Market metrics are present', () => {
     const body = render({
       type: 'market',
