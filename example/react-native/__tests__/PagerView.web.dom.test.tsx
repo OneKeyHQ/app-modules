@@ -272,6 +272,47 @@ describe('PagerView.web parity', () => {
     expect(scrollStates).toEqual(['dragging', 'idle', 'dragging', 'idle']);
   });
 
+  it.each([true, false])('only lets one nested pager own a swipe (inner enabled: %s)', (innerEnabled) => {
+    const outerSelected = jest.fn();
+    const innerSelected = jest.fn();
+    const outerStateChanged = jest.fn();
+    const innerStateChanged = jest.fn();
+    act(() => root.render(
+      <PagerView onPageSelected={outerSelected} onPageScrollStateChanged={outerStateChanged}>
+        <PagerView
+          key="outer-0"
+          scrollEnabled={innerEnabled}
+          onPageSelected={innerSelected}
+          onPageScrollStateChanged={innerStateChanged}
+        >
+          <div key="inner-0" id="inner-0">Inner 0</div>
+          <div key="inner-1" id="inner-1">Inner 1</div>
+        </PagerView>
+        <div key="outer-1">Outer 1</div>
+      </PagerView>,
+    ));
+
+    const swipeLeft = (target: Element) => {
+      act(() => {
+        dispatchTouch(target, 'touchstart', { pageX: 200, pageY: 100 });
+        dispatchTouch(target, 'touchend', { pageX: 120, pageY: 100 });
+      });
+    };
+    swipeLeft(container.querySelector('#inner-0')!);
+
+    const ownerSelected = innerEnabled ? innerSelected : outerSelected;
+    const otherSelected = innerEnabled ? outerSelected : innerSelected;
+    const otherStateChanged = innerEnabled ? outerStateChanged : innerStateChanged;
+    expect(ownerSelected).toHaveBeenCalledTimes(1);
+    expect(ownerSelected).toHaveBeenCalledWith({ nativeEvent: { position: 1 } });
+    if (innerEnabled) {
+      swipeLeft(container.querySelector('#inner-1')!);
+      expect(innerSelected).toHaveBeenCalledTimes(1);
+    }
+    expect(otherSelected).not.toHaveBeenCalled();
+    expect(otherStateChanged).not.toHaveBeenCalled();
+  });
+
   it('settles animated transitions on transitionend or fallback timer and honors prefers-reduced-motion', () => {
     const scrollStates: string[] = [];
     const pagerRef = React.createRef<PagerView>();
@@ -364,4 +405,37 @@ describe('PagerView.web parity', () => {
     expect(track.lastElementChild!.hasAttribute('inert')).toBe(true);
   });
 
+  it.each([0, 1])('reports the valid selection once after shrinking to %i pages', (count) => {
+    const pagerRef = React.createRef<PagerView>();
+    const pageEvents: (string | number)[][] = [];
+    const pages = [<div key="p0">Page 0</div>, <div key="p1">Page 1</div>];
+    const render = (children: React.ReactNode) => (
+      <PagerView
+        ref={pagerRef}
+        onPageScroll={({ nativeEvent: { position, offset } }) => pageEvents.push(['scroll', position, offset])}
+        onPageSelected={({ nativeEvent: { position } }) => pageEvents.push(['selected', position])}
+      >
+        {children}
+      </PagerView>
+    );
+
+    act(() => root.render(render(pages)));
+    expect(pageEvents).toEqual([]);
+    act(() => pagerRef.current?.setPageWithoutAnimation(1));
+    expect(pageEvents).toEqual([['scroll', 1, 0], ['selected', 1]]);
+    pageEvents.length = 0;
+
+    act(() => root.render(render(pages.slice(0, count))));
+    expect(pageEvents).toEqual(count === 0 ? [] : [['scroll', 0, 0], ['selected', 0]]);
+    act(() => root.render(render(pages)));
+    const activePage = container.firstElementChild!.firstElementChild!.firstElementChild!;
+    expect(activePage.textContent).toBe('Page 0');
+    expect(activePage.hasAttribute('inert')).toBe(false);
+    expect(pageEvents).toEqual([['scroll', 0, 0], ['selected', 0]]);
+
+    // Removing and restoring page zero leaves the reported selection unchanged.
+    act(() => root.render(render([])));
+    act(() => root.render(render(pages)));
+    expect(pageEvents).toEqual([['scroll', 0, 0], ['selected', 0]]);
+  });
 });

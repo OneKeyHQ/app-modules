@@ -43,8 +43,14 @@ type State = Readonly<{
   animateTransition: boolean;
 }>;
 
-const PageView: React.ComponentType<ReactNative.ViewProps & { inert?: boolean }> =
-  View;
+const PageView: React.ComponentType<
+  ReactNative.ViewProps & { inert?: true | "" }
+> = View;
+
+// React DOM 18 forwards inert as a string attribute. React DOM 19 treats it as
+// a boolean. Set it during render so descendants cannot autofocus first.
+const inactivePageInert = Number.parseInt(React.version, 10) < 19 ? "" : true;
+const claimedTouchStarts = new WeakSet<ReactNative.NativeTouchEvent>();
 
 const TRANSITION_DURATION_MS = 240;
 const TRANSITION_SETTLE_FALLBACK_MS = TRANSITION_DURATION_MS + 32;
@@ -111,6 +117,7 @@ export class PagerView extends React.Component<PagerViewProps, State> {
   private scrollEnabled = this.props.scrollEnabled ?? true;
   private pendingSettle: { timer: ReturnType<typeof setTimeout> | null } | null =
     null;
+  private pendingSelectionSync = false;
   private trackNode: HTMLElement | null = null;
 
   componentDidUpdate(previousProps: PagerViewProps) {
@@ -122,6 +129,7 @@ export class PagerView extends React.Component<PagerViewProps, State> {
     const selectedPage = clampedPageIndex(this.state.selectedPage, pageCount);
     const selectionClamped = selectedPage !== this.state.selectedPage;
     if (selectionClamped) {
+      this.pendingSelectionSync = true;
       this.setState({
         selectedPage,
         animateTransition: false,
@@ -130,6 +138,10 @@ export class PagerView extends React.Component<PagerViewProps, State> {
     if (selectionClamped || pageCount === 0) {
       this.finishSettling();
       this.onTouchCancel();
+    }
+    if (pageCount > 0 && !selectionClamped && this.pendingSelectionSync) {
+      this.pendingSelectionSync = false;
+      this.emitPagePosition(selectedPage);
     }
   }
 
@@ -165,6 +177,15 @@ export class PagerView extends React.Component<PagerViewProps, State> {
   ) {
     this.props.onPageScrollStateChanged?.(
       this.nativeEvent<PageScrollStateChangedNativeEventData>({ pageScrollState })
+    );
+  }
+
+  private emitPagePosition(position: number) {
+    this.props.onPageScroll?.(
+      this.nativeEvent<PagerViewOnPageScrollEventData>({ position, offset: 0 })
+    );
+    this.props.onPageSelected?.(
+      this.nativeEvent<PagerViewOnPageSelectedEventData>({ position })
     );
   }
 
@@ -221,6 +242,7 @@ export class PagerView extends React.Component<PagerViewProps, State> {
     const previousPage = this.state.selectedPage;
     const shouldAnimate = animated && !prefersReducedMotion();
     this.cancelSettling();
+    this.pendingSelectionSync = false;
     this.touchStart = null;
     const settlement: typeof this.pendingSettle = shouldAnimate
       ? { timer: null }
@@ -238,27 +260,28 @@ export class PagerView extends React.Component<PagerViewProps, State> {
             TRANSITION_SETTLE_FALLBACK_MS
           );
         }
-        this.props.onPageScroll?.(
-          this.nativeEvent<PagerViewOnPageScrollEventData>({
-            position,
-            offset: 0,
-          })
-        );
-        this.props.onPageSelected?.(
-          this.nativeEvent<PagerViewOnPageSelectedEventData>({ position })
-        );
+        this.emitPagePosition(position);
       }
     );
   }
 
   private onTouchStart = (event: ReactNative.GestureResponderEvent) => {
     if (!this.scrollEnabled) return;
-    const { touches } = event.nativeEvent;
+    const { nativeEvent } = event;
+    const { touches } = nativeEvent;
     if (touches.length !== 1) {
       this.onTouchCancel();
       return;
     }
-    if (this.touchStart || this.pages().length === 0) return;
+    if (
+      claimedTouchStarts.has(nativeEvent) ||
+      this.touchStart ||
+      this.pages().length === 0
+    ) {
+      return;
+    }
+    // The innermost enabled track sees this bubbling event first.
+    claimedTouchStarts.add(nativeEvent);
     const { identifier, pageX, pageY } = touches[0];
     this.touchStart = { identifier, pageX, pageY };
     this.cancelSettling();
@@ -386,7 +409,7 @@ export class PagerView extends React.Component<PagerViewProps, State> {
             return (
               <PageView
                 key={React.isValidElement(page) ? page.key ?? index : index}
-                inert={!isActive}
+                inert={isActive ? undefined : inactivePageInert}
                 aria-hidden={!isActive}
                 accessibilityElementsHidden={!isActive}
                 style={[
