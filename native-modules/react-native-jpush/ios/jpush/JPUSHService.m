@@ -95,8 +95,10 @@ static NSString *JPushHexFromData(NSData *data) {
 + (void)registerForRemoteNotificationConfig:(JPUSHRegisterEntity *)config
                                    delegate:(id<JPUSHRegisterDelegate>)delegate {
     // Seed cached UIApplicationState and install bridge NSNotificationCenter
-    // observers at didFinishLaunching so silent-push wakes and early taps
-    // before JS setupWithConfig are queued instead of dropped.
+    // observers at didFinishLaunching so early host-AppDelegate notifications
+    // (which post J_APNS_NOTIFICATION_ARRIVED_EVENT / OPENED_EVENT alongside
+    // receipt-only +handleRemoteNotification:) are queued before JS
+    // setupWithConfig runs.
     [JCOREWireProtocol refreshCachedApplicationState];
     [self ensureSharedBridgeObservers];
     [[JPUSHNotificationManager shared] registerWithConfig:config delegate:delegate];
