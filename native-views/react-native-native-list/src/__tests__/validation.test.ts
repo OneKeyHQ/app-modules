@@ -3091,6 +3091,34 @@ describe('NativeList style contract', () => {
     );
   });
 
+  it.each(['horizontal', 'vertical'] as const)(
+    'keeps the %s identity trailing direction in snapshots and patches',
+    (trailingDirection) => {
+      const style = { trailingDirection, trailingGap: 8 };
+      expect(validateSnapshot(styled(style)).rows[0]).toMatchObject({ style });
+      expect(
+        validatePatches([
+          { type: 'identity', key: 'btc', changes: { style } },
+        ])[0]
+      ).toMatchObject({ changes: { style } });
+    }
+  );
+
+  it('rejects invalid or out-of-template trailing directions', () => {
+    expect(() =>
+      validateSnapshot(styled({ trailingDirection: 'diagonal' }))
+    ).toThrow('style.trailingDirection: must be horizontal or vertical');
+    expect(() =>
+      validatePatches([
+        {
+          type: 'dataRow',
+          key: 'btc',
+          changes: { style: { trailingDirection: 'vertical' } },
+        },
+      ] as unknown as RowPatch[])
+    ).toThrow('style.trailingDirection');
+  });
+
   it.each([
     ['title', null],
     ['title', 'large'],
@@ -3230,6 +3258,63 @@ describe('NativeList style contract', () => {
     expect(() =>
       validateSnapshot(withChrome({ separator: { thickness: 2 } }))
     ).toThrow('is not a separator style key');
+  });
+
+  it('accepts the group outline and rejects malformed values', () => {
+    const withChrome = (listStyle: unknown): NativeListSnapshot =>
+      ({ ...snapshot(), listStyle } as NativeListSnapshot);
+    expect(
+      validateSnapshot(
+        withChrome({ groupBorderWidth: 0.5, groupBorderColor: '#0000001F' })
+      ).listStyle
+    ).toEqual({ groupBorderWidth: 0.5, groupBorderColor: '#0000001F' });
+    expect(() =>
+      validateSnapshot(withChrome({ groupBorderWidth: 5 }))
+    ).toThrow('groupBorderWidth');
+    expect(() =>
+      validateSnapshot(withChrome({ groupBorderColor: 'red' }))
+    ).toThrow('listStyle.groupBorderColor: must be #RRGGBB or #RRGGBBAA');
+  });
+
+  it('validates the trailing badge accessory', () => {
+    const withTrailing = (trailing: unknown): NativeListSnapshot =>
+      ({
+        ...snapshot(),
+        rows: [
+          {
+            type: 'identity',
+            key: 'badge',
+            leading: { kind: 'token' },
+            title: 'Address',
+            trailing,
+          },
+        ],
+      } as unknown as NativeListSnapshot);
+    expect(() =>
+      validateSnapshot(
+        withTrailing([
+          {
+            kind: 'badge',
+            text: 'PermitSingle',
+            textColor: '#0D74CE',
+            backgroundColor: '#E6F4FE',
+          },
+        ])
+      )
+    ).not.toThrow();
+    expect(() =>
+      validateSnapshot(withTrailing([{ kind: 'badge', text: ' ' }]))
+    ).toThrow('text: must be non-blank');
+    expect(() =>
+      validateSnapshot(
+        withTrailing([{ kind: 'badge', text: 'A', textColor: 'blue' }])
+      )
+    ).toThrow('textColor: must be #RRGGBB or #RRGGBBAA');
+    expect(() =>
+      validateSnapshot(
+        withTrailing([{ kind: 'badge', text: 'A', actionKey: 'press' }])
+      )
+    ).toThrow('is not a badge key');
   });
 
   it('validates the separator color with the shared row color format', () => {
@@ -5038,5 +5123,88 @@ describe.each([true, false])(
         ).toBeUndefined();
       }
     });
+  }
+);
+
+describe.each([true, false])(
+  'list-level theme and list style in development=%s',
+  (development) => {
+    const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+    let original: boolean;
+    beforeEach(() => {
+      original = environment.__DEV__;
+      environment.__DEV__ = development;
+    });
+    afterEach(() => {
+      environment.__DEV__ = original;
+    });
+
+    const theme: NativeListTheme = {
+      background: '#191919',
+      rowBackground: '#191919',
+      rowSelectedBackground: '#ffffff1b',
+      subduedBackground: '#191919',
+      primaryText: '#ffffffed',
+      secondaryText: '#ffffffaf',
+      separator: '#ffffff22',
+      accent: '#ffffffed',
+      positive: '#46fea5d4',
+      negative: '#ff9592',
+    };
+
+    it('keeps every valid theme color, including the separator', () => {
+      // Rows use `separator` as a boolean; the theme uses it as a color.
+      expect(validateSnapshot({ ...snapshot(), theme }).theme).toEqual(theme);
+    });
+
+    it('keeps a valid list style separator and group corner radius', () => {
+      const listStyle = {
+        groupCornerRadius: 12,
+        separator: { inset: 16, color: '#ffffff22' },
+      };
+      expect(
+        validateSnapshot({ ...snapshot(), theme, listStyle }).listStyle
+      ).toEqual(listStyle);
+    });
+
+    if (!development) {
+      it('keeps a named text color on a dark list in production', () => {
+        // Web resolves a missing text color to its dark default, which would
+        // hide the titles on this background.
+        const dark = {
+          ...theme,
+          rowBackground: '#111111',
+          primaryText: 'white',
+          accent: 'rgba(255, 255, 255, 0.93)',
+          separator: 'rgba(255, 255, 255, 0.13)',
+        };
+        expect(validateSnapshot({ ...snapshot(), theme: dark }).theme).toEqual(
+          dark
+        );
+      });
+
+      it('still omits a background that is not hex in production', () => {
+        const accepted = validateSnapshot({
+          ...snapshot(),
+          theme: { ...theme, subduedBackground: 'red' },
+        });
+        expect(accepted.theme).toEqual({
+          ...theme,
+          subduedBackground: undefined,
+        });
+        expect(accepted.theme).not.toHaveProperty('subduedBackground');
+        expect(accepted.theme?.separator).toBe('#ffffff22');
+      });
+
+      it('omits list style values outside their bounds in production', () => {
+        const listStyle = {
+          groupCornerRadius: 41,
+          separator: { inset: -1, color: 'red' },
+        };
+        expect(
+          validateSnapshot({ ...snapshot(), theme, listStyle }).listStyle
+        ).toEqual({ separator: {} });
+      });
+    }
   }
 );

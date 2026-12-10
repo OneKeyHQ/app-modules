@@ -250,7 +250,7 @@ final class NativeListAccessoryStack: UIStackView {
     _ item: NativeListItem, descriptors: [[String: Any]], theme: [String: Any]?,
     style: [String: Any], defaultSpacing: CGFloat = 2,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
-    fonts: NativeListFontFamilies
+    fonts: NativeListFontFamilies, standaloneCheckbox: [String: Any]? = nil
   ) {
     let iconUpdate = NativeListIconUpdate(self)
     defer { iconUpdate.finish() }
@@ -272,7 +272,14 @@ final class NativeListAccessoryStack: UIStackView {
     accessoryButtons.forEach {
       $0.setTitleColor(nativeListColor(theme, "primaryText", "#202020"), for: .normal)
     }
-    bindAccessories(item, descriptors, theme, checkboxState)
+    let direction = style.string("trailingDirection")
+    let descriptorOrder = bindAccessories(
+      item, descriptors, theme, checkboxState,
+      usesDescriptorOrder: direction == "horizontal" || direction == "vertical")
+    if let standaloneCheckbox {
+      bindCheckbox(item, standaloneCheckbox, checkboxState)
+    }
+    setControlOrder(descriptorOrder)
     for (index, key) in ["value", "valueSecondary"].enumerated() {
       if let value = style.dictionary(key), semanticValueButtons.indices.contains(index) {
         applyStyledButton(semanticValueButtons[index], value)
@@ -290,11 +297,13 @@ final class NativeListAccessoryStack: UIStackView {
 
   func updateSelection(
     _ item: NativeListItem,
-    checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String
+    checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
+    standaloneCheckbox: [String: Any]? = nil
   ) {
     currentItem = item
     if boundCheckboxData != nil,
-      let data = item.data.dictionaries("trailing").last(where: { $0.string("kind") == "checkbox" })
+      let data = standaloneCheckbox
+        ?? item.data.dictionaries("trailing").last(where: { $0.string("kind") == "checkbox" })
         ?? item.data.dictionary("checkbox")
     {
       bindCheckbox(item, data, checkboxState)
@@ -370,16 +379,32 @@ final class NativeListAccessoryStack: UIStackView {
   @objc private func checkboxPressed() {
     if let action = checkboxAction { onAction?(action.0, checkboxButton, nil, action.1) }
   }
+
+  private func setControlOrder(_ descriptorOrder: [UIView]) {
+    var order = descriptorOrder
+    let legacyOrder: [UIView] = accessoryButtons + [checkboxButton, spinner]
+    order.append(contentsOf: legacyOrder.filter { view in
+      !descriptorOrder.contains(where: { $0 === view })
+    })
+    for (index, view) in order.enumerated() where arrangedSubviews[index] !== view {
+      removeArrangedSubview(view)
+      insertArrangedSubview(view, at: index)
+    }
+  }
+
   private func bindAccessories(
     _ item: NativeListItem,
     _ accessories: [[String: Any]],
     _ theme: [String: Any]?,
-    _ checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String
-  ) {
+    _ checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
+    usesDescriptorOrder: Bool
+  ) -> [UIView] {
     var textIndex = 0
+    var ordered: [UIView] = []
     for (slot, accessory) in accessories.prefix(2).enumerated() {
       let controlIndex = textIndex
-      switch accessory.string("kind") {
+      let kind = accessory.string("kind")
+      switch kind {
       case "button":
         showAccessory(
           textIndex, accessory.string("label"),
@@ -412,6 +437,29 @@ final class NativeListAccessoryStack: UIStackView {
           accessory.string("accessibilityLabel", default: accessory.string("label"))
         button.isEnabled = !item.data.bool("disabled") && !accessory.bool("disabled")
         button.alpha = button.isEnabled ? 1 : 0.4
+        textIndex += 1
+      case "badge":
+        showAccessory(textIndex, accessory.string("text"))
+        if accessoryButtons.indices.contains(textIndex) {
+          let button = accessoryButtons[textIndex]
+          button.titleLabel?.font = nativeListFont(ofSize: 12, weight: .medium, fonts: fonts)
+          button.fixedTextLineHeight = 16
+          // fixedTextLineHeight adds one point per side: a 20-point chip, 8 points of
+          // horizontal padding, like the App's small Badge.
+          button.contentEdgeInsets = UIEdgeInsets(top: 1, left: 7, bottom: 1, right: 7)
+          button.layer.cornerRadius = 4
+          button.backgroundColor = UIColor(
+            nativeListHex: accessory.string("backgroundColor",
+              default: theme?["strongBackground"] as? String ?? "#F0F0F0"),
+            fallback: .clear)
+          button.normalBackgroundColor = button.backgroundColor ?? .clear
+          button.setTitleColor(
+            UIColor(
+              nativeListHex: accessory.string("textColor",
+                default: theme?["secondaryText"] as? String ?? "#646464"),
+              fallback: .darkGray),
+            for: .normal)
+        }
         textIndex += 1
       case "value":
         showAccessory(textIndex, accessory.string("text"))
@@ -474,8 +522,19 @@ final class NativeListAccessoryStack: UIStackView {
         textIndex += 1
       default: break
       }
-      if textIndex > controlIndex { accessoryButtons[controlIndex].tag = slot }
+      if textIndex > controlIndex {
+        let button = accessoryButtons[controlIndex]
+        button.tag = slot
+        if usesDescriptorOrder { ordered.append(button) }
+      } else if usesDescriptorOrder {
+        if kind == "checkbox", !accessory.bool("loading") {
+          if !ordered.contains(checkboxButton) { ordered.append(checkboxButton) }
+        } else if kind == "checkbox" || kind == "spinner" {
+          if !ordered.contains(spinner) { ordered.append(spinner) }
+        }
+      }
     }
+    return ordered
   }
 
   private func bindCheckbox(

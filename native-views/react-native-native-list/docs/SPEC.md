@@ -218,17 +218,47 @@ legacy iOS asset comparisons, shared alpha semantics and real Web/Electron
 source/lib consumers. This is not full App, balance, transaction or signed
 release acceptance.
 
-Identity trailing accessories stack vertically, except for the pairs every
-platform lays out side by side: `value` + `checkbox`, `valuePair` + `menu`,
-`valuePair` + an `icon` named `DotVerSolid` whose `actionKey` is `menu`,
-`valuePair` + `chevron`, a `RefreshCcwOutline` icon without an action key +
-`chevron`, and a `PencilOutline` icon followed by a `DragOutline` icon or a
-`drag` accessory. iOS decides this in
-`configureTrailingStack`; Android in `nativeListIdentityTrailingIsHorizontal`
-(JVM test `NativeListIdentityTrailingAxisTest`). The `valuePair` + menu-icon
-pair is the Swap token selector's balance column and row menu; stacking it
-clipped both inside the fixed 60dp row on Android.
+### Identity trailing accessory direction
 
+Status: implemented in the iOS, Android and Web renderers.
+
+`identity.style.trailingDirection` optionally sets the outer trailing accessory
+stack to `'horizontal'` or `'vertical'` on iOS, Android and Web. Horizontal
+accessories align on a shared vertical centerline. Vertical accessories align
+at the trailing edge. The explicit direction takes precedence over legacy
+layout rules, regardless of icon names or accessory kinds. In explicit layouts,
+controls follow the `trailing` descriptor order on both axes. A loading
+checkbox keeps the position of its descriptor. Accessory internal layout,
+action slots and drag activation stay independent. Title measurement uses the
+actual accessory stack width in explicit layouts. `style.trailingGap` overrides
+the stack spacing along the chosen axis. In the absence of a gap override,
+the renderer uses its default spacing for that axis.
+
+On Android, explicitly horizontal accessories keep disjoint hit regions.
+The renderer increases an inter-control gap only when the controls' margins
+would otherwise make their hit regions overlap. Tertiary icon action anchors
+continue to use the centered glyph slot when spacing changes.
+On Web, explicitly vertical stacks keep icon control hit regions disjoint
+and use the configured stack gap between their button frames.
+
+Omitting the field retains each platform's existing layout, spacing and order for
+all accessories. This includes the native horizontal layouts for
+`value` + `checkbox`, `valuePair` + `menu`, `valuePair` + a `DotVerSolid`
+icon with `actionKey: 'menu'`, `valuePair` + `chevron`, an actionless
+`RefreshCcwOutline` icon + `chevron`, and `PencilOutline` followed by
+`DragOutline` or a `drag` accessory.
+
+The field belongs to the Identity style in snapshots and row-style patches.
+The detailed validator accepts only the two direction strings. Replacing or
+clearing the style restores legacy behavior when the new style omits the
+direction. The field uses the existing JSON transport.
+
+Focused conformance checks cover both directions, omission and restoration
+after updates, mixed-control order and loading placement, independent action
+slots and drag actions, neighboring icon hit routing, and spacing and
+measurement along the selected axis.
+
+### Message layout and leading fallback visuals
 
 A `message` row may opt into `bodyLines: 0`; its complete body wraps within its
 existing text area and determines natural height unless an explicit row or
@@ -578,7 +608,11 @@ Android (rounded up to at least one pixel) and a fractional CSS border on Web.
 Web insets the main image into the bordered frame's content box, as iOS and
 Android do, and a sized `fallbackIcon` keeps its requested size there instead
 of shrinking to the content box.
-The image is inset by that border width. An overlay may optionally set
+The image is inset by that border width and clipped to the inset box with the
+concentric inner radius (frame radius minus border width), so a circular or
+rounded frame keeps a whole circular or rounded image inside the ring; it is
+never cut to the inset square. This applies to every renderer that draws a
+bordered leading visual, including Market token rows. An overlay may optionally set
 `fontWeight` to one of the existing text weight names
 (`regular | medium | semibold | bold`). This changes only overlay text;
 omission retains the current platform default. Setting and clearing the field
@@ -1028,6 +1062,20 @@ existing placeholders, and positive title-image dimensions are clamped to a
 square of 1...40 logical units. Image headers are string dictionaries, never
 interpreted as geometry. Unsafe object graphs are rejected before normalization.
 
+The snapshot `theme` and `listStyle` follow their own contracts, not row
+decoration rules. Production applies the decoration color rules to the theme:
+a `*Background` value must be `#RRGGBB` or `#RRGGBBAA`, and the other theme
+colors keep their format, so Web themes may use CSS colors such as `white`.
+`theme.separator` is a color (unlike a row's boolean `separator`) and is kept
+like the other theme colors. Production keeps `listStyle.groupCornerRadius`,
+`groupBorderWidth`, `groupBorderColor` and the separator style's `inset` and
+`color` within their development bounds.
+Only invalid values are omitted.
+Before this rule, production dropped `theme.separator` and the whole list
+style, so native renderers drew the `#E0E0E0` fallback for wallet-group
+borders and row separators while development showed the theme color.
+Acceptance: `validation.test.ts` checks both environments.
+
 Shared image URI validation accepts the entire `onekey-avatar:` scheme,
 case-insensitively, in snapshots and row patches on iOS, Android and Web. It does
 not restrict the host, version, path, query string or fragment, and preserves the
@@ -1237,8 +1285,8 @@ a JVM policy test (`NativeListPressPolicyTest`); iOS Simulator acceptance on the
 app's network selector is recorded in the changelog entry (2026-10-26). Android
 device acceptance pending.
 
-A trailing text accessory (`value`, `valuePair`, `progress`, and a `radio` or
-`switch` without an action key) is display only. It MUST NOT own touches: a tap
+A trailing text accessory (`value`, `valuePair`, `progress`, `badge`, and a
+`radio` or `switch` without an action key) is display only. It MUST NOT own touches: a tap
 on it is a row press, so the whole row, including its value column, is the hit
 area on iOS, Android and Web. Only a text accessory that carries an action key
 (`radio`, `switch`) handles its own tap and emits that action instead of the row
@@ -2984,3 +3032,55 @@ changing cell keys, order, widths or alignment requires a structural snapshot.
 The table takes precedence over webTable. Without it, existing templates and
 their limits apply. Runtime acceptance requires narrow/wide comparisons,
 recycling, inline actions and real native builds on both mobile platforms.
+
+
+### User scroll lock — Implemented
+
+`scrollEnabled` defaults to true. Setting it to false on a list that owns
+its viewport stops its current drag or momentum in place and prevents new
+user-driven scrolling and pull-to-refresh gestures. Row taps, snapshot
+updates and subsequent explicit scroll commands remain available. Enabling
+scrolling again resumes user input from the settled offset. Native views
+apply the change on the UI thread. The lock cancels an unfinished refresh or
+section-index gesture, while an already accepted refresh remains active. On Web
+it covers the list-owned slot viewport as well as the internal viewport.
+The slot viewport scrolls vertically and reserves its vertical scrollbar
+gutter when locked, so classic scrollbars do not change its width, visible
+height, or bottom offset. The pager respects the viewport lock when
+forwarding header gestures. An
+external owner supplied through `webScrollHost` remains controlled by its caller.
+
+## Trailing badge accessory and grouped history rows (2026-12-07)
+
+`TrailingAccessory` adds `{ kind: 'badge'; text; textColor?; backgroundColor? }`:
+a display-only chip matching the App's small `Badge` — 12/16 medium text, 2/8
+padding, radius 4 — drawn at the trailing edge of an identity or action row. The
+colors default to `strongBackground` and `secondaryText`; both must be `#RRGGBB`
+or `#RRGGBBAA`, the text is non-blank and within the text limit, and no other key
+(including `actionKey`) is accepted. It never owns touches. iOS reuses the
+accessory button with interaction disabled, Android the trailing `TextView`, Web a
+`span`. A row's title badges (`badges`) are unchanged.
+
+An action row can display trailing badges with a standalone `checkbox`. Both
+badge slots remain available and selection updates preserve the checkbox's
+own target and action. On iOS and Android, the standalone checkbox retains its
+existing precedence over other trailing accessory kinds.
+
+On Web an `activity` row in history mode (`presentation` or `amounts` set) keeps
+the Home history card chrome (8-point side margin, radius 12, a body 8 points
+shorter than the row) unless it is a `groupId` member. A grouped member fills its
+row and takes `style.horizontalPadding` / `verticalPadding` (defaults 12 / 8, 12
+in a table), as iOS and Android already do. On Web its outer corners follow
+`groupCornerRadius` unless the row overrides `style.container.cornerRadius`.
+Ungrouped rows render as before.
+
+Group outlines follow the normalized group position even when a row template
+uses a different background shape. Changes to the list outline style apply to
+mounted rows and sticky headers with the same row data. On Web, keyboard focus
+remains visible above the group outline on actionable and reorderable rows.
+Each Web list applies its own outline settings, including when nested in a slot.
+
+`validation.test.ts` covers the new list style keys and the badge rules. Device
+acceptance: the app-monorepo Settings → Signature record screen on Web (Chrome),
+the iOS Simulator and an Android emulator.
+

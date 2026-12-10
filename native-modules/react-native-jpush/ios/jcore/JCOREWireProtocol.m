@@ -1,6 +1,7 @@
 #import "JCOREWireProtocol.h"
 #import "JCOREConfiguration.h"
 #import "JCORECrypto.h"
+#import <stdatomic.h>
 #if __has_include(<UIKit/UIKit.h>)
 #import <UIKit/UIKit.h>
 #endif
@@ -647,25 +648,80 @@ static NSString *JCoreReadString(NSData *data, NSUInteger *offset) {
 
 #pragma mark - Login (cmd = 1, ver = 27)
 
-+ (NSData *)buildLoginPayloadWithPassword:(NSString *)password
-                                  appKey:(NSString *)appKey {
-    uint8_t appState = 1;
+static _Atomic uint8_t sJCoreCachedWireAppState = 1;
+
 #if __has_include(<UIKit/UIKit.h>)
-    __block UIApplicationState state;
-    void (^readState)(void) = ^{
-        state = UIApplication.sharedApplication.applicationState;
-    };
-    if (NSThread.isMainThread) {
-        readState();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), readState);
-    }
+static uint8_t JCoreWireAppStateFromUIApplicationState(UIApplicationState state) {
     if (state == UIApplicationStateInactive) {
-        appState = 0;
-    } else if (state == UIApplicationStateBackground) {
-        appState = 2;
+        return 0;
+    }
+    if (state == UIApplicationStateBackground) {
+        return 2;
+    }
+    return 1;
+}
+
+static void JCoreInstallApplicationStateObserversIfNeeded(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            atomic_store(&sJCoreCachedWireAppState, 1);
+        }];
+        [center addObserverForName:UIApplicationWillResignActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            atomic_store(&sJCoreCachedWireAppState, 0);
+        }];
+        [center addObserverForName:UIApplicationWillEnterForegroundNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            atomic_store(&sJCoreCachedWireAppState, 0);
+        }];
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            atomic_store(&sJCoreCachedWireAppState, 2);
+        }];
+    });
+}
+#endif
+
++ (void)refreshCachedApplicationState {
+#if __has_include(<UIKit/UIKit.h>)
+    JCoreInstallApplicationStateObserversIfNeeded();
+    if ([NSBundle mainBundle].bundleIdentifier.length == 0) {
+        return;
+    }
+    void (^sampleState)(void) = ^{
+        atomic_store(&sJCoreCachedWireAppState,
+                     JCoreWireAppStateFromUIApplicationState(UIApplication.sharedApplication.applicationState));
+    };
+    if ([NSThread isMainThread]) {
+        sampleState();
+    } else {
+        // Avoid dispatch_sync to main from background queues (e.g. TCP session queue).
+        dispatch_async(dispatch_get_main_queue(), sampleState);
     }
 #endif
+}
+
++ (NSData *)buildLoginPayloadWithPassword:(NSString *)password
+                                  appKey:(NSString *)appKey {
+#if __has_include(<UIKit/UIKit.h>)
+    JCoreInstallApplicationStateObserversIfNeeded();
+    if ([NSThread isMainThread] && [NSBundle mainBundle].bundleIdentifier.length > 0) {
+        atomic_store(&sJCoreCachedWireAppState,
+                     JCoreWireAppStateFromUIApplicationState(UIApplication.sharedApplication.applicationState));
+    }
+#endif
+    uint8_t appState = atomic_load(&sJCoreCachedWireAppState);
     return [self buildLoginPayloadWithPassword:password appKey:appKey appState:appState];
 }
 

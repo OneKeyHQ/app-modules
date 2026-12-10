@@ -192,8 +192,14 @@ function createMarketRow(
         image.style.height = '100%';
         if (borderColor) {
           image.style.borderRadius = '0';
+          // The image fills the content box inside the 1px border, so it is
+          // clipped to that box with the concentric inner radius. An outset
+          // clip cannot reach past the image's own box and left circular
+          // logos with four flat sides.
           image.style.clipPath =
-            'inset(-1px round ' + String(layoutStyle.imageCornerRadius) + 'px)';
+            'inset(0 round ' +
+            String(Math.max(0, layoutStyle.imageCornerRadius - 1)) +
+            'px)';
         }
         image.style.objectFit =
           style?.image?.contentFit === 'center'

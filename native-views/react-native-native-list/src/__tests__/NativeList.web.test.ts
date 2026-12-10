@@ -762,6 +762,61 @@ describe('web row style', () => {
     }
   );
 
+  test('locks the list viewport in place and leaves an external owner alone', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const owner = document.createElement('div');
+    const standalone = document.createElement('div');
+    const embedded = document.createElement('div');
+    document.body.append(owner, standalone);
+    owner.append(embedded);
+    owner.style.overflowY = 'auto';
+    const data = snapshot({ kind: 'linear' }, []);
+    const list = new NativeListWebEngine(standalone, data, {}, false);
+    const external = new NativeListWebEngine(embedded, data, {}, false, null, '{}', {
+      scrollHost: owner,
+    });
+    const viewport = standalone.querySelector<HTMLElement>('.ok-native-list-viewport')!;
+    try {
+      viewport.scrollTop = 60;
+      list.setUserScrollEnabled(false);
+      external.setUserScrollEnabled(false);
+      expect(viewport.style.overflowY).toBe('hidden');
+      expect(viewport.scrollTop).toBe(60);
+      expect(owner.style.overflowY).toBe('auto');
+      list.setUserScrollEnabled(true);
+      expect(viewport.style.overflowY).toBe('');
+      expect(viewport.scrollTop).toBe(60);
+    } finally {
+      list.destroy();
+      external.destroy();
+    }
+  });
+
+  test('blocks section index input on a locked list', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const engine = new NativeListWebEngine(host, snapshot({ kind: 'sectioned' }, [
+      { type: 'sectionHeader', key: 'a', sectionKey: 'a', indexTitle: 'A', title: 'A' },
+      { type: 'sectionHeader', key: 'b', sectionKey: 'b', indexTitle: 'B', title: 'B' },
+    ]), {}, false);
+    const scrollToIndex = jest.spyOn(engine, 'scrollToIndex').mockImplementation(() => {});
+    const previousElement = global.Element;
+    global.Element = document.defaultView!.Element;
+    try {
+      const button = host.querySelector<HTMLElement>('[data-section-entry-index="1"]')!;
+      engine.setUserScrollEnabled(false);
+      button.click();
+      expect(scrollToIndex).not.toHaveBeenCalled();
+      engine.setUserScrollEnabled(true);
+      button.click();
+      expect(scrollToIndex).toHaveBeenCalledWith(1, expect.objectContaining({ animated: false }));
+    } finally {
+      engine.destroy();
+      global.Element = previousElement;
+    }
+  });
+
   test('renders and updates whitespace keys without changing action identity', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');
@@ -1161,6 +1216,29 @@ describe('web row style', () => {
       visual.querySelector<HTMLElement>('.ok-native-list-visual-corner')!.style
         .objectFit
     ).not.toBe('none');
+  });
+
+  it('clips a bordered Market image to the inset box with the inner radius', () => {
+    const body = render({
+      type: 'market',
+      key: 'market-bordered-image',
+      variant: 'token',
+      title: 'Market',
+      leading: { kind: 'token', image, borderColor: '#1f1f1f' },
+      price: '$1',
+      change: { text: '+1%', tone: 'positive' },
+      style: {
+        image: { width: 32, height: 32, shape: 'circle', cornerRadius: 16 },
+      },
+    });
+    const visual = body.querySelector<HTMLElement>('.ok-native-list-visual')!;
+    expect(visual.style.borderWidth).toBe('1px');
+    expect(visual.style.boxSizing).toBe('border-box');
+    const bitmap = visual.querySelector<HTMLElement>(
+      '.ok-native-list-visual-main'
+    )!;
+    // The bitmap ends at the inset box, so an outset clip leaves flat sides.
+    expect(bitmap.style.clipPath).toBe('inset(0 round 15px)');
   });
 
   it('keeps the compact Web quote when native Market metrics are present', () => {
@@ -9066,6 +9144,72 @@ describe('NativeList web handle reorder and host icons', () => {
   });
 });
 
+describe('grouped row outlines', () => {
+  it('updates retained rows from list style and lets history rows inherit group corners', () => {
+    const { document } = new (require('jsdom').JSDOM)(
+      '<!doctype html><body></body>'
+    ).window;
+    const host: HTMLElement = document.createElement('div');
+    document.body.append(host);
+    const history: ActivityRow = {
+      type: 'activity',
+      key: 'history',
+      leading: { kind: 'icon', name: 'Document2Outline' },
+      title: 'History',
+      presentation: 'stacked',
+      groupId: 'card',
+      groupPosition: 'first',
+    };
+    const initial = validateSnapshot({
+      ...snapshot({ kind: 'linear' }, [
+        history,
+        {
+          ...history,
+          key: 'override',
+          groupPosition: 'last',
+          style: { container: { borderWidth: 0, cornerRadius: 4 } },
+        },
+        {
+          ...history,
+          key: 'ungrouped',
+          groupId: undefined,
+          groupPosition: undefined,
+        },
+      ]),
+      capabilities: {},
+    });
+    const engine = new NativeListWebEngine(host, initial, {}, false);
+    const item = (key: string) =>
+      host.querySelector<HTMLElement>(`[data-native-list-row-key="${key}"]`)!;
+    const body = (node: HTMLElement) =>
+      node.querySelector<HTMLElement>('.ok-native-list-history')!;
+    try {
+      const mounted = item('history');
+      const mountedBody = body(mounted);
+      const root = host.querySelector<HTMLElement>('.ok-native-list-root')!;
+      expect(root.dataset.groupBorderEnabled).toBe('false');
+      expect(mounted.dataset.groupBorder).toBe('true');
+      expect(mountedBody.style.borderRadius).toBe('');
+      expect(item('override').dataset.groupBorder).toBe('false');
+      expect(body(item('override')).style.borderRadius).toBe('4px');
+      expect(item('ungrouped').dataset.groupBorder).toBe('false');
+      expect(body(item('ungrouped')).style.borderRadius).toBe('12px');
+
+      engine.applySnapshot({
+        ...initial,
+        listStyle: { groupBorderWidth: 4, groupCornerRadius: 24 },
+      });
+      expect(body(item('history'))).toBe(mountedBody);
+      expect(root.dataset.groupBorderEnabled).toBe('true');
+      expect(root.style.getPropertyValue('--nl-group-border-width')).toBe('4px');
+      engine.applySnapshot(initial);
+      expect(root.dataset.groupBorderEnabled).toBe('false');
+    } finally {
+      engine.destroy();
+    }
+  });
+});
+
 describe('ListItem parity styles', () => {
   const { JSDOM } = require('jsdom') as {
     JSDOM: new (html: string) => {
@@ -9135,28 +9279,114 @@ describe('ListItem parity styles', () => {
     ).not.toThrow();
   });
 
-  it('spaces the rename + drag pair like ListItem on Web', () => {
+  it('applies, updates and clears the explicit trailing direction on Web', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');
     document.body.append(host);
+    const onRowAction = jest.fn();
+    const row = siteRow({
+      trailing: [
+        { kind: 'icon', name: 'PencilOutline', actionKey: 'rename' },
+        { kind: 'drag' },
+      ],
+    });
     const engine = new NativeListWebEngine(
       host,
-      linear([
-        siteRow({
-          trailing: [
-            { kind: 'icon', name: 'PencilOutline', actionKey: 'rename' },
-            { kind: 'drag' },
-          ],
-        }),
-      ]),
-      {},
+      linear([row]),
+      { onRowAction },
       false
     );
-    try {
-      const accessories = host.querySelector<HTMLElement>(
+    const accessories = () =>
+      host.querySelector<HTMLElement>(
         '[data-native-list-row-key="site"] .ok-native-list-accessories'
+      )!;
+    const setStyle = (style: IdentityRow['style'] | null) =>
+      engine.applyPatches([
+        { type: 'identity', key: row.key, changes: { style } },
+      ]);
+    const previousElement = global.Element;
+    global.Element = document.defaultView!.Element;
+    try {
+      expect(accessories().style.flexDirection).toBe('');
+      expect(accessories().style.gap).toBe('24px');
+
+      setStyle({ trailingDirection: 'vertical', trailingGap: 6 });
+      expect(accessories().style.flexDirection).toBe('column');
+      expect(accessories().style.alignItems).toBe('flex-end');
+      expect(accessories().style.gap).toBe('6px');
+
+      engine.applyPatches([
+        {
+          type: 'identity',
+          key: row.key,
+          changes: {
+            style: { trailingDirection: 'horizontal', trailingGap: 14 },
+            trailing: [
+              { kind: 'icon', name: 'DeleteOutline', actionKey: 'remove' },
+              { kind: 'drag' },
+            ],
+          },
+        },
+      ]);
+      expect(accessories().style.flexDirection).toBe('row');
+      expect(accessories().style.alignItems).toBe('center');
+      expect(accessories().style.gap).toBe('14px');
+      expect(
+        accessories().querySelector('[data-native-list-reorder-handle]')
+      ).not.toBeNull();
+      accessories()
+        .querySelector<HTMLElement>('[data-native-list-action="remove"]')!
+        .click();
+      expect(onRowAction).toHaveBeenCalledWith(
+        expect.objectContaining({ rowKey: row.key, actionKey: 'remove' })
       );
-      expect(accessories?.style.gap).toBe('24px');
+
+      setStyle(null);
+      expect(accessories().style.flexDirection).toBe('');
+      expect(accessories().style.alignItems).toBe('');
+      expect(accessories().style.gap).toBe('');
+    } finally {
+      engine.destroy();
+      global.Element = previousElement;
+    }
+  });
+
+  it('cancels vertical icon overhang only when trailing accessories stack', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const row = siteRow({
+      height: 112,
+      trailing: [
+        {
+          kind: 'icon',
+          name: 'PencilOutline',
+          actionKey: 'rename',
+          buttonStyle: 'tertiary',
+        },
+        {
+          kind: 'icon',
+          name: 'DeleteOutline',
+          actionKey: 'remove',
+          buttonStyle: 'tertiary',
+        },
+      ],
+      style: { trailingDirection: 'vertical' },
+    });
+    const engine = new NativeListWebEngine(host, linear([row]), {}, false);
+    const iconMargins = () =>
+      Array.from(
+        host.querySelectorAll<HTMLElement>(
+          '.ok-native-list-accessories > .ok-native-list-icon-button'
+        ),
+        (button) => button.style.marginBlock
+      );
+    try {
+      expect(iconMargins()).toEqual(['0px', '0px']);
+      engine.applyPatches([
+        { type: 'identity', key: row.key, changes: { style: null } },
+      ]);
+      expect(iconMargins()).toEqual(['', '']);
     } finally {
       engine.destroy();
     }

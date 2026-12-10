@@ -215,6 +215,34 @@ final class NativeListLifecycleTests: XCTestCase {
     view.removeFromSuperview()
   }
 
+  func testUserScrollLockRetainsOffsetAndAllowsExplicitScrolling() throws {
+    let view = try makeScrollingList()
+    let window = UIWindow(frame: view.frame)
+    let controller = UIViewController()
+    window.rootViewController = controller
+    controller.view.addSubview(view)
+    window.isHidden = false
+    window.layoutIfNeeded()
+    view.layoutIfNeeded()
+    drainMainQueue()
+    defer {
+      view.dispose()
+      view.removeFromSuperview()
+      window.isHidden = true
+      window.rootViewController = nil
+    }
+    let list = try XCTUnwrap(view.subviews.compactMap { $0 as? UICollectionView }.first)
+    list.setContentOffset(CGPoint(x: 0, y: 240), animated: false)
+    view.setUserScrollEnabled(false)
+    XCTAssertFalse(list.isScrollEnabled)
+    XCTAssertEqual(list.contentOffset.y, 240, accuracy: 0.01)
+    view.scrollToOffset(360, animated: false)
+    XCTAssertEqual(list.contentOffset.y, 360, accuracy: 0.01)
+    view.setUserScrollEnabled(true)
+    XCTAssertTrue(list.isScrollEnabled)
+    XCTAssertEqual(list.contentOffset.y, 360, accuracy: 0.01)
+  }
+
   func testInvalidCommandsPreserveAcceptedAnimationCompletion() throws {
     for invalid in 0..<3 {
       let view = try makeScrollingList()
@@ -893,6 +921,53 @@ final class NativeListLifecycleTests: XCTestCase {
     XCTAssertEqual(missingRects[0].midY, missingRects[1].midY, accuracy: 1)
     XCTAssertEqual(missingRects[1].minX - missingRects[0].maxX, 12, accuracy: 0.5)
     XCTAssertEqual(missingRects[1].maxX, cell.bounds.maxX - 12, accuracy: 0.5)
+    var remove: [String: Any] = ["key": "remove", "type": "identity",
+      "title": "NEAR", "height": 100,
+      "leading": ["kind": "token", "fallbackIcon": ["name": "CryptoCoinOutline"]],
+      "trailing": [
+        ["kind": "icon", "name": "DeleteOutline", "actionKey": "remove",
+          "buttonStyle": "tertiary"],
+        ["kind": "drag"],
+      ]]
+    try bind(remove, height: 100)
+    XCTAssertEqual(trailing.axis, .vertical)
+    remove["height"] = 56
+    remove["style"] = ["trailingDirection": "horizontal"]
+    try bind(remove, height: 56)
+    XCTAssertEqual(trailing.axis, .horizontal)
+    let removeControls = trailing.arrangedSubviews.filter { !$0.isHidden }
+    XCTAssertEqual(removeControls.count, 2)
+    let removeRects = removeControls.map { $0.convert($0.bounds, to: cell) }
+    XCTAssertTrue(removeRects.allSatisfy { $0.minY >= 0 && $0.maxY <= 56 })
+    XCTAssertEqual(removeRects[0].midY, removeRects[1].midY, accuracy: 1)
+    XCTAssertLessThan(removeRects[0].maxX, removeRects[1].minX)
+
+    var rename = remove
+    rename["trailing"] = [
+      ["kind": "icon", "name": "PencilOutline", "actionKey": "rename",
+        "buttonStyle": "tertiary"],
+      ["kind": "drag"],
+    ]
+    rename["height"] = 100
+    rename["style"] = ["trailingDirection": "vertical", "trailingGap": 6]
+    try bind(rename, height: 100)
+    XCTAssertEqual(trailing.axis, .vertical)
+    XCTAssertEqual(trailing.spacing, 6)
+    rename.removeValue(forKey: "style")
+    try bind(rename, height: 100)
+    XCTAssertEqual(trailing.axis, .horizontal)
+    XCTAssertEqual(trailing.spacing, 10)
+
+    remove.removeValue(forKey: "height")
+    remove["contentHeight"] = "auto"
+    let fonts = NativeListFontFamilies()
+    let horizontalHeight = try XCTUnwrap(NativeListIdentityCell.measure(
+      try NativeListItem(data: remove), width: 386, theme: nil, layout: "linear", fonts: fonts))
+    remove["style"] = ["trailingDirection": "vertical"]
+    let verticalHeight = try XCTUnwrap(NativeListIdentityCell.measure(
+      try NativeListItem(data: remove), width: 386, theme: nil, layout: "linear", fonts: fonts))
+    XCTAssertGreaterThan(verticalHeight, horizontalHeight)
+
     try bind(detail, height: 60)
     XCTAssertEqual(trailing.axis, .horizontal)
     try bind(["key": "plain", "type": "identity", "title": "Plain", "height": 56,
@@ -902,6 +977,60 @@ final class NativeListLifecycleTests: XCTestCase {
       $0.label == "selectorConstraints"
     }?.value as? [NSLayoutConstraint])
     XCTAssertTrue(remainingConstraints.isEmpty)
+  }
+
+  func testExplicitIdentityAccessoryOrderKeepsCheckboxPositionAndActionSlot() throws {
+    let cell = NativeListIdentityCell(frame: CGRect(x: 0, y: 0, width: 386, height: 112))
+    let window = UIWindow(frame: cell.frame)
+    window.addSubview(cell)
+    defer { cell.removeFromSuperview() }
+    let trailing = try XCTUnwrap(Mirror(reflecting: cell).children.first {
+      $0.label == "trailingStack"
+    }?.value as? NativeListAccessoryStack)
+    var actions: [(String, Int?)] = []
+    cell.onAction = { _, action, _, origin in actions.append((action, origin?.slot)) }
+
+    func bind(_ direction: String? = nil, loading: Bool = false) throws -> [UIView] {
+      var row: [String: Any] = [
+        "key": "mixed", "type": "identity", "height": 112, "title": "Network",
+        "leading": ["kind": "network", "fallbackText": "ET"],
+        "trailing": [
+          ["kind": "checkbox", "state": "unchecked", "loading": loading],
+          ["kind": "icon", "name": "PencilOutline", "actionKey": "rename", "testID": "rename"],
+        ],
+      ]
+      if let direction { row["style"] = ["trailingDirection": direction, "trailingGap": 8] }
+      cell.bind(item: try NativeListItem(data: row), theme: nil, layout: "linear",
+        selected: false, checkboxState: { _, _, fallback in fallback },
+        fonts: NativeListFontFamilies())
+      window.layoutIfNeeded()
+      cell.layoutIfNeeded()
+      let controls = trailing.arrangedSubviews.filter { !$0.isHidden }
+      XCTAssertEqual(controls.count, 2)
+      return controls
+    }
+
+    let horizontal = try bind("horizontal")
+    let rename = try XCTUnwrap(horizontal.last as? UIButton)
+    XCTAssertEqual(rename.accessibilityIdentifier, "rename")
+    XCTAssertEqual(horizontal.first?.frame.width ?? 0, 20, accuracy: 0.5)
+    XCTAssertLessThan(horizontal[0].frame.maxX, rename.frame.minX)
+    try dispatchAccessoryTouchUpInside(rename, on: trailing)
+    XCTAssertEqual(actions.first?.0, "rename")
+    XCTAssertEqual(actions.first?.1, 1)
+
+    let vertical = try bind("vertical")
+    XCTAssertTrue(vertical[0] === horizontal[0] && vertical[1] === rename)
+    XCTAssertEqual(vertical[1].frame.minY - vertical[0].frame.maxY, 8, accuracy: 0.5)
+
+    let loading = try bind("horizontal", loading: true)
+    XCTAssertTrue(loading.first is UIActivityIndicatorView)
+    XCTAssertTrue(loading.last === rename)
+    XCTAssertLessThan(loading[0].frame.maxX, rename.frame.minX)
+
+    let legacy = try bind()
+    XCTAssertTrue(legacy.first === rename && legacy.last === horizontal[0])
+    XCTAssertLessThan(legacy[0].frame.maxY, legacy[1].frame.minY)
   }
 
   func testSwapValuePairAndTertiaryMenuIconFitAndKeepActionState() throws {

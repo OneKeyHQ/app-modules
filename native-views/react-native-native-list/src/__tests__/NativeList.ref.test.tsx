@@ -28,6 +28,7 @@ let mockDelayFirstNativeRef = false;
 let mockDeliverFirstNativeRef: (() => void) | undefined;
 const mockWebEngine = {
   setStickyInset: jest.fn(),
+  setUserScrollEnabled: jest.fn(),
   currentSnapshot: jest.fn(() => snapshot),
   currentContentHeight: jest.fn(() => 0),
   setFontFamiliesJson: jest.fn(),

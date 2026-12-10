@@ -119,18 +119,27 @@ function appendAccessories(
     'ok-native-list-accessories'
   );
 
-  // ListItem's rename + drag pair sits in <XStack gap="$6">; iOS and Android
-  // lay the same pair out natively.
-  if (
+  const direction = row.style?.trailingDirection;
+  if (direction === 'horizontal') {
+    container.style.flexDirection = 'row';
+    container.style.alignItems = 'center';
+  } else if (direction === 'vertical') {
+    container.style.flexDirection = 'column';
+    container.style.alignItems = 'flex-end';
+    container.style.gap = '2px';
+  } else if (
     accessories.length === 2 &&
     accessories[0].kind === 'icon' &&
     accessories[0].name === 'PencilOutline' &&
     accessories[1].kind === 'drag'
-  )
+  ) {
+    // ListItem's legacy rename and drag spacing.
     container.style.gap = '24px';
+  }
 
   if (
-    row &&
+    direction !== 'horizontal' &&
+    direction !== 'vertical' &&
     hasExplicitRowHeight(row) &&
     'presentation' in row &&
     row.presentation === 'networkSelector'
@@ -155,6 +164,13 @@ function appendAccessories(
   let valueIndex = 0;
   accessories.forEach((accessory, slot) => {
     const element = primitives.accessory(row.key, accessory, slot);
+    if (
+      direction === 'vertical' &&
+      element.classList.contains('ok-native-list-icon-button')
+    ) {
+      // Keep the icon hit targets from overlapping along the stack.
+      element.style.marginBlock = '0px';
+    }
     if (accessory.kind === 'value' || accessory.kind === 'valuePair') {
       tagSlot(element, valueIndex++ === 0 ? 'value' : 'valueSecondary');
     }
@@ -603,6 +619,7 @@ const ROW_BOX_STYLE_KEYS: ReadonlySet<string> = new Set([
   'lineGap',
   'titleBadgeGap',
   'trailingGap',
+  'trailingDirection',
   'image',
 ]);
 function applyIdentityStyle(body: HTMLElement, row: IdentityRow) {

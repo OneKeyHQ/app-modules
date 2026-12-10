@@ -74,6 +74,13 @@ class HybridNativeList(context: ThemedReactContext) : HybridNativeListSpec() {
       snapshotChanged = true
     }
 
+  override var scrollEnabled: Boolean = true
+    set(value) {
+      if (field == value) return
+      field = value
+      dispatchToUi { hostView.setUserScrollEnabled(value) }
+    }
+
   override var keyboardDismissMode: NativeListKeyboardDismissMode = NativeListKeyboardDismissMode.NONE
     set(value) {
       if (field == value) return

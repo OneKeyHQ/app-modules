@@ -52,11 +52,21 @@ internal class NativeListActionRowView(context: ThemedReactContext, fonts: Nativ
       }
     val selector = item.json.optString("presentation") == "accountSelector"
     visual.roundedGlyphOrigin = selector && item.hasExplicitHeight
+    val checkbox = item.json.optJSONObject("checkbox")
+    val trailing = item.json.optJSONArray("trailing") ?: JSONArray()
     val descriptors =
-      item.json.optJSONObject("checkbox")?.let { JSONArray().put(it) }
-        ?: item.json.optJSONArray("trailing")
-        ?: JSONArray()
-    accessories.bind(item, descriptors, theme, style, sourceScale, checkboxState)
+      if (checkbox == null) trailing
+      else JSONArray().apply {
+        for (index in 0 until trailing.length()) {
+          val descriptor = trailing.optJSONObject(index)
+          if (descriptor?.optString("kind") == "badge") put(descriptor)
+        }
+      }
+    accessories.bind(
+      item, descriptors, theme, style, sourceScale, checkboxState,
+      horizontal = checkbox != null && descriptors.length() > 0,
+      standaloneCheckbox = checkbox,
+    )
     // Legacy: overhanging selector icons/checkboxes must not be clipped by row padding.
     clipToPadding = !accessories.requestsUnclippedHost
     val hp =
@@ -154,7 +164,7 @@ internal class NativeListActionRowView(context: ThemedReactContext, fonts: Nativ
     item: NativeListItem,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
   ) {
-    accessories.updateSelection(item, checkboxState)
+    accessories.updateSelection(item, checkboxState, item.json.optJSONObject("checkbox"))
   }
 
   override fun recycleContent() {

@@ -12,6 +12,7 @@ import type {
   NativeListListStyle,
   NativeListSnapshot,
   NativeListTextStyle,
+  NativeListTheme,
   NativeListTypographyToken,
   RowBoxStyle,
   RowModel,
@@ -282,7 +283,7 @@ const TEXT_STYLE_KEYS_BY_ROW_TYPE: Readonly<
 const EXTRA_STYLE_KEYS_BY_ROW_TYPE: Readonly<
   Partial<Record<RowModel['type'], readonly string[]>>
 > = {
-  identity: ['leadingContentMaxWidthRatio'],
+  identity: ['leadingContentMaxWidthRatio', 'trailingDirection'],
   market: [
     'titleBadgeLayout',
     'contentTrailingGap',
@@ -565,7 +566,8 @@ function assertRowStyle(row: RowModel, path: string): void {
   if (row.type === 'market') return;
   assertBoxStyle(style as RowBoxStyle, `${path}.style`);
   if (row.type === 'identity') {
-    const ratio = (style as IdentityRow['style'])?.leadingContentMaxWidthRatio;
+    const { leadingContentMaxWidthRatio: ratio, trailingDirection } =
+      style as NonNullable<IdentityRow['style']>;
     if (
       ratio !== undefined &&
       (!Number.isFinite(ratio) || ratio <= 0 || ratio > 1)
@@ -574,6 +576,12 @@ function assertRowStyle(row: RowModel, path: string): void {
         `${path}.style.leadingContentMaxWidthRatio`,
         'must be within (0, 1]'
       );
+    if (
+      trailingDirection !== undefined &&
+      trailingDirection !== 'horizontal' &&
+      trailingDirection !== 'vertical'
+    )
+      fail(`${path}.style.trailingDirection`, 'must be horizontal or vertical');
   }
   if (row.type === 'sectionHeader') {
     const sectionStyle = style as Extract<
@@ -597,8 +605,17 @@ function assertRowStyle(row: RowModel, path: string): void {
   );
 }
 
-const LIST_STYLE_KEYS: readonly string[] = ['separator', 'groupCornerRadius'];
+const LIST_STYLE_KEYS: readonly string[] = [
+  'separator',
+  'groupCornerRadius',
+  'groupBorderWidth',
+  'groupBorderColor',
+];
 const SEPARATOR_STYLE_KEYS: readonly string[] = ['inset', 'color'];
+// Development asserts these bounds; production drops values outside them.
+const GROUP_CORNER_RADIUS_MAX = 40;
+const GROUP_BORDER_WIDTH_MAX = 4;
+const SEPARATOR_INSET_MAX = 64;
 
 function assertUnknownKeys(
   value: Record<string, unknown>,
@@ -633,8 +650,21 @@ function assertListStyle(
     listStyle.groupCornerRadius,
     `${path}.groupCornerRadius`,
     0,
-    40
+    GROUP_CORNER_RADIUS_MAX
   );
+  assertBoundedStyleNumber(
+    listStyle.groupBorderWidth,
+    `${path}.groupBorderWidth`,
+    0,
+    GROUP_BORDER_WIDTH_MAX
+  );
+  if (
+    listStyle.groupBorderColor !== undefined &&
+    (typeof listStyle.groupBorderColor !== 'string' ||
+      !HEX_COLOR_PATTERN.test(listStyle.groupBorderColor))
+  ) {
+    fail(`${path}.groupBorderColor`, 'must be #RRGGBB or #RRGGBBAA');
+  }
   const separator = listStyle.separator;
   if (separator === undefined) return;
   if (
@@ -650,7 +680,12 @@ function assertListStyle(
     `${path}.separator`,
     'separator style key'
   );
-  assertBoundedStyleNumber(separator.inset, `${path}.separator.inset`, 0, 64);
+  assertBoundedStyleNumber(
+    separator.inset,
+    `${path}.separator.inset`,
+    0,
+    SEPARATOR_INSET_MAX
+  );
   // Same format as every row style color; renderers parse it directly.
   if (
     separator.color !== undefined &&
@@ -1453,6 +1488,25 @@ function assertTrailingAccessories(
           value !== undefined &&
           (typeof value !== 'string' ||
             !/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value))
+        )
+          fail(`${accessoryPath}.${field}`, 'must be #RRGGBB or #RRGGBBAA');
+      }
+    }
+    if (accessory.kind === 'badge') {
+      assertUnknownKeys(
+        accessory as Record<string, unknown>,
+        ['kind', 'text', 'textColor', 'backgroundColor'],
+        accessoryPath,
+        'badge key'
+      );
+      if (typeof accessory.text !== 'string' || !accessory.text.trim())
+        fail(`${accessoryPath}.text`, 'must be non-blank');
+      assertText(accessory.text, `${accessoryPath}.text`);
+      for (const field of ['textColor', 'backgroundColor'] as const) {
+        const value = accessory[field];
+        if (
+          value !== undefined &&
+          (typeof value !== 'string' || !HEX_COLOR_PATTERN.test(value))
         )
           fail(`${accessoryPath}.${field}`, 'must be #RRGGBB or #RRGGBBAA');
       }
@@ -3735,6 +3789,7 @@ const ACCESSORY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   drag: ['kind', 'actionKey'],
   spinner: ['kind'],
   progress: ['kind', 'value'],
+  badge: ['kind', 'text', 'textColor', 'backgroundColor'],
 };
 
 const REQUIRED_ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
@@ -4311,6 +4366,13 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
       (typeof item !== 'number' || item <= 0 || item > 1)
     )
       continue;
+    if (
+      field === 'style' &&
+      key === 'trailingDirection' &&
+      item !== 'horizontal' &&
+      item !== 'vertical'
+    )
+      continue;
     const normalized = sanitizeDecoration(
       item,
       field === 'style' && key === 'image' ? 'imageStyle' : key
@@ -4384,6 +4446,7 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
       'icon',
       'spinner',
       'progress',
+      'badge',
     ].includes(next.kind as string) &&
     !('actionKey' in value)
   )
@@ -4664,6 +4727,67 @@ function normalizeEmptyImages(value: unknown, field = ''): unknown {
   return changed ? next : value;
 }
 
+function isBoundedStyleNumber(value: unknown, max: number): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= max
+  );
+}
+
+// The theme keeps the decoration color rules: a `*Background` must be hex,
+// and the other colors keep their format, so Web themes can use CSS colors
+// such as `white`. Only `separator` is set aside, because those rules read
+// that name as a row's boolean flag; in the theme it is a color.
+function sanitizeThemeForProduction(
+  theme: NativeListTheme
+): NativeListTheme | undefined {
+  if (!isRecord(theme)) return undefined;
+  const { separator, ...colors } = theme;
+  const next = {
+    ...(sanitizeDecoration(colors, 'theme') as Record<string, unknown>),
+  };
+  if (typeof separator === 'string') next.separator = separator;
+  return next as NativeListTheme;
+}
+
+function sanitizeListStyleForProduction(
+  listStyle: NativeListListStyle
+): NativeListListStyle | undefined {
+  if (!isRecord(listStyle)) return undefined;
+  const next: {
+    groupCornerRadius?: number;
+    groupBorderWidth?: number;
+    groupBorderColor?: string;
+    separator?: { inset?: number; color?: string };
+  } = {};
+  if (
+    isBoundedStyleNumber(listStyle.groupCornerRadius, GROUP_CORNER_RADIUS_MAX)
+  )
+    next.groupCornerRadius = listStyle.groupCornerRadius;
+  if (isBoundedStyleNumber(listStyle.groupBorderWidth, GROUP_BORDER_WIDTH_MAX))
+    next.groupBorderWidth = listStyle.groupBorderWidth;
+  if (
+    typeof listStyle.groupBorderColor === 'string' &&
+    HEX_COLOR_PATTERN.test(listStyle.groupBorderColor)
+  )
+    next.groupBorderColor = listStyle.groupBorderColor;
+  const separator = listStyle.separator;
+  if (isRecord(separator)) {
+    const style: { inset?: number; color?: string } = {};
+    if (isBoundedStyleNumber(separator.inset, SEPARATOR_INSET_MAX))
+      style.inset = separator.inset;
+    if (
+      typeof separator.color === 'string' &&
+      HEX_COLOR_PATTERN.test(separator.color)
+    )
+      style.color = separator.color;
+    next.separator = style;
+  }
+  return next;
+}
+
 function normalizeSnapshotForProduction(
   snapshot: NativeListSnapshot
 ): NativeListSnapshot {
@@ -4702,16 +4826,9 @@ function normalizeSnapshotForProduction(
         }
       : {}),
   };
-  if (snapshot.theme)
-    next.theme = sanitizeDecoration(
-      snapshot.theme,
-      'theme'
-    ) as NativeListSnapshot['theme'];
+  if (snapshot.theme) next.theme = sanitizeThemeForProduction(snapshot.theme);
   if (snapshot.listStyle)
-    next.listStyle = sanitizeDecoration(
-      snapshot.listStyle,
-      'style'
-    ) as NativeListSnapshot['listStyle'];
+    next.listStyle = sanitizeListStyleForProduction(snapshot.listStyle);
   if (snapshot.selection && Array.isArray(snapshot.selection.selectedKeys)) {
     const selectable = new Set(
       rows

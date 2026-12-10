@@ -211,6 +211,7 @@ type TemplateBoxStyle<T extends keyof typeof ROW_BOX_STYLE_KEYS_BY_TYPE> = Pick<
 export type IdentityRowStyle = TemplateBoxStyle<'identity'> &
   Readonly<{
     leadingContentMaxWidthRatio?: number;
+    trailingDirection?: 'horizontal' | 'vertical';
     title?: NativeListTextStyle;
     subtitle?: NativeListTextStyle;
     tertiary?: NativeListTextStyle;
@@ -491,7 +492,14 @@ export type TrailingAccessory =
       accessibilityLabel?: string;
     }>
   | Readonly<{ kind: 'spinner' }>
-  | Readonly<{ kind: 'progress'; value: number }>;
+  | Readonly<{ kind: 'progress'; value: number }>
+  /** Display-only 12/16 medium chip with 2/8 padding and radius 4; colors default to strongBackground / secondaryText. */
+  | Readonly<{
+      kind: 'badge';
+      text: string;
+      textColor?: string;
+      backgroundColor?: string;
+    }>;
 
 export type FooterAction = Readonly<{
   key: string;
@@ -1138,6 +1146,15 @@ export type NativeListListStyle = Readonly<{
    * rail or media tiles.
    */
   groupCornerRadius?: number;
+  /**
+   * Outline drawn around each `groupId` card, `0…4` logical units: side edges
+   * on every member, the top edge on `first`/`single` and the bottom edge on
+   * `last`/`single`. Omitted or `0` draws no outline. A row's own
+   * `style.container.borderWidth` takes precedence.
+   */
+  groupBorderWidth?: number;
+  /** Group outline color, `#RRGGBB` or `#RRGGBBAA`; defaults to the `separator` theme token. */
+  groupBorderColor?: string;
 }>;
 
 export type NativeListSnapshot = Readonly<{
