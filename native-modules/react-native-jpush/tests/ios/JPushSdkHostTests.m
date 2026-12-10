@@ -2378,8 +2378,378 @@ static void testIosTokenEnvironmentIsolation(void) {
     printf("[PASS] Suite 12: APNs and VoIP tokens stay scoped to their saved environment\n");
 }
 
+@interface JPushAuthCallbackSpyDelegate : NSObject <JPUSHRegisterDelegate>
+@property (nonatomic, assign) BOOL called;
+@property (nonatomic, assign) JPAuthorizationStatus status;
+@property (nonatomic, copy) NSDictionary *info;
+@end
+
+@implementation JPushAuthCallbackSpyDelegate
+- (void)jpushNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(NSInteger))completionHandler {
+    (void)center; (void)notification; completionHandler(0);
+}
+- (void)jpushNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completionHandler {
+    (void)center; (void)response; completionHandler();
+}
+- (void)jpushNotificationCenter:(UNUserNotificationCenter *)center openSettingsForNotification:(UNNotification *)notification {
+    (void)center; (void)notification;
+}
+- (void)jpushNotificationAuthorization:(JPAuthorizationStatus)status withInfo:(NSDictionary *)info {
+    self.called = YES;
+    self.status = status;
+    self.info = info;
+}
+@end
+
+static void testIosStartupBridgeHardeningAndReconnectDedupe(void) {
+    JCOREConfiguration *config = [JCOREConfiguration shared];
+    [RCTJPushModule clearActiveModules];
+    [[RCTJPushEventQueue sharedInstance]._notificationQueue removeAllObjects];
+    [[RCTJPushEventQueue sharedInstance]._localNotificationQueue removeAllObjects];
+    config.collectionAuthorized = YES;
+    config.pushStopped = NO;
+
+    // 1. P1-1 & P1-2: registerForRemoteNotificationConfig with types=0 installs
+    // bridge observers early and invokes jpushNotificationAuthorization:withInfo:.
+    JPushAuthCallbackSpyDelegate *authDelegate = [[JPushAuthCallbackSpyDelegate alloc] init];
+    JPUSHRegisterEntity *entity = [[JPUSHRegisterEntity alloc] init];
+    entity.types = 0;
+    [JPUSHService registerForRemoteNotificationConfig:entity delegate:authDelegate];
+    runUntil(^BOOL{ return authDelegate.called; }, 2, @"types=0 must invoke jpushNotificationAuthorization:withInfo:");
+    ASSERT_TRUE([authDelegate.info[@"type"] integerValue] == 0,
+                "types=0 authorization callback must report type=0, got %@", authDelegate.info);
+
+    // Post an early APNs arrived event (as silent-push cold launch does before setupWithConfig)
+    // and verify it is queued and later flushed to a Nitro listener.
+    NSDictionary *earlyPayload = @{
+        @"_j_msgid": @9876543210ULL,
+        @"aps": @{
+            @"alert": @{@"title": @"Silent", @"body": @"Wake"},
+            @"badge": @"12",
+            @"sound": @{@"name": @"critical.caf", @"critical": @1}
+        },
+        @"when": [NSDate dateWithTimeIntervalSince1970:1700000000],
+        @"link": [NSURL URLWithString:@"https://onekey.so/tx"],
+        @"rawBytes": [@"hi" dataUsingEncoding:NSUTF8StringEncoding],
+        @42: @"numeric-key-value",
+    };
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"J_APNS_NOTIFICATION_ARRIVED_EVENT"
+                                                        object:earlyPayload];
+    ASSERT_TRUE([RCTJPushEventQueue sharedInstance]._notificationQueue.count == 1,
+                "Early APNs event before JS listener must be queued in RCTJPushEventQueue");
+
+    // Also verify local notification payload fallback from userInfo[@"body"] and non-JSON sanitization.
+    NSDictionary *wrappedLocalPayload = @{
+        @"body": @{
+            @"messageID": @"local-body-fallback-1",
+            @"title": @"LocalTitle",
+            @"content": @"LocalBody",
+            @"extras": @{
+                @"msgId": @"local-body-fallback-1",
+                @"url": [NSURL URLWithString:@"onekey://notify"],
+            },
+        },
+    };
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"J_LOCAL_NOTIFICATION_OPENED_EVENT"
+                                                        object:wrappedLocalPayload];
+
+    __block NSDictionary *receivedRemote = nil;
+    __block NSDictionary *receivedLocal = nil;
+    NSInteger nitroListener = [RCTJPushModule registerNitroEventListener:^(NSString *eventName, NSString *payloadJson) {
+        NSData *jsonData = [payloadJson dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *parsed = jsonData ? [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil] : nil;
+        if ([eventName isEqualToString:@"NotificationEvent"]) {
+            receivedRemote = parsed;
+        } else if ([eventName isEqualToString:@"LocalNotificationEvent"]) {
+            receivedLocal = parsed;
+        }
+    }];
+    runUntil(^BOOL{ return receivedRemote != nil && receivedLocal != nil; }, 2,
+             @"Queued early remote and local events did not flush to Nitro listener");
+    ASSERT_TRUE([receivedRemote[@"messageID"] isEqualToString:@"9876543210"] &&
+                [receivedRemote[@"badge"] isEqualToString:@"12"] &&
+                [receivedRemote[@"ring"] isEqualToString:@"critical.caf"] &&
+                [receivedRemote[@"notificationEventType"] isEqualToString:@"notificationArrived"] &&
+                [receivedRemote[@"extras"][@"link"] isEqualToString:@"https://onekey.so/tx"] &&
+                [receivedRemote[@"extras"][@"42"] isEqualToString:@"numeric-key-value"],
+                "Sanitized APNs payload mismatch: %@", receivedRemote);
+    ASSERT_TRUE([receivedLocal[@"messageID"] isEqualToString:@"local-body-fallback-1"] &&
+                [receivedLocal[@"title"] isEqualToString:@"LocalTitle"] &&
+                [receivedLocal[@"notificationEventType"] isEqualToString:@"notificationOpened"] &&
+                [receivedLocal[@"extras"][@"url"] isEqualToString:@"onekey://notify"],
+                "Body-fallback local payload mismatch: %@", receivedLocal);
+    [RCTJPushModule unregisterNitroEventListener:nitroListener];
+
+    // 2. P2-2: Cached application state updates via lifecycle notifications without main-thread sync,
+    // and normal TCP reconnect deduplicates unchanged APNs/VoIP tokens, suppresses duplicate ConnectEvent(false),
+    // invalidates token acknowledgements on status-108 same-UID re-registration, and keeps timers paused in background.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationDidEnterBackgroundNotification" object:nil];
+    NSData *bgLoginBody = [JCOREWireProtocol buildLoginPayloadWithPassword:@"pwd" appKey:@"appkey"];
+    ASSERT_TRUE(bgLoginBody.length >= 4 && ((const uint8_t *)bgLoginBody.bytes)[bgLoginBody.length - 5] == 2,
+                "Background lifecycle notification must update cached wire appState=2");
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationWillEnterForegroundNotification" object:nil];
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationDidBecomeActiveNotification" object:nil];
+    NSData *fgLoginBody = [JCOREWireProtocol buildLoginPayloadWithPassword:@"pwd" appKey:@"appkey"];
+    ASSERT_TRUE(fgLoginBody.length >= 4 && ((const uint8_t *)fgLoginBody.bytes)[fgLoginBody.length - 5] == 1,
+                "Active lifecycle notification must update cached wire appState=1");
+
+    config.appKey = nil;
+    [config configureWithAppKey:@"1f2027d3cfb1b51dac664c42" channel:@"test" isProduction:YES advertisingIdentifier:nil];
+    config.deviceTokenHex = @"deadbeef";
+    config.voipTokenHex = @"cafebabe";
+    [config updateRegistrationWithUid:900100333 password:@"dedupe-pwd" registrationID:@"dedupe-rid"];
+    config.requestTimeoutInterval = 0.25;
+    config.requestResendInterval = 0.1;
+    config.reconnectBaseInterval = 0.08;
+    config.heartbeatInterval = 240.0;
+
+    int listenFd = socket(AF_INET, SOCK_STREAM, 0);
+    int reuse = 1;
+    setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_TRUE(bind(listenFd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(listenFd, 8) == 0,
+                "Suite 13 listener failed");
+    socklen_t addrLen = sizeof(addr);
+    getsockname(listenFd, (struct sockaddr *)&addr, &addrLen);
+    [[JCORESisResolver shared] setCustomConnectHost:@"127.0.0.1" port:ntohs(addr.sin_port) useSSL:NO];
+
+    dispatch_semaphore_t firstTokenAcked = dispatch_semaphore_create(0);
+    dispatch_semaphore_t reconnectChecked = dispatch_semaphore_create(0);
+    dispatch_semaphore_t allowCloseConn3 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t reRegisterTokensAcked = dispatch_semaphore_create(0);
+    dispatch_semaphore_t allowCloseConn4 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t backgroundSilenceVerified = dispatch_semaphore_create(0);
+    dispatch_semaphore_t foregroundReconnected = dispatch_semaphore_create(0);
+    dispatch_semaphore_t allowCloseConn5 = dispatch_semaphore_create(0);
+    __block NSUInteger deviceTokenFrames = 0;
+    __block NSUInteger voipTokenFrames = 0;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+        // Conn 1: login + APNs & VoIP token ACKs, then close socket to simulate drop.
+        int fd1 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd1 >= 0, "Suite 13 accept #1 failed");
+        setsockopt(fd1, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *login1 = readSingleClientFrameOnServer(fd1);
+        ASSERT_TRUE(login1.command == JCOREWireCommandLogin, "Suite 13 expected login #1");
+        NSData *loginAck1 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login1.requestId uid:config.uid algorithm:login1.algorithm statusCode:0
+            bodyData:[JCOREWireProtocol buildLoginResponsePayloadWithSessionId:401 serverVersion:600 serverTimestamp:1]];
+        ASSERT_TRUE(writeExactBytes(fd1, loginAck1.bytes, loginAck1.length), "Suite 13 loginAck1 failed");
+        for (int i = 0; i < 2; i++) {
+            JCOREWireFrame *tok = readSingleClientFrameOnServer(fd1);
+            ASSERT_TRUE(tok != nil && (tok.command == JCOREWireCommandDeviceToken || tok.command == JCOREWireCommandVoipToken),
+                        "Suite 13 expected initial APNs/VoIP token, got cmd=%u", tok ? tok.command : 255);
+            if (tok.command == JCOREWireCommandDeviceToken) deviceTokenFrames++;
+            if (tok.command == JCOREWireCommandVoipToken) voipTokenFrames++;
+            NSData *tokAck = [JCOREWireProtocol encodeServerFrameWithCommand:tok.command version:tok.version
+                requestId:tok.requestId uid:config.uid algorithm:tok.algorithm statusCode:0 bodyData:[NSData data]];
+            ASSERT_TRUE(writeExactBytes(fd1, tokAck.bytes, tokAck.length), "Suite 13 tokAck1 failed");
+        }
+        dispatch_semaphore_signal(firstTokenAcked);
+        // Drop conn 1 cleanly after client records token ACKs.
+        usleep(120000);
+        close(fd1);
+
+        // Conn 2: accept TCP, read login, then close BEFORE sending login ACK (pre-login failure).
+        // Must NOT emit a second consecutive ConnectEvent(false).
+        int fd2 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd2 >= 0, "Suite 13 accept #2 failed");
+        setsockopt(fd2, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)readSingleClientFrameOnServer(fd2);
+        close(fd2);
+
+        // Conn 3: accept reconnect, ACK login, then verify next client frame is a Heartbeat (NOT duplicate tokens).
+        int fd3 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd3 >= 0, "Suite 13 accept #3 failed");
+        setsockopt(fd3, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *login3 = readSingleClientFrameOnServer(fd3);
+        ASSERT_TRUE(login3.command == JCOREWireCommandLogin, "Suite 13 expected login #3");
+        NSData *loginAck3 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login3.requestId uid:config.uid algorithm:login3.algorithm statusCode:0
+            bodyData:[JCOREWireProtocol buildLoginResponsePayloadWithSessionId:403 serverVersion:600 serverTimestamp:3]];
+        ASSERT_TRUE(writeExactBytes(fd3, loginAck3.bytes, loginAck3.length), "Suite 13 loginAck3 failed");
+        JCOREWireFrame *probe = readSingleClientFrameOnServer(fd3);
+        ASSERT_TRUE(probe != nil && probe.command == JCOREWireCommandHeartbeat,
+                    "Same-policy reconnect must skip duplicate APNs/VoIP tokens and send heartbeat next, got cmd=%u",
+                    probe ? probe.command : 255);
+        NSData *hbAck = [JCOREWireProtocol encodeServerFrameWithCommand:0 version:0
+            requestId:probe.requestId uid:config.uid algorithm:probe.algorithm statusCode:0 bodyData:nil];
+        ASSERT_TRUE(writeExactBytes(fd3, hbAck.bytes, hbAck.length), "Suite 13 hbAck failed");
+        dispatch_semaphore_signal(reconnectChecked);
+        dispatch_semaphore_wait(allowCloseConn3, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        close(fd3);
+
+        // Conn 4: reject login with status 108 -> Register returns SAME UID with a replacement RID ->
+        // client must invalidate prior token acknowledgements and re-report both APNs and VoIP tokens.
+        int fd4 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd4 >= 0, "Suite 13 accept #4 failed");
+        setsockopt(fd4, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *login4 = readSingleClientFrameOnServer(fd4);
+        ASSERT_TRUE(login4 != nil && login4.command == JCOREWireCommandLogin, "Suite 13 expected login #4");
+        NSData *err108 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login4.requestId uid:login4.uid algorithm:login4.algorithm statusCode:108
+            bodyData:[NSData data]];
+        ASSERT_TRUE(writeExactBytes(fd4, err108.bytes, err108.length), "Suite 13 err108 failed");
+
+        JCOREWireFrame *reg4 = readSingleClientFrameOnServer(fd4);
+        ASSERT_TRUE(reg4 != nil && reg4.command == JCOREWireCommandRegister, "Suite 13 expected register after 108");
+        NSData *regRespBody = [JCOREWireProtocol buildRegisterResponsePayloadWithUid:900100333
+                                                                            password:@"dedupe-pwd-2"
+                                                                      registrationID:@"dedupe-rid-2"];
+        NSData *regRespFrame = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandRegister version:30
+            requestId:reg4.requestId uid:900100333 algorithm:reg4.algorithm statusCode:0 bodyData:regRespBody];
+        ASSERT_TRUE(writeExactBytes(fd4, regRespFrame.bytes, regRespFrame.length), "Suite 13 regResp4 failed");
+
+        JCOREWireFrame *login4b = readSingleClientFrameOnServer(fd4);
+        ASSERT_TRUE(login4b != nil && login4b.command == JCOREWireCommandLogin, "Suite 13 expected post-108 login");
+        NSData *loginAck4 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login4b.requestId uid:900100333 algorithm:login4b.algorithm statusCode:0
+            bodyData:[JCOREWireProtocol buildLoginResponsePayloadWithSessionId:404 serverVersion:600 serverTimestamp:4]];
+        ASSERT_TRUE(writeExactBytes(fd4, loginAck4.bytes, loginAck4.length), "Suite 13 loginAck4 failed");
+
+        NSUInteger reReportedDevice = 0;
+        NSUInteger reReportedVoip = 0;
+        for (int i = 0; i < 2; i++) {
+            JCOREWireFrame *tok = readSingleClientFrameOnServer(fd4);
+            ASSERT_TRUE(tok != nil && (tok.command == JCOREWireCommandDeviceToken || tok.command == JCOREWireCommandVoipToken),
+                        "Replacement registration with reused UID must re-report APNs/VoIP tokens, got cmd=%u",
+                        tok ? tok.command : 255);
+            if (tok.command == JCOREWireCommandDeviceToken) { deviceTokenFrames++; reReportedDevice++; }
+            if (tok.command == JCOREWireCommandVoipToken) { voipTokenFrames++; reReportedVoip++; }
+            NSData *tokAck = [JCOREWireProtocol encodeServerFrameWithCommand:tok.command version:tok.version
+                requestId:tok.requestId uid:900100333 algorithm:tok.algorithm statusCode:0 bodyData:[NSData data]];
+            ASSERT_TRUE(writeExactBytes(fd4, tokAck.bytes, tokAck.length), "Suite 13 tokAck4 failed");
+        }
+        ASSERT_TRUE(reReportedDevice == 1 && reReportedVoip == 1,
+                    "Expected 1 APNs and 1 VoIP token report after same-UID re-registration");
+        dispatch_semaphore_signal(reRegisterTokensAcked);
+
+        // Wait until main thread transitions app to background, then drop conn 4 and verify no
+        // reconnect timer fires while in background.
+        dispatch_semaphore_wait(allowCloseConn4, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        close(fd4);
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(listenFd, &rfds);
+        struct timeval bgWait = {.tv_sec = 0, .tv_usec = 350000};
+        int ready = select(listenFd + 1, &rfds, NULL, NULL, &bgWait);
+        ASSERT_TRUE(ready == 0,
+                    "Background socket drop must keep reconnect timer paused until foreground return (ready=%d)", ready);
+        dispatch_semaphore_signal(backgroundSilenceVerified);
+
+        // Conn 5: explicit reconnect while still in background must NOT arm heartbeat timer
+        // after login finishes; returning to foreground must resume heartbeat immediately.
+        int fd5 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd5 >= 0, "Suite 13 accept #5 failed");
+        setsockopt(fd5, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *login5 = readSingleClientFrameOnServer(fd5);
+        ASSERT_TRUE(login5 != nil && login5.command == JCOREWireCommandLogin, "Suite 13 expected login #5");
+        NSData *loginAck5 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login5.requestId uid:900100333 algorithm:login5.algorithm statusCode:0
+            bodyData:[JCOREWireProtocol buildLoginResponsePayloadWithSessionId:405 serverVersion:600 serverTimestamp:5]];
+        ASSERT_TRUE(writeExactBytes(fd5, loginAck5.bytes, loginAck5.length), "Suite 13 loginAck5 failed");
+
+        fd_set hbRfds;
+        FD_ZERO(&hbRfds);
+        FD_SET(fd5, &hbRfds);
+        struct timeval bgHbWait = {.tv_sec = 0, .tv_usec = 250000};
+        int hbReady = select(fd5 + 1, &hbRfds, NULL, NULL, &bgHbWait);
+        ASSERT_TRUE(hbReady == 0,
+                    "Background login completion must not arm heartbeat timer until foreground return (ready=%d)", hbReady);
+        dispatch_semaphore_signal(foregroundReconnected);
+
+        JCOREWireFrame *fgHb = readSingleClientFrameOnServer(fd5);
+        ASSERT_TRUE(fgHb != nil && fgHb.command == JCOREWireCommandHeartbeat,
+                    "Foreground return must resume heartbeat after background login, got cmd=%u",
+                    fgHb ? fgHb.command : 255);
+        NSData *fgHbAck = [JCOREWireProtocol encodeServerFrameWithCommand:0 version:0
+            requestId:fgHb.requestId uid:900100333 algorithm:fgHb.algorithm statusCode:0 bodyData:nil];
+        ASSERT_TRUE(writeExactBytes(fd5, fgHbAck.bytes, fgHbAck.length), "Suite 13 fgHbAck failed");
+        dispatch_semaphore_signal(allowCloseConn5);
+        close(fd5);
+        close(listenFd);
+    });
+
+    NSMutableArray<NSNumber *> *connectEvents = [NSMutableArray array];
+    NSInteger connectListener = [RCTJPushModule registerNitroEventListener:^(NSString *eventName, NSString *payloadJson) {
+        if ([eventName isEqualToString:@"ConnectEvent"]) {
+            NSData *data = [payloadJson dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            if (parsed[@"connectEnable"] != nil) {
+                [connectEvents addObject:parsed[@"connectEnable"]];
+            }
+        }
+    }];
+    [connectEvents removeAllObjects];
+
+    [JPUSHService setupWithOption:nil appKey:@"1f2027d3cfb1b51dac664c42" channel:@"test" apsForProduction:YES];
+    runUntil(^BOOL{ return dispatch_semaphore_wait(firstTokenAcked, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 initial token ACK missing");
+    // Wait until Conn 3 completes login (connectEvents reaches [YES, NO, YES]).
+    runUntil(^BOOL{ return connectEvents.count >= 3; }, 5,
+             @"Suite 13 reconnect did not complete");
+    // Trigger foreground probe so server can verify no duplicate APNs/VoIP tokens preceded the heartbeat.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationWillEnterForegroundNotification" object:nil];
+    runUntil(^BOOL{ return dispatch_semaphore_wait(reconnectChecked, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 reconnect heartbeat barrier failed");
+    NSArray<NSNumber *> *expected = @[@YES, @NO, @YES];
+    ASSERT_TRUE([connectEvents isEqualToArray:expected],
+                "Pre-login socket failure must not emit duplicate ConnectEvent(false); got %@", connectEvents);
+    ASSERT_TRUE(deviceTokenFrames == 1 && voipTokenFrames == 1,
+                "Expected exactly 1 APNs and 1 VoIP token report across same-policy reconnect, got apns=%lu voip=%lu",
+                (unsigned long)deviceTokenFrames, (unsigned long)voipTokenFrames);
+
+    // Trigger Conn 4 (status 108 -> same-UID replacement registration -> fresh APNs & VoIP binds).
+    dispatch_semaphore_signal(allowCloseConn3);
+    runUntil(^BOOL{ return dispatch_semaphore_wait(reRegisterTokensAcked, DISPATCH_TIME_NOW) == 0; }, 5,
+             @"Suite 13 same-UID re-registration token reports missing");
+    ASSERT_TRUE(deviceTokenFrames == 2 && voipTokenFrames == 2,
+                "Expected APNs and VoIP tokens to re-report after 108 same-UID re-registration, got apns=%lu voip=%lu",
+                (unsigned long)deviceTokenFrames, (unsigned long)voipTokenFrames);
+    ASSERT_TRUE([config.registrationID isEqualToString:@"dedupe-rid-2"],
+                "Expected updated registrationID dedupe-rid-2, got %@", config.registrationID);
+
+    // Transition to background before dropping Conn 4; reconnect timer must stay paused until foreground return.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationDidEnterBackgroundNotification" object:nil];
+    usleep(80000);
+    dispatch_semaphore_signal(allowCloseConn4);
+    runUntil(^BOOL{ return dispatch_semaphore_wait(backgroundSilenceVerified, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 background timer pause check failed");
+
+    // Also verify a login completing during a background execution window keeps the heartbeat
+    // timer paused until UIApplicationWillEnterForegroundNotification clears background state.
+    config.heartbeatInterval = 0.08;
+    [[JCORETcpSession shared] reconnect];
+    runUntil(^BOOL{ return dispatch_semaphore_wait(foregroundReconnected, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 background login heartbeat pause check failed");
+
+    // Return to foreground and verify heartbeat resumes immediately on Conn 5.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationWillEnterForegroundNotification" object:nil];
+    runUntil(^BOOL{ return dispatch_semaphore_wait(allowCloseConn5, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 foreground heartbeat resume failed");
+
+    [RCTJPushModule unregisterNitroEventListener:connectListener];
+    config.requestTimeoutInterval = 20;
+    config.requestResendInterval = 10;
+    config.reconnectBaseInterval = 3.0;
+    config.heartbeatInterval = 240.0;
+    [[JCORETcpSession shared] disconnect];
+    [[JCORESisResolver shared] clearCustomConnectEndpoint];
+    config.appKey = nil;
+    config.deviceTokenHex = nil;
+    config.voipTokenHex = nil;
+    printf("[PASS] Suite 13: Early bridge observers, types=0 auth callback, defensive JSON/APNs parsing, reconnect token dedupe, 108 re-bind, background timer pause, and paired ConnectEvents verified\n");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
+        // Run Suite 13 first so registerForRemoteNotificationConfig:delegate: is
+        // exercised on a truly cold process before any other suite touches RCTJPushModule.
+        testIosStartupBridgeHardeningAndReconnectDedupe();
         testCryptoPrimitives();
         testSisWireFormatAndUdpLoopback();
         testWireProtocolFraming();
