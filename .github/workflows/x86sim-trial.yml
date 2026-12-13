@@ -1,0 +1,96 @@
+name: x86Sim Linux trial
+
+on:
+  push:
+    branches: [ci/x86sim-linux-trial-1213]
+
+permissions: {}
+
+jobs:
+  linux-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Measure runner and install verified x86Sim CLI
+        run: |
+          set -euo pipefail
+          uname -srmo
+          getconf GNU_LIBC_VERSION
+          nproc
+          free -h
+          df -h "$HOME" /mnt
+          curl -fsSL --retry 2 https://github.com/x86sim/x86sim/releases/download/v0.13.3/x86sim-0.13.3-x86_64.AppImage -o sim.AppImage
+          curl -fsSL --retry 2 https://raw.githubusercontent.com/x86sim/x86sim/0e6497feec87d7067d1633ca42b7e455904a5f6f/ci/x86sim-ci.sh -o ci.sh
+          echo "dedd0c483d8ffc40ba89fe23846e1bdffac32585e47ee5a0dd11f6e48a33bbcb  sim.AppImage" | sha256sum -c -
+          echo "50d1a98525bf600ec1eae3b71a6742009a1269cf5091de66db789c9bd74c2d6a  ci.sh" | sha256sum -c -
+          bash ci.sh install "$PWD/sim.AppImage"
+          bash ci.sh cache-keys
+      - name: Check CLI and host limits without Apple runtimes
+        run: |
+          set -euo pipefail
+          x86sim --help > help.txt
+          head -20 help.txt
+          x86sim limits --json | jq -e .
+          x86sim test --help > test-help.txt
+          grep -F -- '--xctestrun' test-help.txt
+
+  arm64-translation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Fetch pinned x86Sim and Dynarmic sources
+        run: |
+          set -euo pipefail
+          mkdir src
+          curl -fsSL --retry 2 https://codeload.github.com/x86sim/x86sim/tar.gz/0e6497feec87d7067d1633ca42b7e455904a5f6f |
+            tar -xz --strip-components=1 -C src
+          git init src/external/dynarmic
+          cd src/external/dynarmic
+          git fetch --depth=1 https://github.com/x86sim/dynarmic.git 2f16a399d24719eebc869728cd096f3f0bdc1e45
+          git checkout --detach FETCH_HEAD
+          git submodule update --init --depth=1 --jobs=4
+      - name: Compile ARM64 translator on x64
+        run: |
+          cmake -S src/linux/arm64jit -B build -DCMAKE_BUILD_TYPE=Release -DX86SIM_JIT_LTO=OFF
+          cmake --build build --target dynarmic --parallel 4
+      - name: Execute upstream ARM64 rounding and conversion checks
+        run: |
+          set -euo pipefail
+          B="$PWD/build" O="$RUNNER_TEMP/frint" bash src/tests/arm64/frint/run.sh | tee results.txt
+          grep -E '^[1-9][0-9]* checks, 0 failures$' results.txt
+
+  swiftpm:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Run production Swift logic and require nonempty test suites
+        run: |
+          set -euo pipefail
+          swift --version
+          for pkg in native-modules/react-native-bundle-update native-views/react-native-native-list/tests/swiftpm; do
+            echo "Testing $pkg"
+            swift test --package-path "$pkg" 2>&1 | tee "$RUNNER_TEMP/tests.log"
+            grep -E 'Executed [1-9][0-9]* tests?, with 0 failures' "$RUNNER_TEMP/tests.log"
+          done
+      - name: NativeList reference on Apple iOS Simulator
+        if: runner.os == 'macOS'
+        working-directory: native-views/react-native-native-list/tests/swiftpm
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          xcodebuild -list -json
+          udid=$(xcrun simctl list devices available -j | jq -er '[.devices[] | .[] | select(.name == "iPhone 17 Pro")][0].udid')
+          xcodebuild test -scheme NativeListScrollAlignment -destination "platform=iOS Simulator,id=$udid" \
+            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/list.xcresult" CODE_SIGNING_ALLOWED=NO
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/list.xcresult" |
+            jq -e '. as $s | $s, ($s.passedTests > 0 and $s.failedTests == 0)'
