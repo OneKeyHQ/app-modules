@@ -45,10 +45,48 @@ jobs:
             echo "::warning::Host is not ready for a simulator boot. See the checks above."
           fi
 
+  geometry:
+    runs-on: macos-26
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    outputs:
+      words: ${{ steps.compile.outputs.words }}
+      align: ${{ steps.compile.outputs.align }}
+      clamp: ${{ steps.compile.outputs.clamp }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Extract only the two standalone NativeList functions
+        id: compile
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          xcrun --sdk iphonesimulator swiftc -parse-as-library -O -target arm64-apple-ios16.4-simulator \
+            -emit-object native-views/react-native-native-list/ios/NativeListScrollGeometry.swift -o geometry.o
+          xcrun otool -tvV geometry.o
+          xcrun otool -rv geometry.o > relocations.txt
+          if grep -F '(__TEXT,__text)' relocations.txt; then exit 1; fi
+          xcrun nm -n geometry.o > symbols.txt
+          test "$(grep -c ' T ' symbols.txt)" -eq 2
+          align=$(awk '/ T .*nativeListAlignedScrollOffset/ {print $1}' symbols.txt)
+          clamp=$(awk '/ T .*nativeListClampedScrollOffset/ {print $1}' symbols.txt)
+          words=$(xcrun otool -t geometry.o | awk 'NR>2 {for(i=2;i<=NF;i++) printf "%s ",$i}')
+          [[ -n "$align" && -n "$clamp" && -n "$words" ]]
+          printf 'align=%s\nclamp=%s\nwords=%s\n' "$align" "$clamp" "$words" >> "$GITHUB_OUTPUT"
+
   arm64-translation:
+    needs: geometry
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - name: Install Boost headers required by Dynarmic
         run: |
           sudo apt-get update -qq
@@ -73,6 +111,20 @@ jobs:
           set -euo pipefail
           B="$PWD/build" O="$RUNNER_TEMP/frint" bash src/tests/arm64/frint/run.sh | tee results.txt
           grep -E '^[1-9][0-9]* checks, 0 failures$' results.txt
+
+      - name: Run actual Swift ARM64 instructions through the x86Sim translator
+        env:
+          WORDS: ${{ needs.geometry.outputs.words }}
+          ALIGN_PC: ${{ needs.geometry.outputs.align }}
+          CLAMP_PC: ${{ needs.geometry.outputs.clamp }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ALIGN_PC" && -n "$CLAMP_PC" && -n "$WORDS" ]]
+          testdir=src/tests/arm64/frint
+          cp .github/scripts/x86sim-geometry.cpp "$testdir/geometry.cpp"
+          sed 's/frinttest.cpp/geometry.cpp/' "$testdir/run.sh" > "$testdir/geometry.sh"
+          B="$PWD/build" O="$RUNNER_TEMP/geometry" timeout 90 bash "$testdir/geometry.sh" <<< "$WORDS" | tee geometry.txt
+          grep -Fx '9 NativeList ARM64 cases passed' geometry.txt
 
   swiftpm:
     permissions:
@@ -107,7 +159,7 @@ jobs:
           xcodebuild -version
           xcodebuild -list -json
           udid=$(xcrun simctl list devices available -j | jq -er '[.devices[] | .[] | select(.name == "iPhone 17 Pro")][0].udid')
-          xcodebuild test -scheme NativeListScrollAlignment -destination "platform=iOS Simulator,id=$udid" \
+          xcodebuild test -scheme NativeListScrollAlignment-Package -destination "platform=iOS Simulator,id=$udid" \
             -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/list.xcresult" CODE_SIGNING_ALLOWED=NO
           xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/list.xcresult" |
             jq -e '. as $s | $s, ($s.passedTests == 19 and $s.totalTestCount == 19 and $s.failedTests == 0)'
