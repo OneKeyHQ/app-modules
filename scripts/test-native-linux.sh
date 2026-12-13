@@ -24,6 +24,7 @@ for suite in "$@"; do
       "$RUNNER_TEMP/scroll-restoration"
       ;;
     native-list-jest)
+      yarn workspace @onekeyfe/react-native-native-list nitrogen
       yarn workspace @onekeyfe/react-native-native-list test --ci
       node --test native-views/react-native-native-list/src/__tests__/avatar-scheduling.cjs
       ;;
