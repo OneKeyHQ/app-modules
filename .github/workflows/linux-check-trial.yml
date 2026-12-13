@@ -1,0 +1,29 @@
+name: Linux native checks trial
+on:
+  push:
+    branches: [ci/verify-linux-native-1214]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.x'
+      - run: bash scripts/test-native-linux.sh pager-view native-list bundle-update
+      - id: install
+        if: ${{ !cancelled() }}
+        run: |
+          corepack enable
+          yarn install --immutable
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash scripts/test-native-linux.sh native-list-jest
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash scripts/test-native-linux.sh pager-view-jest
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: yarn lint:test-integrity
