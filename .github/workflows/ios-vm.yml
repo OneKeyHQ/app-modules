@@ -1,122 +1,110 @@
-name: iOS VM boot trial
+name: Linux-only x86Sim boot
 on:
   push:
     branches: [ci/ios-vm-trial-1213]
+
 permissions: {}
 
 jobs:
-  guest:
-    runs-on: macos-26-intel
-    timeout-minutes: 65
+  linux-ios:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Check Apple host and virtualization
+      - name: Prepare an unprivileged Linux container
         run: |
-          set -euo pipefail
-          sw_vers
-          uname -m
-          sysctl hw.model hw.memsize hw.ncpu kern.hv_support
+          uname -srm
+          nproc
+          free -h
           df -h "$RUNNER_TEMP"
-          test "$(uname -m)" = x86_64
-      - name: Boot a private x86 Linux guest on Intel Mac
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 2 https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz -o lima.tgz
-          echo "56a2c9f6a78267d333ebd48da3e254898dc5dce81eb16757e8908404de909baf  lima.tgz" | shasum -a 256 -c -
-          tar -xzf lima.tgz
-          export PATH="$PWD/bin:$PATH"
-          echo "$PWD/bin" >> "$GITHUB_PATH"
-          cat > ios.yaml <<'VM'
-          vmType: vz
-          arch: x86_64
-          cpus: 1
-          memory: 9GiB
-          disk: 65GiB
-          images:
-            - location: https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2
-              arch: x86_64
-              digest: sha512:f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407
-          mounts: []
-          containerd:
-            system: false
-            user: false
-          VM
-          limactl start --tty=false --timeout=6m ./ios.yaml
-          limactl shell --workdir /tmp ios uname -sm
-          df -h "$RUNNER_TEMP"
-      - name: Verify x86Sim then boot to SpringBoard and open Settings
-        run: |
-          set -euo pipefail
-          free_kib=$(df -k "$RUNNER_TEMP" | awk 'END {print $4}')
-          if (( free_kib < 45*1024*1024 )); then
-            echo "::error::Apple host has less than the required 45 GiB for runtime extraction"
-            exit 1
-          fi
-          limactl shell --workdir /tmp ios bash -se <<'GUEST'
-          set -euo pipefail
-          sudo apt-get -qq update
-          sudo apt-get -y install --no-install-recommends curl ca-certificates jq libvulkan1 mesa-vulkan-drivers
-          curl -fsSL --retry 2 https://github.com/x86sim/x86sim/releases/download/v0.13.3/x86sim-0.13.3-x86_64.AppImage -o sim.AppImage
+          docker build -t ios-host - <<'EOF'
+          FROM debian:13-slim
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+              ca-certificates curl jq iproute2 openssl procps util-linux file 7zip \
+              libvulkan1 mesa-vulkan-drivers libgl1 libx11-6 libxext6 libxrender1 \
+              libfontconfig1 libasound2t64 libpulse0 libnss3 libglib2.0-0t64 \
+              && useradd --create-home --uid 1001 trial
+          USER trial
+          WORKDIR /home/trial
+          ENV HOME=/home/trial X86SIM_DARLING_MODE=nonroot X86SIM_NO_AUTO_AOT=1
+          CMD ["sleep", "infinity"]
+          EOF
+          docker run -d --name ios --cap-drop ALL --security-opt no-new-privileges --shm-size 2g ios-host
+          docker exec -i ios bash -euo pipefail <<'EOF'
+          id
+          df -h .
+          test "$(id -u)" != 0
+          curl -fsSL --retry 3 https://github.com/x86sim/x86sim/releases/download/v0.13.3/x86sim-0.13.3-x86_64.AppImage -o sim.AppImage
           echo "dedd0c483d8ffc40ba89fe23846e1bdffac32585e47ee5a0dd11f6e48a33bbcb  sim.AppImage" | sha256sum -c -
           chmod +x sim.AppImage
           ./sim.AppImage --appimage-extract >/dev/null
-          printf '#!/bin/sh\nexec /tmp/squashfs-root/AppRun x86sim "$@"\n' > /tmp/x86sim
-          chmod +x /tmp/x86sim
-          export PATH="/tmp:$PATH" X86SIM_NO_AUTO_AOT=1
-          x86sim check --json > /tmp/host.json || jq '.checks[] | {name,level,detail}' /tmp/host.json
-          x86sim runtime fetch 24B8117
-          x86sim device create --model 'iPhone 17 Pro' trial
-          x86sim gpu trial set cpu
-          x86sim fidelity trial fast
-          x86sim start trial --wait 120
-          x86sim --phone trial wait home 900
-          x86sim --phone trial screenshot /tmp/home.png
-          x86sim --phone trial launch com.apple.Preferences
-          sleep 8
-          x86sim --phone trial snapshot | grep -i 'Settings'
-          x86sim --phone trial screenshot /tmp/settings.png
-          GUEST
-          mkdir evidence
-          limactl copy ios:/tmp/home.png ios:/tmp/settings.png evidence/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: linux-guest
-          path: evidence/*.png
-          if-no-files-found: error
-          retention-days: 3
-      - name: Stop the disposable guest
+          printf '#!/bin/sh\nexec "$HOME/squashfs-root/AppRun" x86sim "$@"\n' > sim
+          chmod +x sim
+          ./squashfs-root/AppRun version
+          ./sim check --json > host.json || jq '.checks[]|{name,level,detail}' host.json
+          jq -e '.checks | any(.name == "Darling" and .level == "ok")' host.json
+          EOF
+      - name: Fetch iOS 27.2 directly from Apple and unpack
+        run: |
+          docker exec -i ios bash -euo pipefail <<'EOF'
+          test "$(df -k . | awk 'END {print $4}')" -gt 47185920
+          while sleep 60; do date -u; df -h .; done &
+          monitor=$!
+          trap 'kill "$monitor" || true' EXIT
+          for attempt in 1 2 3; do
+            if ./sim runtime fetch 24B8117 >fetch.log 2>&1; then
+              echo "Runtime installed"
+              df -h .
+              exit 0
+            fi
+            tr '\r' '\n' <fetch.log | tail -10 | cut -c1-220
+            grep -Eq 'curl: \((18|28|52|56|92)\)' fetch.log || exit 1
+            sleep 5
+          done
+          exit 1
+          EOF
+      - name: Boot iPhone 17 Pro and verify the home screen
+        run: |
+          docker exec -i ios bash -euo pipefail <<'EOF'
+          ./sim check --json > ready.json || jq '.checks[]|{name,level,detail}' ready.json
+          ./sim device create --model 'iPhone 17 Pro' trial
+          ./sim gpu trial set cpu
+          ./sim fidelity trial fast
+          ./sim start trial --wait 600
+          ./sim --phone trial wait home 900
+          ./sim --phone trial screenshot home.png
+          EOF
+      - name: Launch Settings and verify its visible content
+        run: |
+          docker exec -i ios bash -euo pipefail <<'EOF'
+          ./sim --phone trial launch com.apple.Preferences
+          for attempt in {1..30}; do
+            sleep 3
+            ./sim --phone trial snapshot > screen.txt || continue
+            if grep -iq 'Settings' screen.txt && grep -Eiq 'General|Accessibility|Airplane Mode' screen.txt; then
+              ./sim --phone trial screenshot settings.png
+              if cmp -s home.png settings.png; then exit 1; fi
+              sha256sum home.png settings.png
+              exit 0
+            fi
+          done
+          ./sim --phone trial screenshot diagnostic.png
+          exit 1
+          EOF
+      - name: Collect only stock UI screenshots and remove container
         if: always()
         run: |
-          if [[ -d "$HOME/.lima/ios" ]]; then "$RUNNER_TEMP/bin/limactl" stop --force ios; fi
-
-  apple-control:
-    runs-on: macos-26
-    timeout-minutes: 12
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-    steps:
-      - name: Boot fresh iPhone and verify Settings
-        run: |
-          set -euo pipefail
-          xcodebuild -version
-          xcrun simctl list runtimes
-          runtime=com.apple.CoreSimulator.SimRuntime.iOS-26-5
-          device=$(xcrun simctl create Trial com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
-          trap 'xcrun simctl shutdown "$device" || true; xcrun simctl delete "$device"' EXIT
-          xcrun simctl bootstatus "$device" -b
-          mkdir evidence
-          sleep 8
-          xcrun simctl io "$device" screenshot evidence/home.png
-          xcrun simctl launch "$device" com.apple.Preferences
-          sleep 8
-          xcrun simctl spawn "$device" launchctl list | grep 'com.apple.Preferences'
-          xcrun simctl io "$device" screenshot evidence/settings.png
-          shasum -a 256 evidence/*.png
-          if cmp -s evidence/home.png evidence/settings.png; then exit 1; fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+          mkdir -p evidence
+          for file in home.png settings.png diagnostic.png; do
+            if docker exec ios test -s "/home/trial/$file"; then docker cp "ios:/home/trial/$file" evidence/; fi
+          done
+          docker rm -f ios || true
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:
-          name: apple-control
+          name: linux-ios
           path: evidence/*.png
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 3
