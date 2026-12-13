@@ -31,7 +31,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     } catch {
       throw new Error("invalid_ios_plan");
     }
-    if (!plan?.jobs) throw new Error("invalid_ios_plan");
+    if (typeof plan?.jobs?.["native-linux"] !== "boolean") throw new Error("invalid_ios_plan");
+    const expectedLinux = plan.jobs["native-linux"] ? "success" : "skipped";
+    if (process.env.NATIVE_LINUX_RESULT !== expectedLinux) throw new Error("native_linux_failed");
     const needs = {};
     if (process.env.IOS_NATIVE_RESULT !== undefined) {
       needs["ios-native"] = { result: process.env.IOS_NATIVE_RESULT };

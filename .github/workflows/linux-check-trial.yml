@@ -5,9 +5,55 @@ on:
 permissions:
   contents: read
 jobs:
-  checks:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.plan.outputs.native }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.x'
+      - name: Plan native CI
+        id: plan
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/native-ci-plan.json"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            node scripts/plan-native-ci.mjs --pull-request "$PR_HEAD_SHA" > "$plan"
+          else
+            node scripts/plan-native-ci.mjs --full > "$plan"
+          fi
+          output=$(jq -c . "$plan")
+          echo "native=$output" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Native CI plan'
+            echo
+            echo '```json'
+            cat "$plan"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload native CI plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-ci-plan
+          path: ${{ runner.temp }}/native-ci-plan.json
+          if-no-files-found: error
+
+  native-linux:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.native).jobs['native-linux'] }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    env:
+      SUITES: ${{ toJSON(fromJSON(needs.plan.outputs.native).linux) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -15,15 +61,43 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24.x'
-      - run: bash scripts/test-native-linux.sh pager-view native-list bundle-update
-      - id: install
-        if: ${{ !cancelled() }}
+      - name: Verify native routing and required checks
+        run: |
+          echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          node --test scripts/plan-native-ci.test.mjs scripts/ios-native-plan.test.mjs
+      - name: Run production Swift and C policies
+        shell: bash
+        run: |
+          selected=$(jq -r '.[] | select(endswith("-jest") | not)' <<< "$SUITES")
+          if [[ -n "$selected" ]]; then
+            mapfile -t suites <<< "$selected"
+            bash scripts/test-native-linux.sh "${suites[@]}"
+          fi
+      - name: Restore Yarn download cache
+        if: contains(env.SUITES, '-jest')
+        uses: actions/cache/restore@v4
+        with:
+          path: .yarn/cache
+          key: yarn-v2-${{ runner.os }}-${{ runner.arch }}-yarn4.1.0-${{ hashFiles('yarn.lock', '.yarnrc.yml', 'package.json', '.yarn/patches/**') }}
+          restore-keys: yarn-v2-${{ runner.os }}-${{ runner.arch }}-yarn4.1.0-
+      - name: Run affected view suites
+        if: contains(env.SUITES, '-jest')
+        shell: bash
         run: |
           corepack enable
           yarn install --immutable
-      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: bash scripts/test-native-linux.sh native-list-jest
-      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: bash scripts/test-native-linux.sh pager-view-jest
-      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: yarn lint:test-integrity
+          selected=$(jq -er '.[] | select(endswith("-jest"))' <<< "$SUITES")
+          mapfile -t suites <<< "$selected"
+          bash scripts/test-native-linux.sh "${suites[@]}"
+      - name: Allow superseding PR pushes to cancel before macOS allocation
+        if: github.event_name == 'pull_request' && (fromJSON(needs.plan.outputs.native).jobs.ios-native || fromJSON(needs.plan.outputs.native).jobs.device-utils-store)
+        run: |
+          remaining=$((15 - $(date +%s) + STARTED))
+          if (( remaining > 0 )); then sleep "$remaining"; fi
+
+
+      - name: Validate repository scripts and test integrity
+        run: |
+          node --test scripts/*.test.mjs
+          node --test development/lint/test-integrity.node-test.js
+          yarn lint:test-integrity
