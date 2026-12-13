@@ -34,10 +34,25 @@ jobs:
           x86sim test --help > test-help.txt
           grep -F -- '--xctestrun' test-help.txt
 
+      - name: Report host readiness and missing runtime requirements
+        run: |
+          set -euo pipefail
+          result=0
+          x86sim check --json > host.json || result=$?
+          echo "Host check returned $result"
+          jq -e '.checks, (.ready | type == "boolean")' host.json
+          if ! jq -e '.ready' host.json; then
+            echo "::warning::Host is not ready for a simulator boot. See the checks above."
+          fi
+
   arm64-translation:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Install Boost headers required by Dynarmic
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libboost-dev
       - name: Fetch pinned x86Sim and Dynarmic sources
         run: |
           set -euo pipefail
@@ -78,8 +93,10 @@ jobs:
           swift --version
           for pkg in native-modules/react-native-bundle-update native-views/react-native-native-list/tests/swiftpm; do
             echo "Testing $pkg"
-            swift test --package-path "$pkg" 2>&1 | tee "$RUNNER_TEMP/tests.log"
-            grep -E 'Executed [1-9][0-9]* tests?, with 0 failures' "$RUNNER_TEMP/tests.log"
+            swift test --package-path "$pkg" --scratch-path "$RUNNER_TEMP/$(basename "$pkg")" 2>&1 | tee "$RUNNER_TEMP/tests.log"
+            expected=8
+            if [[ "$pkg" == *native-list* ]]; then expected=19; fi
+            grep -F "Executed $expected tests, with 0 failures" "$RUNNER_TEMP/tests.log"
           done
       - name: NativeList reference on Apple iOS Simulator
         if: runner.os == 'macOS'
@@ -93,4 +110,4 @@ jobs:
           xcodebuild test -scheme NativeListScrollAlignment -destination "platform=iOS Simulator,id=$udid" \
             -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/list.xcresult" CODE_SIGNING_ALLOWED=NO
           xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/list.xcresult" |
-            jq -e '. as $s | $s, ($s.passedTests > 0 and $s.failedTests == 0)'
+            jq -e '. as $s | $s, ($s.passedTests == 19 and $s.totalTestCount == 19 and $s.failedTests == 0)'
