@@ -1,4 +1,5 @@
 #import "RNCCollapsiblePagerReleasedStatePolicy.h"
+#import "RNCScrollRestoration.h"
 
 CGFloat RNCLimitRestoredScrollOffset(
   CGFloat offset,
@@ -8,9 +9,7 @@ CGFloat RNCLimitRestoredScrollOffset(
   CGFloat bottomInset
 )
 {
-  if (viewportHeight <= 0) return offset;
-  CGFloat maximum = MAX(-topInset, contentHeight - viewportHeight + bottomInset);
-  return MIN(offset, maximum);
+  return RNCClampRestoredOffset(offset, contentHeight, viewportHeight, topInset, bottomInset);
 }
 
 void RNCPruneReleasedPageStates(

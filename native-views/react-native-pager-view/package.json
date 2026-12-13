@@ -114,7 +114,7 @@
   },
   "react-native": "./lib/module/index.native.js",
   "jest": {
-    "preset": "react-native",
+    "preset": "@react-native/jest-preset",
     "modulePathIgnorePatterns": [
       "<rootDir>/example/node_modules",
       "<rootDir>/lib/"
