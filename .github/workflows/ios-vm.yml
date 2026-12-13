@@ -18,6 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare an unprivileged Linux container
+        id: container
         run: |
           uname -srm
           nproc
@@ -27,7 +28,7 @@ jobs:
           FROM node:24-bookworm-slim AS node
           FROM debian:13-slim
           COPY --from=node /usr/local/ /usr/local/
-          RUN corepack enable
+          RUN rm -f /usr/local/bin/yarn /usr/local/bin/yarnpkg && corepack enable yarn
           RUN apt-get update -qq && apt-get install -y --no-install-recommends \
               git build-essential pkg-config unzip rsync python3 python3-venv clang lld llvm \
               libicu-dev libcurl4-openssl-dev libedit-dev libsqlite3-dev libxml2-dev libncurses-dev \
@@ -66,6 +67,7 @@ jobs:
           ./sim dev status || true
           EOF
       - name: Locate Apple simulator SDK and XCTest
+        id: sdk
         if: ${{ !cancelled() && steps.swift.outcome == 'success' }}
         run: |
           docker exec -i ios bash -euo pipefail <<'EOF'
@@ -74,9 +76,23 @@ jobs:
           ./sim dev setup sdk
           ./sim tool xcrun --sdk iphonesimulator --show-sdk-path
           EOF
+      - name: Diagnose missing simulator imports with both sets of test sources
+        if: ${{ !cancelled() && steps.container.outcome == 'success' && steps.sdk.outcome != 'success' }}
+        run: |
+          docker exec -i ios bash -euo pipefail <<'EOF'
+          swiftc=$(find "$HOME/.local/share" -path '*/usr/bin/swiftc' -print -quit)
+          if [[ -x "$swiftc" ]]; then
+            "$swiftc" --version
+            "$swiftc" -target arm64-apple-ios16.4-simulator -typecheck \
+              src/native-views/react-native-native-list/ios/tests/*.swift || echo 'NativeList typecheck unavailable'
+          fi
+          clang++ -target arm64-apple-ios16.4-simulator -std=c++20 -fsyntax-only \
+            src/native-views/react-native-pager-view/ios/tests/*.mm || echo 'PagerView typecheck unavailable'
+          ./sim tool xcrun --sdk iphonesimulator --show-sdk-path
+          EOF
       - name: Install locked workspaces and generate Nitro bindings on Linux
         id: yarn
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.container.outcome == 'success' }}
         run: |
           docker exec -i ios bash -euo pipefail <<'EOF'
           cd src
