@@ -1,18 +1,22 @@
-name: Linux-only x86Sim boot
+name: Linux-only x86Sim XCTest
 on:
   push:
     branches: [ci/ios-vm-trial-1213]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   linux-ios:
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 95
     defaults:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Prepare an unprivileged Linux container
         run: |
           uname -srm
@@ -20,8 +24,14 @@ jobs:
           free -h
           df -h "$RUNNER_TEMP"
           docker build -t ios-host - <<'EOF'
+          FROM node:24-bookworm-slim AS node
           FROM debian:13-slim
+          COPY --from=node /usr/local/ /usr/local/
+          RUN corepack enable
           RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+              git build-essential pkg-config unzip rsync python3 python3-venv clang lld llvm \
+              libicu-dev libcurl4-openssl-dev libedit-dev libsqlite3-dev libxml2-dev libncurses-dev \
+              libz3-dev libpython3-dev libblocksruntime-dev zlib1g-dev libuuid1 libatomic1 \
               ca-certificates curl jq iproute2 openssl procps util-linux file 7zip \
               libvulkan1 mesa-vulkan-drivers libgl1 libx11-6 libxext6 libxrender1 \
               libfontconfig1 libasound2t64 libpulse0 libnss3 libglib2.0-0t64 \
@@ -46,7 +56,52 @@ jobs:
           ./sim check --json > host.json || jq '.checks[]|{name,level,detail}' host.json
           jq -e '.checks | any(.name == "Darling" and .level == "ok")' host.json
           EOF
+          git archive HEAD | docker exec -i ios bash -ec 'mkdir src && tar -xf - -C src'
+      - name: Resolve Linux Swift and Swift Build
+        id: swift
+        run: |
+          docker exec -i ios bash -euo pipefail <<'EOF'
+          ./sim dev setup swift
+          ./sim dev setup swiftbuild
+          ./sim dev status || true
+          EOF
+      - name: Locate Apple simulator SDK and XCTest
+        if: ${{ !cancelled() && steps.swift.outcome == 'success' }}
+        run: |
+          docker exec -i ios bash -euo pipefail <<'EOF'
+          curl --max-time 45 -sSLI -o /dev/null -w 'Apple XIP anonymous response: %{http_code} %{content_type}\n' \
+            https://download.developer.apple.com/Developer_Tools/Xcode_27.2/Xcode_27.2.xip || true
+          ./sim dev setup sdk
+          ./sim tool xcrun --sdk iphonesimulator --show-sdk-path
+          EOF
+      - name: Install locked workspaces and generate Nitro bindings on Linux
+        id: yarn
+        if: ${{ !cancelled() }}
+        run: |
+          docker exec -i ios bash -euo pipefail <<'EOF'
+          cd src
+          node -v
+          yarn install --immutable
+          find native-modules native-views -mindepth 2 -maxdepth 2 -name nitro.json -print0 |
+            xargs -0 -n1 -P4 bash -c 'yarn --cwd "$(dirname "$0")" nitrogen > /dev/null'
+          EOF
+      - name: Generate real CocoaPods test schemes
+        id: pods
+        if: ${{ !cancelled() && steps.yarn.outcome == 'success' }}
+        run: |
+          docker exec ios ./sim dev setup cocoapods
+          docker exec ios bash src/.github/linux-xctest/test.sh pods
+      - name: Compile NativeList XCTest with its app host
+        id: list
+        if: ${{ !cancelled() && steps.pods.outcome == 'success' }}
+        run: docker exec ios bash src/.github/linux-xctest/test.sh build native-list
+      - name: Compile PagerView XCTest without an app host
+        id: pager
+        if: ${{ !cancelled() && steps.pods.outcome == 'success' }}
+        run: docker exec ios bash src/.github/linux-xctest/test.sh build pager-view
       - name: Fetch iOS 27.2 directly from Apple and unpack
+        id: runtime
+        if: ${{ !cancelled() && (steps.list.outcome == 'success' || steps.pager.outcome == 'success') }}
         run: |
           docker exec -i ios bash -euo pipefail <<'EOF'
           test "$(df -k . | awk 'END {print $4}')" -gt 47185920
@@ -66,6 +121,8 @@ jobs:
           exit 1
           EOF
       - name: Boot iPhone 17 Pro and verify the home screen
+        id: boot
+        if: ${{ !cancelled() && steps.runtime.outcome == 'success' }}
         run: |
           docker exec -i ios bash -euo pipefail <<'EOF'
           ./sim check --json > ready.json || jq '.checks[]|{name,level,detail}' ready.json
@@ -74,37 +131,13 @@ jobs:
           ./sim fidelity trial fast
           ./sim start trial --wait 600
           ./sim --phone trial wait home 900
-          ./sim --phone trial screenshot home.png
           EOF
-      - name: Launch Settings and verify its visible content
-        run: |
-          docker exec -i ios bash -euo pipefail <<'EOF'
-          ./sim --phone trial launch com.apple.Preferences
-          for attempt in {1..30}; do
-            sleep 3
-            ./sim --phone trial snapshot > screen.txt || continue
-            if grep -iq 'Settings' screen.txt && grep -Eiq 'General|Accessibility|Airplane Mode' screen.txt; then
-              ./sim --phone trial screenshot settings.png
-              if cmp -s home.png settings.png; then exit 1; fi
-              sha256sum home.png settings.png
-              exit 0
-            fi
-          done
-          ./sim --phone trial screenshot diagnostic.png
-          exit 1
-          EOF
-      - name: Collect only stock UI screenshots and remove container
+      - name: Execute NativeList and check every test
+        if: ${{ !cancelled() && steps.boot.outcome == 'success' && steps.list.outcome == 'success' }}
+        run: docker exec ios bash src/.github/linux-xctest/test.sh test native-list
+      - name: Execute PagerView and check every test
+        if: ${{ !cancelled() && steps.boot.outcome == 'success' && steps.pager.outcome == 'success' }}
+        run: docker exec ios bash src/.github/linux-xctest/test.sh test pager-view
+      - name: Remove the disposable build environment
         if: always()
-        run: |
-          mkdir -p evidence
-          for file in home.png settings.png diagnostic.png; do
-            if docker exec ios test -s "/home/trial/$file"; then docker cp "ios:/home/trial/$file" evidence/; fi
-          done
-          docker rm -f ios || true
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: always()
-        with:
-          name: linux-ios
-          path: evidence/*.png
-          if-no-files-found: warn
-          retention-days: 3
+        run: docker rm -f ios
