@@ -77,9 +77,11 @@ final class NativeListMarketCell: NativeListRendererCell {
     }
     trailingStack.setContentHuggingPriority(.required, for: .horizontal)
     trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-    for button in accessoryButtons {
-      button.setContentHuggingPriority(.required, for: .horizontal)
-      button.setContentCompressionResistancePriority(.required, for: .horizontal)
+    for (index, button) in accessoryButtons.enumerated() {
+      if index == 0 {
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+      }
       trailingStack.addArrangedSubview(button)
     }
     for index in metricStacks.indices {
@@ -633,13 +635,18 @@ final class NativeListMarketCell: NativeListRendererCell {
         hasNamedIcon
         ? (rawIconName == "verified" ? 16 : (badgeStyle?.double("height", default: 16) ?? 16))
         : 14
-      let explicitIconSize: Double? = {
-        guard let raw = badge["iconSize"], !(raw is Bool), let number = raw as? NSNumber else {
-          return nil
-        }
-        let value = number.doubleValue
-        return value.isFinite && (1...64).contains(value) ? value : nil
-      }()
+      let explicitIconSize: Double? =
+        hasNamedIcon
+        ? {
+          guard let number = badge["iconSize"] as? NSNumber,
+            CFGetTypeID(number) != CFBooleanGetTypeID()
+          else {
+            return nil
+          }
+          let value = number.doubleValue
+          return value.isFinite && (1...64).contains(value) ? value : nil
+        }()
+        : nil
       let iconSize = CGFloat(explicitIconSize ?? defaultIconSize)
       let isNamedIconOnly = iconOnly && hasNamedIcon
       let isUnstyledNamedIconOnly = isNamedIconOnly && backgroundHex.isEmpty

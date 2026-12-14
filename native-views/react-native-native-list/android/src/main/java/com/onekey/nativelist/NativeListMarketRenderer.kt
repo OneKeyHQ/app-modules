@@ -602,8 +602,14 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
           badgeStyle?.optDouble("height", Double.NaN)?.takeIf { it.isFinite() && it in 1.0..64.0 }
         val defaultGlyphSize = if (rawIconName == "verified") 16.0 else styledHeight ?: 16.0
         val glyphSize =
-          badge.optDouble("iconSize", Double.NaN).takeIf { it.isFinite() && it in 1.0..64.0 }
-            ?: defaultGlyphSize
+          if (hasGlyph) {
+            (badge.opt("iconSize") as? Number)
+              ?.toDouble()
+              ?.takeIf { it.isFinite() && it in 1.0..64.0 }
+              ?: defaultGlyphSize
+          } else {
+            defaultGlyphSize
+          }
         val glyphPx = dp(glyphSize.roundToInt())
         // OneKey patch: Market callers can request the original badge padding.
         val padding = badgeStyle?.optDouble("horizontalPadding", 5.0)?.roundToInt() ?: 5

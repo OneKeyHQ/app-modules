@@ -3094,12 +3094,13 @@ width while long `title` text truncates with a tail ellipsis in the remaining
 space, including when title `badges` are present.
 
 - **iOS (`NativeListMarketRenderer.swift`)**: `titleLabel` uses horizontal
-  compression resistance `.defaultLow` (never `.required`), while the trailing
-  quote buttons (`price` and `change`) set horizontal content hugging and
-  compression resistance to `.required`. Short titles retain their natural width
-  with no layout change; long titles truncate cleanly before badges, price, and
-  change without compressing `price` to zero or conflicting with `metrics`
-  column constraints.
+  compression resistance `.defaultLow` (never `.required`), while `price` sets
+  horizontal content hugging and compression resistance to `.required` and
+  `change` remains governed by its explicit declared width constraint
+  (`style.changeWidth ?? 80`) without conflicting intrinsic priorities. Short
+  titles retain their natural width with no layout change; long titles truncate
+  cleanly before badges, price, and change without compressing `price` to zero
+  or conflicting with `metrics` column constraints.
 - **Android (`NativeListMarketRenderer.kt`)**: `mainColumn` already receives
   remaining width after `trailingColumn` via `weight = 1f`, so long titles
   cannot squeeze `price`. On every `bindContent`, `title.maxWidth` and
@@ -3121,9 +3122,12 @@ arbitrary icon names from the host icon registry in addition to the legacy
   `iconName` (precedence: `tintColor ?? textColor ?? toneColor`); when a badge
   carries both text and `iconName`, `textColor` continues to color the text.
 - `iconSize?: number`: optional square icon edge in logical units within
-  `1...64`. Defaults preserve existing behavior: `'verified'` defaults to `16`
-  on `MarketRow` (iOS, Android, Web) and `14` on `WebMarketTableCell`; other
-  named icons default to `badge.style?.height ?? 16`.
+  `1...64`, scoped to `iconName` (ignored for remote `icon` badges). Defaults
+  preserve existing behavior: `'verified'` defaults to `16` on `MarketRow` (iOS,
+  Android, Web) and `14` on `WebMarketTableCell`; other named icons default to
+  `badge.style?.height ?? 16`. Mixed text-and-icon badges expand container
+  height to at least `iconSize` across Web, iOS, and Android, and Web table
+  asset title lines expand beyond `24px` when a badge exceeds `24px`.
 - Icon-only named badges (`iconName` without `text` and without an explicit
   `backgroundColor`) render the icon in its native shape with no circular
   clipping, `borderRadius = 0`, transparent background, and zero padding across

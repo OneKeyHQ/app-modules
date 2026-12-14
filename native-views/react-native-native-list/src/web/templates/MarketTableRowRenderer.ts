@@ -400,6 +400,7 @@ function updateCell(
     const title = line(document, [cell.title], false);
     view.title = title;
     title.style.gap = '4px';
+    let maxBadgeHeight = 0;
     cell.badges?.forEach((badge, slot) => {
       const node = createElement(
         document,
@@ -439,6 +440,7 @@ function updateCell(
         ]
       );
       if (badge.actionKey) node.dataset.nativeListHoverAction = 'true';
+      let badgeHeight = badge.style ? badge.style.height ?? 16 : 18;
       if (badge.icon) {
         const visual = primitives.visual({
           kind: 'image',
@@ -446,6 +448,7 @@ function updateCell(
           shape: 'circle',
         });
         if (visual) {
+          badgeHeight = badge.icon.height;
           Object.assign(node.style, {
             height: `${badge.icon.height}px`,
             padding: '0',
@@ -475,14 +478,25 @@ function updateCell(
         const isIconOnly = !badge.text;
         const useLegacyVerifiedBox = isVerified && badge.iconSize === undefined;
         if (isIconOnly) {
+          const boxHeight = useLegacyVerifiedBox
+            ? 16
+            : Math.max(badge.style?.height ?? iconSize, iconSize);
+          badgeHeight = boxHeight;
           Object.assign(node.style, {
             ...(useLegacyVerifiedBox ? {} : { width: `${iconSize}px` }),
-            height: `${useLegacyVerifiedBox ? 16 : iconSize}px`,
+            height: `${boxHeight}px`,
             padding: '0',
             background: badge.backgroundColor ?? 'transparent',
             ...(badge.backgroundColor ? {} : { borderRadius: '0' }),
           });
           node.textContent = '';
+        } else {
+          const currentHeight = badge.style ? badge.style.height ?? 16 : 18;
+          const resolvedHeight = Math.max(currentHeight, iconSize);
+          badgeHeight = resolvedHeight;
+          if (resolvedHeight > currentHeight) {
+            node.style.height = `${resolvedHeight}px`;
+          }
         }
         applyTextWeight(
           node,
@@ -506,8 +520,12 @@ function updateCell(
           node.prepend(svg);
         }
       }
+      maxBadgeHeight = Math.max(maxBadgeHeight, badgeHeight);
       title.appendChild(node);
     });
+    if (maxBadgeHeight > 24) {
+      title.style.height = `${maxBadgeHeight}px`;
+    }
     text.appendChild(title);
     if (cell.secondary?.length || cell.hoverSecondary?.length) {
       const height =

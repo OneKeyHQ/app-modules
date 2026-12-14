@@ -9660,6 +9660,74 @@ describe('ListItem parity styles', () => {
       expect(
         tableVerifiedSvg?.querySelector('use')?.getAttribute('href')
       ).toContain('BadgeRecognizedSolid');
+
+      const mixedAndLargeCompact: RowModel = {
+        ...compactStock,
+        key: 'stock-mixed-247',
+        badges: [
+          {
+            key: 'mixed-grow',
+            text: '24/7',
+            iconName: 'ChartTrendingUpOutline',
+            iconSize: 24,
+            style: { height: 16, horizontalPadding: 6 },
+          },
+          {
+            key: 'mixed-tall',
+            text: 'LIVE',
+            iconName: 'ChartTrendingUpOutline',
+            iconSize: 24,
+            style: { height: 30, horizontalPadding: 6 },
+          },
+        ],
+      };
+      const mixedAndLargeTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-large-247',
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              badges: [
+                {
+                  key: 'mixed-table',
+                  text: '24/7',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 24,
+                  style: { height: 16, horizontalPadding: 6 },
+                },
+                {
+                  key: 'large-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 32,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(linear([mixedAndLargeCompact, mixedAndLargeTable]));
+      const mixedCompactBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-mixed-247"] .ok-native-list-market-badge'
+      );
+      expect(mixedCompactBadges).toHaveLength(2);
+      expect(mixedCompactBadges[0]!.style.height).toBe('24px');
+      expect(mixedCompactBadges[0]!.style.paddingInline).toBe('6px');
+      expect(mixedCompactBadges[1]!.style.height).toBe('30px');
+
+      const largeTableBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-table-large-247"] .ok-native-list-market-badge'
+      );
+      expect(largeTableBadges).toHaveLength(2);
+      expect(largeTableBadges[0]!.style.height).toBe('24px');
+      expect(largeTableBadges[0]!.style.paddingInline).toBe('6px');
+      expect(largeTableBadges[1]!.style.width).toBe('32px');
+      expect(largeTableBadges[1]!.style.height).toBe('32px');
+      expect(largeTableBadges[1]!.parentElement?.style.height).toBe('32px');
     } finally {
       engine.destroy();
     }

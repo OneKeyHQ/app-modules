@@ -323,9 +323,17 @@ function createMarketRow(
         svg.style.height = `${iconSize}px`;
         svg.style.flex = `0 0 ${iconSize}px`;
       }
-      if (isIconOnly && (!isVerified || badge.iconSize !== undefined)) {
-        element.style.width = `${iconSize}px`;
-        element.style.height = `${iconSize}px`;
+      if (isIconOnly) {
+        if (!isVerified || badge.iconSize !== undefined) {
+          const boxHeight = Math.max(badge.style?.height ?? iconSize, iconSize);
+          element.style.width = `${iconSize}px`;
+          element.style.height = `${boxHeight}px`;
+        }
+      } else {
+        const currentHeight = badge.style?.height ?? 18;
+        if (iconSize > currentHeight) {
+          element.style.height = `${iconSize}px`;
+        }
       }
       element.prepend(icon);
     }
