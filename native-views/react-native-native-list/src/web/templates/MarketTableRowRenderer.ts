@@ -414,7 +414,11 @@ function updateCell(
           badge.accessibilityLabel ?? badge.text ?? '',
           slot
         );
-      node.style.color = badge.textColor ?? '';
+      const trimmedIconName = badge.iconName?.trim();
+      node.style.color =
+        !badge.text && trimmedIconName
+          ? badge.tintColor ?? badge.textColor ?? ''
+          : badge.textColor ?? '';
       node.style.backgroundColor = badge.backgroundColor ?? '';
       if (badge.style)
         Object.assign(node.style, {
@@ -461,13 +465,25 @@ function updateCell(
           view.badgeVisuals!.push(visual);
         }
       }
-      if (badge.iconName === 'verified') {
-        Object.assign(node.style, {
-          height: '16px',
-          padding: '0',
-          background: 'transparent',
-          borderRadius: '0',
-        });
+      if (trimmedIconName) {
+        const isVerified = trimmedIconName === 'verified';
+        const resolvedName = isVerified
+          ? 'BadgeRecognizedSolid'
+          : trimmedIconName;
+        const iconSize =
+          badge.iconSize ?? (isVerified ? 14 : badge.style?.height ?? 16);
+        const isIconOnly = !badge.text;
+        const useLegacyVerifiedBox = isVerified && badge.iconSize === undefined;
+        if (isIconOnly) {
+          Object.assign(node.style, {
+            ...(useLegacyVerifiedBox ? {} : { width: `${iconSize}px` }),
+            height: `${useLegacyVerifiedBox ? 16 : iconSize}px`,
+            padding: '0',
+            background: badge.backgroundColor ?? 'transparent',
+            ...(badge.backgroundColor ? {} : { borderRadius: '0' }),
+          });
+          node.textContent = '';
+        }
         applyTextWeight(
           node,
           { regular: 400, medium: 500, semibold: 600, bold: 700 }[
@@ -475,9 +491,20 @@ function updateCell(
           ]
         );
         if (badge.actionKey) node.dataset.nativeListHoverAction = 'true';
-        node.textContent = '';
-        const svg = icon(document, 'BadgeRecognizedSolid', 14);
-        node.appendChild(svg);
+        const svg = icon(document, resolvedName, iconSize);
+        if (badge.tintColor) {
+          svg.style.color = badge.tintColor;
+        }
+        if (!useLegacyVerifiedBox) {
+          svg.style.width = `${iconSize}px`;
+          svg.style.height = `${iconSize}px`;
+          svg.style.flex = `0 0 ${iconSize}px`;
+        }
+        if (isIconOnly) {
+          node.appendChild(svg);
+        } else {
+          node.prepend(svg);
+        }
       }
       title.appendChild(node);
     });

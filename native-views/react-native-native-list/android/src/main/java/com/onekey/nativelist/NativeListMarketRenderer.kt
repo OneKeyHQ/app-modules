@@ -230,6 +230,7 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
       badge.visibility = GONE
       badge.setOnClickListener(null)
       marketBadgeGlyphs[index].visibility = GONE
+      marketBadgeGlyphs[index].iconName = ""
       marketBadgeImages[index].visibility = GONE
       marketBadgeLabels[index].setLineSpacing(0f, 1f)
       marketBadgeLabels[index].layoutParams = wrap()
@@ -247,6 +248,8 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
       view.opticalOffsetY = 0f
       view.gravity = Gravity.CENTER_VERTICAL or Gravity.START
     }
+    title.maxWidth = Int.MAX_VALUE
+    tertiary.maxWidth = Int.MAX_VALUE
     title.layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
     mainColumn.addView(titleLine)
     mainColumn.addView(subtitle)
@@ -574,7 +577,10 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
         val badgeView = marketBadgeViews[index]
         val badgeLabel = marketBadgeLabels[index]
         val badgeStyle = badge.optJSONObject("style")
-        val hasGlyph = badge.optString("iconName") == "verified"
+        val rawIconName = badge.optString("iconName").trim()
+        val hasGlyph = rawIconName.isNotEmpty()
+        val resolvedIconName =
+          if (rawIconName == "verified") "BadgeVerifiedSolid" else rawIconName
         val remoteIcon = badge.optJSONObject("icon")
         val hasIcon = hasGlyph || remoteIcon != null
         val text = badge.optString("text")
@@ -586,9 +592,19 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
             "warning" -> color(theme, "primaryText", "#202020")
             else -> color(theme, "secondaryText", "#646464")
           }
-        val foreground = safeColor(badge.optString("textColor"), toneColor)
+        val tintHex = badge.optString("tintColor")
+        val textHex = badge.optString("textColor")
+        val textForeground = safeColor(textHex, toneColor)
+        val iconForeground = safeColor(tintHex.ifEmpty { textHex }, toneColor)
         badgeView.visibility = VISIBLE
         val iconOnly = hasIcon && text.isEmpty()
+        val styledHeight =
+          badgeStyle?.optDouble("height", Double.NaN)?.takeIf { it.isFinite() && it in 1.0..64.0 }
+        val defaultGlyphSize = if (rawIconName == "verified") 16.0 else styledHeight ?: 16.0
+        val glyphSize =
+          badge.optDouble("iconSize", Double.NaN).takeIf { it.isFinite() && it in 1.0..64.0 }
+            ?: defaultGlyphSize
+        val glyphPx = dp(glyphSize.roundToInt())
         // OneKey patch: Market callers can request the original badge padding.
         val padding = badgeStyle?.optDouble("horizontalPadding", 5.0)?.roundToInt() ?: 5
         val leftPadding =
@@ -602,17 +618,21 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
           0,
         )
         badgeView.background =
-          roundedFill(
-              safeColor(
-                badge.optString("backgroundColor"),
-                if (hasIcon && text.isEmpty()) Color.TRANSPARENT
-                else color(theme, "strongBackground", "#0000000F"),
-              ),
-              4f,
-            )
-            .apply {
-              if (badgeStyle != null) this.cornerRadius = 4f * resources.displayMetrics.density
-            }
+          if (iconOnly && hasGlyph && badge.optString("backgroundColor").isEmpty()) {
+            null
+          } else {
+            roundedFill(
+                safeColor(
+                  badge.optString("backgroundColor"),
+                  if (hasIcon && text.isEmpty()) Color.TRANSPARENT
+                  else color(theme, "strongBackground", "#0000000F"),
+                ),
+                4f,
+              )
+              .apply {
+                if (badgeStyle != null) this.cornerRadius = 4f * resources.displayMetrics.density
+              }
+          }
         badgeLabel.text = text
         // OneKey patch: match SizableText's tabular numerals only for explicit Market metrics.
         badgeLabel.textSize = sp(badgeStyle?.optDouble("fontSize", 11.0)?.toFloat() ?: 11f)
@@ -625,12 +645,13 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
             dp(badgeStyle.optDouble("lineHeight").roundToInt()),
           )
         }
-        badgeLabel.setTextColor(foreground)
+        badgeLabel.setTextColor(textForeground)
         badgeLabel.visibility = if (text.isEmpty()) GONE else VISIBLE
         if (hasGlyph) {
           marketBadgeGlyphs[index].apply {
-            iconName = "BadgeVerifiedSolid"
-            tintColor = foreground
+            layoutParams = LayoutParams(glyphPx, glyphPx)
+            iconName = resolvedIconName
+            tintColor = iconForeground
             visibility = VISIBLE
           }
         }
@@ -648,6 +669,8 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
           }
         }
         badgeView.contentDescription = badge.optString("accessibilityLabel", text)
+        val defaultBadgeHeight = if (iconOnly && hasGlyph) glyphSize else 18.0
+        val badgeHeight = badgeStyle?.optDouble("height", defaultBadgeHeight) ?: defaultBadgeHeight
         titleLine.addView(
           badgeView,
           // OneKey patch: preserve 18dp unless the Market row opts into source metrics.
@@ -655,7 +678,7 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
           // },
           LayoutParams(
               LayoutParams.WRAP_CONTENT,
-              dp(badgeStyle?.optDouble("height", 18.0)?.roundToInt() ?: 18),
+              dp(maxOf(badgeHeight, if (hasGlyph) glyphSize else 0.0).roundToInt()),
             )
             .apply { marginStart = dp(titleBadgeGap) },
         )

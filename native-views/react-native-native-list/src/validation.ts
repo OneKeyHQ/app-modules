@@ -800,9 +800,20 @@ function assertMarketBadges(badges: MarketRow['badges'], path: string): void {
       0,
       32
     );
-    if (badge.iconName !== undefined && badge.iconName !== 'verified') {
-      fail(`${badgePath}.iconName`, 'must be verified when provided');
+    if (badge.iconName !== undefined) {
+      if (typeof badge.iconName !== 'string' || !badge.iconName.trim()) {
+        fail(`${badgePath}.iconName`, 'must be non-blank when provided');
+      }
+      assertText(badge.iconName, `${badgePath}.iconName`);
     }
+    if (
+      badge.tintColor !== undefined &&
+      (typeof badge.tintColor !== 'string' ||
+        !/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(badge.tintColor))
+    ) {
+      fail(`${badgePath}.tintColor`, 'must be #RRGGBB or #RRGGBBAA');
+    }
+    assertBoundedStyleNumber(badge.iconSize, `${badgePath}.iconSize`, 1, 64);
     if (badge.iconName !== undefined && badge.icon !== undefined) {
       fail(`${badgePath}.icon`, 'cannot be combined with iconName');
     }
@@ -1014,6 +1025,8 @@ function assertWebMarketTable(
               'key',
               'text',
               'iconName',
+              'tintColor',
+              'iconSize',
               'icon',
               'textColor',
               'backgroundColor',
@@ -4039,6 +4052,8 @@ const NESTED_DECORATION_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'text',
     'tone',
     'iconName',
+    'tintColor',
+    'iconSize',
     'icon',
     'textColor',
     'backgroundColor',
@@ -4451,12 +4466,39 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
     !('actionKey' in value)
   )
     return undefined;
-  if (
-    field === 'badges' &&
-    (typeof next.key !== 'string' ||
-      (!next.text && !next.iconName && !next.icon))
-  )
-    return undefined;
+  if (field === 'badges') {
+    if (
+      next.iconName !== undefined &&
+      (typeof next.iconName !== 'string' || !next.iconName.trim())
+    ) {
+      delete next.iconName;
+    }
+    if (next.iconName !== undefined && next.icon !== undefined) {
+      delete next.icon;
+    }
+    if (
+      next.tintColor !== undefined &&
+      (typeof next.tintColor !== 'string' ||
+        !/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(next.tintColor))
+    ) {
+      delete next.tintColor;
+    }
+    if (
+      next.iconSize !== undefined &&
+      (typeof next.iconSize !== 'number' ||
+        !Number.isFinite(next.iconSize) ||
+        next.iconSize < 1 ||
+        next.iconSize > 64)
+    ) {
+      delete next.iconSize;
+    }
+    if (
+      typeof next.key !== 'string' ||
+      (!next.text && !next.iconName && !next.icon)
+    ) {
+      return undefined;
+    }
+  }
   if (next.kind === 'sparkline') {
     const points = Array.isArray(value.points)
       ? value.points

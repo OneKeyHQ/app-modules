@@ -9548,4 +9548,120 @@ describe('ListItem parity styles', () => {
       engine.destroy();
     }
   });
+
+  it('renders named icon badges with tintColor, iconSize, and unclipped shape on Market rows and tables', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const compactStock: RowModel = {
+      type: 'market',
+      key: 'stock-247',
+      variant: 'stock',
+      leading: { kind: 'token', image },
+      title: 'Vanguard Morningstar Value ETF',
+      subtitle: 'VTV',
+      price: '$175.42',
+      change: { text: '-2.51%', tone: 'negative' },
+      badges: [
+        {
+          key: 'always-open',
+          iconName: 'ChartTrendingUpOutline',
+          tintColor: '#218358',
+          iconSize: 16,
+          accessibilityLabel: '24/7',
+        },
+        {
+          key: 'verified',
+          iconName: 'verified',
+          tone: 'success',
+        },
+      ],
+    };
+    const tableStock: RowModel = {
+      type: 'market',
+      key: 'stock-table-247',
+      variant: 'stock',
+      leading: { kind: 'token', image },
+      title: 'Apple Inc.',
+      subtitle: 'AAPL',
+      price: '$200.00',
+      change: { text: '+1.20%', tone: 'positive' },
+      webTable: {
+        columns: [{ key: 'name', width: 240 }],
+        cells: [
+          {
+            key: 'name',
+            kind: 'asset',
+            leading: { kind: 'token', image },
+            title: { text: 'Apple Inc.' },
+            badges: [
+              {
+                key: 'always-open',
+                iconName: 'ChartTrendingUpOutline',
+                tintColor: '#218358',
+                iconSize: 16,
+                accessibilityLabel: '24/7',
+              },
+              {
+                key: 'verified',
+                iconName: 'verified',
+                textColor: '#218358',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const engine = new NativeListWebEngine(
+      host,
+      linear([compactStock, tableStock]),
+      {},
+      false
+    );
+    try {
+      const compactBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-247"] .ok-native-list-market-badge'
+      );
+      expect(compactBadges).toHaveLength(2);
+      const compactNamed = compactBadges[0]!;
+      expect(compactNamed.style.color).toBe('rgb(33, 131, 88)');
+      expect(compactNamed.style.borderRadius).toBe('0');
+      expect(compactNamed.style.background).toContain('transparent');
+      expect(compactNamed.style.width).toBe('16px');
+      expect(compactNamed.style.height).toBe('16px');
+      const compactSvg = compactNamed.querySelector('svg');
+      expect(compactSvg?.getAttribute('width')).toBe('16');
+      expect(compactSvg?.getAttribute('height')).toBe('16');
+      expect(compactSvg?.querySelector('use')?.getAttribute('href')).toContain(
+        'ChartTrendingUpOutline'
+      );
+      const compactVerifiedSvg = compactBadges[1]!.querySelector('svg');
+      expect(
+        compactVerifiedSvg?.querySelector('use')?.getAttribute('href')
+      ).toContain('BadgeRecognizedSolid');
+
+      const tableBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-table-247"] .ok-native-list-market-badge'
+      );
+      expect(tableBadges).toHaveLength(2);
+      const tableNamed = tableBadges[0]!;
+      expect(tableNamed.style.color).toBe('rgb(33, 131, 88)');
+      expect(tableNamed.style.borderRadius).toBe('0');
+      expect(tableNamed.style.width).toBe('16px');
+      expect(tableNamed.style.height).toBe('16px');
+      const tableSvg = tableNamed.querySelector('svg');
+      expect(tableSvg?.getAttribute('width')).toBe('16');
+      expect(tableSvg?.style.width).toBe('16px');
+      expect(tableSvg?.querySelector('use')?.getAttribute('href')).toContain(
+        'ChartTrendingUpOutline'
+      );
+      const tableVerifiedSvg = tableBadges[1]!.querySelector('svg');
+      expect(tableVerifiedSvg?.getAttribute('width')).toBe('14');
+      expect(
+        tableVerifiedSvg?.querySelector('use')?.getAttribute('href')
+      ).toContain('BadgeRecognizedSolid');
+    } finally {
+      engine.destroy();
+    }
+  });
 });

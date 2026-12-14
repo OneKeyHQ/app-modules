@@ -320,8 +320,12 @@ export type SystemRowStyle = TemplateBoxStyle<'system'> &
 export type MarketBadgeModel = Readonly<{
   key: string;
   text?: string;
-  /** Finite native glyph set; currently only the community verified mark. */
-  iconName?: 'verified';
+  /** Icon name from the host icon registry, or the legacy `'verified'` alias. */
+  iconName?: string;
+  /** Optional tint color (#RRGGBB or #RRGGBBAA) for `iconName`; falls back to `textColor`, then `tone`. */
+  tintColor?: string;
+  /** Optional square icon size in logical units (1...64) for `iconName`. */
+  iconSize?: number;
   icon?: ImageSource;
   tone?: 'neutral' | 'info' | 'success' | 'warning' | 'danger';
   textColor?: string;
@@ -848,6 +852,8 @@ export type WebMarketTableCell = Readonly<{ key: string }> &
           | 'key'
           | 'text'
           | 'iconName'
+          | 'tintColor'
+          | 'iconSize'
           | 'icon'
           | 'textColor'
           | 'backgroundColor'

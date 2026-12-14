@@ -318,4 +318,96 @@ final class NativeListMarketMetricsTests: XCTestCase {
     XCTAssertEqual(actions, ["favorite"])
     XCTAssertEqual(metricLabel.text, "$49")
   }
+
+  func testLongTitleTruncatesWithoutSqueezingCompactPriceAndSupportsNamedIconBadges() throws {
+    let cell = NativeListMarketCell(frame: CGRect(x: 0, y: 0, width: 375, height: 72))
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 375, height: 200))
+    window.addSubview(cell)
+    let data: [String: Any] = [
+      "key": "market-vtv",
+      "type": "market",
+      "variant": "stock",
+      "height": 72,
+      "leading": ["kind": "token", "fallbackIcon": ["name": "CryptoCoinOutline"]],
+      "title": "Vanguard Morningstar Value ETF Extremely Long Company Name",
+      "subtitle": "VTV",
+      "price": "$175.42",
+      "change": ["text": "-2.51%", "tone": "negative"],
+      "badges": [
+        [
+          "key": "always-open",
+          "iconName": "ChartTrendingUpOutline",
+          "tintColor": "#218358",
+          "iconSize": 16,
+          "accessibilityLabel": "24/7",
+        ],
+      ],
+      "style": [
+        "horizontalPadding": 20,
+        "verticalPadding": 12,
+        "leadingGap": 14,
+        "lineGap": 4,
+        "titleBadgeGap": 4,
+        "titleBadgeLayout": "inline",
+        "contentTrailingGap": 8,
+        "trailingGap": 8,
+        "image": ["width": 32, "height": 32],
+        "changeWidth": 80,
+        "changeHeight": 32,
+      ],
+    ]
+    cell.bind(
+      item: try NativeListItem(data: data), theme: nil, layout: "linear", selected: false,
+      checkboxState: { _, _, fallback in fallback }, fonts: NativeListFontFamilies()
+    )
+    cell.layoutIfNeeded()
+
+    let mainStack = try XCTUnwrap(cell.root.arrangedSubviews[1] as? UIStackView)
+    let trailingStack = try XCTUnwrap(cell.root.arrangedSubviews[2] as? UIStackView)
+    let priceButton = try XCTUnwrap(trailingStack.arrangedSubviews[0] as? UIButton)
+    let changeButton = try XCTUnwrap(trailingStack.arrangedSubviews[1] as? UIButton)
+    let titleRowStack = try XCTUnwrap(mainStack.arrangedSubviews[0] as? UIStackView)
+    let titleLabel = try XCTUnwrap(titleRowStack.arrangedSubviews[0] as? UILabel)
+    let iconBadge = try XCTUnwrap(titleRowStack.arrangedSubviews[1] as? UIButton)
+
+    XCTAssertGreaterThan(priceButton.bounds.width, 40)
+    XCTAssertEqual(priceButton.bounds.width, priceButton.intrinsicContentSize.width, accuracy: 1)
+    XCTAssertEqual(changeButton.bounds.width, 80, accuracy: 1)
+    XCTAssertEqual(iconBadge.bounds.width, 16, accuracy: 1)
+    XCTAssertEqual(iconBadge.bounds.height, 16, accuracy: 1)
+    XCTAssertEqual(iconBadge.layer.cornerRadius, 0)
+    XCTAssertFalse(iconBadge.clipsToBounds)
+    XCTAssertGreaterThan(titleLabel.bounds.width, 40)
+    XCTAssertLessThan(titleLabel.bounds.width, titleLabel.intrinsicContentSize.width)
+    XCTAssertEqual(
+      trailingStack.frame.minX - mainStack.frame.maxX,
+      8,
+      accuracy: 1
+    )
+
+    // Badge-less long company name also preserves price width.
+    var unbadged = data
+    unbadged.removeValue(forKey: "badges")
+    cell.bind(
+      item: try NativeListItem(data: unbadged), theme: nil, layout: "linear", selected: false,
+      checkboxState: { _, _, fallback in fallback }, fonts: NativeListFontFamilies()
+    )
+    cell.layoutIfNeeded()
+    XCTAssertEqual(priceButton.bounds.width, priceButton.intrinsicContentSize.width, accuracy: 1)
+    XCTAssertLessThan(titleLabel.bounds.width, titleLabel.intrinsicContentSize.width)
+
+    // Short title keeps full natural width and text badges restore rounded corners after reuse.
+    var shortRow = data
+    shortRow["title"] = "Apple"
+    shortRow["badges"] = [["key": "lev", "text": "20x", "tone": "info"]]
+    cell.bind(
+      item: try NativeListItem(data: shortRow), theme: nil, layout: "linear", selected: false,
+      checkboxState: { _, _, fallback in fallback }, fonts: NativeListFontFamilies()
+    )
+    cell.layoutIfNeeded()
+    XCTAssertEqual(titleLabel.bounds.width, titleLabel.intrinsicContentSize.width, accuracy: 1)
+    XCTAssertEqual(priceButton.bounds.width, priceButton.intrinsicContentSize.width, accuracy: 1)
+    XCTAssertEqual(iconBadge.layer.cornerRadius, 4)
+    XCTAssertTrue(iconBadge.clipsToBounds)
+  }
 }
