@@ -270,9 +270,10 @@ function updateCell(
   view: CellViews,
   cell: WebMarketTableCell,
   primitives: RowPrimitives,
-  index: number
+  index: number,
+  rowHeight: number
 ) {
-  const signature = JSON.stringify(cell);
+  const signature = `${rowHeight}:${JSON.stringify(cell)}`;
   if (view.signature === signature) return;
   const element = view.element,
     document = element.ownerDocument;
@@ -358,7 +359,9 @@ function updateCell(
         }
       }
     }
-    const assetShape = JSON.stringify(semanticCellShape(cell));
+    const assetShape = `${rowHeight}:${JSON.stringify(
+      semanticCellShape(cell)
+    )}`;
     if (view.title && view.assetShape === assetShape) {
       const primary = textPart(document, cell.title, false);
       view.title.firstElementChild?.replaceWith(primary);
@@ -408,14 +411,20 @@ function updateCell(
         'ok-native-list-market-badge',
         badge.text
       );
-      if (badge.actionKey)
+      const trimmedIconName = badge.iconName?.trim();
+      if (badge.actionKey) {
         action(
           node,
           badge.actionKey,
           badge.accessibilityLabel ?? badge.text ?? '',
           slot
         );
-      const trimmedIconName = badge.iconName?.trim();
+      } else if (badge.accessibilityLabel) {
+        node.setAttribute('aria-label', badge.accessibilityLabel);
+        if (!badge.text && (badge.icon || trimmedIconName)) {
+          node.setAttribute('role', 'img');
+        }
+      }
       node.style.color =
         !badge.text && trimmedIconName
           ? badge.tintColor ?? badge.textColor ?? ''
@@ -523,15 +532,24 @@ function updateCell(
       maxBadgeHeight = Math.max(maxBadgeHeight, badgeHeight);
       title.appendChild(node);
     });
+    const hasSecondary = Boolean(
+      cell.secondary?.length || cell.hoverSecondary?.length
+    );
+    const secondaryHeight = hasSecondary
+      ? cell.secondary?.[0]?.style?.lineHeight ??
+        cell.hoverSecondary?.[0]?.style?.lineHeight ??
+        16
+      : 0;
+    const maxTitleHeight = Math.max(
+      24,
+      rowHeight - (hasSecondary ? secondaryHeight + (cell.lineGap ?? 4) : 0)
+    );
     if (maxBadgeHeight > 24) {
-      title.style.height = `${maxBadgeHeight}px`;
+      title.style.height = `${Math.min(maxBadgeHeight, maxTitleHeight)}px`;
     }
     text.appendChild(title);
-    if (cell.secondary?.length || cell.hoverSecondary?.length) {
-      const height =
-        cell.secondary?.[0]?.style?.lineHeight ??
-        cell.hoverSecondary?.[0]?.style?.lineHeight ??
-        16;
+    if (hasSecondary) {
+      const height = secondaryHeight;
       const clip = createElement(
         document,
         'span',
@@ -769,7 +787,7 @@ function bind(body: HTMLElement, row: MarketRow, primitives: RowPrimitives) {
       overflow: 'hidden',
       height: '100%',
     });
-    updateCell(view, cell, primitives, index);
+    updateCell(view, cell, primitives, index, row.height ?? 72);
     body.appendChild(element);
   });
 }
@@ -793,7 +811,7 @@ export function updateMarketTableValues(element: HTMLElement, row: MarketRow) {
   if (!body || !state) return;
   row.webTable!.cells.forEach((cell, index) => {
     const view = state.cells.get(cell.key);
-    if (view) updateCell(view, cell, state.primitives, index);
+    if (view) updateCell(view, cell, state.primitives, index, row.height ?? 72);
   });
   element.setAttribute(
     'aria-label',

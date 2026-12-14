@@ -9629,6 +9629,8 @@ describe('ListItem parity styles', () => {
       expect(compactNamed.style.background).toContain('transparent');
       expect(compactNamed.style.width).toBe('16px');
       expect(compactNamed.style.height).toBe('16px');
+      expect(compactNamed.getAttribute('aria-label')).toBe('24/7');
+      expect(compactNamed.getAttribute('role')).toBe('img');
       const compactSvg = compactNamed.querySelector('svg');
       expect(compactSvg?.getAttribute('width')).toBe('16');
       expect(compactSvg?.getAttribute('height')).toBe('16');
@@ -9649,6 +9651,8 @@ describe('ListItem parity styles', () => {
       expect(tableNamed.style.borderRadius).toBe('0');
       expect(tableNamed.style.width).toBe('16px');
       expect(tableNamed.style.height).toBe('16px');
+      expect(tableNamed.getAttribute('aria-label')).toBe('24/7');
+      expect(tableNamed.getAttribute('role')).toBe('img');
       const tableSvg = tableNamed.querySelector('svg');
       expect(tableSvg?.getAttribute('width')).toBe('16');
       expect(tableSvg?.style.width).toBe('16px');
@@ -9710,7 +9714,33 @@ describe('ListItem parity styles', () => {
           ],
         },
       };
-      engine.applySnapshot(linear([mixedAndLargeCompact, mixedAndLargeTable]));
+      const clippedGuardTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-tall-with-secondary',
+        height: 48,
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              secondary: [{ text: 'AAPL' }],
+              badges: [
+                {
+                  key: 'tall-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 40,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(
+        linear([mixedAndLargeCompact, mixedAndLargeTable, clippedGuardTable])
+      );
       const mixedCompactBadges = host.querySelectorAll<HTMLElement>(
         '[data-native-list-row-key="stock-mixed-247"] .ok-native-list-market-badge'
       );
@@ -9728,6 +9758,12 @@ describe('ListItem parity styles', () => {
       expect(largeTableBadges[1]!.style.width).toBe('32px');
       expect(largeTableBadges[1]!.style.height).toBe('32px');
       expect(largeTableBadges[1]!.parentElement?.style.height).toBe('32px');
+
+      const guardedTableBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-tall-with-secondary"] .ok-native-list-market-badge'
+      );
+      // 48px row height minus 16px secondary line minus 4px lineGap = 28px max title height.
+      expect(guardedTableBadge?.parentElement?.style.height).toBe('28px');
     } finally {
       engine.destroy();
     }

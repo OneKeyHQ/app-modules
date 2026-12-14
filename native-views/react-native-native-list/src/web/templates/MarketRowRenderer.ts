@@ -291,8 +291,12 @@ function createMarketRow(
       if (badge.style.horizontalPadding !== undefined && badge.text)
         element.style.paddingInline = `${badge.style.horizontalPadding}px`;
     }
-    if (badge.accessibilityLabel)
+    if (badge.accessibilityLabel) {
       element.setAttribute('aria-label', badge.accessibilityLabel);
+      if (!badge.actionKey && isIconOnly) {
+        element.setAttribute('role', 'img');
+      }
+    }
     if (badge.icon) {
       const icon = primitives.thumbnail(badge.icon);
       if (icon) {
