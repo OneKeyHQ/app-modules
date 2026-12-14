@@ -1634,3 +1634,52 @@ An explicit sticky height occupies space in the normal flow, and a controlled
 toolbar follows the settled selected page. Explicit page-top and relative
 header commands use the pager's actual origin inside the scroll owner.
 Ordinary self-scrolling pager behavior remains unchanged.
+
+## Web ordinary PagerView parity
+
+Status: Implemented; unit/DOM verified.
+
+`PagerView` on Web (`src/PagerView.web.tsx`) keeps all child pages mounted while
+enforcing native-parity defaults without introducing new public props:
+
+- **Offscreen page isolation (default on)**: Inactive page wrappers are marked
+  `aria-hidden="true"`, `pointerEvents="none"`, and DOM `inert` before descendants
+  can autofocus on mount and on every page change, with both React DOM 18 and
+  19. This prevents offscreen inputs from stealing focus or scrolling the
+  clipped `overflow: hidden` container. Leaving a page blurs
+  `document.activeElement` when focus resides inside the departing page.
+- **Axis-locked touch swiping and cancellation (default on)**: Touch swipes
+  switch pages only when the primary-axis displacement meets the threshold
+  (`>= 40px`) and strictly dominates the cross-axis displacement
+  (`|primary| > |cross|`), preventing diagonal vertical list scrolling from
+  triggering horizontal page switches. The pager measures the same contact
+  from the browser's `touches` and `changedTouches` lists. Touch cancellation,
+  a second contact, or disabling scrolling during the gesture clears it and
+  returns `pageScrollState` to `"idle"`. For nested ordinary pagers, the nearest
+  enabled pager with pages owns the contact from touch start through its end
+  or cancellation. Ancestor pagers do not join the drag or switch pages for
+  that contact, including if the owning pager rejects the swipe at its edge.
+- **`keyboardDismissMode="on-drag"` on Web**: `onTouchStart` does not eagerly
+  call `Keyboard.dismiss()` before an actual swipe commits; `Keyboard.dismiss()`
+  fires when a touch swipe switches pages.
+- **Full cross-axis page sizing (default on)**: Horizontal page wrappers declare
+  explicit `height: "100%"` (and vertical page wrappers `width: "100%"`) so
+  nested `flex: 1` scroll containers (such as `NativeList`) establish a definite
+  viewport extent in WebKit and Electron.
+- **Transition timing and reduced motion (default on)**: Animated page
+  transitions use `cubic-bezier(0.2, 0, 0, 1)` over 240 ms and honor
+  `prefers-reduced-motion: reduce` by settling immediately without animation.
+  When animated, `onPageScrollStateChanged("idle")` fires once when the
+  track's `transform` transition finishes (or on a 272 ms fallback timeout).
+  If removing pages makes the selected index invalid or leaves the pager empty
+  during settlement, it clamps the selection without animation and emits one
+  terminal `"idle"`.
+  Starting a new drag or selecting another page supersedes the old settlement.
+  Unmount clears its timer and removes the track listener.
+- **Selection after page removal**: When the selected index becomes invalid,
+  the pager clamps it without animation and reports the new valid index once
+  via `onPageScroll` (offset zero) followed by `onPageSelected`. An empty pager
+  resets the index to zero. If that reset changes the index, the selection
+  callbacks fire once when a page is available again. Initial mount and page
+  count changes that leave the selected index valid do not emit selection
+  callbacks.

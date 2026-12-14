@@ -495,8 +495,12 @@ describe('PagerView web', () => {
         typeof node.props.onTouchEnd === 'function',
     );
     await ReactTestRenderer.act(() => {
-      track.props.onTouchStart({ nativeEvent: { pageX: 100, pageY: 20 } });
-      track.props.onTouchEnd({ nativeEvent: { pageX: 20, pageY: 20 } });
+      track.props.onTouchStart({
+        nativeEvent: { touches: [{ identifier: 0, pageX: 100, pageY: 20 }] },
+      });
+      track.props.onTouchEnd({
+        nativeEvent: { changedTouches: [{ identifier: 0, pageX: 20, pageY: 20 }] },
+      });
     });
     expect(pager.state.selectedPage).toBe(1);
     await ReactTestRenderer.act(() => {
