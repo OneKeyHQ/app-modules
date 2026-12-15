@@ -13,17 +13,23 @@ export const ENTRY_ATTRIBUTE = 'data-onekey-overlay-entry';
 
 const APP_ROOT_ID = 'root';
 
-const layerRoots = new Map<IOverlayLevel, HTMLDivElement>();
+type LayerRoots = Map<IOverlayLevel, HTMLDivElement>;
+const layerRoots: LayerRoots = new Map();
+const secondaryRoots = new WeakMap<Document, LayerRoots>();
 const pageHosts = new Map<string, HTMLDivElement>();
 const pageHostListeners = new Map<string, Set<() => void>>();
 const dismissRequesters = new Map<
   string,
-  (reason: IOverlayRequestDismissReason) => void
+  { request: (reason: IOverlayRequestDismissReason) => void; owner: Document }
 >();
 let installed = false;
 
-function createLayerRoot(level: IOverlayLevel): HTMLDivElement {
-  const root = document.createElement('div');
+function createLayerRoot(
+  level: IOverlayLevel,
+  owner: Document,
+  roots: LayerRoots
+): HTMLDivElement {
+  const root = owner.createElement('div');
   root.setAttribute(LAYER_ATTRIBUTE, level);
   Object.assign(root.style, {
     position: 'fixed',
@@ -34,9 +40,9 @@ function createLayerRoot(level: IOverlayLevel): HTMLDivElement {
   });
   // Keep DOM order equal to level order so equal z-index ties stay correct.
   const next = OVERLAY_LEVELS.slice(OVERLAY_LEVELS.indexOf(level) + 1)
-    .map((l) => layerRoots.get(l))
-    .find(Boolean);
-  document.body.insertBefore(root, next ?? null);
+    .map((l) => roots.get(l))
+    .find((node) => node?.isConnected);
+  owner.body.insertBefore(root, next ?? null);
   return root;
 }
 
@@ -66,12 +72,13 @@ export function focusOverlayEntry(entry: HTMLElement) {
   const ownerId = owner?.getAttribute(ENTRY_ATTRIBUTE) || undefined;
   const fallback = owner ? previousFocusByEntry.get(owner) : undefined;
   entry.focus({ preventScroll: true });
+  const view = entry.ownerDocument.defaultView ?? window;
   if (
     !entry.contains(entry.ownerDocument.activeElement) ||
     activeElement === body ||
     !(
-      activeElement instanceof HTMLElement ||
-      activeElement instanceof SVGElement
+      activeElement instanceof view.HTMLElement ||
+      activeElement instanceof view.SVGElement
     )
   ) {
     return;
@@ -110,6 +117,7 @@ export function restoreOverlayEntryFocus(entry: HTMLElement) {
   if (
     target &&
     nextBlocker?.isConnected &&
+    nextBlocker.ownerDocument === entry.ownerDocument &&
     nextBlocker !== entry &&
     !previousFocusByEntry.has(nextBlocker)
   ) {
@@ -242,14 +250,18 @@ function onKeyDown(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) {
     return;
   }
-  const resolution = overlayStore.resolveBack();
+  const resolution = overlayStore.resolveBack(
+    undefined,
+    (id) =>
+      (dismissRequesters.get(id)?.owner ?? document) === event.currentTarget
+  );
   if (resolution.kind === 'pass') {
     return;
   }
   event.stopPropagation();
   event.preventDefault();
   if (resolution.kind === 'dismiss') {
-    dismissRequesters.get(resolution.id)?.('back');
+    dismissRequesters.get(resolution.id)?.request('back');
   }
 }
 
@@ -265,21 +277,34 @@ function installOverlayWebManager() {
   document.addEventListener('keydown', onKeyDown, true);
 }
 
-export function getOverlayLayerRoot(level: IOverlayLevel): HTMLDivElement {
+export function getOverlayLayerRoot(
+  level: IOverlayLevel,
+  owner: Document = document
+): HTMLDivElement {
   installOverlayWebManager();
-  let root = layerRoots.get(level);
-  if (!root || !root.isConnected) {
-    root = createLayerRoot(level);
-    layerRoots.set(level, root);
-    syncOverlayInert();
+  let roots = layerRoots;
+  if (owner !== document) {
+    roots = secondaryRoots.get(owner) ?? new Map();
+    if (!secondaryRoots.has(owner)) {
+      secondaryRoots.set(owner, roots);
+      owner.addEventListener('keydown', onKeyDown, true);
+    }
+  }
+  let root = roots.get(level);
+  if (!root?.isConnected) {
+    root = createLayerRoot(level, owner, roots);
+    roots.set(level, root);
+    if (owner === document) syncOverlayInert();
   }
   return root;
 }
 
 export function registerOverlayDismissRequester(
   id: string,
-  requester: (reason: IOverlayRequestDismissReason) => void
+  request: (reason: IOverlayRequestDismissReason) => void,
+  owner: Document = document
 ): () => void {
+  const requester = { request, owner };
   dismissRequesters.set(id, requester);
   return () => {
     if (dismissRequesters.get(id) === requester) {

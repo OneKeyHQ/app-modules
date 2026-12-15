@@ -46,6 +46,8 @@ export interface IOverlayViewProps {
    * owning page is covered. Keys default to the nearest scope providers.
    */
   scope?: IOverlayScope;
+  /** Web global overlays only. Render into this same-origin document. */
+  hostDocument?: Document;
   hostKey?: string;
   ownerKey?: string;
   level?: IOverlayLevel;

@@ -218,6 +218,26 @@ legacy iOS asset comparisons, shared alpha semantics and real Web/Electron
 source/lib consumers. This is not full App, balance, transaction or signed
 release acceptance.
 
+### Web identity row details and structural updates
+
+Web identity rows can set `style.leadingInset` (0–128 px on horizontal rows)
+and `style.leadingActionSize` (12–24 px glyph with 7 px padding on each side).
+An optional `hoverSubtitle` replaces an existing subtitle on hover or keyboard
+focus. It has text and up to four overlapping images using the image URI rules.
+A trailing button can provide a `hoverActionKey` for help even when disabled.
+A letter fallback accepts `fallbackTextSize` and `fallbackTextBackgroundColor`
+without changing icon fallbacks. Omitted fields keep the previous appearance.
+Shared validation accepts these fields. Only Web renders them.
+
+During an opt-in linear structural transition, unchanged visible rows follow
+their keys. Inserted and removed groups are revealed or clipped at the moving
+boundary, or fade if the offset changes. Retired rows are inert and hidden
+from accessibility. A stationary redraw may retain old visuals until replacement
+images and icons are ready, for at most 300 ms. Cancellation, disposal and
+missing animation support must leave only current rows. Test DOM reuse, inert
+cleanup, hover content, style limits and production sanitization. Visual
+continuity still requires browser verification.
+
 ### Identity trailing accessory direction
 
 Status: implemented in the iOS, Android and Web renderers.

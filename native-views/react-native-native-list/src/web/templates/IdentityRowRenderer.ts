@@ -351,6 +351,83 @@ function createIdentityRow(
       });
       column.insertBefore(segments, titleElement.nextSibling);
     }
+    // Web-only. While the row is under the pointer its subtitle
+    // gives way to a line of the row's own, as a Market table row's does.
+    const hoverSubtitle = row.hoverSubtitle;
+    const restingSubtitle = column.querySelector<HTMLElement>(
+      ':scope > .ok-native-list-secondary'
+    );
+    if (hoverSubtitle && restingSubtitle) {
+      const height = `${row.style?.subtitle?.lineHeight ?? 20}px`;
+      const clip = createElement(
+        document,
+        'span',
+        'ok-native-list-table-secondary ok-native-list-identity-hover-subtitle'
+      );
+      clip.style.height = height;
+      const track = createElement(
+        document,
+        'span',
+        'ok-native-list-table-secondary-track'
+      );
+      track.style.setProperty('--nl-table-secondary-height', height);
+      restingSubtitle.replaceWith(clip);
+      const line = createElement(document, 'span');
+      Object.assign(line.style, {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '4px',
+        height,
+        minWidth: '0',
+      });
+      line.appendChild(
+        tagSlot(
+          createElement(
+            document,
+            'span',
+            'ok-native-list-secondary',
+            hoverSubtitle.text
+          ),
+          'subtitle'
+        )
+      );
+      const images = hoverSubtitle.images ?? [];
+      // The line's gap stands between the text and the logos, not
+      // between one logo and the next.
+      const logos = createElement(document, 'span');
+      Object.assign(logos.style, {
+        display: 'flex',
+        alignItems: 'center',
+        flexShrink: '0',
+      });
+      images.forEach((image, index) => {
+        // Plain images: the row keeps one leading visual per body, which
+        // these must not take the place of.
+        const logo = document.createElement('img');
+        logo.src = image.uri;
+        logo.alt = '';
+        logo.draggable = false;
+        logo.onerror = () => {
+          logo.style.visibility = 'hidden';
+        };
+        // The logos overlap and are ringed in the row's color, as Market's.
+        Object.assign(logo.style, {
+          width: '16px',
+          height: '16px',
+          flex: '0 0 16px',
+          borderRadius: '50%',
+          border: '1px solid var(--nl-row)',
+          boxSizing: 'border-box',
+          objectFit: 'cover',
+          marginInlineEnd: index === images.length - 1 ? '0' : '-4px',
+          zIndex: String(images.length - index),
+        });
+        logos.appendChild(logo);
+      });
+      if (images.length) line.appendChild(logos);
+      track.append(restingSubtitle, line);
+      clip.appendChild(track);
+    }
     if (row.titleIcon || row.secondaryTitleIcon || row.titleImage) {
       const badgeLine = titleElement.querySelector<HTMLElement>(
         ':scope > .ok-native-list-badges'
@@ -620,6 +697,8 @@ const ROW_BOX_STYLE_KEYS: ReadonlySet<string> = new Set([
   'titleBadgeGap',
   'trailingGap',
   'trailingDirection',
+  'leadingInset',
+  'leadingActionSize',
   'image',
 ]);
 function applyIdentityStyle(body: HTMLElement, row: IdentityRow) {
@@ -665,6 +744,35 @@ function applyIdentityStyle(body: HTMLElement, row: IdentityRow) {
       : row.type === 'identity' && row.presentation === 'accountSelector'
       ? '8px'
       : '12px');
+  // The tertiary frame overhangs the glyph by 7 on each side, as it does
+  // at the list's own icon size.
+  const leadingActionSize = style.leadingActionSize;
+  const leadingAction = body.querySelector<HTMLElement>(
+    ':scope > [data-native-list-anchor-source="leadingAction"]'
+  );
+  if (typeof leadingActionSize === 'number' && leadingAction) {
+    const frame = String(leadingActionSize + 14) + 'px';
+    const glyph = String(leadingActionSize) + 'px';
+    leadingAction.style.flex = '0 0 ' + frame;
+    leadingAction.style.width = frame;
+    leadingAction.style.height = frame;
+    leadingAction
+      .querySelectorAll<HTMLElement | SVGElement>(
+        '.ok-native-list-action-glyph, svg'
+      )
+      .forEach((part) => {
+        part.style.width = glyph;
+        part.style.height = glyph;
+      });
+  }
+  const leadingInset = style.leadingInset;
+  if (typeof leadingInset === 'number' && leadingInset > 0 && !vertical) {
+    const inset = body.ownerDocument.createElement('span');
+    inset.setAttribute('aria-hidden', 'true');
+    inset.style.flex = '0 0 ' + String(leadingInset) + 'px';
+    inset.style.marginInlineEnd = 'calc(0px - ' + defaultGap + ')';
+    body.prepend(inset);
+  }
   if (box.lineGap !== undefined) {
     const targets = body.querySelectorAll<HTMLElement>(
       ':scope > .ok-native-list-flex'

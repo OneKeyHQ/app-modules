@@ -262,7 +262,10 @@ export class OverlayStore {
    * entries; `focusedHostKey` limits page entries to the focused root route
    * (split view has one host per pane).
    */
-  resolveBack(focusedHostKey?: string): IOverlayBackResolution {
+  resolveBack(
+    focusedHostKey?: string,
+    acceptsEntry?: (id: string) => boolean
+  ): IOverlayBackResolution {
     // Non-blocking entries take back / Escape only when they ask to be
     // dismissible (an anchored popover); toasts do not.
     const candidates = this.snapshot.entries.filter(
@@ -270,6 +273,7 @@ export class OverlayStore {
         e.phase === 'active' &&
         !e.suspended &&
         (e.blocking || e.dismissible) &&
+        (!acceptsEntry || acceptsEntry(e.id)) &&
         (e.scope === 'global' ||
           (this.isPageHostInteractive(e.hostKey) &&
             (focusedHostKey === undefined || e.hostKey === focusedHostKey)))

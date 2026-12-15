@@ -38,6 +38,25 @@ function renderIdentity(row: IdentityRow) {
 }
 
 describe('Web identity row visual and expanded text', () => {
+  it('keeps the resting subtitle and hover logos separate from the leading image', () => {
+    const { body } = renderIdentity({
+      type: 'identity',
+      key: 'group',
+      title: 'Group',
+      leading: { kind: 'token', image: mainImage },
+      subtitle: 'Balance',
+      hoverSubtitle: { text: '2 tokens', images: [mainImage, networkImage] },
+      style: { leadingInset: 16 },
+    });
+    const clip = body.querySelector('.ok-native-list-identity-hover-subtitle');
+    expect(clip?.textContent).toBe('Balance2 tokens');
+    expect(clip?.querySelectorAll('img')).toHaveLength(2);
+    expect(body.querySelectorAll('.ok-native-list-visual-main')).toHaveLength(
+      1
+    );
+    expect((body.firstElementChild as HTMLElement).style.flex).toBe('0 0 16px');
+  });
+
   it('keeps a network corner at its own size when styling the main token image', () => {
     const row: IdentityRow = {
       type: 'identity',

@@ -1239,6 +1239,16 @@ Identity notifications and DOM owner listeners are internal implementation detai
 - For an explicit NativeScroller, Pager chrome insets apply to the existing ScrollView content element, not its viewport. Insets taller than the available window cannot enlarge the scroll viewport. Existing owner/content padding is preserved and restored separately from Pager insets; direct NativeList/page-host fallback retains its prior layout path.
 - The Pager root clips without becoming a programmatically scrollable overflow box. Browser focus and descendant scrollIntoView cannot add a second horizontal page offset outside the selected-page transform.
 
+## First paint of a Web collapsible pager
+
+At mount measure the connected header and sticky content before paint. A
+self-scrolling page must receive its current insets when its owner connects or
+the measured heights change. On selection restore its saved offset in the
+same commit and retry on the next frame under the existing cancellation and
+identity checks. Keep resize observation, untransformed measurements, explicit
+height precedence and external scroll ownership intact. Test before flushing
+animation frames and after a selection. Native scroll behavior is unchanged.
+
 ## Web page geometry and route restoration
 
 Status: Implemented in Web source and focused tests; browser and native runtime acceptance remain separate.

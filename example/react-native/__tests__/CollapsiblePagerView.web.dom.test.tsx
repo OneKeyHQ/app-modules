@@ -182,6 +182,27 @@ function prepareOwner(element: HTMLElement, extent: () => number) {
   return content;
 }
 
+it('sets the owner insets and restores the shared header before the next frame', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  await act(async () => root.render(
+    <CollapsiblePagerView ref={pager} header={<div />} stickyHeader={<div />}
+      headerHeight={80} stickyHeaderHeight={32} pageRetentionDistance={2}>
+      {makePage('A')}
+      {makePage('B')}
+    </CollapsiblePagerView>,
+  ));
+  const first = owner();
+  expect(first.style.getPropertyValue('--ok-collapsible-pager-header-inset')).toBe('80px');
+  expect(first.style.getPropertyValue('--ok-collapsible-pager-sticky-inset')).toBe('32px');
+  first.scrollTop = 50;
+  await act(async () => pager.current!.setPageWithoutAnimation(1));
+  const second = container.querySelector<HTMLElement>('[data-collapsible-pager-scroll-key="B"]')!;
+  expect(second.getAttribute('data-collapsible-pager-active')).toBe('true');
+  expect(second.scrollTop).toBe(50);
+  await flushFrames();
+  expect(second.scrollTop).toBe(50);
+});
+
 it('publishes actual owner geometry and restores a pending route top after content grows', async () => {
   const pager = React.createRef<CollapsiblePagerView>();
   await act(async () => root.render(

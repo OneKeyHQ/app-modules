@@ -839,7 +839,7 @@ export function webMarketImageBindDeltaForPatches(
 
 // OneKey patch: selector names must shrink before the sidebar clips their contents.
 export const WEB_LIST_CSS = `
-.ok-native-list-table-secondary{display:block;min-width:0;overflow:clip}.ok-native-list-table-secondary-track{display:flex;flex-direction:column;transition:transform 100ms ease}.ok-native-list-market-table:focus-within .ok-native-list-table-secondary[data-has-hover="true"]>.ok-native-list-table-secondary-track{transform:translateY(calc(-1 * var(--nl-table-secondary-height)))}@media(hover:hover){.ok-native-list-market-table:hover .ok-native-list-table-secondary[data-has-hover="true"]>.ok-native-list-table-secondary-track{transform:translateY(calc(-1 * var(--nl-table-secondary-height)))}}.ok-native-list-market-table button:focus-visible{outline:2px solid var(--nl-accent);outline-offset:1px}.ok-native-list-market-table button:hover{opacity:.75}.ok-native-list-market-table button:active{opacity:.5}
+.ok-native-list-table-secondary{display:block;min-width:0;overflow:clip}.ok-native-list-table-secondary-track{display:flex;flex-direction:column;transition:transform 100ms ease}.ok-native-list-item:focus-visible .ok-native-list-identity-hover-subtitle>.ok-native-list-table-secondary-track,.ok-native-list-market-table:focus-within .ok-native-list-table-secondary[data-has-hover="true"]>.ok-native-list-table-secondary-track{transform:translateY(calc(-1 * var(--nl-table-secondary-height)))}@media(hover:hover){.ok-native-list-item:hover .ok-native-list-identity-hover-subtitle>.ok-native-list-table-secondary-track,.ok-native-list-market-table:hover .ok-native-list-table-secondary[data-has-hover="true"]>.ok-native-list-table-secondary-track{transform:translateY(calc(-1 * var(--nl-table-secondary-height)))}}.ok-native-list-market-table button:focus-visible{outline:2px solid var(--nl-accent);outline-offset:1px}.ok-native-list-market-table button:hover{opacity:.75}.ok-native-list-market-table button:active{opacity:.5}
 
 [data-native-list-selector="walletSidebar"] .ok-native-list-title{max-width:100%;min-width:0}
 .ok-native-list-root{--nl-bg:#f7f7f7;--nl-row:#fff;--nl-selected:#eaf2ff;--nl-pressed:#e8e8e8;--nl-hover:#e8e8e8;--nl-subdued:#f9f9f9;--nl-strong:#0000000f;--nl-primary:#111;--nl-secondary:#6b7280;--nl-disabled:#8d8d8d;--nl-icon:#111;--nl-icon-subdued:#8d8d8d;--nl-separator:#e5e7eb;--nl-accent:#2f6bff;--nl-positive:#15803d;--nl-negative:#dc2626;--nl-critical:#feecec;--nl-inverse:#202020;--nl-inverse-text:#fcfcfc;--nl-info:#0d74ce;position:absolute;inset:0;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--nl-bg);color:var(--nl-primary);font-synthesis:none;font-family:var(--nl-font-regular)}
@@ -1457,6 +1457,16 @@ function createVisual(
         !fallbackIcon
       )
         fallback.style.color = visual.fallbackTextColor;
+      // A sized letter fallback, centred on the letter's cap height rather than its line box.
+      if (
+        'fallbackTextSize' in visual &&
+        visual.fallbackTextSize &&
+        !fallbackIcon
+      ) {
+        fallback.style.fontSize = String(visual.fallbackTextSize) + 'px';
+        fallback.style.lineHeight = '1';
+        fallback.style.setProperty('text-box', 'trim-both cap alphabetic');
+      }
       if (fallbackIcon) {
         applySelectorIcon(fallback, fallbackIcon.name);
         if (fallbackIcon.tintColor)
@@ -1471,10 +1481,15 @@ function createVisual(
           }
         }
       }
+      // A letter fallback may carry its own background, so lists
+      // that mix it with icon fallbacks keep the theme background for icons.
       if (fallbackIcon?.backgroundColor)
         frame.style.background = fallbackBackground;
       else
         fallback.style.backgroundColor =
+          (!fallbackIcon &&
+            'fallbackTextBackgroundColor' in visual &&
+            visual.fallbackTextBackgroundColor) ||
           'var(--nl-image-fallback-background, transparent)';
       frame.prepend(fallback);
     };
@@ -1777,6 +1792,8 @@ function createAccessory(
     setData(element, 'testid', accessory.testID);
     setData(element, 'nativeListAction', accessory.actionKey);
     markActionAnchorSource(element, 'trailingAccessory', slot);
+    if (accessory.hoverActionKey)
+      setData(element, 'nativeListHoverAction', accessory.hoverActionKey);
     if (accessory.textColor)
       element.style.setProperty('--nl-button-text', accessory.textColor);
     if (accessory.backgroundColor)
@@ -2149,6 +2166,7 @@ export class NativeListWebEngine {
   private structuralFinish: number | undefined;
   private structuralRevision = 0;
   private structuralAnimations: Animation[] = [];
+  private structuralCleanup = new Set<() => void>();
   private structuralScrollInterrupted = false;
   private structuralRenderedHeight: number | undefined;
   private structuralTargetHeight: number | undefined;
@@ -2630,6 +2648,10 @@ export class NativeListWebEngine {
     this.structuralFinish = undefined;
     this.structuralAnimations.forEach((animation) => animation.cancel());
     this.structuralAnimations = [];
+    // WAAPI cancellation events are asynchronous. A new snapshot can reuse
+    // these rows before those events arrive.
+    this.structuralCleanup.forEach((cleanup) => cleanup());
+    this.structuralCleanup.clear();
     if (this.structuralTail) {
       disposeWebImageRetries(this.structuralTail.layer);
       this.structuralTail.layer.remove();
@@ -2883,6 +2905,62 @@ export class NativeListWebEngine {
       };
       this.applyStructuralFooterVisual(0);
     }
+    const oldBottomRadius = new Map<string, number>();
+    const leaving = new Map<string, HTMLElement>();
+    const redrawn = new Map<string, HTMLElement>();
+    // Table striping depends on position. Only linear rows can move intact.
+    if (!prefixTailChange && next.layout.kind !== 'table') {
+      this.mounted.forEach((element, index) => {
+        const row = this.rows[index];
+        if (row) oldBottomRadius.set(row.key, rowBottomRadius(element));
+      });
+      const nextIndexes = new Map(
+        nextRows.map((row, index) => [row.key, index] as const)
+      );
+      const followed = new Map<number, HTMLElement>();
+      this.mounted.forEach((element, index) => {
+        const row = this.rows[index];
+        const nextIndex = row ? nextIndexes.get(row.key) : undefined;
+        const nextRow =
+          nextIndex === undefined ? undefined : nextRows[nextIndex];
+        const changed =
+          nextRow !== undefined &&
+          element.dataset.renderSignature !== webRowRenderSignature(nextRow);
+        if (row && (!nextRow || changed)) {
+          this.invalidateActionAnchorForElement(element);
+          element.removeAttribute('data-native-list-row-key');
+          element.setAttribute('aria-hidden', 'true');
+          element.setAttribute('inert', '');
+          element.style.pointerEvents = 'none';
+          if (!nextRow) {
+            leaving.set(row.key, element);
+            return;
+          }
+          const body = element.firstElementChild as HTMLElement | null;
+          if (body) body.style.visibility = 'hidden';
+          element
+            .querySelectorAll<HTMLElement | SVGElement>(
+              // The logos of a hover subtitle go with their line.
+              '[data-native-list-action], img:not(.ok-native-list-identity-hover-subtitle *), svg'
+            )
+            .forEach((kept) => {
+              kept.style.visibility = 'visible';
+            });
+          element.style.zIndex = '1';
+          redrawn.set(row.key, element);
+          return;
+        }
+        if (nextIndex === undefined) {
+          disposeWebImageRetries(element);
+          element.remove();
+          return;
+        }
+        setData(element, 'nativeListRowIndex', nextIndex);
+        followed.set(nextIndex, element);
+      });
+      this.mounted.clear();
+      followed.forEach((element, index) => this.mounted.set(index, element));
+    }
     this.setSnapshot(next);
     const newHeight = this.layout.contentHeight;
     this.structuralTargetHeight = newHeight;
@@ -3003,16 +3081,174 @@ export class NativeListWebEngine {
         return;
       const offset = previousTop - element.getBoundingClientRect().top;
       if (Math.abs(offset) < 0.5) return;
+      // Add translation to the placement transform so the moving rows
+      // and the clipped edge stay on the same timeline in Chromium.
       this.structuralAnimations.push(
         element.animate(
-          [
-            { transform: `translateY(${offset}px)` },
-            { transform: 'translateY(0)' },
-          ],
-          { duration, easing }
+          [{ translate: `0px ${offset}px` }, { translate: '0px 0px' }],
+          { duration, easing, composite: 'add' }
         )
       );
     });
+    // Reveal middle insertions at the moving edge of the group. A scroll
+    // changes that edge's screen position, so use a fade in that case.
+    if (!prefixTailChange && next.layout.kind !== 'table') {
+      const retire = (animation: Animation, cleanup: () => void) => {
+        this.structuralCleanup.add(cleanup);
+        const finish = () => {
+          if (this.structuralCleanup.delete(cleanup)) cleanup();
+        };
+        animation.onfinish = finish;
+        animation.oncancel = finish;
+      };
+      const inPlace = Math.abs(targetOffset - oldOffset) < 0.5;
+      const oldKeys = new Set(oldRows.map((row) => row.key));
+      const drawn = new Map<string, HTMLElement>();
+      this.mounted.forEach((element, index) => {
+        const row = this.rows[index];
+        if (row) drawn.set(row.key, element);
+      });
+      const fade = (element: HTMLElement, shown: boolean) =>
+        element.animate(
+          [{ opacity: shown ? 0 : 1 }, { opacity: shown ? 1 : 0 }],
+          {
+            duration,
+            easing,
+            fill: shown ? 'none' : 'forwards',
+          }
+        );
+      const moveEdge = (
+        run: StructuralRun,
+        opening: boolean,
+        parts: Map<string, HTMLElement>
+      ) => {
+        const last = parts.get(run.items[run.items.length - 1]?.key ?? '');
+        const above = run.beforeKey ? drawn.get(run.beforeKey) : undefined;
+        const was = run.beforeKey
+          ? oldBottomRadius.get(run.beforeKey)
+          : undefined;
+        const now = above ? rowBottomRadius(above) : undefined;
+        const radius = last
+          ? rowBottomRadius(last)
+          : Math.max(was ?? 0, now ?? 0);
+        const clip = (
+          element: HTMLElement,
+          rowTop: number,
+          rowHeight: number
+        ) =>
+          element.animate(
+            structuralEdgeKeyframes(
+              rowTop,
+              rowHeight,
+              run.length,
+              radius,
+              opening
+            ),
+            {
+              duration,
+              easing,
+              fill: opening ? 'none' : 'forwards',
+              // Chromium 152 draws a moving inset() clip wrong where it runs
+              // the animation off the main thread: a row that waits shows its
+              // top half. It runs an added animation on the main thread, and
+              // with no clip under it an added clip draws as a replaced one.
+              composite: 'add',
+            }
+          );
+        // The row above joins or leaves the run's card. Near it the edge
+        // draws the card's corner, over a corner of the row's own held as
+        // small as it is before or after.
+        if (
+          inPlace &&
+          above &&
+          was !== undefined &&
+          now !== undefined &&
+          was !== now
+        ) {
+          const height = above.getBoundingClientRect().height;
+          const held = clip(above, -height, height);
+          this.structuralAnimations.push(held);
+          const body = above.firstElementChild as HTMLElement | null;
+          if (body && was < now) {
+            const corner = {
+              borderBottomLeftRadius: `${was}px`,
+              borderBottomRightRadius: `${was}px`,
+            };
+            this.structuralAnimations.push(
+              body.animate([corner, corner], { duration, easing })
+            );
+          }
+        }
+        run.items.forEach((item) => {
+          const element = parts.get(item.key);
+          if (!element) return;
+          const animation = inPlace
+            ? clip(element, item.y - run.top, item.height)
+            : fade(element, opening);
+          if (!opening) retire(animation, () => discard(element));
+          this.structuralAnimations.push(animation);
+        });
+      };
+      const discard = (element: HTMLElement) => {
+        disposeWebImageRetries(element);
+        element.remove();
+      };
+      if (typeof this.content.animate !== 'function') {
+        leaving.forEach(discard);
+        redrawn.forEach(discard);
+      } else {
+        // Keep the old icons visible until their replacements have painted.
+        redrawn.forEach((element, key) => {
+          const again = drawn.get(key);
+          const view = this.document.defaultView;
+          // A row that also moved is drawn again somewhere else.
+          if (
+            !again ||
+            !view ||
+            again.style.transform !== element.style.transform
+          ) {
+            discard(element);
+            return;
+          }
+          const shown = { opacity: element.style.opacity || '1' };
+          const hold = element.animate([shown, shown], { duration: 300 });
+          // The new icons wait unseen. One is drawn a frame before it can be
+          // found drawn, and would be seen over the old one.
+          const icons = Array.from(again.querySelectorAll<SVGElement>('svg'));
+          icons.forEach((icon) => {
+            icon.style.visibility = 'hidden';
+          });
+          const swap = () => {
+            icons.forEach((icon) => {
+              icon.style.visibility = '';
+            });
+            discard(element);
+          };
+          retire(hold, swap);
+          this.structuralAnimations.push(hold);
+          const isDrawn = () =>
+            Array.from(again.querySelectorAll('img')).every(
+              (image) => image.complete
+            ) &&
+            Array.from(again.querySelectorAll('svg > use')).every(
+              (use) => use.getBoundingClientRect().width > 0
+            );
+          const check = (settled: boolean) => {
+            if (!element.isConnected) return;
+            if (settled) hold.cancel();
+            else view.requestAnimationFrame(() => check(isDrawn()));
+          };
+          check(false);
+        });
+        leaving.forEach((element) => this.content.prepend(element));
+        structuralRuns(this.layout.items, (key) => !oldKeys.has(key)).forEach(
+          (run) => moveEdge(run, true, drawn)
+        );
+        structuralRuns(oldItems, (key) => !nextKeys.has(key)).forEach((run) =>
+          moveEdge(run, false, leaving)
+        );
+      }
+    }
     const startedAt =
       this.document.defaultView?.performance.now() ?? Date.now();
     const revision = this.structuralRevision;
@@ -6366,4 +6602,92 @@ export class NativeListWebEngine {
 
 export function applyRowStyle(body: HTMLElement, row: RowModel): void {
   applyRowContainerStyle(body, row);
+}
+
+// A run of rows added to or taken out of the middle of the list,
+// in one layout: where it starts, how long it is, and the row before it.
+type StructuralRun = {
+  top: number;
+  length: number;
+  beforeKey?: string;
+  items: WebLayoutItem[];
+};
+
+function structuralRuns(
+  items: readonly WebLayoutItem[],
+  changed: (key: string) => boolean
+): StructuralRun[] {
+  const runs: StructuralRun[] = [];
+  let run: StructuralRun | undefined;
+  items.forEach((item, position) => {
+    if (!changed(item.key)) {
+      run = undefined;
+      return;
+    }
+    if (!run) {
+      run = {
+        top: item.y,
+        length: 0,
+        beforeKey: items[position - 1]?.key,
+        items: [],
+      };
+      runs.push(run);
+    }
+    run.items.push(item);
+    run.length = item.y + item.height - run.top;
+  });
+  return runs.filter((each) => each.length > 0);
+}
+
+function rowBottomRadius(element: HTMLElement): number {
+  const body = element.firstElementChild;
+  const view = element.ownerDocument.defaultView;
+  if (!body || !view) return 0;
+  return (
+    Number.parseFloat(view.getComputedStyle(body).borderBottomLeftRadius) || 0
+  );
+}
+
+// Keyframes that draw a row down to its run's moving edge, and
+// no further. The edge goes from the run's top to its end as the run opens,
+// and back as it closes, and has the corners the run ends with. `rowTop` is
+// the row's place below the run's top; the row above the run has one above.
+function structuralEdgeKeyframes(
+  rowTop: number,
+  rowHeight: number,
+  length: number,
+  radius: number,
+  opening: boolean
+): Keyframe[] {
+  const clip = (edge: number) => {
+    const bottom = Math.max(
+      -radius,
+      Math.min(rowHeight, rowTop + rowHeight - edge)
+    );
+    const top = -(Math.max(0, rowTop) + radius);
+    return `inset(${top}px 0px ${bottom}px 0px round 0px 0px ${radius}px ${radius}px)`;
+  };
+  // The row changes only while the edge and its corner pass it.
+  const from = Math.max(0, Math.min(1, rowTop / length));
+  const to = Math.max(
+    from,
+    Math.min(1, (rowTop + rowHeight + radius) / length)
+  );
+  const frame = (offset: number, edge: number) => ({
+    offset,
+    clipPath: clip(edge),
+  });
+  return opening
+    ? [
+        frame(0, 0),
+        frame(from, from * length),
+        frame(to, to * length),
+        frame(1, length),
+      ]
+    : [
+        frame(0, length),
+        frame(1 - to, to * length),
+        frame(1 - from, from * length),
+        frame(1, 0),
+      ];
 }

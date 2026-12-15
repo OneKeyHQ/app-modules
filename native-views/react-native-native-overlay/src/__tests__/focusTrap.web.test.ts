@@ -5,6 +5,13 @@ import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 
+import { WEB_MOTION_PRESETS } from '../animation/motionPresets';
+import { resolveOverlayAnimation } from '../animation/resolveAnimation';
+import { animateTransition } from '../web/animateTransition';
+import {
+  focusOverlayEntry,
+  restoreOverlayEntryFocus,
+} from '../web/overlayLayers';
 import { OverlayPageHost } from '../OverlayPageHost.web';
 import { overlayStore } from '../OverlayStore';
 import { OverlayView } from '../OverlayView.web';
@@ -288,4 +295,62 @@ it('preserves Escape dismissal', async () => {
     );
   });
   expect(onRequestDismiss).toHaveBeenCalledWith('back');
+});
+
+it('hosts a global overlay and handles Escape only in its own document', async () => {
+  const frame = document.createElement('iframe');
+  document.body.append(frame);
+  const hostDocument = frame.contentDocument!;
+  const view = hostDocument.defaultView!;
+  view.Element.prototype.animate = Element.prototype.animate;
+  view.Element.prototype.getAnimations = Element.prototype.getAnimations;
+  const onRequestDismiss = jest.fn();
+  await render(
+    overlay({ hostDocument, onRequestDismiss, dismissOnBackPress: true })
+  );
+  expect(entry()).toBeNull();
+  const child = hostDocument.querySelector<HTMLElement>(
+    '[data-testid="overlay"]'
+  )!;
+  expect(child.parentElement?.getAttribute('data-onekey-overlay-layer')).toBe(
+    'modal'
+  );
+  expect(overlayStore.getBlockingTop()).toBeUndefined();
+  expect(document.getElementById('root')?.inert).toBeFalsy();
+  const opener = hostDocument.createElement('button');
+  hostDocument.body.append(opener);
+  opener.focus();
+  focusOverlayEntry(child);
+  expect(hostDocument.activeElement).toBe(child);
+  restoreOverlayEntryFocus(child);
+  expect(hostDocument.activeElement).toBe(opener);
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+  expect(onRequestDismiss).not.toHaveBeenCalled();
+  hostDocument.dispatchEvent(
+    new view.KeyboardEvent('keydown', { key: 'Escape' })
+  );
+  expect(onRequestDismiss).toHaveBeenCalledWith('back');
+  await render(null);
+  frame.remove();
+});
+
+it('scales the anchored panel in its own window instead of moving its offset parent', () => {
+  const frame = document.createElement('iframe');
+  document.body.append(frame);
+  const host = frame.contentDocument!;
+  const wrapper = host.createElement('div');
+  const panel = host.createElement('div');
+  panel.dataset.placement = 'bottom-end';
+  panel.animate = jest.fn();
+  wrapper.append(panel);
+  const { enter } = resolveOverlayAnimation(
+    'anchored',
+    undefined,
+    WEB_MOTION_PRESETS
+  );
+  animateTransition(wrapper, wrapper, enter, 'in');
+  expect(panel.animate).toHaveBeenCalledTimes(1);
+  expect(panel.style.transformOrigin).toBe('right top');
+  expect(wrapper.style.transformOrigin).toBe('');
+  frame.remove();
 });

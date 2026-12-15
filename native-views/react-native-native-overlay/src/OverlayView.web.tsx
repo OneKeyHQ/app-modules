@@ -136,8 +136,12 @@ function WebOverlayEntry({
     const interruptedFrames = new Map<HTMLElement, Keyframe>();
     for (const running of runningAnimationsRef.current) {
       const target = (running.effect as KeyframeEffect | null)?.target;
-      if (running.playState === 'running' && target instanceof HTMLElement) {
-        const style = getComputedStyle(target);
+      const view = target?.ownerDocument.defaultView ?? window;
+      if (
+        running.playState === 'running' &&
+        target instanceof view.HTMLElement
+      ) {
+        const style = view.getComputedStyle(target);
         interruptedFrames.set(target, {
           opacity: style.opacity,
           transform: style.transform,
@@ -203,8 +207,13 @@ function WebOverlayEntry({
       });
   }, [presented, animation, blocking, isSheet, entryId]);
 
-  useEffect(
-    () => registerOverlayDismissRequester(entryId, onRequestDismiss),
+  useLayoutEffect(
+    () =>
+      registerOverlayDismissRequester(
+        entryId,
+        onRequestDismiss,
+        entryRef.current?.ownerDocument
+      ),
     [entryId, onRequestDismiss]
   );
 
@@ -273,7 +282,9 @@ function WebOverlayEntry({
           ancestor;
           ancestor = ancestor.parentElement
         ) {
-          const style = getComputedStyle(ancestor);
+          const style = (
+            root.ownerDocument.defaultView ?? window
+          ).getComputedStyle(ancestor);
           if (
             ancestor.inert ||
             ancestor.hasAttribute('inert') ||
@@ -292,7 +303,7 @@ function WebOverlayEntry({
         const bOrder = b.tabIndex > 0 ? b.tabIndex : Infinity;
         return aOrder === bOrder ? 0 : aOrder - bOrder;
       });
-    const active = document.activeElement;
+    const active = root.ownerDocument.activeElement;
     const first = tabbable[0];
     const last = tabbable[tabbable.length - 1];
     if (
@@ -435,6 +446,9 @@ export function OverlayView(props: IOverlayViewProps) {
     testID,
   } = props;
   const parkedId = useId();
+  const hostDocument = props.scope === 'page' ? undefined : props.hostDocument;
+  // The app document must stay interactive behind a separate window.
+  const secondary = hostDocument && hostDocument !== document;
   const {
     entry,
     mounted,
@@ -446,7 +460,7 @@ export function OverlayView(props: IOverlayViewProps) {
     scope,
     hostKey,
     ownerKey,
-  } = useOverlayController(props);
+  } = useOverlayController(secondary ? { ...props, blocking: false } : props);
 
   // Closed with `keepContentMounted`: the same entry stays in the layer,
   // hidden and inert, so the content keeps its state and can be measured.
@@ -496,6 +510,6 @@ export function OverlayView(props: IOverlayViewProps) {
     >
       <OverlayLevelProvider value={level}>{children}</OverlayLevelProvider>
     </WebOverlayEntry>,
-    scope === 'page' ? pageHost! : getOverlayLayerRoot(level)
+    scope === 'page' ? pageHost! : getOverlayLayerRoot(level, hostDocument)
   );
 }

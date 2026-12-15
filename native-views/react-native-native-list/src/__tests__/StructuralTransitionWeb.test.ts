@@ -36,6 +36,67 @@ function snapshot(keys: readonly string[], id?: string): NativeListSnapshot {
 }
 
 describe('NativeList Web structural transition', () => {
+  it('preserves moved DOM nodes and releases removed rows without Web Animations', () => {
+    const { window } = new JSDOM('<!doctype html><body></body>');
+    window.requestAnimationFrame = jest.fn(() => 1);
+    window.cancelAnimationFrame = jest.fn();
+    const host = window.document.createElement('div');
+    window.document.body.appendChild(host);
+    const engine = new NativeListWebEngine(
+      host,
+      snapshot(['a', 'b', 'c']),
+      {},
+      false
+    );
+    const find = (key: string) =>
+      host.querySelector(`[data-native-list-row-key="${key}"]`);
+    try {
+      const moved = find('c');
+      const removed = find('b');
+      expect(moved).toBeTruthy();
+      expect(removed).toBeTruthy();
+      engine.applySnapshot(snapshot(['a', 'c'], 'collapse'));
+      expect(find('c')).toBe(moved);
+      expect(removed?.isConnected).toBe(false);
+      engine.applySnapshot(snapshot(['a', 'b', 'c'], 'expand'));
+      expect(find('c')).toBe(moved);
+      expect(find('b')).not.toBe(removed);
+      expect(host.querySelectorAll('[data-native-list-row-key]')).toHaveLength(
+        3
+      );
+    } finally {
+      engine.destroy();
+    }
+  });
+
+  it('retires middle rows immediately on cancellation even before animation events', () => {
+    const { window } = new JSDOM('<!doctype html><body></body>');
+    window.requestAnimationFrame = jest.fn(() => 1);
+    window.cancelAnimationFrame = jest.fn();
+    Object.defineProperty(window.Element.prototype, 'animate', {
+      value: jest.fn(() => ({ cancel: jest.fn() })),
+    });
+    const host = window.document.createElement('div');
+    window.document.body.appendChild(host);
+    const engine = new NativeListWebEngine(
+      host,
+      snapshot(['a', 'b', 'c']),
+      {},
+      false
+    );
+    try {
+      const retired = host.querySelector('[data-native-list-row-key="b"]')!;
+      engine.applySnapshot(snapshot(['a', 'c'], 'collapse'));
+      expect(retired.isConnected).toBe(true);
+      expect(retired.hasAttribute('inert')).toBe(true);
+      expect(retired.getAttribute('aria-hidden')).toBe('true');
+      engine.applySnapshot(snapshot(['a', 'b', 'c'], 'expand'));
+      expect(retired.isConnected).toBe(false);
+    } finally {
+      engine.destroy();
+    }
+  });
+
   it('validates the initial snapshot once and keeps its transition id consumed', () => {
     const { window } = new JSDOM('<!doctype html><body></body>');
     const frames = jest.fn(() => 1);

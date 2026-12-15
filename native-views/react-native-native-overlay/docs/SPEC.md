@@ -628,6 +628,19 @@ is clipped to it.
 - Sheets ignore it: they size their content from the sheet geometry. Web
   ignores it: the DOM overlay sizes itself with CSS.
 
+### Global overlays in a secondary Web document
+
+On Web a global `OverlayView` can target another same-origin window with
+`hostDocument?: Document`. Each document owns its ordered layer roots and
+Escape handling. Escape resolves only entries in the receiving document.
+Secondary entries keep their local backdrop and focus behavior while the main
+app stays interactive. Focus restoration and anchored motion use the owning
+window's element classes and styles. Documents are weakly held and disconnected
+roots are recreated. The store still owns strategy and order. Omission, the
+primary document, page scope and native platforms keep their existing behavior.
+Cover separate roots, dismissal, focus and anchored animation with DOM tests.
+Floating-window interaction remains a browser acceptance case.
+
 ### Web keyboard focus containment
 
 The topmost active, unsuspended blocking Web entry MUST contain sequential
