@@ -9,6 +9,8 @@ import type {
 } from './types';
 
 export interface IOverlayEntryHandlers {
+  /** Web only. Keep document references out of snapshots. */
+  getHostDocument?: () => Document | undefined;
   /** Called once when the entry leaves the store (finalized or dropped from the queue). */
   onRemoved?: (reason: IOverlayDismissReason) => void;
 }
@@ -262,7 +264,10 @@ export class OverlayStore {
    * entries; `focusedHostKey` limits page entries to the focused root route
    * (split view has one host per pane).
    */
-  resolveBack(focusedHostKey?: string): IOverlayBackResolution {
+  resolveBack(
+    focusedHostKey?: string,
+    acceptsEntry?: (id: string) => boolean
+  ): IOverlayBackResolution {
     // Non-blocking entries take back / Escape only when they ask to be
     // dismissible (an anchored popover); toasts do not.
     const candidates = this.snapshot.entries.filter(
@@ -270,6 +275,7 @@ export class OverlayStore {
         e.phase === 'active' &&
         !e.suspended &&
         (e.blocking || e.dismissible) &&
+        (!acceptsEntry || acceptsEntry(e.id)) &&
         (e.scope === 'global' ||
           (this.isPageHostInteractive(e.hostKey) &&
             (focusedHostKey === undefined || e.hostKey === focusedHostKey)))
@@ -289,7 +295,8 @@ export class OverlayStore {
   }
 
   /** Topmost visible blocking entry; everything rendered below it is inert. */
-  getBlockingTop(): IOverlayEntry | undefined {
+  getBlockingTop(owner?: Document): IOverlayEntry | undefined {
+    const primary = typeof document === 'undefined' ? undefined : document;
     const { entries } = this.snapshot;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
@@ -298,6 +305,8 @@ export class OverlayStore {
         entry.phase !== 'closing' &&
         !entry.suspended &&
         entry.blocking &&
+        (this.handlers.get(entry.id)?.getHostDocument?.() ?? primary) ===
+          (owner ?? primary) &&
         (entry.scope === 'global' || this.isPageHostInteractive(entry.hostKey))
       ) {
         return entry;

@@ -283,7 +283,12 @@ const TEXT_STYLE_KEYS_BY_ROW_TYPE: Readonly<
 const EXTRA_STYLE_KEYS_BY_ROW_TYPE: Readonly<
   Partial<Record<RowModel['type'], readonly string[]>>
 > = {
-  identity: ['leadingContentMaxWidthRatio', 'trailingDirection'],
+  identity: [
+    'leadingContentMaxWidthRatio',
+    'trailingDirection',
+    'leadingInset',
+    'leadingActionSize',
+  ],
   market: [
     'titleBadgeLayout',
     'contentTrailingGap',
@@ -566,8 +571,12 @@ function assertRowStyle(row: RowModel, path: string): void {
   if (row.type === 'market') return;
   assertBoxStyle(style as RowBoxStyle, `${path}.style`);
   if (row.type === 'identity') {
-    const { leadingContentMaxWidthRatio: ratio, trailingDirection } =
-      style as NonNullable<IdentityRow['style']>;
+    const {
+      leadingContentMaxWidthRatio: ratio,
+      trailingDirection,
+      leadingInset,
+      leadingActionSize,
+    } = style as NonNullable<IdentityRow['style']>;
     if (
       ratio !== undefined &&
       (!Number.isFinite(ratio) || ratio <= 0 || ratio > 1)
@@ -582,6 +591,18 @@ function assertRowStyle(row: RowModel, path: string): void {
       trailingDirection !== 'vertical'
     )
       fail(`${path}.style.trailingDirection`, 'must be horizontal or vertical');
+    assertBoundedStyleNumber(
+      leadingInset,
+      `${path}.style.leadingInset`,
+      0,
+      128
+    );
+    assertBoundedStyleNumber(
+      leadingActionSize,
+      `${path}.style.leadingActionSize`,
+      12,
+      24
+    );
   }
   if (row.type === 'sectionHeader') {
     const sectionStyle = style as Extract<
@@ -1470,6 +1491,7 @@ function assertTrailingAccessories(
           'label',
           'actionKey',
           'disabled',
+          'hoverActionKey',
           'testID',
           'accessibilityLabel',
           'textColor',
@@ -1484,6 +1506,8 @@ function assertTrailingAccessories(
       if (typeof accessory.label !== 'string' || !accessory.label.trim())
         fail(`${accessoryPath}.label`, 'must be non-blank');
       assertKey(accessory.actionKey, `${accessoryPath}.actionKey`);
+      if (accessory.hoverActionKey !== undefined)
+        assertKey(accessory.hoverActionKey, `${accessoryPath}.hoverActionKey`);
       if (
         accessory.disabled !== undefined &&
         typeof accessory.disabled !== 'boolean'
@@ -1773,6 +1797,26 @@ function assertWebLeadingBadge(value: unknown, path: string): void {
     )
       fail(`${path}.${field}`, 'must be #RRGGBB or #RRGGBBAA');
   }
+}
+
+function assertHoverSubtitle(value: unknown, path: string) {
+  if (value === undefined) return;
+  const descriptor = protocolObject(value, path);
+  assertUnknownKeys(descriptor, ['text', 'images'], path, 'hover subtitle key');
+  if (typeof descriptor.text !== 'string')
+    fail(`${path}.text`, 'must be a string');
+  assertText(descriptor.text, `${path}.text`);
+  const images = descriptor.images;
+  if (images === undefined) return;
+  if (!Array.isArray(images) || images.length > 4)
+    fail(`${path}.images`, 'must be an array of at most 4 images');
+  images.forEach((image: unknown, index: number) => {
+    const imagePath = `${path}.images[${index}]`;
+    const source = protocolObject(image, imagePath);
+    if (typeof source.uri !== 'string')
+      fail(`${imagePath}.uri`, 'must be a string');
+    assertImage(source as ImageSource, imagePath);
+  });
 }
 
 function assertIdentityExtras(
@@ -2285,6 +2329,7 @@ function assertRow(
             'must be finite within 0...4096'
           );
       });
+      assertHoverSubtitle(row.hoverSubtitle, `${path}.hoverSubtitle`);
       assertIdentityExtras(row, path);
       assertIdentityTitleRuns(row, path);
       assertText(row.subtitle, `${path}.subtitle`);
@@ -2873,6 +2918,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'titleActionKey',
     'titleActionOnHover',
     'subtitleSegments',
+    'hoverSubtitle',
     'presentation',
     'leading',
     'leadingAction',
@@ -3450,6 +3496,7 @@ function assertRowProtocol(row: RowModel, path: string): void {
     fail(`${path}.height`, 'must be non-negative');
   if (row.type === 'identity') {
     if (isDevelopment()) {
+      assertHoverSubtitle(row.hoverSubtitle, `${path}.hoverSubtitle`);
       assertIdentityExtras(row, path);
       assertIdentityTitleRuns(row, path);
     }
@@ -3737,6 +3784,8 @@ const VISUAL_FIELDS = [
   'fallbackIcon',
   'fallbackText',
   'fallbackTextColor',
+  'fallbackTextSize',
+  'fallbackTextBackgroundColor',
   'overlays',
   'borderStyle',
   'borderColor',
@@ -3775,6 +3824,7 @@ const ACCESSORY_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'label',
     'actionKey',
     'disabled',
+    'hoverActionKey',
     'testID',
     'accessibilityLabel',
     'textColor',
@@ -4086,6 +4136,10 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
   if (value === undefined || value === null) return undefined;
   if (field === 'tableColumns' && Array.isArray(value))
     return sanitizeTableColumns(value);
+  if (field === 'hoverSubtitle')
+    return passesTitleRunRules(() => assertHoverSubtitle(value, field))
+      ? value
+      : undefined;
   if (field === 'titleSegments')
     return passesTitleRunRules(() => assertTitleSegments(value, field))
       ? value
@@ -4357,6 +4411,16 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
     if (key === 'hoverActionKey' && (typeof item !== 'string' || !item.trim()))
       continue;
     if (key === 'accessibilityLabel' && typeof item !== 'string') continue;
+    if (
+      key === 'leadingInset' &&
+      (typeof item !== 'number' || item < 0 || item > 128)
+    )
+      continue;
+    if (
+      key === 'leadingActionSize' &&
+      (typeof item !== 'number' || item < 12 || item > 24)
+    )
+      continue;
     if (field === 'style' && key === 'columnGap') {
       if (typeof item === 'number' && Number.isFinite(item))
         next[key] = Math.min(64, Math.max(0, item));
@@ -4408,6 +4472,8 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
           'fallbackIcon',
           'fallbackText',
           'fallbackTextColor',
+          'fallbackTextSize',
+          'fallbackTextBackgroundColor',
         ]),
       };
     if (

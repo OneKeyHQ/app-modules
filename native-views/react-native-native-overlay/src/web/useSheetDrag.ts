@@ -11,7 +11,8 @@ function scrolledAncestorWithin(
   target: EventTarget | null,
   sheet: HTMLElement
 ) {
-  let node = target instanceof HTMLElement ? target : null;
+  const view = sheet.ownerDocument.defaultView ?? window;
+  let node = target instanceof view.Element ? target : null;
   while (node && node !== sheet) {
     if (node.scrollTop > 0 && node.scrollHeight > node.clientHeight) {
       return node;

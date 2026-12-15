@@ -212,6 +212,10 @@ export type IdentityRowStyle = TemplateBoxStyle<'identity'> &
   Readonly<{
     leadingContentMaxWidthRatio?: number;
     trailingDirection?: 'horizontal' | 'vertical';
+    /** Web-only inset before the row's first slot, for a row nested under another. */
+    leadingInset?: number;
+    /** Web-only size of the row's leading action glyph, for one smaller than a list icon. */
+    leadingActionSize?: number;
     title?: NativeListTextStyle;
     subtitle?: NativeListTextStyle;
     tertiary?: NativeListTextStyle;
@@ -390,6 +394,10 @@ type VisualWithImage = Readonly<{
   image?: ImageSource;
   fallbackText?: string;
   fallbackTextColor?: string;
+  /** font size of a letter fallback (e.g. a token symbol's first letter). */
+  fallbackTextSize?: number;
+  /** Web-only background behind a letter fallback; defaults to theme.imageFallbackBackground. */
+  fallbackTextBackgroundColor?: string;
   backgroundColor?: string;
   shape?: 'circle' | 'rounded' | 'square';
   cornerIcon?: Readonly<{
@@ -453,6 +461,8 @@ export type TrailingAccessory =
       label: string;
       actionKey: string;
       disabled?: boolean;
+      /** Web-only help anchor; the consumer owns tooltip content. */
+      hoverActionKey?: string;
       testID?: string;
       accessibilityLabel?: string;
       textColor?: string;
@@ -632,6 +642,11 @@ export type IdentityRow = ContentRowBase &
       hoverActionKey?: string;
     }>;
     subtitle?: string;
+    /** Web-only. Takes the place of `subtitle` while the row is under the pointer; its images follow the text as one overlapping group. */
+    hoverSubtitle?: Readonly<{
+      text: string;
+      images?: readonly ImageSource[];
+    }>;
     tertiary?: string;
     tertiaryTone?: 'secondary' | 'info';
     titleLines?: 1 | 2;

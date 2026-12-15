@@ -100,6 +100,77 @@ const snapshot = (
 });
 
 describe.each([true, false])(
+  'Web identity options in development=%s',
+  (development) => {
+    const env = globalThis as typeof globalThis & { __DEV__: boolean };
+    const original = env.__DEV__;
+    beforeEach(() => {
+      env.__DEV__ = development;
+    });
+    afterEach(() => {
+      env.__DEV__ = original;
+    });
+
+    const image = {
+      uri: 'https://example.com/token.png',
+      width: 16,
+      height: 16,
+    };
+    const group: IdentityRow = {
+      ...row('group'),
+      style: { leadingInset: 24, leadingActionSize: 16 },
+      leading: {
+        kind: 'token',
+        fallbackText: 'T',
+        fallbackTextSize: 22,
+        fallbackTextBackgroundColor: '#112233',
+      },
+      trailing: [
+        {
+          kind: 'button',
+          label: 'Swap',
+          actionKey: 'swap',
+          disabled: true,
+          hoverActionKey: 'help',
+        },
+      ],
+      subtitle: 'Balance',
+      hoverSubtitle: { text: '1 token', images: [image] },
+    };
+
+    it('retains identity styles, fallback, hover images and disabled help', () => {
+      expect(validateSnapshot(snapshot([group])).rows[0]).toMatchObject(group);
+    });
+
+    it('rejects invalid decorations in development and drops them in production', () => {
+      for (const images of [
+        Array(5).fill(image),
+        [{ ...image, uri: 'unsupported:bad' }],
+      ]) {
+        const invalid = snapshot([
+          { ...group, hoverSubtitle: { text: 'Group', images } },
+        ]);
+        if (development)
+          expect(() => validateSnapshot(invalid)).toThrow(/hoverSubtitle/);
+        else
+          expect(validateSnapshot(invalid).rows[0]).not.toHaveProperty(
+            'hoverSubtitle'
+          );
+      }
+      const invalid = snapshot([
+        { ...group, style: { leadingInset: 129, leadingActionSize: 11 } },
+      ]);
+      if (development)
+        expect(() => validateSnapshot(invalid)).toThrow(/leadingInset/);
+      else
+        expect(validateSnapshot(invalid).rows[0].style).not.toHaveProperty(
+          'leadingActionSize'
+        );
+    });
+  }
+);
+
+describe.each([true, false])(
   'account avatar image URIs in development=%s',
   (development) => {
     const environment = globalThis as typeof globalThis & { __DEV__: boolean };

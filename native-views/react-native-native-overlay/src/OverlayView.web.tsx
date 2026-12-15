@@ -14,12 +14,12 @@ import { StyleSheet, View } from 'react-native';
 import { OverlayLevelProvider } from './OverlayLevelContext';
 import { OVERLAY_LEVEL_ORDER, isBlockingLevel } from './OverlayLevels';
 import { OVERLAY_OWNER_ATTRIBUTE } from './OverlayPageHost.web';
-import { overlayStore } from './OverlayStore';
 import { useOverlayController } from './useOverlayController';
 import { animateBackdrop, animateTransition } from './web/animateTransition';
 import {
   ENTRY_ATTRIBUTE,
   focusOverlayEntry,
+  getDocumentBlocker,
   getOverlayLayerRoot,
   getOverlayPageHost,
   registerOverlayDismissRequester,
@@ -136,8 +136,12 @@ function WebOverlayEntry({
     const interruptedFrames = new Map<HTMLElement, Keyframe>();
     for (const running of runningAnimationsRef.current) {
       const target = (running.effect as KeyframeEffect | null)?.target;
-      if (running.playState === 'running' && target instanceof HTMLElement) {
-        const style = getComputedStyle(target);
+      const view = target?.ownerDocument.defaultView ?? window;
+      if (
+        running.playState === 'running' &&
+        target instanceof view.HTMLElement
+      ) {
+        const style = view.getComputedStyle(target);
         interruptedFrames.set(target, {
           opacity: style.opacity,
           transform: style.transform,
@@ -158,7 +162,10 @@ function WebOverlayEntry({
       if (backdropRef.current) {
         backdropRef.current.style.opacity = '1';
       }
-      if (blocking && overlayStore.getBlockingTop()?.id === entryId) {
+      if (
+        blocking &&
+        getDocumentBlocker(entryElement.ownerDocument)?.id === entryId
+      ) {
         focusOverlayEntry(entryElement);
       }
     }
@@ -203,8 +210,13 @@ function WebOverlayEntry({
       });
   }, [presented, animation, blocking, isSheet, entryId]);
 
-  useEffect(
-    () => registerOverlayDismissRequester(entryId, onRequestDismiss),
+  useLayoutEffect(
+    () =>
+      registerOverlayDismissRequester(
+        entryId,
+        onRequestDismiss,
+        entryRef.current?.ownerDocument
+      ),
     [entryId, onRequestDismiss]
   );
 
@@ -250,7 +262,7 @@ function WebOverlayEntry({
       !root ||
       !presented ||
       parked ||
-      overlayStore.getBlockingTop()?.id !== entryId
+      getDocumentBlocker(root.ownerDocument)?.id !== entryId
     ) {
       return;
     }
@@ -273,7 +285,9 @@ function WebOverlayEntry({
           ancestor;
           ancestor = ancestor.parentElement
         ) {
-          const style = getComputedStyle(ancestor);
+          const style = (
+            root.ownerDocument.defaultView ?? window
+          ).getComputedStyle(ancestor);
           if (
             ancestor.inert ||
             ancestor.hasAttribute('inert') ||
@@ -292,7 +306,7 @@ function WebOverlayEntry({
         const bOrder = b.tabIndex > 0 ? b.tabIndex : Infinity;
         return aOrder === bOrder ? 0 : aOrder - bOrder;
       });
-    const active = document.activeElement;
+    const active = root.ownerDocument.activeElement;
     const first = tabbable[0];
     const last = tabbable[tabbable.length - 1];
     if (
@@ -425,7 +439,6 @@ function WebOverlayEntry({
 
 export function OverlayView(props: IOverlayViewProps) {
   const {
-    level = 'modal',
     presentation = 'center',
     backdrop,
     blocking,
@@ -444,9 +457,11 @@ export function OverlayView(props: IOverlayViewProps) {
     onHostDismissed,
     onHostRequestDismiss,
     scope,
+    hostDocument,
     hostKey,
     ownerKey,
   } = useOverlayController(props);
+  const level = entry?.level ?? props.level ?? 'modal';
 
   // Closed with `keepContentMounted`: the same entry stays in the layer,
   // hidden and inert, so the content keeps its state and can be measured.
@@ -496,6 +511,6 @@ export function OverlayView(props: IOverlayViewProps) {
     >
       <OverlayLevelProvider value={level}>{children}</OverlayLevelProvider>
     </WebOverlayEntry>,
-    scope === 'page' ? pageHost! : getOverlayLayerRoot(level)
+    scope === 'page' ? pageHost! : getOverlayLayerRoot(level, hostDocument)
   );
 }

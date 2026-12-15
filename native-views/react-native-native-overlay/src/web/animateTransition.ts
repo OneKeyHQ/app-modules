@@ -156,8 +156,9 @@ export function animateTransition(
     effective.origin === 'anchor' && contentRoot.childElementCount === 1
       ? contentRoot.firstElementChild
       : undefined;
+  const view = element.ownerDocument?.defaultView ?? window;
   const target =
-    anchoredContent instanceof HTMLElement ? anchoredContent : element;
+    anchoredContent instanceof view.HTMLElement ? anchoredContent : element;
   const targetRect =
     target === element ? undefined : target.getBoundingClientRect();
   const anchorOrigin =
