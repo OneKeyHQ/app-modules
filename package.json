@@ -12,7 +12,10 @@
     "version:publish": "node scripts/validate-npm-dist-tag.mjs latest && yarn workspaces foreach --all --exclude @onekeyfe/app-modules-example --exclude @onekeyfe/app-modules --exclude @onekeyfe/react-native-native-list --topological --parallel --jobs 4 --interlaced run release --tag latest",
     "zcash:prepare": "cd chain-runtimes/zcash && bash scripts/vendor-deps.sh",
     "zcash:test": "cd chain-runtimes/zcash && cargo test --workspace --locked",
-    "zcash:build": "cd chain-runtimes/zcash && bash scripts/build-wasm.sh"
+    "zcash:build": "cd chain-runtimes/zcash && bash scripts/build-wasm.sh",
+    "lint:agent-context": "node development/lint/agent-context.mjs",
+    "check:bloat": "node development/scripts/check-bloat.mjs",
+    "test:review": "node --test development/lint/agent-context.node-test.mjs development/scripts/*.node-test.*"
   },
   "workspaces": [
     "native-modules/*",
@@ -57,7 +60,8 @@
     "react-native-nitro-modules": "0.37.0",
     "release-it": "^19.0.4",
     "turbo": "^2.5.6",
-    "typescript": "^5.9.2"
+    "typescript": "^5.9.2",
+    "yaml": "^2.2.1"
   },
   "peerDependencies": {
     "react": "*",

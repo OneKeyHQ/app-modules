@@ -3122,6 +3122,7 @@ __metadata:
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
+    yaml: "npm:^2.2.1"
   peerDependencies:
     react: "*"
     react-native: "*"
