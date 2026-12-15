@@ -28,8 +28,8 @@ disable-model-invocation: true
    Use `--since <reviewed-sha> --base origin/main` for an explicit baseline.
    Exit 2 means refactor required. Exit 1 is a tool failure. Verify skipped or
    incomplete comparisons separately. Review native state changes manually.
-   A non-author human reviewer may acknowledge intentional growth using the
-   `bloat-reviewed` label. Never apply it for your own change.
+   Explain intentional growth and separate additional feature work from
+   the measured fixes in the report.
 5. Summarize changes and evidence per thread, tests, remaining risks and
    decisions. Recheck remote head before publishing. Push, GitHub replies and
    thread resolution each require authorization. Keep unresolved concerns

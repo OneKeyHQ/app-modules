@@ -55,7 +55,7 @@ const UI_PATTERNS = [
 ];
 const I18N_KEY_RE = /\bETranslations\.[A-Za-z0-9_]+\b/g;
 const NON_SUBSTANTIVE_REVIEW_BODY_RE =
-  /Not posted on this PR by your GitHub settings|<!--\s*(?:onekey-pr-review-bloat-gate|codex-review-receipt:v1)\s*-->|^\s*(?:LGTM|Approved|Looks good)[.!]?\s*$/i;
+  /Not posted on this PR by your GitHub settings|<!--\s*codex-review-receipt:v1\s*-->|^\s*(?:LGTM|Approved|Looks good)[.!]?\s*$/i;
 
 function parseArgs(argv) {
   const opts = {
@@ -64,7 +64,6 @@ function parseArgs(argv) {
     base: '',
     head: '',
     since: '',
-    benchmark: '',
     worktree: false,
     warnOnly: false,
     strictScope: false,
@@ -77,7 +76,6 @@ function parseArgs(argv) {
     '--base',
     '--head',
     '--since',
-    '--benchmark',
   ]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -926,226 +924,6 @@ export function formatCliAmplificationLine(amp) {
   return `  1. Fix Amplification: +${amp.fixAdded}/-${amp.fixDeleted} (net ${netLabel}) vs orig +${amp.origNet} | ratio=${ratioLabel} | del/add=${delLabel} [${status}]`;
 }
 
-export function summarizeBenchmarkResults(items = []) {
-  const evaluated = items.filter((item) => !item.skipped && item.amplification);
-  const enforced = evaluated.filter((item) => !item.bypassed);
-  const passed = enforced.filter((item) => item.verdict === 'PASS');
-  const flagged = enforced.filter(
-    (item) => item.verdict === 'REFACTOR_REQUIRED',
-  );
-  const bypassed = items.filter((item) => item.bypassed);
-  const incomplete = items.filter((item) => item.outcome === 'INCOMPLETE');
-  const errors = items.filter((item) => item.outcome === 'ERROR');
-  const advisory = evaluated.filter((item) =>
-    Number.isFinite(item.complexity?.score),
-  );
-
-  return {
-    totalPrs: items.length,
-    evaluatedCount: evaluated.length,
-    nonBypassedEvaluatedCount: enforced.length,
-    passedCount: passed.length,
-    refactorRequiredCount: flagged.length,
-    bypassedCount: bypassed.length,
-    incompleteCount: incomplete.length,
-    errorCount: errors.length,
-    otherSkippedCount:
-      items.length - evaluated.length - incomplete.length - errors.length,
-    interventionRate: enforced.length ? flagged.length / enforced.length : null,
-    bypassedSimulations: evaluated
-      .filter((item) => item.bypassed)
-      .map(({ number, verdict }) => ({ number, verdict })),
-    advisoryCount: advisory.length,
-    negativeScoreCount: advisory.filter((item) => item.complexity.score < 0)
-      .length,
-    passedPrs: passed.map((item) => ({
-      number: item.number,
-      score: item.complexity?.score ?? null,
-    })),
-    flaggedPrs: flagged.map((p) => ({
-      number: p.number,
-      title: p.title,
-      origNet: p.amplification?.origNet ?? 0,
-      fixNet: p.amplification?.fixNet ?? 0,
-      deletionRatio: p.amplification?.deletionRatio ?? 0,
-      netStateFlags: p.stateFlags?.netStateFlags ?? 0,
-      score: p.complexity?.score ?? null,
-    })),
-    incompletePrs: incomplete.map(({ number, skipReason }) => ({
-      number,
-      reason: skipReason,
-    })),
-    errorPrs: errors.map(({ number, error }) => ({ number, error })),
-  };
-}
-
-export function resolveBenchmarkQuery(rawSpec = '7d', nowMs = Date.now()) {
-  const spec = String(rawSpec || '7d')
-    .trim()
-    .toLowerCase();
-  const dayMatch = spec.match(/^(\d+)\s*d(?:ays?)?$/);
-  if (spec === 'week' || spec === '7d' || dayMatch) {
-    const days = dayMatch ? Math.max(1, Math.min(90, Number(dayMatch[1]))) : 7;
-    const sinceMs = nowMs - days * 86_400_000;
-    return {
-      mode: 'days',
-      days,
-      sinceMs,
-      nowMs,
-      label: `past ${days}d (since ${new Date(sinceMs).toISOString()})`,
-    };
-  }
-  const limit = Math.max(1, Math.min(300, Math.trunc(Number(spec)) || 30));
-  return {
-    mode: 'count',
-    limit,
-    label: `latest ${limit} PRs`,
-  };
-}
-
-const BENCHMARK_PAGE_SIZE = 100;
-
-export function collectBenchmarkWindow({ sinceMs, nowMs }, fetchPage) {
-  const prs = new Map();
-  for (let page = 1; ; page += 1) {
-    const candidates = fetchPage(page);
-    for (const pr of candidates) {
-      const created = Date.parse(pr.created_at);
-      if (created < sinceMs) return [...prs.values()];
-      if (created <= nowMs) prs.set(pr.number, pr);
-    }
-    if (candidates.length < BENCHMARK_PAGE_SIZE) return [...prs.values()];
-  }
-}
-
-function runBenchmarkMode(opts) {
-  const query = resolveBenchmarkQuery(opts.benchmark);
-  const repo = resolveRepo(opts.repo);
-  const base = 'main';
-  const baseSha = runCmd('gh', [
-    'api',
-    `repos/${repo}/git/ref/heads/${base}`,
-    '--jq',
-    '.object.sha',
-  ]).stdout.trim();
-  if (!ensureCommit(baseSha)) {
-    throw new Error(`Benchmark base commit not available: ${repo}@${baseSha}`);
-  }
-  const prs =
-    query.mode === 'days'
-      ? collectBenchmarkWindow(query, (page) =>
-          JSON.parse(
-            runCmd('gh', [
-              'api',
-              `repos/${repo}/pulls?state=all&base=${base}&sort=created&direction=desc&per_page=${BENCHMARK_PAGE_SIZE}&page=${page}`,
-              '--jq',
-              '[.[] | {number,title,labels,created_at}]',
-            ]).stdout,
-          ),
-        )
-      : JSON.parse(
-          runCmd('gh', [
-            'pr',
-            'list',
-            '--repo',
-            repo,
-            '--state',
-            'all',
-            '--base',
-            base,
-            '--limit',
-            String(query.limit),
-            '--json',
-            'number,title,labels',
-          ]).stdout,
-        );
-  const results = [];
-
-  for (const pr of prs) {
-    const bypassed = (pr.labels || []).some(
-      (l) => l?.name === 'bloat-reviewed',
-    );
-    const res = runCmd(
-      process.execPath,
-      [
-        process.argv[1],
-        '--pr',
-        String(pr.number),
-        '--repo',
-        repo,
-        '--base',
-        baseSha,
-        '--json',
-        '--warn-only',
-      ],
-      true,
-    );
-    let parsed;
-    try {
-      if (res.status !== 0) throw new Error(res.stderr.trim());
-      parsed = JSON.parse(res.stdout);
-    } catch (error) {
-      parsed = {
-        skipped: true,
-        outcome: 'ERROR',
-        error: error.message || `Analysis exited with status ${res.status}`,
-      };
-    }
-    results.push({
-      number: pr.number,
-      title: pr.title,
-      bypassed,
-      ...parsed,
-    });
-  }
-
-  const summary = {
-    window: query.label,
-    base,
-    baseSha,
-    ...summarizeBenchmarkResults(results),
-  };
-  if (opts.json) {
-    console.log(JSON.stringify(summary, null, 2));
-  } else {
-    console.log(
-      `[check:bloat] Benchmark across ${query.label} — ${
-        summary.totalPrs
-      } PRs (${repo}:${base}@${baseSha.slice(0, 10)}):`,
-    );
-    const rate =
-      summary.interventionRate === null
-        ? 'N/A'
-        : `${(summary.interventionRate * 100).toFixed(0)}%`;
-    console.log(
-      `  Evaluated: ${summary.evaluatedCount} | Evaluated without bypass: ${summary.nonBypassedEvaluatedCount} | PASS: ${summary.passedCount} | REFACTOR_REQUIRED: ${summary.refactorRequiredCount} (${rate}) | Currently labeled bloat-reviewed: ${summary.bypassedCount}`,
-    );
-    console.log(
-      `  Incomplete: ${summary.incompleteCount} | Errors: ${summary.errorCount} | Other skips: ${summary.otherSkippedCount} | Negative advisory scores: ${summary.negativeScoreCount}/${summary.advisoryCount}`,
-    );
-    for (const item of [...summary.incompletePrs, ...summary.errorPrs]) {
-      console.log(`  - #${item.number}: ${item.reason || item.error}`);
-    }
-    for (const item of summary.bypassedSimulations) {
-      console.log(
-        `  - #${item.number}: ${item.verdict} without the current bypass label`,
-      );
-    }
-    for (const item of summary.passedPrs) {
-      console.log(`  - #${item.number}: PASS, score=${item.score ?? 'N/A'}`);
-    }
-    for (const f of summary.flaggedPrs) {
-      console.log(
-        `  - #${f.number}: fixNet=${f.fixNet} (orig +${f.origNet}), del/add=${(
-          f.deletionRatio * 100
-        ).toFixed(0)}%, flags=${f.netStateFlags}, score=${f.score ?? 'N/A'} | ${
-          f.title
-        }`,
-      );
-    }
-  }
-}
-
 function printSkipped(snapshot, json) {
   const report = { verdict: 'PASS', ...snapshot };
   console.log(
@@ -1159,20 +937,15 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(
-      'Usage: node development/scripts/check-bloat.mjs [--pr N] [--repo o/r] [--base ref] [--head sha] [--since ref] [--benchmark 7d|N] [--worktree] [--warn-only] [--strict-scope] [--json]',
+      'Usage: node development/scripts/check-bloat.mjs [--pr N] [--repo o/r] [--base ref] [--head sha] [--since ref] [--worktree] [--warn-only] [--strict-scope] [--json]',
     );
     process.exit(0);
   }
-  if (opts.pr || opts.since || opts.benchmark) {
+  if (opts.pr || opts.since) {
     process.chdir(
       runGit(['rev-parse', '--show-toplevel']).stdout.replace(/\n$/, ''),
     );
   }
-  if (opts.benchmark) {
-    runBenchmarkMode(opts);
-    process.exit(0);
-  }
-
   const snap = resolveSnapshots(opts);
   if (snap.skipped) {
     printSkipped(snap, opts.json);

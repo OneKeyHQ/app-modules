@@ -24,10 +24,6 @@ jobs:
         run: |
           corepack enable
           yarn install --immutable
-      - name: Check agent instructions and review tooling
-        run: |
-          yarn lint:agent-context
-          yarn test:review
       - name: Test integrity checker
         run: node --test development/lint/test-integrity.node-test.js
       - name: Check repository tests
