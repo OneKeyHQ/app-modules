@@ -352,6 +352,40 @@ it('releases local isolation on unmount without a close animation', async () => 
   frame.remove();
 });
 
+it('keeps a global lock in the primary document even with a secondary host', async () => {
+  const { frame, hostDocument } = secondaryWindow();
+  const app = document.getElementById('root')!;
+  const lock = overlay({
+    hostDocument,
+    level: 'lock',
+    dismissOnBackPress: false,
+  });
+  await render(lock);
+  const node = entry();
+  expect(node?.parentElement?.getAttribute('data-onekey-overlay-layer')).toBe(
+    'lock'
+  );
+  expect(hostDocument.querySelector('[data-testid="overlay"]')).toBeNull();
+  expect(overlayStore.getBlockingTop()?.level).toBe('lock');
+  expect(overlayStore.getBlockingTop(hostDocument)).toBeUndefined();
+  expect(app.inert).toBe(true);
+  expect(document.activeElement).toBe(node);
+
+  // Level changes only apply to the next open cycle.
+  await render(overlay({ hostDocument, level: 'modal' }));
+  expect(entry()).toBe(node);
+  expect(overlayStore.getBlockingTop()?.level).toBe('lock');
+  expect(app.inert).toBe(true);
+
+  await render(null);
+  expect(app.inert).toBe(false);
+  await render(overlay({ hostDocument, level: 'modal' }));
+  expect(entry()).toBeNull();
+  expect(overlayStore.getBlockingTop(hostDocument)?.level).toBe('modal');
+  await render(null);
+  frame.remove();
+});
+
 it('isolates existing and newly opened secondary entries until the app unlocks', async () => {
   const { frame, hostDocument, escape } = secondaryWindow();
   const onRequestDismiss = jest.fn();

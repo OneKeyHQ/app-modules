@@ -439,7 +439,6 @@ function WebOverlayEntry({
 
 export function OverlayView(props: IOverlayViewProps) {
   const {
-    level = 'modal',
     presentation = 'center',
     backdrop,
     blocking,
@@ -449,7 +448,6 @@ export function OverlayView(props: IOverlayViewProps) {
     testID,
   } = props;
   const parkedId = useId();
-  const hostDocument = props.scope === 'page' ? undefined : props.hostDocument;
   const {
     entry,
     mounted,
@@ -459,9 +457,11 @@ export function OverlayView(props: IOverlayViewProps) {
     onHostDismissed,
     onHostRequestDismiss,
     scope,
+    hostDocument,
     hostKey,
     ownerKey,
   } = useOverlayController(props);
+  const level = entry?.level ?? props.level ?? 'modal';
 
   // Closed with `keepContentMounted`: the same entry stays in the layer,
   // hidden and inert, so the content keeps its state and can be measured.

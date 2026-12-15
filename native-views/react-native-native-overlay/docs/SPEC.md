@@ -635,9 +635,13 @@ On Web a global `OverlayView` can target another same-origin window with
 Escape handling. Escape resolves only entries in the receiving document.
 A secondary modal blocks lower entries in its own document, traps Tab and
 defaults to Escape dismissal while the main app stays interactive. Scrolled
-sheet content retains pointer drags. While a global app lock is present,
-secondary layers below lock are hidden and inert, including newly mounted
-entries. Escape cannot dismiss those entries. Unlock restores local modality.
+sheet content retains pointer drags.
+
+A global `lock` always renders in the primary document and blocks the main
+app there, even if the caller supplies a secondary `hostDocument`. The lock
+keeps that owner for the open cycle. While locked, secondary layers below
+lock are hidden and inert, including newly mounted entries. Escape cannot
+dismiss those entries. Unlock restores local modality.
 Focus restoration and anchored motion use the owning window's element
 classes and styles. Documents are weakly held and disconnected roots are
 recreated. The store still owns strategy and order. Omission, the

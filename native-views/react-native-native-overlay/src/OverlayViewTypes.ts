@@ -46,7 +46,7 @@ export interface IOverlayViewProps {
    * owning page is covered. Keys default to the nearest scope providers.
    */
   scope?: IOverlayScope;
-  /** Web global overlays only. Render into this same-origin document. */
+  /** Same-origin Web target for global overlays. The app lock stays in the primary document. */
   hostDocument?: Document;
   hostKey?: string;
   ownerKey?: string;

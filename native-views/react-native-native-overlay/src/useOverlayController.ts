@@ -18,7 +18,7 @@ import type {
   IOverlayRequestDismissReason,
   IOverlayViewProps,
 } from './OverlayViewTypes';
-import type { IOverlayEntry } from './types';
+import type { IOverlayEntry, IOverlayLevel, IOverlayScope } from './types';
 
 export interface IOverlayController {
   entry: IOverlayEntry | undefined;
@@ -29,7 +29,8 @@ export interface IOverlayController {
    * suspended; the page host hides them instead (the owner may be frozen).
    */
   presented: boolean;
-  scope: 'global' | 'page';
+  scope: IOverlayScope;
+  hostDocument: Document | undefined;
   /** This entry's `statusBarStyle` currently drives the status bar. */
   ownsStatusBar: boolean;
   hostKey: string | undefined;
@@ -38,6 +39,14 @@ export interface IOverlayController {
   onHostPresented: () => void;
   onHostDismissed: () => void;
   onHostRequestDismiss: (reason: IOverlayRequestDismissReason) => void;
+}
+
+function resolveHostDocument(
+  scope: IOverlayScope,
+  level: IOverlayLevel | undefined,
+  hostDocument?: Document
+) {
+  return scope === 'global' && level !== 'lock' ? hostDocument : undefined;
 }
 
 function useLatest<T>(value: T) {
@@ -130,7 +139,7 @@ export function useOverlayController(
       },
       {
         getHostDocument: () =>
-          scope === 'global' ? propsRef.current.hostDocument : undefined,
+          resolveHostDocument(scope, level, propsRef.current.hostDocument),
         onRemoved: (reason) => {
           setEntryId((current) => (current === id ? undefined : current));
           if (reason !== 'programmatic') {
@@ -197,6 +206,11 @@ export function useOverlayController(
       entry.phase === 'active' &&
       (scope === 'page' || !entry.suspended),
     scope,
+    hostDocument: resolveHostDocument(
+      scope,
+      entry?.level ?? level,
+      props.hostDocument
+    ),
     ownsStatusBar: !!entryId && findStatusBarOwner(snapshot)?.id === entryId,
     hostKey: scope === 'page' ? hostKey : undefined,
     ownerKey: scope === 'page' ? ownerKey : undefined,
