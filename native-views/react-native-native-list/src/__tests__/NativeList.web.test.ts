@@ -9764,6 +9764,50 @@ describe('ListItem parity styles', () => {
       );
       // 48px row height minus 16px secondary line minus 4px lineGap = 28px max title height.
       expect(guardedTableBadge?.parentElement?.style.height).toBe('28px');
+
+      const containerHeightTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-container-height',
+        style: { container: { height: 88 } },
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              secondary: [{ text: 'AAPL' }],
+              badges: [
+                {
+                  key: 'tall-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 64,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(linear([containerHeightTable]));
+      const tallContainerBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-container-height"] .ok-native-list-market-badge'
+      );
+      // 88px container height minus 16px secondary minus 4px gap = 68px, so 64px fits unclipped.
+      expect(tallContainerBadge?.parentElement?.style.height).toBe('64px');
+
+      engine.applySnapshot(
+        linear([
+          {
+            ...containerHeightTable,
+            style: { container: { height: 48 } },
+          },
+        ])
+      );
+      const shortContainerBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-container-height"] .ok-native-list-market-badge'
+      );
+      expect(shortContainerBadge?.parentElement?.style.height).toBe('28px');
     } finally {
       engine.destroy();
     }

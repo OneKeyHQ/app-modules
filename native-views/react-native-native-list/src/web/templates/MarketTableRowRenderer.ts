@@ -73,6 +73,9 @@ function semanticCellShape(cell: WebMarketTableCell): unknown {
     secondary: cell.secondary?.map((value) => value.style),
   };
 }
+function effectiveTableRowHeight(row: MarketRow): number {
+  return row.style?.container?.height ?? row.height ?? 72;
+}
 export function canPatchMarketTableValues(
   previous: MarketRow,
   next: MarketRow
@@ -87,6 +90,7 @@ export function canPatchMarketTableValues(
     a.contextMenuActionKey === b.contextMenuActionKey &&
     previous.height === next.height &&
     previous.style === next.style &&
+    effectiveTableRowHeight(previous) === effectiveTableRowHeight(next) &&
     columnsSignature(a.columns) === columnsSignature(b.columns) &&
     a.cells.length === b.cells.length &&
     a.cells.every(
@@ -787,7 +791,7 @@ function bind(body: HTMLElement, row: MarketRow, primitives: RowPrimitives) {
       overflow: 'hidden',
       height: '100%',
     });
-    updateCell(view, cell, primitives, index, row.height ?? 72);
+    updateCell(view, cell, primitives, index, effectiveTableRowHeight(row));
     body.appendChild(element);
   });
 }
@@ -811,7 +815,14 @@ export function updateMarketTableValues(element: HTMLElement, row: MarketRow) {
   if (!body || !state) return;
   row.webTable!.cells.forEach((cell, index) => {
     const view = state.cells.get(cell.key);
-    if (view) updateCell(view, cell, state.primitives, index, row.height ?? 72);
+    if (view)
+      updateCell(
+        view,
+        cell,
+        state.primitives,
+        index,
+        effectiveTableRowHeight(row)
+      );
   });
   element.setAttribute(
     'aria-label',
