@@ -181,7 +181,8 @@ function appendAccessories(
 function createIdentityRow(
   document: Document,
   primitives: RowPrimitives,
-  row: IdentityRow
+  row: IdentityRow,
+  hoverThumbnail: RowPrimitives['thumbnail']
 ): HTMLElement {
   const presentation = row.presentation;
   const body = createElement(
@@ -401,15 +402,8 @@ function createIdentityRow(
         flexShrink: '0',
       });
       images.forEach((image, index) => {
-        // Plain images: the row keeps one leading visual per body, which
-        // these must not take the place of.
-        const logo = document.createElement('img');
-        logo.src = image.uri;
-        logo.alt = '';
-        logo.draggable = false;
-        logo.onerror = () => {
-          logo.style.visibility = 'hidden';
-        };
+        const logo = hoverThumbnail(image);
+        if (!logo) return;
         // The logos overlap and are ringed in the row's color, as Market's.
         Object.assign(logo.style, {
           width: '16px',
@@ -905,6 +899,11 @@ type Views = {
 const views = new WeakMap<HTMLElement, Views>();
 function bind(body: HTMLElement, row: IdentityRow, primitives: RowPrimitives) {
   const v = views.get(body)!;
+  // Hover thumbnails have independent retry and avatar lifetimes.
+  const previous = body.querySelector<HTMLElement>(
+    '.ok-native-list-identity-hover-subtitle'
+  );
+  if (previous) v.primitives.dispose(previous);
   v.primitives = primitives;
   let used = false;
   let usedTitleImage = false;
@@ -942,7 +941,8 @@ function bind(body: HTMLElement, row: IdentityRow, primitives: RowPrimitives) {
         return v.visual.node;
       },
     },
-    row
+    row,
+    primitives.thumbnail
   );
   if (!used && v.visual) {
     primitives.dispose(v.visual.node);
@@ -1045,8 +1045,7 @@ function create(
 }
 function recycle(body: HTMLElement) {
   const v = views.get(body);
-  if (v?.visual) v.primitives.dispose(v.visual.node);
-  if (v?.titleImage) v.primitives.dispose(v.titleImage.node);
+  v?.primitives.dispose(body);
   if (v) {
     v.visual = undefined;
     v.titleImage = undefined;

@@ -61,6 +61,14 @@ describe('NativeList Web structural transition', () => {
       engine.applySnapshot(snapshot(['a', 'b', 'c'], 'expand'));
       expect(find('c')).toBe(moved);
       expect(find('b')).not.toBe(removed);
+      const order = () =>
+        Array.from(host.querySelectorAll('[data-native-list-row-key]'), (el) =>
+          el.getAttribute('data-native-list-row-key')
+        );
+      expect(order()).toEqual(['a', 'b', 'c']);
+      engine.applySnapshot(snapshot(['c', 'a', 'b'], 'reorder'));
+      expect(order()).toEqual(['c', 'a', 'b']);
+      expect(find('c')).toBe(moved);
       expect(host.querySelectorAll('[data-native-list-row-key]')).toHaveLength(
         3
       );

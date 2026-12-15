@@ -7183,6 +7183,42 @@ describe.each([375, 1920])('ordered image fallback gaps at %ipx', (width) => {
       bitmap: host.querySelector<HTMLImageElement>('img')!,
     };
   };
+  it('retries hover logos independently from the title image and releases them on rebind', () => {
+    const item: IdentityRow = {
+      ...row([]),
+      subtitle: 'Balance',
+      titleImage: { image: { ...image, width: 16, height: 16 } },
+      hoverSubtitle: {
+        text: 'Tokens',
+        images: [{ ...image, uri: primary, fallbackUris: [fallback, primary] }],
+      },
+    };
+    const { window, host, engine } = mount(item);
+    try {
+      const title = host.querySelector(
+        '.ok-native-list-identity-title-image img'
+      );
+      const logo = host.querySelector<HTMLImageElement>(
+        '.ok-native-list-identity-hover-subtitle img'
+      )!;
+      expect(title).toBeTruthy();
+      logo.dispatchEvent(new window.Event('error'));
+      expect(logo.src).toBe(fallback);
+      expect(logo.style.width).toBe('16px');
+      engine.applySnapshot(
+        snapshot({ kind: 'sectioned' }, [{ ...item, hoverSubtitle: undefined }])
+      );
+      expect(
+        host.querySelector('.ok-native-list-identity-title-image img')
+      ).toBe(title);
+      expect(logo.isConnected).toBe(false);
+      host.appendChild(logo);
+      logo.dispatchEvent(new window.Event('error'));
+      expect(logo.src).toBe(fallback);
+    } finally {
+      engine.destroy();
+    }
+  });
   it('skips empty, whitespace and unsafe entries and preserves duplicate usable continuations', () => {
     const { window, host, engine, bitmap } = mount(
       row(['', '  ', 'data:text/html,ignored', fallback, fallback])

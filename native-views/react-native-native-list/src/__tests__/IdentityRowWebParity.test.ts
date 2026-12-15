@@ -28,6 +28,7 @@ function renderIdentity(row: IdentityRow) {
       frame.append(main, corner);
       return frame;
     },
+    thumbnail: jest.fn(() => document.createElement('img')),
     iconAction: () => document.createElement('span'),
     dispose: () => undefined,
   } as unknown as RowPrimitives;

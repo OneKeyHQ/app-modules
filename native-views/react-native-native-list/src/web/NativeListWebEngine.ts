@@ -2962,6 +2962,21 @@ export class NativeListWebEngine {
       followed.forEach((element, index) => this.mounted.set(index, element));
     }
     this.setSnapshot(next);
+    if (!prefixTailChange && next.layout.kind !== 'table') {
+      // Transforms change paint order only. Insert new rows before retained
+      // siblings so keyboard traversal matches the snapshot without remounting.
+      let cursor = this.content.firstElementChild;
+      for (const [, element] of [...this.mounted].sort(([a], [b]) => a - b)) {
+        while (cursor && !cursor.hasAttribute('data-native-list-row-key')) {
+          cursor = cursor.nextElementSibling;
+        }
+        if (element === cursor) {
+          cursor = cursor.nextElementSibling;
+        } else {
+          this.content.insertBefore(element, cursor);
+        }
+      }
+    }
     const newHeight = this.layout.contentHeight;
     this.structuralTargetHeight = newHeight;
     const stablePrefixGeometry =
