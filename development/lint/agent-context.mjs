@@ -95,7 +95,7 @@ export function validateAgentContext(directory) {
 
 if (
   process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
+  import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
 ) {
   const errors = validateAgentContext(process.cwd());
   if (errors.length) {

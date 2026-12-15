@@ -126,3 +126,16 @@ test('native churn counts, test and generated code are excluded, only live JS st
   assert.equal(report.stateFlags.netStateFlags, 2);
   assert.equal(report.verdict, 'REFACTOR_REQUIRED');
 });
+
+test('the CLI still runs from a symlinked runner directory', (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'review-cli-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const link = path.join(cwd, 'scripts');
+  fs.symlinkSync(import.meta.dirname, link, 'dir');
+  const output = execFileSync(
+    process.execPath,
+    [path.join(link, 'check-bloat.mjs'), '--help'],
+    { encoding: 'utf8' },
+  );
+  assert.match(output, /Usage: node development\/scripts\/check-bloat/);
+});

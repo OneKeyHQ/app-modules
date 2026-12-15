@@ -1282,7 +1282,7 @@ function main() {
 
 const isEntrypoint =
   Boolean(process.argv[1]) &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
 
 if (isEntrypoint) {
   try {
