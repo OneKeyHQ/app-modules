@@ -140,6 +140,10 @@ come only from props.
   separate handler; the old removal cannot invoke or delete the new handler.
 - `dismissAll({ scope, belowLevel, reason })`, `setPageVisible(ownerKey,
 visible)`, `removePage(ownerKey)`.
+- Web navigation calls `setFocusedPageHost(hostKey)` with a root-route host key.
+  `null` makes every page host inactive. The default `undefined` clears
+  the focus restriction, including when navigation unmounts.
+  `isPageHostFocused(hostKey)` reports whether a page host is eligible.
 - `resolveBack(focusedHostKey?)` returns `dismiss(id)`, `block`, or `pass`.
 - `getBlockingTop()` returns the entry that makes everything below it inert.
 - `subscribe` and `getSnapshot` are compatible with `useSyncExternalStore`.
@@ -183,6 +187,11 @@ visible)`, `removePage(ownerKey)`.
   mirror of a caller-supplied `animation.enter` (so custom enters keep their
   old reverse exit), otherwise the presentation's own default exit (currently
   only `center`, see below), otherwise the default `enter`.
+- iOS applies the synchronized centered exit only when `animation.enter`,
+  `animation.exit`, and `animation.backdrop.motion` are all omitted. A
+  backdrop-only motion override uses that motion for the backdrop and keeps
+  the card's opaque 0.96 `quick` exit. The iOS host removes both when the card
+  animation ends.
 - `motion` is a preset name or a concrete `{ type: 'spring', spring: { mass, stiffness, damping, overshootClamping } }`
   or `{ type: 'timing', timing: { durationMs, easing: cubicBezier } }`.
 - Presets are resolved per platform:
@@ -203,15 +212,23 @@ visible)`, `removePage(ownerKey)`.
   - Web mirrors the CSS driver: `quick` is 150 ms `cubic-bezier(.25,.1,.25,1)`.
   - Converting native springs for web is opt-in (`springToCssLinear`), because
     it would slow web overlays down 4–9×.
-- Presentation defaults (`DEFAULT_OVERLAY_ANIMATIONS`):
+- Effective presentation defaults in `OverlayView`:
 
 | Presentation | Enter                                                                              | Exit                                                            | Backdrop      |
 | ------------ | ---------------------------------------------------------------------------------- | --------------------------------------------------------------- | ------------- |
 | sheet        | slide from bottom, `quick`                                                         | same as enter                                                   | fade, `quick` |
-| center       | scale 0.85 + fade, `quick`                                                         | scale 0.96 without fade, `quick`                                | fade, `quick` |
+| center       | scale 0.85 + fade, `quick`                                                         | scale 0.90 without fade, 150 ms ease-in for the synchronized iOS exit; otherwise scale 0.96 without fade, `quick` | fade on the synchronized iOS exit curve when applicable, `quick` otherwise |
 | toast        | slide from top + fade, `toastSlide` (native 300 ms quad in-out, web 400 ms ease)   | same as enter                                                   | none          |
 | fullscreen   | fade, `quick`                                                                      | same as enter                                                   | none          |
 | anchored     | scale 0.95 + fade from the resolved anchor placement, `popoverQuick`               | same as enter                                                   | fade          |
+
+- `DEFAULT_OVERLAY_ANIMATIONS` and the public `resolveOverlayAnimation`
+  helper provide the shared defaults. With native presets alone, the helper
+  resolves a centered exit to opaque scale 0.96 on the `quick` spring.
+  The iOS `OverlayView` sends the synchronized exit configuration in the
+  same native prop update as `visible=false` and restores the shared
+  configuration when reopened. `overlayView.iosAnimation.test.ts` covers
+  those prop updates with a mock native host.
 
 - **Centered card keeps its surface opaque on exit (Implemented; consumer Web
   runtime evidence pending):** a centered Dialog is a solid card over the page
@@ -220,11 +237,12 @@ visible)`, `removePage(ownerKey)`.
   readable through the card for the whole transition, which consumers reported
   as a doubled render right after closing a dialog (OK-66647, desktop, 120 fps
   recording: the card reached ~20–30 % opacity while the list rows behind
-  stayed opaque). The default exit therefore shrinks the card from scale 1 to
-  0.96 with `fade: false`; the host unmounts it when the exit completes.
-  `fade: false` is honoured by all three renderers (`hidesOpacity` on iOS and
-  Android, `hiddenKeyframe` on Web), and the backdrop still fades on the same
-  clock. A fade-free exit also starts from full opacity: when it interrupts a
+  stayed opaque). The host keeps the card opaque and unmounts it when the
+  exit completes. The synchronized iOS exit uses the same 150 ms ease-in
+  curve for the card and backdrop, so the card continues to shrink until
+  both leave together (OK-67749). The iOS enter uses the default spring.
+  Android and Web use the exit curves in the table.
+  A fade-free exit also starts from full opacity: when it interrupts a
   still-running fade-in, the partly transparent surface is snapped back to
   alpha 1 before the scale-out begins, so a rapid close cannot show the
   content behind the card either. That interruption is covered by
@@ -342,10 +360,16 @@ not change React ownership. Public APIs, Android/Web, and page scope are unchang
   non-terminal re-presentation; clear it on terminal close or invalidation.
 - Preserve existing touch-driven input activation. Removing a non-key window
   MUST NOT change the key window or a surviving first responder. Removing the
-  key window restores the highest-ranked desired-visible, attached, non-closing eligible
-  entry in the same scene, otherwise the app window. Eligible entries are
-  effectively blocking (system sheets always block), or actually contain a
-  first responder; passive toast/debug entries do not win solely by level.
+  key window restores the highest-ranked desired-visible, attached, non-closing
+  eligible entry in the same scene, then the original app window if it is
+  still attached to that scene. When neither target exists, preserve the key
+  ownership of an app or system window after release or retirement. If the
+  scene has no key window or UIKit gives key to an ineligible overlay, use an
+  available visible normal-level app window in the same scene with a root
+  controller and the ability to become key. This fallback also handles an
+  exiting overlay that remains key while it is retained for touches.
+  Eligible entries are effectively blocking (system sheets always block) or
+  contain a first responder. Passive toast/debug entries need a first responder.
   Keyboard restoration may finish after dismissal completion; callers/tests
   requiring keyboard geometry must observe the new keyboard readiness event.
 - Delivered-touch retirement extension (Implemented; thirty native checks and
@@ -360,16 +384,16 @@ not change React ownership. Public APIs, Android/Web, and page scope are unchang
   tracked touch ends or cancels, then fails and resets without recognizing.
   It accepts concurrent touch types with `requiresExclusiveTouchType = false`
   and preserves UIKit's default allowed touch types.
-- Removing an entry while its real app window or any active/retired entry owned
-  by that real host has delivered active touches or
-  an interactive UIKit presentation
-  removes that entry from active ordering and restores key ownership immediately,
-  but retains its exiting window/root/scene, without hiding it, until both the
-  delivered touch set is empty and the interaction finishes or cancels. Touch
-  completion/cancellation and UIKit interaction changes schedule cleanup on the
-  next main turn. Cleanup rechecks the complete current touch set and transition
-  coordinator before releasing
-  that exact window lifetime. A newly interactive transition keeps it retired
+- On removal, the manager updates active ordering and restores key ownership
+  immediately. It keeps the exiting window visible and retains its root
+  controller and scene attachment while the real app window or any active or
+  retired entry of that host has delivered active touches, or while the app
+  window has an interactive UIKit transition. The search covers the root,
+  presented controllers, and child controllers whose loaded views belong to
+  the app window. Touch completion/cancellation and UIKit interaction changes
+  schedule cleanup on the next main turn. Cleanup rechecks the complete current
+  touch set and transition coordinator before releasing that exact window
+  lifetime. A newly interactive transition keeps it retired
   until its own completion; repeated or late callbacks cannot release a new
   entry for the same owner. A new touch beginning after a previous touch ends but
   before queued cleanup keeps the window retired. Overlapping multi-touch can
@@ -377,10 +401,13 @@ not change React ownership. Public APIs, Android/Web, and page scope are unchang
   still releases synchronously. Remove an entry observer only when its window
   is released; remove a real app window's observer only when that host has no
   active or retired entries. Touch callbacks query current host ownership across
-  scenes, rather than binding to the scene of first installation. Moving the
-  same real host to another scene keeps its remaining users protected.
+  scenes using an identity unique to each host window lifetime. Moving the
+  same real host to another scene keeps its remaining users protected. The
+  identity holds a weak reference to the host, so a last-touch check can
+  release a retired window even if the host deallocates before the callback
+  or while the check is queued.
   Reassigning an observed window to a different host does not change its
-  delivered touch context: retain weak prior-host associations until a next-turn
+  delivered touch context. Retain prior host identities until a next-turn
   check finds its complete touch set empty and those hosts' retirements released.
   A new touch during an idle gap still protects a prior host whose context remains
   retired. Touch completion, observer removal and host reassignment wake current
@@ -601,6 +628,27 @@ is clipped to it.
 - Sheets ignore it: they size their content from the sheet geometry. Web
   ignores it: the DOM overlay sizes itself with CSS.
 
+### Global overlays in a secondary Web document
+
+On Web a global `OverlayView` can target another same-origin window with
+`hostDocument?: Document`. Each document owns its ordered layer roots and
+Escape handling. Escape resolves only entries in the receiving document.
+A secondary modal blocks lower entries in its own document, traps Tab and
+defaults to Escape dismissal while the main app stays interactive. Scrolled
+sheet content retains pointer drags.
+
+A global `lock` always renders in the primary document and blocks the main
+app there, even if the caller supplies a secondary `hostDocument`. The lock
+keeps that owner for the open cycle. While locked, secondary layers below
+lock are hidden and inert, including newly mounted entries. Escape cannot
+dismiss those entries. Unlock restores local modality.
+Focus restoration and anchored motion use the owning window's element
+classes and styles. Documents are weakly held and disconnected roots are
+recreated. The store still owns strategy and order. Omission, the
+primary document, page scope and native platforms keep their existing behavior.
+Cover separate roots, dismissal, focus and anchored animation with DOM tests.
+Floating-window interaction remains a browser acceptance case.
+
 ### Web keyboard focus containment
 
 The topmost active, unsuspended blocking Web entry MUST contain sequential
@@ -610,7 +658,15 @@ the first/last child respectively. With no tabbable children, focus stays on
 the entry root. Disabled, negative-tabindex, hidden and inert subtrees are
 excluded. Positive tabindex values precede ordinary DOM-order tab stops.
 Non-blocking, lower, closing, suspended and parked entries MUST NOT run a
-focus loop. Existing focus entry/restore and Escape policies are unchanged.
+focus loop. When a page or global dialog becomes the top blocker, it takes
+focus on its entry root if focus is currently outside the dialog.
+Focus restoration starts after a dialog actually moves focus inside.
+A dialog taking over from an exiting overlay keeps its saved
+opener, or inherits the exiting overlay's restoration target when it has
+none. On exit, focus can return through a chain of nested openers, skipping
+closed overlays and detached targets, when focus is still inside the
+dialog or has fallen back to the document body. An active control outside
+the dialog keeps focus.
 
 A Web backdrop with `dismissOnPress: true` MUST receive pointer events even
 when its entry is non-blocking. This permits a transparent outside-click
@@ -706,6 +762,16 @@ until that owner resumes. Resuming an owner MUST NOT clear isolation imposed by
 a higher blocking entry. Web page isolation compares level first, then request
 order within that level; dismissal restores entries no longer below a blocker.
 
+On Web, a covered root route can keep its page overlays visible. Its overlay
+host is inert, and its entries cannot block the foreground route or consume
+Escape. Switching focus restores eligibility without dismissing or remounting
+entries. Host registration and unregistration recalculate DOM isolation. A
+page entry requires a connected, registered host to block the DOM or consume
+Escape. If its host detaches, the next eligible overlay takes precedence, or
+the page becomes interactive if none remains. Global overlays remain eligible
+regardless of the focused page host. iOS and Android use their native host
+lifecycle for page visibility and back handling.
+
 On Android, a blocking page entry MUST hide underlying page/navigation siblings
 from accessibility while preserving the page host and the blocking entry. Entries
 above it, including non-blocking global overlays, remain accessible. Global
@@ -777,16 +843,18 @@ system multi-scene migration. The default resolver remains `ObjectIdentifier(sce
 Automated (P0):
 
 - `tests/ios/run.sh` compiles the production WindowManager, SheetController and
-  Animation into an isolated UIKit test app. Its original nineteen checks cover bounded/live
-  ordering, key restoration eligibility, owning-entry release, injected scene
+  Animation into an isolated UIKit test app. Checks cover bounded/live ordering,
+  key restoration eligibility, owning-entry release, injected scene
   disconnect/reuse with original-window identity and reentrant-registration
   rejection, conditional original-input focus restoration (including
   higher/foreign/new-input guards), and a native sheet surviving another
-  entry's dismissal. Four focused checks cover interactive retirement after
+  entry's dismissal. Six focused checks cover interactive retirement after
   finish and cancellation, reopening the same owner while the old window is
-  retired, and disconnecting a scene with only a retired window. They use a
-  controlled transition coordinator to test manager lifecycle; the real
-  gesture check is the iOS 27.0 simulator run above.
+  retired, and disconnecting a scene with only a retired window. Four use a
+  controlled transition coordinator to test manager lifecycle. One uses a
+  real contained `UINavigationController` interactive pop to verify retention
+  until cancellation. One ensures unloaded and unattached children do not
+  retain the window or load their views.
   Eight app-touch checks directly drive the production observer's
   `touchesBegan`/`touchesEnded`/`touchesCancelled` and reset with synthetic
   touch objects. They assert passive gesture flags, touch-only retirement,
@@ -795,6 +863,21 @@ Automated (P0):
   and scene-disconnect callback invalidation. They prove manager lifecycle,
   not UIKit delivery or scroll inertia; those are covered separately by the
   local App runtime checks above, with the stated selector-entry limitation.
+  The queued-cleanup fixtures explicitly model reset followed by DOWN on the
+  same observer. When a fixture ends a gesture with UP and later reuses the
+  observer, it waits for UIKit to return the recognizer to the possible state.
+  Host lifetime checks detach and deallocate a real UIWindow on either side of
+  the last touch callback. A separate check verifies UIKit key handoff to an
+  eligible app window while the exiting overlay is still attached for a touch.
+  The two-app-window check verifies that, without an eligible overlay or
+  attached original host, synchronous release preserves the key window UIKit
+  restored even when another app window is the first fallback candidate.
+  The closing-overlay check sets the closing overlay as key to verify the
+  fallback candidate independently of UIKit's release order. It then verifies
+  that releasing a different key overlay leaves the app window key and the
+  closing overlay attached. UIKit's intermediate choice is recorded with the
+  simulator OS version and can vary without failing the check. Synchronous
+  key restoration to the closing overlay was observed on iOS 18.6 and 27.0.
   Sheet checks use `animated: false`; they do not compile the React/Fabric
   Container or replace Gallery coverage of animated reversal/generation races,
   real multi-scene/disconnect, keyboard geometry or accessibility.
@@ -829,7 +912,16 @@ Automated (P0):
   verification pending.
 - `src/__tests__/pageIsolation.web.test.ts` mounts a real React portal in a
   DOM host and verifies late suspension, level ordering and restoration after
-  the blocking entry is removed.
+  the blocking entry is removed. It also verifies host isolation and Escape
+  handling when root-route focus changes or the top page host detaches.
+- `tests/browser/pageIsolation.test.cjs` verifies in Chromium that removing a
+  host while its dialog stays visible restores page clicks and focus, and that
+  a dialog opened on a covered route regains focus and contains Tab when its
+  route returns. It also checks that closing a covered dialog preserves
+  foreground typing and that focus acquired after a route returns can be
+  restored on close. Stacked-dialog cases verify focus when a global dialog
+  becomes the top blocker and restoration after nested and concurrent exits.
+  It uses the same browser dependencies as the toast tests (§5.14).
 - `NativeOverlayAccessibilityIsolationTest` runs six Robolectric cases against
   Android views: page/navigation siblings, entries above the blocker, original
   flags, global/page transitions, detached hosts and changing blockers. These
@@ -1266,7 +1358,8 @@ Future work (better to have):
 
 - VoiceOver / TalkBack cross-window modality, verified on device.
 - Screen-reader toasts: the native toaster announces each card's text when
-  it appears (§5.14); the lifetime is not yet extended, and the host should
+  it appears, and again when a card on screen is shown under a new
+  generation (a loading card settling in place) (§5.14); the lifetime is not yet extended, and the host should
   its timer instead.
 
 Known gaps:
@@ -1332,6 +1425,33 @@ only React piece is `OverlayToastHost`, which attaches the renderer.
   Pressing one does not dismiss the toast.
 - `show` with an id that is on screen updates that card and restarts its
   lifetime; `update` redraws it (theme or layout change) without restarting.
+- A message icon may use `kind: 'status'` with `status` set to `success`,
+  `error`, `warning`, `info`, or `loading`. The caller supplies `color`
+  for the glyph, `backgroundColor` for its rounded tile, and `size` for
+  the tile edge. The centered glyph occupies half the tile edge. The optional
+  message `statusIcon` takes precedence over `icon`. Callers can supply both
+  so older renderers still show the fallback `icon`.
+- A status tile fades and settles into place near the end of the card
+  entrance. Its glyph pops independently with a small overshoot.
+  Success draws one continuous check from the short leg to the long leg.
+  Error draws two simultaneous diagonals from their upper ends.
+  Warning and info draw downward stems and reveal their stationary dots
+  with the glyph pop. Loading rotates a ring with a dimmer track and a
+  brighter quarter arc.
+- Showing success or error under the same id as a message loading status
+  keeps the card and tile in place. Once the loading glyph is visible, it
+  fades and shrinks from its current state for about 140 ms. The tile
+  interpolates its background color and bumps once, and the result glyph
+  pops and draws after the outgoing glyph's departure. If the loading
+  glyph has yet to appear, the result appears without waiting for either
+  departure or the rest of the card entrance.
+- A redraw or theme change with the same generation and status preserves
+  the tile and any in-flight glyph motion. Dismissal cancels status motion.
+  Reduced motion shows the full resting glyph and tile immediately, with a
+  static loading ring, following `respectReducedMotion`. Named icons,
+  custom spinners, images, notification badges, and action icons retain
+  their existing renderer behavior. A status icon used in a badge or action
+  uses its resting appearance.
 - A toast leaves the list when its renderer reports `close`, after the exit.
   With no renderer attached a dismissal removes it at once. At most 20 toasts
   are kept; older ones are dropped without animation.
@@ -1350,6 +1470,9 @@ with two string props (`toasts`, `config`: JSON) and one direct event
 level window from `NativeOverlayWindowManager`, Android in a layer at the
 bottom of the host's `toast` level container, so custom toast entries stay
 above them. Web has no bridge: the DOM renderer subscribes to the store.
+The JSON serializer attaches the shared status glyph recipe to every status
+icon. Web and both native renderers use the same 24-unit centerlines, dot,
+stroke widths, and loading ring geometry.
 
 Named icons come from `@onekeyfe/react-native-image`'s native registry,
 reached at runtime (Objective-C runtime on iOS, reflection on Android) so this
@@ -1361,21 +1484,169 @@ Web draws an SVG `<use>` of the `href` the caller supplies.
 
 ### Platform behaviour
 
-Each platform keeps the look and motion of the renderer it replaced.
+All platforms share one card geometry (status: Implemented in source
+2026-11-27, OK-67971; not yet runtime verified on devices): text sits `16`
+from every card edge, of which the content box keeps a `4` inset so an action
+centred on a text line can reach into it unclipped; `8` between icon and
+text, `4` between title and message, `12` above a lower action row; card
+radius `12 px` on Web and `16 pt/dp` on iOS and Android. A one-line card with
+a 20 icon and a 28 action is `52` tall. The `36` status tile remains supported
+for callers that send `statusIcon`; OneKey now sends a plain 20 named icon.
+Motion keeps the unified springs (`card` stiffness/damping `460/36`, `tile` `620/50`,
+`glyph` `920/40`; swipe exit `200 ms` `cubic-bezier(0.32, 0.72, 0, 1)`;
+non-interactive exit `190 ms` `cubic-bezier(0.2, 0, 0, 1)`).
 
 | Behaviour | Web | iOS / Android |
 | --- | --- | --- |
-| Position | Per toast or toaster; default bottom-right | Always top-centre |
-| Stack | Newest in front, 3 visible. Hover or tap to expand multiple cards. An outside press clears tap expansion. | Oldest at the top, newest under it, 8 pt apart, all visible |
-| Card | 356 px wide, 16 px padding, themed surface and border, close button | Content box from `contentWidth` plus 16 / 12 pt padding, 8 pt radius, shadow |
-| Enter / exit | 400 ms transform and opacity transition; exit 200 ms | 300 ms quadratic ease-in-out slide from above the top edge, with opacity |
-| `close` reported | 200 ms after the exit starts | 1000 ms after the exit starts |
-| Timer pause | While the stack is hovered, expanded, or has an active press. When the pause ends, timers restart with the full lifetime. | While a card is pressed; resuming continues the remaining time |
-| Swipe | Away from the anchored edge (down on bottom groups, up on top groups). Once a vertical swipe starts, only vertical displacement counts. Release dismisses at 20 px or above 0.11 px/ms. | Up; 32 pt, or 12 pt at 600 pt/s; dragging down moves a quarter as far |
-| Top obstruction | Inline `top` on top groups, 220 ms | The whole stack translates, 220 ms |
+| Position | Per toast or toaster; default bottom-right. At viewport widths up to `600 px`, every position uses a horizontally centered lane with equal insets of at least `16 px`, enlarged equally to respect horizontal safe areas. The top or bottom anchor still applies. | Always top-centre |
+| Stack | Newest in front, 3 visible, `10 px` gap, depth scale `1 - 0.05 * i` with back bodies faded. Hover or tap to expand multiple cards. An outside press clears tap expansion. | Newest in front, 3 visible, `10 pt/dp` peek, depth scale `1 - 0.05 * i` with collapsed back heights matched to front card and back bodies faded (`240 ms`). Tap stack to expand; an outside tap passes through and collapses the stack. |
+| Card | Fills the available lane up to `356 px` at every viewport width, `12 px 16 px` surface padding plus a `4 px` content inset, `12 px` radius + `1 px` outer ring (`box-shadow`) + `0 4 12 / 8%` and `0 1 3 / 4%` shadows (dark: `0 6 20 / 45%` and `0 1 3 / 30%`), corner close button revealed by mouse/pen hover or keyboard focus and absent on a loading card | Content box from `contentWidth` plus `16 pt/dp` padding. Caps outer width at `596 pt/dp` and fits the available area with at least `16 pt/dp` side insets in standard window sizes. Uses a `16 pt/dp` continuous radius + `1 px` hairline ring in the configured border color. iOS draws the ring outside the card (as Web's `0 0 0 1px`) and two shadows, as Web: `0 4 r6 / 8%` + `0 1 r1.5 / 4%` on light cards, `0 6 r10 / 45%` + `0 1 r1.5 / 30%` on dark ones; with one soft shadow and an inner border the back cards of a collapsed stack read as grey bands without an edge. Android keeps its elevation |
+| Enter / exit | Unit-mass spring (`460/36`) with `0.96 -> 1` scale + `220 ms` ease-out opacity; horizontal swipe exit slides off-side (`200 ms` `cubic-bezier(0.32, 0.72, 0, 1)`, scale `0.98`, opacity `0`); a touch stack dismissal leaves past the anchored edge with the same curve (see stack gestures); non-interactive exit (`timeout`, `programmatic`, `close`) dissolves gently (`190 ms` `cubic-bezier(0.2, 0, 0, 1)`: front/expanded drifts `16 px` toward the anchored edge and scales to `0.95`; collapsed back drifts `12 px` and scales to `0.90`) | Unit-mass spring (`460/36`) with `0.96 -> 1` scale + `220 ms` ease-out opacity; horizontal swipe exit slides off-side (`200 ms` `cubic-bezier(0.32, 0.72, 0, 1)`, scale `0.98`, opacity `0`); a stack dismissal leaves past the top edge with the same curve (see stack gestures); non-interactive exit (`timeout`, `programmatic`) dissolves gently (`190 ms` `cubic-bezier(0.2, 0, 0, 1)`: front/expanded drifts `-16 pt/dp` and scales to `0.95`; collapsed back drifts `-12 pt/dp` and scales to `0.90`) |
+| Message status entrance & settle | Tile at `110 ms` (`620/50` spring), glyph pop at `155 ms` (`920/40` spring), `180 ms` stroke draw at `210 ms` (~`390 ms` total); settle crossfades text/actions over `160 ms` `cubic-bezier(0.2, 0, 0, 1)` (`translateY 3 -> 0`). A plain `icon` or `image` that replaces a `spinner` (or a `loading` status) under a new generation pops in instead: scale `0.6 -> 1` on the glyph spring with opacity over `160 ms`, and the text crossfades the same way. Plain icons do not animate on entrance or on redraws without a loading predecessor. | Same spring parameters, stroke draw, tile bump/tint, and `160 ms` content crossfade (`CASpringAnimation` on iOS, analytical spring step response on Android), including the plain-icon pop after loading |
+| `close` reported | `200 ms` after the exit starts, or immediately with reduced motion | `220 ms` after the exit starts, or immediately with reduced motion |
+| Timer pause | While the stack is hovered, expanded, or has an active press. When the pause ends, timers restart with the full lifetime. | While a card is pressed or the stack is expanded; resuming continues the remaining time |
+| Swipe | Mouse and pen: horizontal (left or right) across all viewports. Once a horizontal swipe starts (`|dx| > |dy|`), only horizontal displacement counts and opacity attenuates down to `0.35`. Release dismisses at `64 px`, or `20 px` at `0.5 px/ms`, exiting to the dragged side while remaining cards promote vertically on the card spring. Touch: the stack gestures below, with the anchored edge of the card's lane (top or bottom) as the dismiss direction. | The stack gestures below, with the top edge as the dismiss direction. Horizontal: front card (collapsed) or any visible card (expanded); `64 pt/dp`, or `20 pt/dp` at `500 pt/dp/s`; card follows 1:1 on X with opacity attenuating down to `0.35`; exits to the dragged side (`200 ms`) while remaining cards promote vertically on the card spring; settle-back uses the card spring |
+| Top obstruction | Top groups animate the inset in 220 ms | Cards translate within the full-window touch stage, 220 ms |
 | Reduced motion | Transitions off (media query) | Every animation is instant |
 
-On Web, the card captures the pointer after recognizing a swipe. Ordinary
+#### Stack gestures (Implemented; runtime verified on simulators before the 2026-11-27 card geometry and the 2026-11-30 fixes below; Web touch device run pending)
+
+A banner moves off toward the edge it is anchored to, and a list item moves
+off sideways. A collapsed stack, including a single toast, is handled as one
+banner. An expanded stack is a list. The direction therefore follows the
+expanded state, which the user changes, and never the number of toasts,
+which changes on its own. These gestures apply to iOS, Android and touch input
+on Web. Web mouse and pen input keeps the horizontal swipe only, since hovering
+expands a stack before it can be dragged.
+
+The axis locks once the drag passes the start threshold, by the larger of
+`|dx|` and `|dy|`. The direction toward the anchored edge is the "dismiss
+direction" (up for a top anchor, down for a bottom anchor).
+
+| Stack state | Toward the anchored edge | Away from the anchored edge | Horizontal |
+| --- | --- | --- | --- |
+| Collapsed, one or more toasts | Every active card in the stack follows 1:1. Release dismisses all of them at `45` (Sonner's swipe threshold), or `20` at `500 /s` moving toward the edge. | Rubber band (`1 - 1/(d·0.55/dim + 1)`, `dim 70`), back cards spreading `35%` more per depth (up to two). Release at `40`, or at `500 /s` away from the edge, expands a stack of two or more cards. A single toast settles back. | Front card only, as before |
+| Expanded | Every visible card follows at half the drag distance. Release at `50`, or at `500 /s`, collapses the stack. | Rubber band (`dim 30`), settles back | The dragged card, as before |
+
+- A stack dismissal reports `dismiss('swipe')`, then `close('swipe')`, for
+  every card that was active when the drag began, newest first. Cards shown
+  during the drag are not part of it.
+- Each dismissed card keeps its depth scale and, for collapsed back cards,
+  its faded body, and moves past the anchored edge using the swipe exit curve
+  (`200 ms` `cubic-bezier(0.32, 0.72, 0, 1)`, opacity to `0`). The group
+  leaves together, so no card moves into the front slot during the exit.
+- Movement against the locked direction is damped with the same rubber band
+  (`dim 30`) and never dismisses.
+- While a card is being dragged, toasts shown for the first time wait. They
+  enter once the drag ends, after any dismissal it caused, so a new card
+  never takes the dragged card's slot mid-gesture. Updates, redraws and
+  dismissals of cards already on screen still apply at once. A deferred
+  toast hidden before the drag ends reports `close('programmatic')` without
+  being drawn.
+- Lifetimes stay paused during the drag because the card is pressed.
+- Only cards that accept swipes start a drag: the front card of a collapsed
+  stack and every visible card of an expanded stack. A touch on a collapsed
+  back card still only expands the stack.
+- On Android the actions of a hidden or collapsed back card cannot take
+  keyboard focus.
+- One drag at a time. A card whose drag is refused because another card owns
+  one stays a press for the rest of its gesture and never moves or ends the
+  owner's drag. On Android a second finger on the dragged card cancels the
+  drag (the cards settle) and the rest of that gesture neither drags nor taps.
+- A release ends the slot's drag state before the presenter handles it, and
+  deferred toasts enter on the next main-thread turn, so a release raised from
+  inside a layout pass never re-enters it.
+- A vertical drag offset is kept in window units and reprojected whenever a
+  card's slot scale changes mid-drag (pane rescale), as horizontal drags are.
+- A card closed in code or moved to another lane during a stack drag leaves
+  the drag: its offset is released and it plays its own exit. If a dismissed
+  card's callback shows a later card of the same drag again, the new toast
+  stays and only the cards still on their original generation leave.
+- Web: the exit keeps what the stack showed at release. Cards past the
+  visible three stay transparent, and collapsed back cards keep their rendered
+  height while the front card leaves. A sideways swipe ended by blur or
+  removal still lets deferred toasts in. A successful touch collapse also
+  clears a parked mouse hover, so the stack collapses; the next mouse move can
+  expand it again.
+
+In a browser viewport that reports two segments along an axis, a left or right
+anchor chooses the matching side and a centered anchor chooses the leading
+segment in the document's current computed text direction. Top and bottom
+anchors choose the corresponding row of segments.
+Web positions that resolve to the same lane share a stack. Moving a card
+between lanes remeasures its content at the destination width. In Android
+windows that report a separating display feature, the toaster chooses the
+wider side of a vertical fold, using the leading side for ties, and the upper
+side of a horizontal fold. The native anchor remains
+top-center within that area. iOS and windows with no reported separator use the
+available window bounds. Insets, resizing and posture changes recalculate the
+placement without restarting toast lifetimes. On Web and Android, a
+horizontal fold limits the settled stack to the space between its anchor
+(after any obstruction shift) and the hinge-facing edge of its pane. If the
+stack exceeds this budget, its cards and gaps scale together so every action
+stays in the pane. On Web, cards with no remaining pane space are excluded
+from pointer input, keyboard focus and the accessibility tree until space returns.
+
+A single message action (right-aligned, no margins) takes the title row
+only in room the text leaves empty, measured at layout time on every
+platform: the action is at most `128` wide (Android Snackbar's inline limit),
+the text column beside it is at least `120`, the first text (title, or the
+message when there is no title) stays on one line beside it, and the message
+takes no more lines than it does without the action. Text is measured without its
+`numberOfLines` clamp, so a clamp never hides extra wrapping, and a card with
+no title or message never puts its action in the title row. It is centred on the first text
+line and reaches into the content inset. Otherwise it stays in the lower row.
+Notification actions always use the lower row. Buttons keep the caller's
+padding and radius in either place. Disabled actions keep their configured
+opacity through settlement. Touch input gets a hit area centred on each
+action: `44` tall on iOS and coarse-pointer Web, `48 dp` on Android, at least
+`44` wide, and only `2` wider than the action so neighbours `8` apart never
+overlap. iOS routes these touches through the clipped content box; Android
+routes them through one card-level `TouchDelegate`; Web uses a pseudo-element
+(clipped by the content box when the action sits at its edge). The previous
+character-count rule (label ≤ 16, message ≤ 72, text column ≥ 96) and the
+content-height-cap exception are removed.
+
+Native collapsed back cards accept taps in their visible bounds to expand
+the stack. Movement past the drag threshold does not expand a back card.
+On all platforms, a swipe is cancelled when the card loses swipe eligibility. The
+front card exposes an accessibility action to expand a collapsed stack. On
+iOS the expansion control is a separate accessibility element alongside the
+front card's visible text, links and action buttons. Its focus frame uses
+the visible part of the status icon or badge, or the card's leading inset
+if the icon or badge is absent or fully clipped. Removing a toast clears
+its press and timer before synchronizing survivors.
+
+The Web close control stays keyboard- and screen-reader-accessible on
+visible toasts on touch browsers. The hidden control is transparent to
+pointer input. Cards beyond the display limit are excluded from focus and
+the accessibility tree until they become visible. While the stack is
+collapsed, the hidden bodies of back cards are also excluded. After the
+stack layout updates, focus on a lane that no longer contains active cards
+follows its cards to a destination lane. Focus inside a newly collapsed body
+moves to its visible shell if focus has stayed with the toast. The shell keeps its
+close button accessible. Enabling Reduce Motion
+finalizes mounted status animations and keeps loading rings static. On Web
+it also completes in-flight exits with their original dismissal reasons.
+Restoring motion resumes the loading ring. iOS action buttons use
+color-only press feedback while motion reduction is active.
+
+On Web, the card, tile and glyph springs are generated from the shared
+`TOAST_MOTION` spring definitions via `springToCssLinear`. Stroke reveal and
+the result tile bump (`[1, 1.07, 1]` over `260 ms`) use
+`cubic-bezier(0, 0, 0.58, 1)`, the outgoing glyph uses `90 ms`
+`cubic-bezier(0.42, 0, 1, 1)`, and tile/glyph colors transition over `140 ms`
+with `cubic-bezier(0.4, 0, 0.2, 1)`. The status loading ring completes one
+turn every `850 ms` on every platform.
+
+On Web, the card captures the pointer after recognizing a swipe. Flick speed
+uses input event timestamps from the last 80 ms, including movement before
+the swipe locks. Android measures both swipe velocity and displacement in
+window coordinates. While an eligible Android card is held during a pane
+resize, its visible horizontal displacement continues to match the input.
+The short flick must be moving toward its exit side on every platform.
+Holding the card still and then moving it slowly below the
+distance threshold settles it back in place. Ordinary
 clicks and taps activate the pressable row, buttons, or links through their
 own handlers. Each press ends independently on release or cancellation.
 Card removal, reuse, or repositioning clears its presses, and window blur
@@ -1394,13 +1665,51 @@ Divergences from the renderers replaced:
 
 ### Verification
 
+- 2026-11-30 (OK-67971), source and unit level only: the stack gestures
+  were merged onto the redesigned card, the review findings above were
+  fixed, the collapsed-stack dismiss distance became `45`, and plain icons
+  pop in after loading. Jest passes (181 tests, including new cases for the
+  Web fixes and the plain-icon settle), the Chromium suite passes (26), and
+  the iOS card sources typecheck with `swiftc -typecheck`. The iOS toaster
+  (imports React) and all Android sources were not compiled; no device or
+  simulator run covers these changes yet.
+- 2026-11-27 card redesign (OK-67971), source-complete only: the Chromium
+  suite `tests/browser/overlayToast.test.cjs` passes (26 tests, updated for
+  the new geometry and title-row rule) and the iOS sources typecheck with
+  `swiftc -typecheck`. Android sources and the updated
+  `NativeOverlayToastCardLayoutTest` were not compiled. No device or
+  simulator run covers the new geometry, title-row rule or touch areas yet.
+
+- Stack gestures (2026-11-26): built into app-monorepo and run on an iPhone
+  17 Pro simulator (iOS 26.0) with injected swipes and toasts shown through
+  `$Toast` over Metro's inspector. Verified: a single toast dismissed by an
+  upward swipe; pulling a collapsed stack of three down expanded it; a
+  horizontal swipe on the expanded middle card closed only that card; pushing
+  the expanded stack up collapsed it without closing any card; a slow 30 pt
+  push settled back; an upward swipe on a collapsed stack closed every card
+  together; a toast shown 0.8 s into that swipe entered after release and
+  stayed. The same seven cases passed in app-monorepo on a Pixel 7 emulator
+  (Android API 35, 420 dpi) with `adb shell input swipe`; the APK's dex was
+  checked for the new drag classes first. Web touch cases are covered by
+  `overlayToast.web.test.ts`; Android axis locking by
+  `NativeOverlayToastCardLayoutTest`. Not exercised yet: a touch browser,
+  physical devices, VoiceOver/TalkBack, reduced motion, iPad, tablets and
+  foldables, and the top obstruction shift.
+- The shared toast geometry was checked with the same specs in Chromium,
+  in a UIKit harness on iPhone 16 (iOS 26.0), and through the Fabric toaster
+  host on Pixel 7 (Android API 35). The cases cover light and dark card
+  styling, inline and lower-row action placement, and the expanded stack.
+  The native harnesses exercise their respective renderers in isolation
+  from the OneKey app.
 - Web: `src/__tests__/overlayToast.web.test.ts` covers the store and the DOM
   renderer. In app-monorepo, 13 scenarios in three captures (wide dark, narrow
   dark, wide light) matched the previous renderer's card boxes, text line
   rects, icon and button boxes and computed styles within 0.5 px.
 - Web pointer regression: `tests/browser/overlayToast.test.cjs` exercises
   browser-generated mouse clicks, touch taps, mixed input, and swipes in
-  Chromium. Run from the package with `node --test tests/browser/overlayToast.test.cjs`.
+  Chromium. Status motion checks in the suite cover ordered entrance, stroke
+  direction, same-id settlement, redraw, cancellation, and reduced motion.
+  Run from the package with `node --test tests/browser/overlayToast.test.cjs`.
   Make `esbuild` and `playwright-core` available via `NODE_PATH` or the local
   install, and set `CHROMIUM_EXECUTABLE_PATH` if using a system Chrome.
 - iOS: built into app-monorepo and run on an iPhone 17 Pro simulator (iOS

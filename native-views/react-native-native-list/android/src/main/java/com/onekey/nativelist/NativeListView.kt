@@ -210,7 +210,22 @@ class NativeListView(
   var keyboardDismissMode = NativeListKeyboardDismissMode.NONE
   var keyboardShouldPersistTaps = NativeListKeyboardShouldPersistTaps.NEVER
   private val density = resources.displayMetrics.density
+  private var userScrollEnabled = true
   private val recyclerView = object : RecyclerView(context) {
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
+      (userScrollEnabled || event.actionMasked == MotionEvent.ACTION_CANCEL) &&
+        super.onInterceptTouchEvent(event)
+
+    override fun onTouchEvent(event: MotionEvent): Boolean =
+      (userScrollEnabled || event.actionMasked == MotionEvent.ACTION_CANCEL) &&
+        super.onTouchEvent(event)
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean =
+      userScrollEnabled && super.onGenericMotionEvent(event)
+
+    override fun fling(velocityX: Int, velocityY: Int): Boolean =
+      userScrollEnabled && super.fling(velocityX, velocityY)
+
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
       if (isLayoutSuppressed) {
         setMeasuredDimension(measuredWidth, measuredHeight)
@@ -2104,6 +2119,7 @@ class NativeListView(
   private val actionAnchorInstanceId = UUID.randomUUID().toString()
   private var actionAnchorCounter = 0L
   private var actionAnchor: ActionAnchorRecord? = null
+  private var contextMenu: ContextMenuRecord? = null
   private var lastLayoutWidth = -1
   private var lastLayoutHeight = -1
   private var lastLayoutDirection = layoutDirection
@@ -2164,6 +2180,9 @@ class NativeListView(
         }
       }
     }
+    refreshLayout.setOnChildScrollUpCallback { _, _ ->
+      !userScrollEnabled || recyclerView.canScrollVertically(-1)
+    }
     refreshLayout.addView(
       recyclerView,
       LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
@@ -2204,6 +2223,7 @@ class NativeListView(
     adapter.onRowPress = ::handleRowPress
     adapter.onAction = ::handleAction
     adapter.onBindingInvalidated = ::handleBindingInvalidated
+    adapter.onContextMenu = ::showContextMenu
     adapter.checkboxState = ::resolveCheckboxState
     stickyHeaderView.onRowPress = ::handleRowPress
     stickyHeaderView.onAction = ::handleAction
@@ -2242,6 +2262,7 @@ class NativeListView(
           RecyclerView.SCROLL_STATE_DRAGGING -> {
             sectionIndexProgrammaticScroll = false
             invalidateActionAnchor("scroll")
+            dismissContextMenu()
             if (
               keyboardDismissMode == NativeListKeyboardDismissMode.ON_DRAG &&
               (layoutManager.orientation == RecyclerView.HORIZONTAL || pagerGestureIsVertical)
@@ -2274,7 +2295,10 @@ class NativeListView(
         updateSidecarPosition()
         if (structuralTail != null) updateStructuralTailWindow()
         emitScrollPositionThresholdIfNeeded(resync = dx == 0 && dy == 0)
-        if (dx != 0 || dy != 0) invalidateActionAnchor("scroll")
+        if (dx != 0 || dy != 0) {
+          invalidateActionAnchor("scroll")
+          dismissContextMenu()
+        }
         syncSectionIndexToVisibleRows()
         scheduleVisibleEvent()
         checkEndReached()
@@ -2310,7 +2334,14 @@ class NativeListView(
   private fun clickableDescendantAt(view: View, rawX: Int, rawY: Int): View? {
     if (!view.isShown) return null
     val bounds = Rect()
-    if (!view.getGlobalVisibleRect(bounds) || !bounds.contains(rawX, rawY)) return null
+    val origin = IntArray(2)
+    view.getLocationOnScreen(origin)
+    val localX = rawX - origin[0]
+    val localY = rawY - origin[1]
+    if (!view.getLocalVisibleRect(bounds) || !bounds.contains(localX, localY)) return null
+    if (view is NativeListBoundedTableView.Cell) {
+      view.actionAt(localX, localY, bounds)?.let { return it }
+    }
     if (view is ViewGroup) {
       for (index in view.childCount - 1 downTo 0) {
         clickableDescendantAt(view.getChildAt(index), rawX, rawY)?.let { return it }
@@ -2378,6 +2409,8 @@ class NativeListView(
   }
 
   override fun onDetachedFromWindow() {
+    // The menu window must not outlive the host window it was shown from.
+    dismissContextMenu()
     val disclosureId = activeDisclosureTransitionId
     if (structuralTail != null) {
       discardStructuralTail()
@@ -2420,6 +2453,7 @@ class NativeListView(
       return
     }
     invalidateActionAnchor("snapshot")
+    reconcileContextMenu(next.items)
     val previous = config
     val transition = next.structuralTransition
     val isNewTransition = transition != null && transition.id != consumedStructuralTransitionId
@@ -2934,7 +2968,7 @@ class NativeListView(
       pending.forEach { (index, changes) ->
         val previous = nextItems[index]
         marketQuoteOnly = marketQuoteOnly &&
-          previous.type == "market" &&
+          previous.rendererKey == NativeListRendererKey.MARKET &&
           changes.keys().asSequence().all(MARKET_QUOTE_FIELDS::contains)
         val merged = NativeListItem.parse(mergeRow(previous.json, changes))
         marketQuoteOnly = marketQuoteOnly && hasSameMarketMetricStructure(previous, merged)
@@ -2947,6 +2981,7 @@ class NativeListView(
       return
     }
     if (!marketQuoteOnly) invalidateActionAnchor("snapshot")
+    reconcileContextMenu(nextItems)
     val next = current.copy(items = nextItems, selectedKeys = selected)
     if (structuralTail != null && updatePrefixTailSnapshot(current, next)) return
     val heldTailEpoch = if (structuralTail != null) holdStructuralTailUntilListCommit() else null
@@ -3416,6 +3451,29 @@ class NativeListView(
       manager.width - manager.paddingLeft - manager.paddingRight
     }
 
+  fun setUserScrollEnabled(enabled: Boolean) {
+    if (userScrollEnabled == enabled) return
+    userScrollEnabled = enabled
+    if (!enabled) {
+      val wasRefreshing = refreshLayout.isRefreshing
+      val now = SystemClock.uptimeMillis()
+      val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+      refreshLayout.dispatchTouchEvent(cancel)
+      if (sectionIndexScrubbing) sectionIndexView.dispatchTouchEvent(cancel)
+      cancel.recycle()
+      recyclerView.stopScroll()
+      recyclerView.stopNestedScroll(ViewCompat.TYPE_TOUCH)
+      recyclerView.stopNestedScroll(ViewCompat.TYPE_NON_TOUCH)
+      // SwipeRefreshLayout may accept a pending pull while ending nested scroll.
+      // Cancel only that newly accepted refresh before its animation can notify.
+      if (!wasRefreshing && refreshLayout.isRefreshing) {
+        refreshLayout.isRefreshing = false
+      }
+      finishSectionIndexInteraction(immediately = true)
+    }
+    sectionIndexView.isEnabled = enabled
+  }
+
   fun setRefreshing(refreshing: Boolean) {
     refreshLayout.isRefreshing = refreshing
     config = config?.copy(refreshing = refreshing)
@@ -3470,6 +3528,7 @@ class NativeListView(
     stopReorderRelayoutLoop()
     invalidateActionAnchor("destroy")
     actionAnchor = null
+    dismissContextMenu()
     pendingScrollRequest = null
     visibleEventScheduled = false
     layoutManager.onChildLaidOut = null
@@ -3646,6 +3705,7 @@ class NativeListView(
   }
 
   private fun selectSectionIndex(index: Int, interacting: Boolean) {
+    if (!userScrollEnabled) return
     val entry = sectionIndexEntries.getOrNull(index) ?: return
     val changed = sectionIndexView.activeIndex != index
     sectionIndexScrubbing = interacting
@@ -3937,6 +3997,87 @@ class NativeListView(
     item.sectionKey?.let { payload.put("sectionKey", it) }
     origin?.let(::createActionAnchor)?.let { payload.put("anchor", it) }
     emit(ROW_ACTION, payload)
+  }
+
+  private class ContextMenuRecord(
+    val popup: NativeListContextMenuPopup,
+    val rowKey: String,
+    val rendererKey: NativeListRendererKey,
+    val ownerRow: WeakReference<NativeListRendererRowView>,
+  )
+
+  /** Opens a row's native context menu; false leaves the long press unhandled. */
+  private fun showContextMenu(
+    item: NativeListItem,
+    origin: NativeListActionOrigin,
+    touchXOnScreen: Float,
+  ): Boolean {
+    if (disposed || !isAttachedToWindow || !isOriginValid(origin)) return false
+    val current = config ?: return false
+    val actions = nativeListContextMenuActions(item)
+    // A row whose own long press starts a reorder keeps that gesture.
+    if (actions.isEmpty() ||
+      (current.reorderable && !current.reorderFromHandleOnly && item.isReorderable)) return false
+    dismissContextMenu()
+    invalidateActionAnchor("rebind")
+    val row = origin.ownerRowView
+    val location = IntArray(2).also(row::getLocationOnScreen)
+    val rowOnScreen = Rect(location[0], location[1], location[0] + row.width, location[1] + row.height)
+    val ownerRow = row as? NativeListRendererRowView
+    val popup = NativeListContextMenuPopup(
+      this,
+      current.theme,
+      fonts,
+      actions,
+      onSelect = { actionKey -> performContextMenuAction(item.key, actionKey) },
+      onDismissed = { closed ->
+        val record = contextMenu
+        if (record != null && record.popup === closed) {
+          contextMenu = null
+          record.ownerRow.get()?.setContextMenuOpen(false)
+        }
+      },
+    )
+    contextMenu = ContextMenuRecord(popup, item.key, item.rendererKey, WeakReference(ownerRow))
+    ownerRow?.setContextMenuOpen(true)
+    popup.show(rowOnScreen, touchXOnScreen)
+    return true
+  }
+
+  /** The row can change while its menu is open; only an entry it still offers enabled emits. */
+  private fun performContextMenuAction(rowKey: String, actionKey: String) {
+    if (disposed) return
+    val item = config?.items?.firstOrNull { it.key == rowKey } ?: return
+    val offered = nativeListContextMenuActions(item).any {
+      it.opt("actionKey") == actionKey && !it.optBoolean("disabled", false)
+    }
+    if (offered) handleAction(item, actionKey, null, null)
+  }
+
+  /**
+   * Data updates keep an open menu while its row still offers one through the same renderer;
+   * a removed row, a row that no longer offers a menu, or a renderer change closes it. This runs
+   * before `config` takes the update, so a choice still waiting for the menu to leave is dropped:
+   * running it here would check it against the rows being replaced.
+   */
+  private fun reconcileContextMenu(items: List<NativeListItem>) {
+    val record = contextMenu ?: return
+    val item = items.firstOrNull { it.key == record.rowKey }
+    if (item == null || item.rendererKey != record.rendererKey ||
+      nativeListContextMenuActions(item).isEmpty()) {
+      takeContextMenu()?.cancel()
+    }
+  }
+
+  private fun dismissContextMenu() {
+    takeContextMenu()?.dismiss(animated = false)
+  }
+
+  private fun takeContextMenu(): NativeListContextMenuPopup? {
+    val record = contextMenu ?: return null
+    contextMenu = null
+    record.ownerRow.get()?.setContextMenuOpen(false)
+    return record.popup
   }
 
   private fun createActionAnchor(origin: NativeListActionOrigin): JSONObject? {

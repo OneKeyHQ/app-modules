@@ -1,6 +1,6 @@
 {
   "name": "@onekeyfe/react-native-bundle-update",
-  "version": "6.8.0-1",
+  "version": "6.9.0-1",
   "description": "Native JavaScript bundle download, verification and version management for OneKey",
   "main": "./lib/commonjs/index.js",
   "types": "./lib/typescript/module/src/index.d.ts",
@@ -111,7 +111,7 @@
     "typescript": "^5.9.2"
   },
   "peerDependencies": {
-    "@onekeyfe/react-native-bundle-crypto": "6.8.0-1",
+    "@onekeyfe/react-native-bundle-crypto": "6.9.0-1",
     "@onekeyfe/react-native-native-logger": "*",
     "react": "*",
     "react-native": "*",
@@ -199,7 +199,7 @@
   },
   "module": "./lib/module/index.js",
   "dependencies": {
-    "@onekeyfe/react-native-range-downloader": "6.8.0-1",
+    "@onekeyfe/react-native-range-downloader": "6.9.0-1",
     "adm-zip": "0.6.1",
     "openpgp": "5.11.3",
     "semver": "7.5.4"

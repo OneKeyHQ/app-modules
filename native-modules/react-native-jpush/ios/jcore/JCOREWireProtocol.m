@@ -1,6 +1,7 @@
 #import "JCOREWireProtocol.h"
 #import "JCOREConfiguration.h"
 #import "JCORECrypto.h"
+#import <stdatomic.h>
 #if __has_include(<UIKit/UIKit.h>)
 #import <UIKit/UIKit.h>
 #endif
@@ -9,6 +10,9 @@ static NSString *const kJCOREReportRsaPublicKey =
     @"MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCGHnOJjf1yD7SOWt0w4q5ZqER+VMOTJ9oPh+"
     @"9TNgW8WpXwCklSLxFDM46eHWzT2TV46gZ0A6xTNVHKX4zAW621jfb6qzljTvwzM5Cxa5n2440kU8HF/"
     @"EDu04yqUpWCsNXs+jQD4R2gjGE203LW87fBivmfq0mxPvIR94UdKf10YQIDAQAB";
+
+static const NSUInteger kJCoreMaxFrameLength = 0x7FFF;
+static const NSUInteger kJCoreClientHeaderLength = 24;
 
 static void JCoreAppendUInt8(NSMutableData *data, uint8_t value) {
     [data appendBytes:&value length:sizeof(uint8_t)];
@@ -167,6 +171,8 @@ static NSString *JCoreReadString(NSData *data, NSUInteger *offset) {
         } else {
             [JCOREConfiguration shared].lastRegisterSeed = seedOrSid;
         }
+    } else if (command == JCOREWireCommandLogin) {
+        seedOrSid = 0;
     }
 
     uint64_t encryptionSeed = (command == JCOREWireCommandRegister || packetUid == 0)
@@ -176,11 +182,11 @@ static NSString *JCoreReadString(NSData *data, NSUInteger *offset) {
     NSData *encryptedBody = [self encryptBodyData:(bodyData ?: [NSData data])
                                          withSeed:encryptionSeed
                                         algorithm:effectiveAlg];
-    if (encryptedBody == nil) {
+    if (encryptedBody == nil || encryptedBody.length > kJCoreMaxFrameLength - kJCoreClientHeaderLength) {
         return nil;
     }
 
-    uint16_t totalLength = (uint16_t)(24 + encryptedBody.length);
+    uint16_t totalLength = (uint16_t)(kJCoreClientHeaderLength + encryptedBody.length);
     NSMutableData *packet = [NSMutableData dataWithCapacity:totalLength];
     JCoreAppendUInt16(packet, (uint16_t)(totalLength | 0x8000));
     JCoreAppendUInt8(packet, version);
@@ -570,8 +576,8 @@ static NSString *JCoreReadString(NSData *data, NSUInteger *offset) {
     JCoreAppendString(body, clientString);       // 3. client
     JCoreAppendString(body, tokenString);        // 4. token
     JCoreAppendString(body, advertisingString);  // 5. advertising
-    JCoreAppendUInt8(body, config.buildType);    // 6. buildType (0=debug, 1=release)
-    JCoreAppendUInt8(body, config.apsType);      // 7. apsType (0=dev, 1=prod)
+    JCoreAppendUInt8(body, config.buildType);    // 6. buildType (1=debug, 2=release)
+    JCoreAppendUInt8(body, config.apsType);      // 7. apsType (1=dev, 2=prod)
     JCoreAppendUInt8(body, 1);                   // 8. platform (1=iOS)
     JCoreAppendString(body, deviceString);       // 9. device ("1$${deviceID}")
     JCoreAppendUInt32(body, 1);                  // 10. integrateBusiness (1=push)
@@ -642,25 +648,80 @@ static NSString *JCoreReadString(NSData *data, NSUInteger *offset) {
 
 #pragma mark - Login (cmd = 1, ver = 27)
 
-+ (NSData *)buildLoginPayloadWithPassword:(NSString *)password
-                                  appKey:(NSString *)appKey {
-    uint8_t appState = 1;
+static _Atomic uint8_t sJCoreCachedWireAppState = 1;
+
 #if __has_include(<UIKit/UIKit.h>)
-    __block UIApplicationState state;
-    void (^readState)(void) = ^{
-        state = UIApplication.sharedApplication.applicationState;
-    };
-    if (NSThread.isMainThread) {
-        readState();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), readState);
-    }
+static uint8_t JCoreWireAppStateFromUIApplicationState(UIApplicationState state) {
     if (state == UIApplicationStateInactive) {
-        appState = 0;
-    } else if (state == UIApplicationStateBackground) {
-        appState = 2;
+        return 0;
+    }
+    if (state == UIApplicationStateBackground) {
+        return 2;
+    }
+    return 1;
+}
+
+static void JCoreInstallApplicationStateObserversIfNeeded(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            atomic_store(&sJCoreCachedWireAppState, 1);
+        }];
+        [center addObserverForName:UIApplicationWillResignActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            atomic_store(&sJCoreCachedWireAppState, 0);
+        }];
+        [center addObserverForName:UIApplicationWillEnterForegroundNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            atomic_store(&sJCoreCachedWireAppState, 0);
+        }];
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+            atomic_store(&sJCoreCachedWireAppState, 2);
+        }];
+    });
+}
+#endif
+
++ (void)refreshCachedApplicationState {
+#if __has_include(<UIKit/UIKit.h>)
+    JCoreInstallApplicationStateObserversIfNeeded();
+    if ([NSBundle mainBundle].bundleIdentifier.length == 0) {
+        return;
+    }
+    void (^sampleState)(void) = ^{
+        atomic_store(&sJCoreCachedWireAppState,
+                     JCoreWireAppStateFromUIApplicationState(UIApplication.sharedApplication.applicationState));
+    };
+    if ([NSThread isMainThread]) {
+        sampleState();
+    } else {
+        // Avoid dispatch_sync to main from background queues (e.g. TCP session queue).
+        dispatch_async(dispatch_get_main_queue(), sampleState);
     }
 #endif
+}
+
++ (NSData *)buildLoginPayloadWithPassword:(NSString *)password
+                                  appKey:(NSString *)appKey {
+#if __has_include(<UIKit/UIKit.h>)
+    JCoreInstallApplicationStateObserversIfNeeded();
+    if ([NSThread isMainThread] && [NSBundle mainBundle].bundleIdentifier.length > 0) {
+        atomic_store(&sJCoreCachedWireAppState,
+                     JCoreWireAppStateFromUIApplicationState(UIApplication.sharedApplication.applicationState));
+    }
+#endif
+    uint8_t appState = atomic_load(&sJCoreCachedWireAppState);
     return [self buildLoginPayloadWithPassword:password appKey:appKey appState:appState];
 }
 
@@ -812,8 +873,13 @@ static NSString *JCoreReadString(NSData *data, NSUInteger *offset) {
     envelope.messageId = msgId;
     envelope.content = content;
     if (content.length > 0) {
-        NSArray<NSString *> *segments = [content componentsSeparatedByString:@"\n"];
-        NSString *jsonCandidate = segments.lastObject ?: content;
+        NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+        NSString *jsonCandidate = [content stringByTrimmingCharactersInSet:whitespace];
+        for (NSUInteger headerLines = 0; headerLines < 2 && ![jsonCandidate hasPrefix:@"{"]; headerLines++) {
+            NSRange newline = [jsonCandidate rangeOfString:@"\n"];
+            if (newline.location == NSNotFound) break;
+            jsonCandidate = [[jsonCandidate substringFromIndex:NSMaxRange(newline)] stringByTrimmingCharactersInSet:whitespace];
+        }
         NSData *jsonData = [jsonCandidate dataUsingEncoding:NSUTF8StringEncoding];
         id parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
         if ([parsed isKindOfClass:[NSDictionary class]]) {
@@ -831,8 +897,14 @@ static NSString *JCoreReadString(NSData *data, NSUInteger *offset) {
     JCoreAppendUInt16(body, statusCode);
     JCoreAppendUInt8(body, messageType);
     JCoreAppendUInt64(body, messageId);
-    if (msgData != nil) {
-        JCoreAppendString(body, msgData);
+    NSUInteger metadataLength = [msgData lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (metadataLength > 0 && metadataLength <= kJCoreMaxFrameLength) {
+        NSUInteger extendedLength = body.length + sizeof(uint16_t) + metadataLength;
+        // AES and SM4 CBC both add a full PKCS padding block at aligned lengths.
+        NSUInteger encryptedLength = (extendedLength / 16 + 1) * 16;
+        if (kJCoreClientHeaderLength + encryptedLength <= kJCoreMaxFrameLength) {
+            JCoreAppendString(body, msgData);
+        }
     }
     return body;
 }

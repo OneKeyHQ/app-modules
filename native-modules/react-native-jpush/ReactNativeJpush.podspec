@@ -24,6 +24,10 @@ Pod::Spec.new do |s|
 
   s.exclude_files = "ios/tests/**/*"
 
+  s.resource_bundles = {
+    "ReactNativeJpushPrivacyInfo" => ["ios/PrivacyInfo.xcprivacy"],
+  }
+
   s.public_header_files = [
     "ios/include/*.h",
     "ios/jcore/*.h",

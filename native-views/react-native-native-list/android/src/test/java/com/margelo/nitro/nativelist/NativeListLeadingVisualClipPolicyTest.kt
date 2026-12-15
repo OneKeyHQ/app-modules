@@ -41,4 +41,13 @@ class NativeListLeadingVisualClipPolicyTest {
       },
     )
   }
+
+  // Dark Market rows inset a bordered image by 1px; its clip must use the
+  // concentric inner radius on that inset box, or a circle keeps flat sides.
+  @Test
+  fun borderedImageClipUsesTheConcentricInnerRadius() {
+    assertEquals(15f, nativeListInsetClipRadius(16f, 1), 0f)
+    assertEquals(16f, nativeListInsetClipRadius(16f, 0), 0f)
+    assertEquals(0f, nativeListInsetClipRadius(0.5f, 1), 0f)
+  }
 }

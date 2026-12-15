@@ -72,6 +72,34 @@ final class NativeListAccessoryStackTests: XCTestCase {
     XCTAssertTrue(stack.hitTest(radio.center, with: nil) === radio)
   }
 
+  func testActionRowKeepsBothBadgesAndUpdatesTheStandaloneCheckbox() throws {
+    let cell = NativeListActionCell(frame: CGRect(x: 0, y: 0, width: 320, height: 44))
+    let item = try NativeListItem(data: [
+      "key": "action",
+      "type": "action",
+      "title": "Select",
+      "actionKey": "open",
+      "checkbox": ["kind": "checkbox", "state": "unchecked"],
+      "trailing": [
+        ["kind": "badge", "text": "New"],
+        ["kind": "badge", "text": "Local"],
+      ],
+    ])
+    cell.bind(
+      item: item, theme: nil, layout: "linear", selected: false,
+      checkboxState: { _, _, fallback in fallback }, fonts: NativeListFontFamilies())
+
+    let stack = try XCTUnwrap(cell.root.arrangedSubviews.last as? NativeListAccessoryStack)
+    let controls = stack.arrangedSubviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+    let badges = controls.filter { !$0.isUserInteractionEnabled }
+    XCTAssertEqual(badges.compactMap(\.currentTitle), ["New", "Local"])
+    let checkbox = try XCTUnwrap(controls.first(where: \.isUserInteractionEnabled))
+    XCTAssertNil(checkbox.image(for: .normal))
+    cell.bindSelectionContent(item, checkboxState: { _, _, _ in "checked" })
+    XCTAssertNotNil(checkbox.image(for: .normal))
+    XCTAssertTrue(badges.allSatisfy { !$0.isHidden })
+  }
+
   func testRebindRestoresTouchOwnershipOfTheReusedButton() throws {
     let stack = try makeStack(trailing: [["kind": "value", "text": "¥110.42"]])
     let value = try visibleControl(stack)

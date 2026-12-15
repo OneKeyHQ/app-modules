@@ -142,6 +142,7 @@ typedef NS_ENUM(uint8_t, JCOREWireCommand) {
 + (nullable JCORERegisterResponse *)parseRegisterResponse:(JCOREWireFrame *)frame;
 
 // Login (cmd = 1, ver = 27)
++ (void)refreshCachedApplicationState;
 + (NSData *)buildLoginPayloadWithPassword:(NSString *)password
                                    appKey:(NSString *)appKey;
 + (NSData *)buildLoginPayloadWithPassword:(NSString *)password

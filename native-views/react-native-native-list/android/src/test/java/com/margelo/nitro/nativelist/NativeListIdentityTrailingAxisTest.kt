@@ -25,6 +25,8 @@ class NativeListIdentityTrailingAxisTest {
       listOf(d("icon", "RefreshCcwOutline", "refresh"), d("chevron")) to false,
       listOf(d("icon", "PencilOutline", "edit"), d("icon", "DragOutline")) to true,
       listOf(d("icon", "PencilOutline", "edit"), d("drag")) to true,
+      listOf(d("icon", "DeleteOutline", "remove"), d("drag")) to false,
+      listOf(d("icon", "DeleteOutline"), d("drag")) to false,
       listOf(d("icon", "InfoCircleOutline", "edit"), d("drag")) to false,
       listOf(d("value"), d("checkbox")) to true,
       listOf(d("valuePair"), d("icon", "DotVerSolid", "menu"), d("chevron")) to false,
@@ -34,5 +36,17 @@ class NativeListIdentityTrailingAxisTest {
       cases.map { it.second },
       cases.map { nativeListIdentityTrailingIsHorizontal(it.first) },
     )
+  }
+
+  @Test
+  fun explicitDirectionOverridesEveryLegacyPair() {
+    for (icon in listOf("PencilOutline", "DeleteOutline", "InfoCircleOutline")) {
+      val accessories = listOf(
+        NativeListTrailingDescriptor("icon", icon, "action"),
+        NativeListTrailingDescriptor("drag", "", ""),
+      )
+      assertEquals(true, nativeListIdentityTrailingIsHorizontal(accessories, "horizontal"))
+      assertEquals(false, nativeListIdentityTrailingIsHorizontal(accessories, "vertical"))
+    }
   }
 }

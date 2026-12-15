@@ -25,6 +25,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
 @property (nonatomic, assign) uint8_t version;
 @property (nonatomic, assign) NSUInteger policyGeneration;
 @property (nonatomic, strong) NSData *bodyData;
+@property (nonatomic, copy, nullable) NSData *(^buildBody)(void);
 @property (nonatomic, copy, nullable) JCORETcpResponseHandler completion;
 @end
 
@@ -58,6 +59,8 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
 @interface JCORETcpSession () {
     dispatch_queue_t _sessionQueue;
     nw_connection_t _connection;
+    nw_connection_t _receiptDrainConnection;
+    dispatch_group_t _pendingReceipts;
     nw_path_monitor_t _pathMonitor;
     dispatch_source_t _heartbeatTimer;
     dispatch_source_t _connectTimeoutTimer;
@@ -74,9 +77,11 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
     BOOL _connecting;
     BOOL _connected;
     BOOL _loggedIn;
+    BOOL _notifiedConnected;
     BOOL _pushResumeInFlight;
     NSString *_loggedInAppKey;
     BOOL _userDisconnected;
+    BOOL _isInBackground;
     BOOL _initialized;
     NSUInteger _policyGeneration;
     NSUInteger _attemptGeneration;
@@ -84,8 +89,8 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
     NSString *_inFlightVoipTokenHex;
     NSUInteger _deviceTokenReportGeneration;
     NSUInteger _voipTokenReportGeneration;
-    NSString *_lastReportedDeviceTokenHex;
-    NSString *_lastReportedVoipTokenHex;
+    NSString *_lastReportedDeviceTokenKey;
+    NSString *_lastReportedVoipTokenKey;
 }
 @end
 
@@ -145,6 +150,12 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
         if (generation != config.policyGeneration ||
             (config.policyAllowsPush && self->_policyGeneration == generation)) { return; }
         self->_attemptGeneration++;
+        self->_notifiedConnected = NO;
+        self->_lastReportedDeviceTokenKey = nil;
+        self->_lastReportedVoipTokenKey = nil;
+        self->_inFlightDeviceTokenHex = nil;
+        self->_inFlightVoipTokenHex = nil;
+        [self finishReceiptDrainLockedForConnection:self->_receiptDrainConnection];
         [self cancelReconnectTimerLocked];
         if (config.policyAllowsPush) {
             [self discardQueuedRequestsOutsideGenerationLocked:generation];
@@ -153,6 +164,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
         }
         // Stop control is the final write on the old connection; all content is already gated.
         if (generation == config.policyGeneration && config.collectionAuthorized && config.pushStopped &&
+            [self->_loggedInAppKey isEqualToString:config.appKey] &&
             self->_connected && self->_loggedIn && self->_connection != nil) {
             nw_connection_t connection = self->_connection;
             NSData *packet = [JCOREWireProtocol encodeFrameWithCommand:JCOREWireCommandPushCtrl version:1
@@ -199,7 +211,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
                     !strongSelf->_connected &&
                     !strongSelf->_connecting &&
                     [JCOREConfiguration shared].appKey.length > 0 &&
-                    ![JCOREConfiguration shared].pushStopped) {
+                    [JCOREConfiguration shared].policyAllowsPush) {
                     strongSelf->_reconnectAttempt = 0;
                     [strongSelf startLockedForceReconnect:NO];
                 }
@@ -213,22 +225,59 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
                                              selector:@selector(handleAppWillEnterForeground:)
                                                  name:UIApplicationWillEnterForegroundNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAppDidEnterBackground:)
+                                                 name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
 #endif
+}
+
+- (void)handleAppDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    dispatch_async(_sessionQueue, ^{
+        // Keep periodic heartbeat and backoff reconnect timers paused while iOS
+        // is in the background, including if an in-flight login finishes or a
+        // socket drops during a background execution window.
+        self->_isInBackground = YES;
+        [self stopHeartbeatLocked];
+        [self cancelReconnectTimerLocked];
+    });
 }
 
 - (void)handleAppWillEnterForeground:(NSNotification *)note {
     (void)note;
     dispatch_async(_sessionQueue, ^{
-        if (self->_userDisconnected || [JCOREConfiguration shared].pushStopped) {
+        self->_isInBackground = NO;
+        if (self->_userDisconnected || ![JCOREConfiguration shared].policyAllowsPush) {
             return;
         }
         if (!self->_connected && !self->_connecting) {
             self->_reconnectAttempt = 0;
             [self startLockedForceReconnect:NO];
         } else if (self->_connected && self->_loggedIn) {
+            [self startHeartbeatLocked];
             [self sendHeartbeatProbeLocked];
         }
     });
+}
+
+- (void)postDisconnectIfNeededLocked {
+    if (!_notifiedConnected) {
+        return;
+    }
+    _notifiedConnected = NO;
+    [self postNotificationOnMain:kJPFNetworkDidCloseNotification userInfo:nil];
+}
+
+- (NSString *)tokenBindingKeyForTokenHex:(NSString *)tokenHex
+                                  config:(JCOREConfiguration *)config {
+    return [NSString stringWithFormat:@"%lu|%@|%llu|%@|%d|%@",
+            (unsigned long)_policyGeneration,
+            config.appKey ?: @"",
+            config.uid,
+            config.registrationID ?: @"",
+            config.isProduction ? 1 : 0,
+            tokenHex ?: @""];
 }
 
 - (BOOL)isConnected {
@@ -296,7 +345,8 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
 
 - (void)startLockedForceReconnect:(BOOL)forceReconnect {
     JCOREConfiguration *config = [JCOREConfiguration shared];
-    if (!_initialized || config.appKey.length == 0 || !config.policyAllowsPush) {
+    NSString *appKey = config.appKey;
+    if (!_initialized || appKey.length == 0 || !config.policyAllowsPush) {
         return;
     }
     [self cancelReconnectTimerLocked];
@@ -313,15 +363,28 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
     NSUInteger attemptGeneration = ++_attemptGeneration;
     _inFlightDeviceTokenHex = nil;
     _inFlightVoipTokenHex = nil;
-    _lastReportedDeviceTokenHex = nil;
-    _lastReportedVoipTokenHex = nil;
     [self postNotificationOnMain:kJPFNetworkIsConnectingNotification userInfo:nil];
 
-    [[JCORESisResolver shared] resolveEndpointsWithCompletion:^(NSArray<JCORESisEndpoint *> *endpoints) {
+    [[JCORESisResolver shared] resolveEndpointsWithResponse:^(NSArray<JCORESisEndpoint *> *endpoints,
+                                                               NSDictionary *response, NSString *udpServer, BOOL customSis) {
         dispatch_async(self->_sessionQueue, ^{
-            if (attemptGeneration != self->_attemptGeneration || ![self ownsCurrentPolicy]) { return; }
+            if (attemptGeneration != self->_attemptGeneration || ![self ownsCurrentPolicy]) return;
             if (self->_userDisconnected) {
                 self->_connecting = NO;
+                return;
+            }
+            BOOL accepted = [appKey isEqualToString:config.appKey];
+            if (accepted && response != nil && endpoints.count > 0) {
+                accepted = [config commitSisDictionary:response
+                                              addresses:[endpoints valueForKey:@"addressString"]
+                                              udpServer:udpServer
+                                              customSis:customSis
+                                                 appKey:appKey
+                                       policyGeneration:self->_policyGeneration];
+            }
+            if (!accepted) {
+                self->_connecting = NO;
+                if ([self ownsCurrentPolicy]) [self startLockedForceReconnect:NO];
                 return;
             }
             if (endpoints.count == 0) {
@@ -383,6 +446,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
     nw_parameters_t parameters = nw_parameters_create_secure_tcp(tlsConfig, NW_PARAMETERS_DEFAULT_CONFIGURATION);
     nw_connection_t connection = nw_connection_create(nwEndpoint, parameters);
     _connection = connection;
+    _pendingReceipts = dispatch_group_create();
     nw_connection_set_queue(connection, _sessionQueue);
 
     [self startConnectTimeoutTimerLockedForConnection:connection endpoint:endpoint];
@@ -399,24 +463,23 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
             strongSelf->_connecting = NO;
             strongSelf->_connected = YES;
             [strongSelf postNotificationOnMain:kJPFNetworkDidSetupNotification userInfo:nil];
-            [strongSelf receiveLoopForConnection:connection];
+            [strongSelf receiveLoopForConnection:connection endpoint:endpoint];
             [strongSelf performHandshakeLocked];
         } else if (state == nw_connection_state_waiting || state == nw_connection_state_failed) {
-            BOOL wasConnected = strongSelf->_connected;
-            if (!wasConnected) {
+            if (!strongSelf->_loggedIn) {
                 [strongSelf advanceToNextCandidateAfterFailureOfEndpoint:endpoint];
             } else {
                 strongSelf->_connecting = NO;
                 [strongSelf tearDownConnectionLocked];
-                [strongSelf postNotificationOnMain:kJPFNetworkDidCloseNotification userInfo:nil];
+                [strongSelf postDisconnectIfNeededLocked];
                 if (!strongSelf->_userDisconnected && ![JCOREConfiguration shared].pushStopped && !strongSelf->_connecting) {
                     [strongSelf scheduleReconnectLocked];
                 }
             }
         } else if (state == nw_connection_state_cancelled) {
-            BOOL wasConnected = strongSelf->_connected;
             strongSelf->_connected = NO;
             strongSelf->_loggedIn = NO;
+            strongSelf->_sessionId = 0;
             [strongSelf stopHeartbeatLocked];
             if (strongSelf->_inFlightRequests.count > 0) {
                 NSError *closeErr = [NSError errorWithDomain:@"cn.jiguang.jpush"
@@ -424,8 +487,8 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
                                                     userInfo:@{NSLocalizedDescriptionKey: @"Connection closed"}];
                 [strongSelf failAllInFlightRequestsLockedWithError:closeErr];
             }
-            if (wasConnected && strongSelf->_connection == connection) {
-                [strongSelf postNotificationOnMain:kJPFNetworkDidCloseNotification userInfo:nil];
+            if (strongSelf->_connection == connection) {
+                [strongSelf postDisconnectIfNeededLocked];
             }
         }
     });
@@ -469,7 +532,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
 
 - (void)scheduleReconnectLocked {
     [self cancelReconnectTimerLocked];
-    if (_userDisconnected || ![JCOREConfiguration shared].policyAllowsPush || [JCOREConfiguration shared].appKey.length == 0) {
+    if (_isInBackground || _userDisconnected || ![JCOREConfiguration shared].policyAllowsPush || [JCOREConfiguration shared].appKey.length == 0) {
         return;
     }
     NSTimeInterval base = [JCOREConfiguration shared].reconnectBaseInterval;
@@ -535,11 +598,17 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
             return;
         }
         JCORERegisterResponse *parsed = [JCOREWireProtocol parseRegisterResponse:responseFrame];
-        if (error == nil && parsed != nil && parsed.statusCode == 0 && parsed.uid > 0 && parsed.registrationID.length > 0) {
-            [config updateRegistrationWithUid:parsed.uid
-                                     password:parsed.password ?: @""
-                               registrationID:parsed.registrationID
-                                     deviceID:parsed.deviceID];
+        if (error == nil && parsed != nil && parsed.statusCode == 0 && parsed.uid > 0 &&
+            parsed.password.length > 0 && parsed.registrationID.length > 0) {
+            if (![config commitRegistrationWithUid:parsed.uid password:parsed.password registrationID:parsed.registrationID
+                                          deviceID:parsed.deviceID policyGeneration:strongSelf->_policyGeneration]) return;
+            // Invalidate acknowledged token bindings whenever a registration is
+            // committed so a replacement registration (even if the server reuses
+            // the same UID) re-reports APNs and VoIP tokens on login.
+            strongSelf->_lastReportedDeviceTokenKey = nil;
+            strongSelf->_lastReportedVoipTokenKey = nil;
+            strongSelf->_inFlightDeviceTokenHex = nil;
+            strongSelf->_inFlightVoipTokenHex = nil;
             [JCOREConfiguration logInfo:[NSString stringWithFormat:@"TCP register success uid=%llu registrationId=%@",
                                          parsed.uid, parsed.registrationID]];
             [strongSelf postNotificationOnMain:kJPFNetworkDidRegisterNotification
@@ -589,8 +658,13 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
         if (login != nil && login.statusCode == 108) {
             // Status 108: uid unregistered/invalid on server -> clear credentials and re-register immediately
             [JCOREConfiguration logWarn:@"TCP login rejected code=108, resetting registration and re-registering"];
-            [config resetRegistration];
-            [strongSelf sendRegisterRequestLocked];
+            if ([config resetRegistrationForPolicyGeneration:strongSelf->_policyGeneration]) {
+                strongSelf->_lastReportedDeviceTokenKey = nil;
+                strongSelf->_lastReportedVoipTokenKey = nil;
+                strongSelf->_inFlightDeviceTokenHex = nil;
+                strongSelf->_inFlightVoipTokenHex = nil;
+                [strongSelf sendRegisterRequestLocked];
+            }
             return;
         }
         if (login != nil && login.statusCode == 1012) {
@@ -626,6 +700,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
         [strongSelf reportVoipTokenLocked];
         [strongSelf sendPendingPushResumeLocked];
         [strongSelf flushQueuedRequestsLocked];
+        strongSelf->_notifiedConnected = YES;
         [strongSelf postNotificationOnMain:kJPFNetworkDidLoginNotification
                                   userInfo:@{
                                       @"registrationID": config.registrationID ?: @"",
@@ -638,6 +713,9 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
 
 - (void)startHeartbeatLocked {
     [self stopHeartbeatLocked];
+    if (_isInBackground) {
+        return;
+    }
     NSTimeInterval interval = [JCOREConfiguration shared].heartbeatInterval;
     if (interval <= 0) {
         interval = 240.0;
@@ -682,7 +760,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
         }
         if (error != nil || responseFrame == nil) {
             [JCOREConfiguration logWarn:@"TCP heartbeat timed out, reconnecting"];
-            [strongSelf postNotificationOnMain:kJPFNetworkDidCloseNotification userInfo:nil];
+            [strongSelf postDisconnectIfNeededLocked];
             [strongSelf startLockedForceReconnect:YES];
         }
     }];
@@ -702,7 +780,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
     });
 }
 
-- (void)receiveLoopForConnection:(nw_connection_t)connection {
+- (void)receiveLoopForConnection:(nw_connection_t)connection endpoint:(JCORESisEndpoint *)endpoint {
     __weak typeof(self) weakSelf = self;
     nw_connection_receive(connection, 1, 65536, ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
         (void)context;
@@ -717,32 +795,52 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
                 NSArray<JCOREWireFrame *> *frames = [JCOREWireProtocol decodeServerFramesFromStreamBuffer:strongSelf->_receiveBuffer
                                                                                                defaultUid:[JCOREConfiguration shared].uid];
                 for (JCOREWireFrame *frame in frames) {
+                    if (strongSelf->_connection != connection) return;
                     [strongSelf handleDecodedFrameLocked:frame];
                 }
             }
         }
+        if (strongSelf->_connection != connection) return;
         if (error == nil && !is_complete) {
-            [strongSelf receiveLoopForConnection:connection];
-        } else if (is_complete || error != nil) {
-            BOOL wasConnected = strongSelf->_connected;
-            strongSelf->_connecting = NO;
-            strongSelf->_connected = NO;
-            strongSelf->_loggedIn = NO;
-            [strongSelf stopHeartbeatLocked];
-            if (strongSelf->_inFlightRequests.count > 0) {
-                NSError *closeErr = [NSError errorWithDomain:@"cn.jiguang.jpush"
-                                                        code:6002
-                                                    userInfo:@{NSLocalizedDescriptionKey: @"Connection closed"}];
-                [strongSelf failAllInFlightRequestsLockedWithError:closeErr];
-            }
-            if (wasConnected && strongSelf->_connection == connection) {
-                [strongSelf postNotificationOnMain:kJPFNetworkDidCloseNotification userInfo:nil];
-                if (!strongSelf->_userDisconnected && ![JCOREConfiguration shared].pushStopped && !strongSelf->_connecting) {
-                    [strongSelf scheduleReconnectLocked];
-                }
-            }
+            [strongSelf receiveLoopForConnection:connection endpoint:endpoint];
+            return;
+        }
+
+        if (!strongSelf->_loggedIn) {
+            [strongSelf advanceToNextCandidateAfterFailureOfEndpoint:endpoint];
+            return;
+        }
+
+        BOOL wasConnected = strongSelf->_connected;
+        strongSelf->_connecting = NO;
+        if (error == nil && [strongSelf ownsCurrentPolicy]) {
+            [strongSelf drainReceiptsLockedForConnection:connection];
+        }
+        [strongSelf tearDownConnectionLocked];
+        if (wasConnected) {
+            [strongSelf postDisconnectIfNeededLocked];
+            [strongSelf scheduleReconnectLocked];
         }
     });
+}
+
+- (void)drainReceiptsLockedForConnection:(nw_connection_t)connection {
+    [self finishReceiptDrainLockedForConnection:_receiptDrainConnection];
+    _receiptDrainConnection = connection;
+    _connection = nil;
+    dispatch_group_notify(_pendingReceipts, _sessionQueue, ^{
+        [self finishReceiptDrainLockedForConnection:connection];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), _sessionQueue, ^{
+        [self finishReceiptDrainLockedForConnection:connection];
+    });
+}
+
+- (void)finishReceiptDrainLockedForConnection:(nw_connection_t)connection {
+    if (connection != nil && _receiptDrainConnection == connection) {
+        _receiptDrainConnection = nil;
+        nw_connection_cancel(connection);
+    }
 }
 
 - (void)handleDecodedFrameLocked:(JCOREWireFrame *)frame {
@@ -752,9 +850,14 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
         if (envelope != nil) {
             [JCOREConfiguration logInfo:[NSString stringWithFormat:@"TCP push message received msgType=%u msgId=%llu",
                                          envelope.messageType, envelope.messageId]];
+            id metadata = envelope.jsonPayload[@"_j_data_"];
             [self sendReceiptLockedForMessageType:envelope.messageType
                                         messageId:envelope.messageId
-                                        requestId:frame.requestId];
+                                        requestId:frame.requestId
+                                         metadata:[metadata isKindOfClass:[NSString class]] ? metadata : nil];
+            if (envelope.messageType == 4 && ![envelope.jsonPayload isKindOfClass:[NSDictionary class]]) {
+                return;
+            }
             NSMutableDictionary *payload = [NSMutableDictionary dictionary];
             if ([envelope.jsonPayload isKindOfClass:[NSDictionary class]]) {
                 [payload addEntriesFromDictionary:envelope.jsonPayload];
@@ -869,9 +972,10 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
 - (void)reportDeviceTokenLocked {
     JCOREConfiguration *config = [JCOREConfiguration shared];
     NSString *token = config.deviceTokenHex;
-    if (![self ownsCurrentPolicy] || !_connected || !_loggedIn || token.length == 0 ||
-        [_lastReportedDeviceTokenHex isEqualToString:token] || [_inFlightDeviceTokenHex isEqualToString:token]) { return; }
-    _lastReportedDeviceTokenHex = nil;
+    if (![self ownsCurrentPolicy] || !_connected || !_loggedIn || token.length == 0) { return; }
+    NSString *bindingKey = [self tokenBindingKeyForTokenHex:token config:config];
+    if ([_lastReportedDeviceTokenKey isEqualToString:bindingKey] || [_inFlightDeviceTokenHex isEqualToString:token]) { return; }
+    _lastReportedDeviceTokenKey = nil;
     _inFlightDeviceTokenHex = [token copy];
     NSUInteger reportGeneration = ++_deviceTokenReportGeneration;
     [self cancelTokenRequestsLockedForCommand:JCOREWireCommandDeviceToken];
@@ -886,7 +990,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
             ![self->_inFlightDeviceTokenHex isEqualToString:token]) { return; }
         self->_inFlightDeviceTokenHex = nil;
         if (error == nil && frame != nil && frame.statusCode == 0 && [config.deviceTokenHex isEqualToString:token]) {
-            self->_lastReportedDeviceTokenHex = [token copy];
+            self->_lastReportedDeviceTokenKey = bindingKey;
             [JCOREConfiguration logInfo:@"APNs device token reported code=0"];
         } else {
             NSInteger errCode = frame != nil ? (NSInteger)frame.statusCode : (error != nil ? error.code : 6002);
@@ -902,9 +1006,10 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
 - (void)reportVoipTokenLocked {
     JCOREConfiguration *config = [JCOREConfiguration shared];
     NSString *token = config.voipTokenHex;
-    if (![self ownsCurrentPolicy] || !_connected || !_loggedIn || token.length == 0 ||
-        [_lastReportedVoipTokenHex isEqualToString:token] || [_inFlightVoipTokenHex isEqualToString:token]) { return; }
-    _lastReportedVoipTokenHex = nil;
+    if (![self ownsCurrentPolicy] || !_connected || !_loggedIn || token.length == 0) { return; }
+    NSString *bindingKey = [self tokenBindingKeyForTokenHex:token config:config];
+    if ([_lastReportedVoipTokenKey isEqualToString:bindingKey] || [_inFlightVoipTokenHex isEqualToString:token]) { return; }
+    _lastReportedVoipTokenKey = nil;
     _inFlightVoipTokenHex = [token copy];
     NSUInteger reportGeneration = ++_voipTokenReportGeneration;
     [self cancelTokenRequestsLockedForCommand:JCOREWireCommandVoipToken];
@@ -919,7 +1024,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
             ![self->_inFlightVoipTokenHex isEqualToString:token]) { return; }
         self->_inFlightVoipTokenHex = nil;
         if (error == nil && frame != nil && frame.statusCode == 0 && [config.voipTokenHex isEqualToString:token]) {
-            self->_lastReportedVoipTokenHex = [token copy];
+            self->_lastReportedVoipTokenKey = bindingKey;
             [JCOREConfiguration logInfo:@"VoIP token reported code=0"];
         } else {
             NSInteger errCode = frame != nil ? (NSInteger)frame.statusCode : (error != nil ? error.code : 6002);
@@ -932,17 +1037,21 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
     NSUInteger generation = [JCOREConfiguration shared].policyGeneration;
     dispatch_async(_sessionQueue, ^{
         if (![[JCOREConfiguration shared] allowsPolicyGeneration:generation]) { return; }
-        [self sendReceiptLockedForMessageType:messageType messageId:messageId requestId:0];
+        [self sendReceiptLockedForMessageType:messageType messageId:messageId requestId:0 metadata:nil];
     });
 }
 
 - (void)sendReceiptLockedForMessageType:(uint8_t)messageType
                               messageId:(uint64_t)messageId
-                              requestId:(uint16_t)requestId {
+                              requestId:(uint16_t)requestId
+                               metadata:(NSString *)metadata {
     if (![self ownsCurrentPolicy] || !_connected || messageId == 0) {
         return;
     }
-    NSData *body = [JCOREWireProtocol buildMessageAckPayloadWithMessageType:messageType messageId:messageId];
+    NSData *body = [JCOREWireProtocol buildMessageAckPayloadWithStatusCode:0
+                                                             messageType:messageType
+                                                               messageId:messageId
+                                                                 msgData:metadata];
     uint16_t rid = (requestId != 0) ? requestId : [[JCOREConfiguration shared] nextRequestId];
     [self sendPacketWithExplicitRequestIdLocked:rid
                                         command:JCOREWireCommandMessageAck
@@ -971,8 +1080,11 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
                                                           packet.length,
                                                           _sessionQueue,
                                                           DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_group_t receipts = command == JCOREWireCommandMessageAck ? _pendingReceipts : nil;
+    if (receipts != nil) dispatch_group_enter(receipts);
     nw_connection_send(_connection, dispatchPacket, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t error) {
         (void)error;
+        if (receipts != nil) dispatch_group_leave(receipts);
     });
 }
 
@@ -980,6 +1092,27 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
             version:(uint8_t)version
            bodyData:(NSData *)bodyData
          completion:(JCORETcpResponseHandler)completion {
+    [self enqueueCommand:command version:version bodyData:bodyData buildBody:nil completion:completion];
+}
+
+- (void)reportLiveActivityTokenHex:(NSString *)tokenHex
+             aliasOrAttributesType:(NSString *)aliasOrAttributesType
+                       isPushToken:(BOOL)isPushToken
+                        completion:(JCORETcpResponseHandler)completion {
+    NSString *savedTokenHex = [tokenHex copy];
+    NSString *savedIdentifier = [aliasOrAttributesType copy];
+    [self enqueueCommand:JCOREWireCommandLiveActivity version:1 bodyData:nil buildBody:^NSData *{
+        return [JCOREWireProtocol buildLiveActivityPayloadWithTokenHex:savedTokenHex
+                                                 aliasOrAttributesType:savedIdentifier
+                                                           isPushToken:isPushToken];
+    } completion:completion];
+}
+
+- (void)enqueueCommand:(uint8_t)command
+                version:(uint8_t)version
+               bodyData:(NSData *)bodyData
+              buildBody:(NSData *(^)(void))buildBody
+             completion:(JCORETcpResponseHandler)completion {
     NSUInteger generation = [JCOREConfiguration shared].policyGeneration;
     dispatch_async(_sessionQueue, ^{
         if (![[JCOREConfiguration shared] allowsPolicyGeneration:generation] || self->_userDisconnected) {
@@ -999,6 +1132,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
             queued.command = command;
             queued.version = version;
             queued.bodyData = bodyData ?: [NSData data];
+            queued.buildBody = buildBody;
             queued.completion = completion;
             [self->_queuedRequests addObject:queued];
             if (!self->_connected && !self->_connecting && !self->_userDisconnected) {
@@ -1006,7 +1140,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
             }
             return;
         }
-        [self sendRawCommandLocked:command version:version bodyData:bodyData completion:completion];
+        [self sendRawCommandLocked:command version:version bodyData:buildBody != nil ? buildBody() : bodyData completion:completion];
     });
 }
 
@@ -1023,7 +1157,7 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
         }
         [self sendRawCommandLocked:item.command
                            version:item.version
-                          bodyData:item.bodyData
+                          bodyData:item.buildBody != nil ? item.buildBody() : item.bodyData
                         completion:item.completion];
     }
 }
@@ -1045,10 +1179,13 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
 
     uint16_t rid = [config nextRequestId];
     uint64_t packetUid = (command == JCOREWireCommandRegister) ? 0ULL : config.uid;
+    uint32_t packetSessionId = (command == JCOREWireCommandRegister || command == JCOREWireCommandLogin)
+        ? 0U
+        : _sessionId;
     NSData *packet = [JCOREWireProtocol encodeFrameWithCommand:command
                                                        version:version
                                                      requestId:rid
-                                                     sessionId:_sessionId
+                                                     sessionId:packetSessionId
                                                            uid:packetUid
                                                       bodyData:bodyData];
     if (packet.length == 0) {
@@ -1164,9 +1301,13 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
         _connection = nil;
         nw_connection_cancel(oldConnection);
     }
+    _pendingReceipts = nil;
     [_receiveBuffer setLength:0];
     _connected = NO;
     _loggedIn = NO;
+    _sessionId = 0;
+    _serverVersion = 0;
+    _serverTimestamp = 0;
     _pushResumeInFlight = NO;
     _loggedInAppKey = nil;
     if (_inFlightRequests.count > 0) {
@@ -1181,18 +1322,20 @@ NSString *const kJPFServiceErrorNotification = @"kJPFServiceErrorNotification";
     dispatch_async(_sessionQueue, ^{
         self->_userDisconnected = YES;
         self->_attemptGeneration++;
+        self->_lastReportedDeviceTokenKey = nil;
+        self->_lastReportedVoipTokenKey = nil;
+        self->_inFlightDeviceTokenHex = nil;
+        self->_inFlightVoipTokenHex = nil;
+        [self finishReceiptDrainLockedForConnection:self->_receiptDrainConnection];
         [self failQueuedRequestsLocked];
         [self cancelReconnectTimerLocked];
-        BOOL wasConnected = self->_connected;
         self->_connecting = NO;
         [self tearDownConnectionLocked];
         NSError *err = [NSError errorWithDomain:@"cn.jiguang.jpush"
                                            code:6002
                                        userInfo:@{NSLocalizedDescriptionKey: @"Disconnected"}];
         [self failAllInFlightRequestsLockedWithError:err];
-        if (wasConnected) {
-            [self postNotificationOnMain:kJPFNetworkDidCloseNotification userInfo:nil];
-        }
+        [self postDisconnectIfNeededLocked];
     });
 }
 

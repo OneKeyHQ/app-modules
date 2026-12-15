@@ -173,6 +173,9 @@ internal data class NativeListTrailingDescriptor(
   val actionKey: String = "",
 )
 
+internal fun nativeListExplicitTrailingDirection(style: JSONObject?): String? =
+  style?.optString("trailingDirection")?.takeIf { it == "horizontal" || it == "vertical" }
+
 /**
  * Identity trailing accessories stack vertically unless they form one of the
  * pairs every platform lays out side by side. The `valuePair` + `DotVerSolid`
@@ -182,7 +185,12 @@ internal data class NativeListTrailingDescriptor(
  */
 internal fun nativeListIdentityTrailingIsHorizontal(
   accessories: List<NativeListTrailingDescriptor>,
+  trailingDirection: String = "",
 ): Boolean {
+  when (trailingDirection) {
+    "horizontal" -> return true
+    "vertical" -> return false
+  }
   val kinds = accessories.map { it.kind }
   if (kinds.containsAll(listOf("value", "checkbox"))) return true
   if (accessories.size != 2) return false
@@ -231,7 +239,7 @@ private fun updateLengthPrefixed(digest: MessageDigest, value: String) {
 }
 
 // Template type alone partitions reuse; data keys and styles never select a renderer.
-internal enum class NativeListRendererKey { MESSAGE, RAIL, MEDIA_TILE, ACTION, SYSTEM, ACTIVITY, DATA_ROW, METRIC_CARD, MARKET, IDENTITY, SECTION_HEADER, WALLET_GROUP, BUTTON_GROUP }
+internal enum class NativeListRendererKey { MESSAGE, RAIL, MEDIA_TILE, ACTION, SYSTEM, ACTIVITY, DATA_ROW, METRIC_CARD, MARKET, IDENTITY, SECTION_HEADER, WALLET_GROUP, BUTTON_GROUP, BOUNDED_TABLE }
 
 internal data class NativeListItem(
   val key: String,
@@ -242,7 +250,8 @@ internal data class NativeListItem(
 ) {
   val content: String = json.toString()
   val rendererKey: NativeListRendererKey
-    get() = NativeListRendererRegistry.key(type)
+    get() = if ((type == "dataRow" || type == "market") && json.optJSONArray("tableColumns") != null)
+      NativeListRendererKey.BOUNDED_TABLE else NativeListRendererRegistry.key(type)
   val styledHeight: Double?
     get() = json.optJSONObject("style")?.optJSONObject("container")
       ?.takeIf { it.has("height") }?.optDouble("height")
@@ -275,6 +284,13 @@ internal data class NativeListItem(
       disabled = json.optBoolean("disabled", false),
       pressDisabled = json.optBoolean("pressDisabled", false),
     )
+
+  /**
+   * Content rows can present a native `contextMenu`; headers, actions, buttons, system rows and
+   * composite wallet groups cannot.
+   */
+  val supportsContextMenu: Boolean
+    get() = isRowPressEnabled && (type == "market" || type in SELECTABLE_TYPES)
 
   val isReorderable: Boolean
     get() {

@@ -21,11 +21,29 @@ private final class NativeListReorderLongPress: UILongPressGestureRecognizer {
 }
 
 final class NativeListView: UIView {
+  private final class MeasuredTableHeight {
+    let content: String
+    let width: CGFloat
+    let height: CGFloat
+
+    init(content: String, width: CGFloat, height: CGFloat) {
+      self.content = content
+      self.width = width
+      self.height = height
+    }
+  }
+
+  private let tableHeights: NSCache<NSString, MeasuredTableHeight> = {
+    let cache = NSCache<NSString, MeasuredTableHeight>()
+    cache.countLimit = 256
+    return cache
+  }()
   private var fonts = NativeListFontFamilies()
 
   func setFontFamiliesJson(_ json: String) {
     guard let next = NativeListFontFamilies(json: json), next != fonts else { return }
     fonts = next
+    tableHeights.removeAllObjects()
     if interactiveReorderSource != nil { cancelInteractiveReorderForStructuralUpdate() }
     sectionIndexView.refreshFonts(fonts)
     sectionIndexPreview.refreshFonts(fonts)
@@ -775,6 +793,10 @@ final class NativeListView: UIView {
   private var actionAnchor: ActionAnchorRecord?
   private let actionAnchorInstanceID = UUID().uuidString
   private var actionAnchorCounter = 0
+  /// The row whose system context menu is on screen, with the renderer that drew its preview.
+  private var nativeContextMenuRow: (key: String, rendererKey: NativeListRendererKey)?
+  /// The cell shown as that menu's lifted preview.
+  private weak var nativeContextMenuCell: NativeListRendererCell?
   private var disposed = false
 
   private static let sectionIndexContentInset: CGFloat = 16
@@ -1263,6 +1285,7 @@ final class NativeListView: UIView {
       structuralRemovedHeights.removeAll()
     }
     invalidateActionAnchor(reason: "snapshot")
+    reconcileNativeContextMenu(with: next.items)
     if let current = config, !newDisclosureCommand,
        structuralRemovedItems.isEmpty, structuralTail == nil,
        isControlledSelectionSnapshotUpdate(from: current, to: next) {
@@ -1288,7 +1311,8 @@ final class NativeListView: UIView {
       || !dictionariesEqual(config?.listStyle, next.listStyle)
       || config?.layout != next.layout
     let tailGeometryChanged = config.map { current in
-      current.disclosure?.expanded != next.disclosure?.expanded
+      guard !animateStructure, structuralTail != nil, !themeChanged else { return false }
+      return current.disclosure?.expanded != next.disclosure?.expanded
         || current.disclosure?.expandedTrailingInset != next.disclosure?.expandedTrailingInset
         || current.orientation != next.orientation
         || current.stickyHeaders != next.stickyHeaders
@@ -1304,6 +1328,7 @@ final class NativeListView: UIView {
             || rowHeight(old) != rowHeight(new)
         }
     } ?? false
+    if themeChanged { tableHeights.removeAllObjects() }
     if config?.generation != next.generation { endReachedGeneration = nil }
     acceptRowIndex(for: next, replacing: config)
     config = next
@@ -1671,7 +1696,7 @@ final class NativeListView: UIView {
             before.string("alignment", default: "end") ==
               after.string("alignment", default: "end")
         }
-      if previous.type == "market", Set(changes.keys).isSubset(of: marketQuoteFields),
+      if previous.rendererKey == .market, Set(changes.keys).isSubset(of: marketQuoteFields),
         sameMetricStructure
       {
         marketQuoteKeys.insert(item.key)
@@ -1689,6 +1714,7 @@ final class NativeListView: UIView {
       cancelInteractiveReorderForStructuralUpdate()
     }
     config = current
+    reconcileNativeContextMenu(with: current.items)
     for (index, _) in pending {
       let item = current.items[index]
       itemsByKey[item.key] = item
@@ -1979,6 +2005,18 @@ final class NativeListView: UIView {
       if self.collectionView.contentOffset.y > maximum {
         self.setScrollOffset(self.collectionView.contentOffset.y, animated: false)
       }
+    }
+  }
+
+  func setUserScrollEnabled(_ enabled: Bool) {
+    guard collectionView.isScrollEnabled != enabled else { return }
+    let offset = collectionView.contentOffset
+    collectionView.isScrollEnabled = enabled
+    sectionIndexView.isEnabled = enabled
+    if !enabled {
+      if sectionIndexScrubbing { sectionIndexView.cancelTracking(with: nil) }
+      finishSectionIndexInteraction(immediately: true)
+      collectionView.setContentOffset(offset, animated: false)
     }
   }
 
@@ -2640,7 +2678,8 @@ final class NativeListView: UIView {
   }
 
   private func selectSectionIndex(_ index: Int, interacting: Bool) {
-    guard let entry = sectionIndexEntries[safe: index] else { return }
+    guard collectionView.isScrollEnabled,
+          let entry = sectionIndexEntries[safe: index] else { return }
     let changed = sectionIndexView.activeIndex != index
     sectionIndexScrubbing = interacting
     sectionIndexView.setActiveIndex(index)
@@ -2801,7 +2840,7 @@ final class NativeListView: UIView {
     guard let indexPath = collectionView.indexPathForItem(at: point),
           let item = item(at: indexPath), !isInertPresentationKey(item.key),
           (item.type == "market" || item.type == "identity"),
-          item.isRowPressEnabled else { return }
+          item.isRowPressEnabled, !presentsNativeContextMenu(item) else { return }
     let actionKey = item.data.string("longPressActionKey")
     guard !actionKey.isEmpty else { return }
     let origin = (collectionView.cellForItem(at: indexPath) as? NativeListRowHost)?.rowActionOrigin()
@@ -3133,10 +3172,22 @@ final class NativeListView: UIView {
       ? floor((availableWidth - CGFloat((config?.gridColumns ?? 2) - 1) * (config?.itemSpacing ?? 0)) / CGFloat(config?.gridColumns ?? 2))
       : availableWidth
     let rowWidth = allocatedWidth ?? (config?.orientation == "horizontal" ? 280 : columnWidth)
+    let isTable = item.rendererKey == .boundedTable
+    if isTable, let cached = tableHeights.object(forKey: item.key as NSString),
+       cached.width == rowWidth, cached.content == item.content {
+      return cached.height
+    }
     if let height = NativeListRendererRegistry.measure(
       item, width: rowWidth, theme: config?.theme, layout: config?.layout ?? "linear", fonts: fonts)
     {
-      return max(0, height + (NativeListRendererRegistry.appliesSizePreset(item) ? (item.data.string("size") == "small" ? -8 : item.data.string("size") == "large" ? 12 : 0) : 0))
+      let size = item.data.string("size")
+      let adjustment: CGFloat = size == "small" ? -8 : size == "large" ? 12 : 0
+      let finalHeight = max(0, height + (NativeListRendererRegistry.appliesSizePreset(item) ? adjustment : 0))
+      if isTable, NativeListBoundedTableCell.hasBelowActions(item.data.dictionaries("tableColumns")) {
+        tableHeights.setObject(MeasuredTableHeight(content: item.content, width: rowWidth, height: finalHeight),
+          forKey: item.key as NSString)
+      }
+      return finalHeight
     }
     return 56
   }
@@ -3192,8 +3243,12 @@ final class NativeListView: UIView {
     guard !disposed else { return }
     setTopScrollEdge(effect: .none, overlayHeight: 0)
     disposed = true
+    tableHeights.removeAllObjects()
 
     disposeActionAnchor()
+    dismissNativeContextMenu()
+    nativeContextMenuRow = nil
+    liftNativeContextMenuCell(nil, alongside: nil)
     interactiveReorderAnimator?.stopAnimation(true)
     interactiveReorderAnimator = nil
     if interactiveReorderSource != nil {
@@ -3444,6 +3499,7 @@ final class NativeListView: UIView {
       }
       return (item.type == "market" || item.type == "identity")
         && item.isRowPressEnabled && !item.data.string("longPressActionKey").isEmpty
+        && !presentsNativeContextMenu(item)
     }
     guard gestureRecognizer === listBodyGestureGuard,
           let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
@@ -3618,6 +3674,56 @@ extension NativeListView: UICollectionViewDelegateFlowLayout {
     return item.isRowPressEnabled
   }
 
+  @available(iOS 16.0, *)
+  func collectionView(
+    _ collectionView: UICollectionView,
+    contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
+    point: CGPoint
+  ) -> UIContextMenuConfiguration? {
+    guard indexPaths.count == 1, let indexPath = indexPaths.first,
+          let item = item(at: indexPath), !isNestedControl(at: point) else { return nil }
+    return nativeContextMenuConfiguration(for: item)
+  }
+
+  func collectionView(
+    _ collectionView: UICollectionView,
+    willDisplayContextMenu configuration: UIContextMenuConfiguration,
+    animator: UIContextMenuInteractionAnimating?
+  ) {
+    guard let key = (configuration.identifier as? NSString) as String?,
+          let item = itemsByKey[key] else { return }
+    nativeContextMenuRow = (key, item.rendererKey)
+    let cell = dataSource.indexPath(for: key).flatMap { collectionView.cellForItem(at: $0) }
+    liftNativeContextMenuCell(cell as? NativeListRendererCell, alongside: animator)
+  }
+
+  func collectionView(
+    _ collectionView: UICollectionView,
+    willEndContextMenuInteraction configuration: UIContextMenuConfiguration,
+    animator: UIContextMenuInteractionAnimating?
+  ) {
+    nativeContextMenuRow = nil
+    liftNativeContextMenuCell(nil, alongside: animator)
+  }
+
+  @available(iOS 16.0, *)
+  func collectionView(
+    _ collectionView: UICollectionView,
+    contextMenuConfiguration configuration: UIContextMenuConfiguration,
+    highlightPreviewForItemAt indexPath: IndexPath
+  ) -> UITargetedPreview? {
+    nativeContextMenuPreview(configuration, at: indexPath)
+  }
+
+  @available(iOS 16.0, *)
+  func collectionView(
+    _ collectionView: UICollectionView,
+    contextMenuConfiguration configuration: UIContextMenuConfiguration,
+    dismissalPreviewForItemAt indexPath: IndexPath
+  ) -> UITargetedPreview? {
+    nativeContextMenuPreview(configuration, at: indexPath)
+  }
+
   func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
     guard animatedExplicitScrollCommand else { return }
     animatedExplicitScrollCommand = false
@@ -3664,6 +3770,148 @@ extension NativeListView: UICollectionViewDelegateFlowLayout {
     syncSectionIndexToVisibleRows()
     emitVisibleRangeIfNeeded()
     checkEndReached()
+  }
+}
+
+// A content row's `contextMenu` is presented with the system context menu on iOS 16+, and
+// replaces its `longPressActionKey` there. Older systems keep the long-press action.
+extension NativeListView {
+  private static let maxContextMenuActions = 8
+  private static let contextMenuPreviewInset: CGFloat = 8
+  private static let contextMenuPreviewCornerRadius: CGFloat = 16
+
+  /// The presentable entries in declaration order; empty when the row shows no menu.
+  func nativeContextMenuActions(for item: NativeListItem) -> [[String: Any]] {
+    guard #available(iOS 16.0, *), item.supportsContextMenu,
+          !isInertPresentationKey(item.key), !reordersFromWholeRow(item) else { return [] }
+    var actionKeys = Set<String>()
+    let actions = (item.data.dictionary("contextMenu")?.dictionaries("actions") ?? []).filter {
+      let actionKey = $0.string("actionKey")
+      return !actionKey.isEmpty
+        && !$0.string("title").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && actionKeys.insert(actionKey).inserted
+    }
+    return Array(actions.prefix(Self.maxContextMenuActions))
+  }
+
+  func presentsNativeContextMenu(_ item: NativeListItem) -> Bool {
+    !nativeContextMenuActions(for: item).isEmpty
+  }
+
+  /// A row whose own long press starts a reorder keeps that gesture.
+  private func reordersFromWholeRow(_ item: NativeListItem) -> Bool {
+    config?.reorderable == true && config?.reorderFromHandleOnly != true && item.isReorderable
+  }
+
+  /// A long press that starts on a button, badge or reorder handle belongs to that control.
+  fileprivate func isNestedControl(at point: CGPoint) -> Bool {
+    var view = collectionView.hitTest(point, with: nil)
+    while let current = view, current !== collectionView {
+      if current is UIControl { return true }
+      view = current.superview
+    }
+    return false
+  }
+
+  func dismissNativeContextMenu() {
+    if #available(iOS 14.0, *) { collectionView.contextMenuInteraction?.dismissMenu() }
+  }
+
+  /// Data updates keep an open menu while its row still offers one through the same renderer.
+  /// Quote and content updates reconfigure the lifted cell in place; a removed row, a row
+  /// that no longer offers a menu, or a renderer change (its cell is reloaded) closes it.
+  func nativeContextMenuStaysOpen(in items: [NativeListItem]) -> Bool {
+    guard let row = nativeContextMenuRow else { return true }
+    guard let item = items.first(where: { $0.key == row.key }) else { return false }
+    return item.rendererKey == row.rendererKey && presentsNativeContextMenu(item)
+  }
+
+  private func reconcileNativeContextMenu(with items: [NativeListItem]) {
+    if !nativeContextMenuStaysOpen(in: items) { dismissNativeContextMenu() }
+  }
+
+  fileprivate func liftNativeContextMenuCell(
+    _ cell: NativeListRendererCell?, alongside animator: UIContextMenuInteractionAnimating?
+  ) {
+    let previous = nativeContextMenuCell
+    nativeContextMenuCell = cell
+    let changes = {
+      if previous !== cell { previous?.isLiftedForContextMenu = false }
+      cell?.isLiftedForContextMenu = true
+    }
+    if let animator { animator.addAnimations(changes) } else { changes() }
+  }
+
+  @available(iOS 16.0, *)
+  fileprivate func nativeContextMenuConfiguration(
+    for item: NativeListItem
+  ) -> UIContextMenuConfiguration? {
+    guard !disposed, interactiveReorderSource == nil,
+          let menu = nativeContextMenu(for: item) else { return nil }
+    return UIContextMenuConfiguration(
+      identifier: item.key as NSString,
+      previewProvider: nil
+    ) { _ in menu }
+  }
+
+  func nativeContextMenu(for item: NativeListItem) -> UIMenu? {
+    let actions = nativeContextMenuActions(for: item)
+    guard !actions.isEmpty else { return nil }
+    let rowKey = item.key
+    return UIMenu(
+      title: item.data.dictionary("contextMenu")?.string("title") ?? "",
+      children: actions.map { action in
+        let actionKey = action.string("actionKey")
+        let symbol = action.string("iosSystemImage")
+        var attributes: UIMenuElement.Attributes = []
+        if action.bool("destructive") { attributes.insert(.destructive) }
+        if action.bool("disabled") { attributes.insert(.disabled) }
+        return UIAction(
+          title: action.string("title"),
+          image: symbol.isEmpty ? nil : UIImage(systemName: symbol),
+          attributes: attributes
+        ) { [weak self] _ in
+          self?.performNativeContextMenuAction(rowKey: rowKey, actionKey: actionKey)
+        }
+      })
+  }
+
+  /// The row can change while its menu is open; only an entry it still offers enabled emits.
+  func performNativeContextMenuAction(rowKey: String, actionKey: String) {
+    guard !disposed, let item = itemsByKey[rowKey],
+          nativeContextMenuActions(for: item).contains(where: {
+            $0.string("actionKey") == actionKey && !$0.bool("disabled")
+          }) else { return }
+    emit(onRowAction, rowActionPayload(item: item, actionKey: actionKey))
+  }
+
+  /// Lifts the row's own cell: an edge-to-edge row as an inset rounded card, a card or tile in
+  /// its own shape. A rebound or offscreen cell falls back to the system's fade.
+  @available(iOS 16.0, *)
+  fileprivate func nativeContextMenuPreview(
+    _ configuration: UIContextMenuConfiguration,
+    at indexPath: IndexPath
+  ) -> UITargetedPreview? {
+    guard let identifier = configuration.identifier as? NSString,
+          dataSource.itemIdentifier(for: indexPath) == identifier as String,
+          let cell = collectionView.cellForItem(at: indexPath) as? NativeListRendererCell,
+          cell.window != nil else { return nil }
+    let parameters = UIPreviewParameters()
+    let isEdgeToEdge = cell.bounds.width >= collectionView.bounds.width - 1
+    let ownRadius = cell.restingCornerRadius
+    parameters.visiblePath = UIBezierPath(
+      roundedRect: cell.bounds.insetBy(
+        dx: isEdgeToEdge ? Self.contextMenuPreviewInset : 0, dy: 0),
+      cornerRadius: ownRadius > 0 ? ownRadius : Self.contextMenuPreviewCornerRadius)
+    parameters.backgroundColor = nativeContextMenuPreviewFill(cell)
+    return UITargetedPreview(view: cell, parameters: parameters)
+  }
+
+  /// The color behind the lifted cell; a see-through row lifts over the list background.
+  private func nativeContextMenuPreviewFill(_ cell: NativeListRendererCell) -> UIColor {
+    let fill = cell.restingBackgroundColor ?? .clear
+    return nativeListLiftedColor(
+      fill.cgColor.alpha < 1 ? nativeListColor(config?.theme, "background", "#FFFFFF") : fill)
   }
 }
 

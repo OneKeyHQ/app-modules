@@ -160,11 +160,11 @@ test('hovering a single toast pauses its timer without fanning out', () => {
 test('pointercancel clears interaction state and resumes timers without swipe dismissal', () => {
   store.show(message('a', { duration: 1000 }));
   const card = cards()[0]!;
-  dispatchPointer(card, 'pointerdown');
-  dispatchPointer(card, 'pointermove', { clientY: 40 });
+  dispatchPointer(card, 'pointerdown', { clientX: 200, clientY: 200 });
+  dispatchPointer(card, 'pointermove', { clientX: 270, clientY: 200 });
   jest.advanceTimersByTime(2000);
   expect(card.getAttribute('data-removed')).toBe('false');
-  dispatchPointer(card, 'pointercancel');
+  dispatchPointer(card, 'pointercancel', { clientX: 270, clientY: 200 });
   expect(card.getAttribute('data-removed')).toBe('false');
   expect(card.getAttribute('data-swiping')).toBe('false');
   jest.advanceTimersByTime(999);
@@ -316,9 +316,9 @@ test('top toasts rest under a top obstruction', () => {
   const list = document.querySelector<HTMLElement>(
     '[data-onekey-toast-toaster]'
   );
-  expect(list?.style.top).toBe('128px');
+  expect(list?.style.getPropertyValue('--toast-obstruction-top')).toBe('128px');
   store.configure({ topObstruction: 0 });
-  expect(list?.style.top).toBe('');
+  expect(list?.style.getPropertyValue('--toast-obstruction-top')).toBe('');
 });
 
 test('with no renderer a dismiss removes the toast at once', () => {
@@ -557,14 +557,16 @@ function dispatchPointer(
   type: string,
   init: Record<string, unknown> = {}
 ) {
+  const { timeStamp = performance.now(), ...pointer } = init;
   const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'timeStamp', { value: timeStamp });
   Object.assign(event, {
     pointerId: 1,
     pointerType: 'mouse',
     button: 0,
     clientX: 0,
     clientY: 0,
-    ...init,
+    ...pointer,
   });
   target.dispatchEvent(event);
 }
@@ -587,10 +589,10 @@ test('dragging out of a toast and releasing clears hover after resetting data-sw
 
   dispatchPointer(list, 'pointerenter');
   dispatchPointer(card, 'pointerdown', { clientX: 200, clientY: 200 });
-  dispatchPointer(card, 'pointermove', { clientX: 200, clientY: 215 });
+  dispatchPointer(card, 'pointermove', { clientX: 215, clientY: 200 });
   expect(card.getAttribute('data-swiping')).toBe('true');
   jest.advanceTimersByTime(200);
-  dispatchPointer(card, 'pointerup', { clientX: 200, clientY: 215 });
+  dispatchPointer(card, 'pointerup', { clientX: 215, clientY: 200 });
 
   expect(card.getAttribute('data-swiping')).toBe('false');
   expect(card.style.getPropertyValue('--swipe-amount')).toBe('0px');
@@ -601,28 +603,31 @@ test('dragging out of a toast and releasing clears hover after resetting data-sw
   expect(onClose).toHaveBeenCalledWith('timeout');
 });
 
-test('single-direction swipe dismisses away from the anchored edge on wide and narrow positions', () => {
+test('horizontal swipe dismisses left or right on wide and narrow positions while mouse vertical drags do not', () => {
   const onWideClose = jest.fn();
   store.configure({ position: 'bottom-right' });
   store.show(message('wide', { duration: 5000 }), { onClose: onWideClose });
   const wideCard = cards()[0]!;
 
-  // Upward drag on bottom-right does not move or dismiss.
+  // Vertical drag on bottom-right does not start a swipe or dismiss.
   dispatchPointer(wideCard, 'pointerdown', { clientX: 200, clientY: 200 });
-  dispatchPointer(wideCard, 'pointermove', { clientX: 200, clientY: 150 });
+  dispatchPointer(wideCard, 'pointermove', { clientX: 200, clientY: 280 });
   expect(wideCard.getAttribute('data-swiping')).toBe('false');
-  dispatchPointer(wideCard, 'pointerup', { clientX: 200, clientY: 150 });
+  dispatchPointer(wideCard, 'pointerup', { clientX: 200, clientY: 280 });
   expect(wideCard.getAttribute('data-removed')).toBe('false');
 
-  // Downward swipe after initial horizontal jitter still dismisses.
+  // Horizontal swipe right after slight vertical jitter dismisses to the right.
   dispatchPointer(wideCard, 'pointerdown', { clientX: 200, clientY: 200 });
-  dispatchPointer(wideCard, 'pointermove', { clientX: 196, clientY: 201 });
+  dispatchPointer(wideCard, 'pointermove', { clientX: 201, clientY: 204 });
   expect(wideCard.style.getPropertyValue('--swipe-amount')).toBe('0px');
-  dispatchPointer(wideCard, 'pointermove', { clientX: 196, clientY: 228 });
-  expect(wideCard.style.getPropertyValue('--swipe-amount')).toBe('28px');
-  dispatchPointer(wideCard, 'pointermove', { clientX: 241, clientY: 230 });
-  expect(wideCard.style.getPropertyValue('--swipe-amount')).toBe('30px');
-  dispatchPointer(wideCard, 'pointerup', { clientX: 241, clientY: 230 });
+  dispatchPointer(wideCard, 'pointermove', { clientX: 268, clientY: 204 });
+  expect(wideCard.style.getPropertyValue('--swipe-amount')).toBe('68px');
+  dispatchPointer(wideCard, 'pointermove', { clientX: 272, clientY: 240 });
+  expect(wideCard.style.getPropertyValue('--swipe-amount')).toBe('72px');
+  dispatchPointer(wideCard, 'pointerup', { clientX: 272, clientY: 240 });
+  expect(
+    parseFloat(wideCard.style.getPropertyValue('--swipe-exit-x'))
+  ).toBeGreaterThan(0);
   jest.advanceTimersByTime(200);
   expect(onWideClose).toHaveBeenCalledWith('swipe');
 
@@ -653,26 +658,34 @@ test('single-direction swipe dismisses away from the anchored edge on wide and n
   });
   expect(narrowFront.getAttribute('data-expanded')).toBe('false');
 
-  // Downward drag on top-center does not move or dismiss; upward swipe dismisses.
+  // A short touch push toward the top edge moves the stack, then settles back.
   dispatchPointer(narrowFront, 'pointerdown', {
     pointerType: 'touch',
     clientX: 180,
-    clientY: 40,
+    clientY: 90,
+    timeStamp: 0,
   });
   dispatchPointer(narrowFront, 'pointermove', {
     pointerType: 'touch',
     clientX: 180,
-    clientY: 90,
+    clientY: 78,
+    timeStamp: 100,
   });
   expect(narrowFront.style.getPropertyValue('--swipe-amount')).toBe('0px');
+  expect(narrowFront.getAttribute('data-stack-drag')).toBe('true');
+  expect(narrowFront.style.getPropertyValue('--drag-y')).toBe('-12px');
   dispatchPointer(narrowFront, 'pointerup', {
     pointerType: 'touch',
     clientX: 180,
-    clientY: 90,
+    clientY: 78,
+    timeStamp: 200,
   });
   expect(narrowFront.getAttribute('data-removed')).toBe('false');
   expect(narrowFront.getAttribute('data-expanded')).toBe('false');
+  expect(narrowFront.hasAttribute('data-stack-drag')).toBe(false);
+  expect(narrowFront.style.getPropertyValue('--drag-y')).toBe('');
 
+  // Horizontal swipe left dismisses to the left.
   dispatchPointer(narrowFront, 'pointerdown', {
     pointerType: 'touch',
     clientX: 180,
@@ -680,17 +693,161 @@ test('single-direction swipe dismisses away from the anchored edge on wide and n
   });
   dispatchPointer(narrowFront, 'pointermove', {
     pointerType: 'touch',
-    clientX: 180,
-    clientY: 30,
+    clientX: 110,
+    clientY: 60,
   });
-  expect(narrowFront.style.getPropertyValue('--swipe-amount')).toBe('-30px');
+  expect(narrowFront.style.getPropertyValue('--swipe-amount')).toBe('-70px');
   dispatchPointer(narrowFront, 'pointerup', {
     pointerType: 'touch',
-    clientX: 180,
-    clientY: 30,
+    clientX: 110,
+    clientY: 60,
   });
+  expect(
+    parseFloat(narrowFront.style.getPropertyValue('--swipe-exit-x'))
+  ).toBeLessThan(0);
   jest.advanceTimersByTime(200);
   expect(onNarrowClose).toHaveBeenCalledWith('swipe');
+});
+
+function dispatchTouch(
+  target: EventTarget,
+  type: string,
+  clientY: number,
+  timeStamp: number
+) {
+  dispatchPointer(target, type, {
+    pointerType: 'touch',
+    clientX: 180,
+    clientY,
+    timeStamp,
+  });
+}
+
+test('touch stack gestures follow the expanded state, not the toast count', () => {
+  const closes: Record<string, string> = {};
+  store.configure({ position: 'top-center' });
+  ['s-1', 's-2', 's-3'].forEach((id) =>
+    store.show(message(id, { duration: 1000 }), {
+      onClose: (reason) => {
+        closes[id] = reason;
+      },
+    })
+  );
+  const front = cards()[0]!;
+  const back = cards()[1]!;
+
+  // Mouse keeps the horizontal swipe only.
+  dispatchPointer(front, 'pointerdown', { clientX: 180, clientY: 90 });
+  dispatchPointer(front, 'pointermove', { clientX: 180, clientY: 10 });
+  expect(front.hasAttribute('data-stack-drag')).toBe(false);
+  dispatchPointer(front, 'pointerup', { clientX: 180, clientY: 10 });
+  expect(front.getAttribute('data-removed')).toBe('false');
+  // The mouse leaves, so hover no longer expands the stack.
+  dispatchPointer(
+    document.querySelector('[data-onekey-toast-toaster]')!,
+    'pointerleave'
+  );
+  expect(front.getAttribute('data-expanded')).toBe('false');
+
+  // Pulling a collapsed stack away from the top edge fans it out and expands it.
+  dispatchTouch(front, 'pointerdown', 60, 1000);
+  dispatchTouch(front, 'pointermove', 140, 1100);
+  const frontPull = parseFloat(front.style.getPropertyValue('--drag-y'));
+  const backPull = parseFloat(back.style.getPropertyValue('--drag-y'));
+  expect(frontPull).toBeGreaterThan(0);
+  expect(frontPull).toBeLessThan(80);
+  expect(backPull).toBeGreaterThan(frontPull);
+  dispatchTouch(front, 'pointerup', 140, 1300);
+  expect(front.getAttribute('data-expanded')).toBe('true');
+  expect(front.hasAttribute('data-stack-drag')).toBe(false);
+
+  // Pushing an expanded stack toward the top edge collapses it.
+  dispatchTouch(front, 'pointerdown', 60, 2000);
+  dispatchTouch(front, 'pointermove', -20, 2100);
+  expect(front.style.getPropertyValue('--drag-y')).toBe('-40px');
+  dispatchTouch(front, 'pointerup', -20, 2300);
+  expect(front.getAttribute('data-expanded')).toBe('false');
+  expect(
+    cards().every((card) => card.getAttribute('data-removed') === 'false')
+  ).toBe(true);
+
+  // A toast shown mid-drag waits; the drag dismisses only the cards it began with.
+  dispatchTouch(front, 'pointerdown', 60, 3000);
+  dispatchTouch(front, 'pointermove', 40, 3100);
+  store.show(message('s-4', { duration: 1000 }));
+  expect(cards()).toHaveLength(3);
+  dispatchTouch(front, 'pointermove', -30, 3150);
+  expect(back.style.getPropertyValue('--drag-y')).toBe('-90px');
+  dispatchTouch(front, 'pointerup', -30, 3400);
+  ['s-1', 's-2', 's-3'].forEach((id) => {
+    const card = cards().find((entry) =>
+      entry.textContent?.includes(`Title ${id}`)
+    );
+    expect(card?.getAttribute('data-removed')).toBe('true');
+    expect(card?.getAttribute('data-swipe-axis')).toBe('y');
+    expect(
+      parseFloat(card?.style.getPropertyValue('--stack-exit-y') ?? '0')
+    ).toBeLessThan(-90);
+  });
+  // Back cards keep their depth and hidden body while they leave.
+  expect(back.getAttribute('data-front')).toBe('false');
+  expect(back.getAttribute('data-expanded')).toBe('false');
+  const added = cards().find((entry) =>
+    entry.textContent?.includes('Title s-4')
+  );
+  expect(added?.getAttribute('data-removed')).toBe('false');
+  expect(
+    events
+      .filter((event) => event.type === 'dismiss')
+      .map((event) => [event.id, event.type === 'dismiss' && event.reason])
+  ).toEqual([
+    ['s-3', 'swipe'],
+    ['s-2', 'swipe'],
+    ['s-1', 'swipe'],
+  ]);
+  jest.advanceTimersByTime(200);
+  expect(closes).toEqual({ 's-1': 'swipe', 's-2': 'swipe', 's-3': 'swipe' });
+});
+
+test('a single touch toast dismisses upward and a pull away from the edge settles back', () => {
+  const onClose = jest.fn();
+  store.configure({ position: 'top-center' });
+  store.show(message('only', { duration: 1000 }), { onClose });
+  const card = cards()[0]!;
+
+  dispatchTouch(card, 'pointerdown', 60, 0);
+  dispatchTouch(card, 'pointermove', 120, 100);
+  expect(parseFloat(card.style.getPropertyValue('--drag-y'))).toBeLessThan(30);
+  dispatchTouch(card, 'pointerup', 120, 400);
+  expect(card.getAttribute('data-removed')).toBe('false');
+  expect(card.getAttribute('data-expanded')).toBe('false');
+
+  // A short flick toward the edge is enough.
+  dispatchTouch(card, 'pointerdown', 60, 1000);
+  dispatchTouch(card, 'pointermove', 48, 1010);
+  dispatchTouch(card, 'pointermove', 36, 1020);
+  dispatchTouch(card, 'pointerup', 36, 1030);
+  expect(card.getAttribute('data-removed')).toBe('true');
+  jest.advanceTimersByTime(200);
+  expect(onClose).toHaveBeenCalledWith('swipe');
+});
+
+test('a bottom lane dismisses its touch stack downward', () => {
+  store.configure({ position: 'bottom-center' });
+  store.show(message('b-1', { duration: 1000 }));
+  store.show(message('b-2', { duration: 1000 }));
+  const front = cards()[0]!;
+
+  dispatchTouch(front, 'pointerdown', 500, 0);
+  dispatchTouch(front, 'pointermove', 580, 100);
+  expect(front.style.getPropertyValue('--drag-y')).toBe('80px');
+  dispatchTouch(front, 'pointerup', 580, 300);
+  expect(
+    cards().every((card) => card.getAttribute('data-removed') === 'true')
+  ).toBe(true);
+  expect(
+    parseFloat(front.style.getPropertyValue('--stack-exit-y'))
+  ).toBeGreaterThan(80);
 });
 
 test('only the last tracked press can resume timers', () => {
@@ -727,14 +884,428 @@ test('an unfinished touch drag does not pause a single toast after release', () 
   expect(onClose).toHaveBeenCalledWith('timeout');
 });
 
-test('dragging back past the anchor cancels a recognized swipe', () => {
+test('dragging back within threshold cancels a recognized horizontal swipe', () => {
   store.show(message('a', { position: 'top-center' }));
   const card = cards()[0]!;
-  dispatchPointer(card, 'pointerdown', { clientY: 100 });
-  dispatchPointer(card, 'pointermove', { clientY: 70 });
+  dispatchPointer(card, 'pointerdown', { clientX: 200, clientY: 100 });
+  dispatchPointer(card, 'pointermove', { clientX: 160, clientY: 100 });
   expect(card.getAttribute('data-swiping')).toBe('true');
-  dispatchPointer(card, 'pointermove', { clientY: 105 });
-  expect(card.style.getPropertyValue('--swipe-amount')).toBe('0px');
-  dispatchPointer(card, 'pointerup', { clientY: 105 });
+  jest.advanceTimersByTime(200);
+  dispatchPointer(card, 'pointermove', { clientX: 196, clientY: 100 });
+  expect(card.style.getPropertyValue('--swipe-amount')).toBe('-4px');
+  dispatchPointer(card, 'pointerup', { clientX: 196, clientY: 100 });
   expect(card.getAttribute('data-removed')).toBe('false');
+  expect(card.style.getPropertyValue('--swipe-amount')).toBe('0px');
+});
+
+test('touch jitter on a collapsed back card still expands the stack and resumes timers', () => {
+  const onBackClose = jest.fn();
+  store.configure({ position: 'top-center' });
+  store.show(message('back', { duration: 1000 }), { onClose: onBackClose });
+  store.show(message('front', { duration: 1000 }));
+  const backCard = cards()[1]!;
+  document.elementFromPoint = jest.fn(() => backCard);
+
+  dispatchPointer(backCard, 'pointerdown', {
+    pointerType: 'touch',
+    clientX: 180,
+    clientY: 60,
+  });
+  dispatchPointer(backCard, 'pointermove', {
+    pointerType: 'touch',
+    clientX: 181,
+    clientY: 60,
+  });
+  dispatchPointer(backCard, 'pointerup', {
+    pointerType: 'touch',
+    clientX: 181,
+    clientY: 60,
+  });
+
+  expect(backCard.getAttribute('data-expanded')).toBe('true');
+  // Collapse by tapping outside, then confirm timers are not frozen.
+  dispatchPointer(document.body, 'pointerdown', {
+    pointerType: 'touch',
+    clientX: 10,
+    clientY: 500,
+  });
+  expect(backCard.getAttribute('data-expanded')).toBe('false');
+  jest.advanceTimersByTime(1200);
+  expect(onBackClose).toHaveBeenCalledWith('timeout');
+});
+
+test('short horizontal flick dismisses even after a stationary hold', () => {
+  const onClose = jest.fn();
+  store.configure({ position: 'top-center' });
+  store.show(message('held-flick', { duration: 5000 }), { onClose });
+  const card = cards()[0]!;
+
+  dispatchPointer(card, 'pointerdown', {
+    pointerType: 'touch',
+    clientX: 200,
+    clientY: 60,
+  });
+  jest.advanceTimersByTime(600);
+  dispatchPointer(card, 'pointermove', {
+    pointerType: 'touch',
+    clientX: 222,
+    clientY: 60,
+  });
+  jest.advanceTimersByTime(15);
+  dispatchPointer(card, 'pointermove', {
+    pointerType: 'touch',
+    clientX: 240,
+    clientY: 60,
+  });
+  jest.advanceTimersByTime(15);
+  dispatchPointer(card, 'pointerup', {
+    pointerType: 'touch',
+    clientX: 240,
+    clientY: 60,
+  });
+
+  jest.advanceTimersByTime(200);
+  expect(onClose).toHaveBeenCalledWith('swipe');
+});
+
+test.each([
+  ['slow events delivered together', 108, 130, 660, false],
+  ['fast reversal toward the origin', 149, 121, 620, false],
+  ['fast motion toward the exit', 111, 138, 620, true],
+] as const)(
+  'short swipe uses event time and signed velocity for %s',
+  (_, firstX, lastX, lastAt, dismisses) => {
+    const onDismiss = jest.fn();
+    store.show(message('timed-flick', { duration: 5000 }), { onDismiss });
+    const card = cards()[0]!;
+    dispatchPointer(card, 'pointerdown', { clientX: 100, timeStamp: 1 });
+    dispatchPointer(card, 'pointermove', { clientX: firstX, timeStamp: 600 });
+    dispatchPointer(card, 'pointermove', { clientX: lastX, timeStamp: lastAt });
+    dispatchPointer(card, 'pointerup', {
+      clientX: lastX,
+      timeStamp: lastAt + 5,
+    });
+    expect(onDismiss.mock.calls).toEqual(dismisses ? [['swipe']] : []);
+  }
+);
+
+test('a slow short drag after a stationary hold settles without dismissing', () => {
+  const onDismiss = jest.fn();
+  store.show(message('held-slow-drag'), { onDismiss });
+  const card = cards()[0]!;
+
+  dispatchPointer(card, 'pointerdown', {
+    pointerType: 'touch',
+    clientX: 200,
+    clientY: 60,
+  });
+  jest.advanceTimersByTime(600);
+  for (const clientX of [203, 206, 209, 230]) {
+    jest.advanceTimersByTime(80);
+    dispatchPointer(card, 'pointermove', {
+      pointerType: 'touch',
+      clientX,
+      clientY: 60,
+    });
+  }
+  expect(card.dataset.swiping).toBe('true');
+  jest.advanceTimersByTime(10);
+  dispatchPointer(card, 'pointerup', {
+    pointerType: 'touch',
+    clientX: 230,
+    clientY: 60,
+  });
+
+  expect(onDismiss).not.toHaveBeenCalled();
+  expect(card.dataset.removed).toBe('false');
+  expect(card.style.getPropertyValue('--swipe-amount')).toBe('0px');
+});
+
+test('mouse drag inside selectable text preserves text selection without swiping the toast away', () => {
+  const onClose = jest.fn();
+  store.configure({ position: 'bottom-right' });
+  store.show(
+    message('selectable-toast', {
+      duration: 1000,
+      message: {
+        ...text('0x71C...89A'),
+        selectable: true,
+      },
+    }),
+    { onClose }
+  );
+  const card = cards()[0]!;
+  const selectable = card.querySelector<HTMLElement>('[data-okt-selectable]')!;
+  expect(selectable).toBeTruthy();
+
+  dispatchPointer(selectable, 'pointerdown', {
+    pointerType: 'mouse',
+    clientX: 100,
+    clientY: 100,
+  });
+  dispatchPointer(selectable, 'pointermove', {
+    pointerType: 'mouse',
+    clientX: 190,
+    clientY: 100,
+  });
+  expect(card.getAttribute('data-swiping')).toBe('false');
+  // Press still pauses timer while selecting.
+  jest.advanceTimersByTime(1500);
+  expect(card.getAttribute('data-removed')).toBe('false');
+
+  dispatchPointer(selectable, 'pointerup', {
+    pointerType: 'mouse',
+    clientX: 190,
+    clientY: 100,
+  });
+  expect(card.getAttribute('data-removed')).toBe('false');
+  expect(onClose).not.toHaveBeenCalled();
+
+  // Timers resume once the mouse leaves the toast after releasing selection.
+  dispatchPointer(card.parentElement!, 'pointerleave', {
+    pointerType: 'mouse',
+  });
+  jest.advanceTimersByTime(1200);
+  expect(onClose).toHaveBeenCalledWith('timeout');
+});
+
+test('vertical drag on a pressable notification suppresses the synthesized row click', () => {
+  const onPress = jest.fn();
+  store.configure({ position: 'top-center' });
+  store.show(
+    {
+      id: 'notif-drag',
+      layout: 'notification',
+      pressable: true,
+      duration: 5000,
+      badgeSize: 36,
+      badgeColor: '#eee',
+      icon: { kind: 'icon', name: 'Bell', size: 18, color: '#111' },
+      title: text('Transfer received'),
+      message: text('1.0 ETH'),
+    },
+    { onPress }
+  );
+  const card = cards()[0]!;
+  const row = card.querySelector<HTMLElement>('[data-okt-pressable]')!;
+
+  // Vertical drag followed by synthesized click should not trigger onPress.
+  dispatchPointer(row, 'pointerdown', {
+    pointerType: 'mouse',
+    clientX: 200,
+    clientY: 80,
+  });
+  dispatchPointer(row, 'pointermove', {
+    pointerType: 'mouse',
+    clientX: 200,
+    clientY: 50,
+  });
+  dispatchPointer(row, 'pointerup', {
+    pointerType: 'mouse',
+    clientX: 200,
+    clientY: 50,
+  });
+  row.click();
+  expect(onPress).not.toHaveBeenCalled();
+
+  // A normal click afterwards still triggers onPress.
+  dispatchPointer(row, 'pointerdown', {
+    pointerType: 'mouse',
+    clientX: 200,
+    clientY: 80,
+  });
+  dispatchPointer(row, 'pointerup', {
+    pointerType: 'mouse',
+    clientX: 200,
+    clientY: 80,
+  });
+  row.click();
+  expect(onPress).toHaveBeenCalledTimes(1);
+});
+
+test('a leaving front card keeps its exit slot while survivors promote immediately', () => {
+  store.show(message('oldest'));
+  store.show(message('middle'));
+  store.show(message('front'));
+  const [front, middle, oldest] = cards();
+
+  dispatchPointer(front!, 'pointerdown', { clientX: 120 });
+  dispatchPointer(front!, 'pointermove', { clientX: 200 });
+  dispatchPointer(front!, 'pointerup', { clientX: 200 });
+
+  expect(front?.dataset.removed).toBe('true');
+  expect(front?.dataset.index).toBe('0');
+  expect(middle?.dataset.front).toBe('true');
+  expect(middle?.dataset.index).toBe('0');
+  expect(oldest?.dataset.index).toBe('1');
+  expect(events.map(({ type }) => type)).toEqual(['dismiss']);
+
+  jest.advanceTimersByTime(200);
+  expect(events.map(({ type }) => type)).toEqual(['dismiss', 'close']);
+});
+
+test('collapsing during a middle-card drag cancels dismissal on release', () => {
+  ['oldest', 'middle', 'front'].forEach((id) => store.show(message(id)));
+  document.dispatchEvent(
+    new KeyboardEvent('keydown', { altKey: true, code: 'KeyT' })
+  );
+
+  const middle = cards()[1]!;
+  dispatchPointer(middle, 'pointerdown', {
+    pointerType: 'touch',
+    clientX: 120,
+  });
+  dispatchPointer(middle, 'pointermove', {
+    pointerType: 'touch',
+    clientX: 200,
+  });
+  expect(middle.dataset.swiping).toBe('true');
+  dispatchPointer(document.body, 'pointerdown', {
+    pointerType: 'touch',
+    pointerId: 2,
+  });
+  expect(middle.dataset.expanded).toBe('false');
+  expect(middle.dataset.swiping).toBe('false');
+  dispatchPointer(middle, 'pointerup', {
+    pointerType: 'touch',
+    clientX: 200,
+  });
+
+  expect(middle.dataset.removed).toBe('false');
+  expect(middle.style.getPropertyValue('--swipe-amount')).toBe('0px');
+  expect(events).toEqual([]);
+});
+
+test('a sideways swipe cut short by a blur still lets a deferred toast in', () => {
+  store.show(message('held', { duration: Infinity }));
+  const card = cards()[0]!;
+  dispatchPointer(card, 'pointerdown', { clientX: 100, clientY: 60 });
+  dispatchPointer(card, 'pointermove', { clientX: 140, clientY: 60 });
+  expect(card.getAttribute('data-swiping')).toBe('true');
+  store.show(message('late'));
+  expect(cards()).toHaveLength(1);
+  globalThis.dispatchEvent(new Event('blur'));
+  jest.runAllTicks();
+  expect(cards().map((entry) => entry.textContent)).toEqual([
+    'Title late',
+    'Title held',
+  ]);
+});
+
+test('a toast shown again by a stack swipe callback stays', () => {
+  store.configure({ position: 'top-center' });
+  store.show(message('old', { duration: 1000 }));
+  store.show(message('new', { duration: 1000 }), {
+    // Its dismissal brings the back card back under the same id.
+    onDismiss: () => store.show(message('old', { title: text('Again') })),
+  });
+  const front = cards()[0]!;
+  dispatchTouch(front, 'pointerdown', 60, 0);
+  dispatchTouch(front, 'pointermove', -10, 100);
+  dispatchTouch(front, 'pointerup', -10, 300);
+  jest.advanceTimersByTime(200);
+  const remaining = cards();
+  expect(remaining).toHaveLength(1);
+  expect(remaining[0]?.textContent).toBe('Again');
+  expect(remaining[0]?.getAttribute('data-removed')).toBe('false');
+  expect(remaining[0]?.hasAttribute('data-swipe-axis')).toBe(false);
+  expect(remaining[0]?.hasAttribute('data-stack-drag')).toBe(false);
+});
+
+test('a stack swipe keeps hidden cards hidden and back cards at their height', () => {
+  store.configure({ position: 'top-center' });
+  ['h-1', 'h-2', 'h-3', 'h-4'].forEach((id) =>
+    store.show(message(id, { duration: 1000 }))
+  );
+  const list = cards();
+  dispatchTouch(list[0]!, 'pointerdown', 60, 0);
+  dispatchTouch(list[0]!, 'pointermove', -10, 100);
+  dispatchTouch(list[0]!, 'pointerup', -10, 300);
+  expect(list.map((card) => card.getAttribute('data-removed'))).toEqual([
+    'true',
+    'true',
+    'true',
+    'true',
+  ]);
+  expect(
+    list.map((card) => card.style.getPropertyValue('--stack-exit-opacity'))
+  ).toEqual(['1', '1', '1', '0']);
+  expect(list.every((card) => card.style.height !== '')).toBe(true);
+});
+
+test('a card closed in code during a stack drag leaves the drag and animates out', () => {
+  store.configure({ position: 'top-center' });
+  store.show(message('back', { duration: Infinity }));
+  store.show(message('front', { duration: Infinity }));
+  const [front, back] = cards();
+  dispatchTouch(front!, 'pointerdown', 60, 0);
+  dispatchTouch(front!, 'pointermove', 40, 100);
+  expect(back!.getAttribute('data-stack-drag')).toBe('true');
+  store.dismiss('back');
+  expect(back!.getAttribute('data-removed')).toBe('true');
+  expect(back!.hasAttribute('data-stack-drag')).toBe(false);
+  expect(back!.style.getPropertyValue('--drag-y')).toBe('');
+  // The rest of the drag still moves the front card only.
+  dispatchTouch(front!, 'pointermove', 30, 150);
+  expect(front!.style.getPropertyValue('--drag-y')).toBe('-30px');
+  expect(back!.style.getPropertyValue('--drag-y')).toBe('');
+  dispatchTouch(front!, 'pointerup', 50, 300);
+});
+
+test('a touch push collapses a stack a parked mouse expanded', () => {
+  store.configure({ position: 'top-center' });
+  store.show(message('m-1', { duration: Infinity }));
+  store.show(message('m-2', { duration: Infinity }));
+  const list = document.querySelector<HTMLElement>(
+    '[data-onekey-toast-toaster]'
+  )!;
+  dispatchPointer(list, 'pointermove', { pointerId: 7, clientX: 10 });
+  const front = cards()[0]!;
+  expect(front.getAttribute('data-expanded')).toBe('true');
+  dispatchTouch(front, 'pointerdown', 60, 0);
+  dispatchTouch(front, 'pointermove', -20, 100);
+  dispatchTouch(front, 'pointerup', -20, 300);
+  expect(front.getAttribute('data-expanded')).toBe('false');
+  expect(
+    cards().every((card) => card.getAttribute('data-removed') === 'false')
+  ).toBe(true);
+});
+
+test('a second finger cannot start a drag while another card is dragged', () => {
+  store.configure({ position: 'top-center' });
+  store.show(message('d-1', { duration: Infinity }));
+  store.show(message('d-2', { duration: Infinity }));
+  const [front, back] = cards();
+  // Expand, then drag the stack up with one finger.
+  dispatchTouch(front!, 'pointerdown', 60, 0);
+  dispatchTouch(front!, 'pointerup', 60, 10);
+  expect(front!.getAttribute('data-expanded')).toBe('true');
+  dispatchTouch(front!, 'pointerdown', 60, 100);
+  dispatchTouch(front!, 'pointermove', 30, 150);
+  expect(front!.getAttribute('data-stack-drag')).toBe('true');
+  // A second finger swipes the other card sideways: refused.
+  dispatchPointer(back!, 'pointerdown', {
+    pointerId: 2,
+    pointerType: 'touch',
+    clientX: 100,
+    clientY: 120,
+    timeStamp: 160,
+  });
+  dispatchPointer(back!, 'pointermove', {
+    pointerId: 2,
+    pointerType: 'touch',
+    clientX: 200,
+    clientY: 120,
+    timeStamp: 170,
+  });
+  expect(back!.getAttribute('data-swiping')).toBe('false');
+  dispatchPointer(back!, 'pointerup', {
+    pointerId: 2,
+    pointerType: 'touch',
+    clientX: 200,
+    clientY: 120,
+    timeStamp: 180,
+  });
+  expect(back!.getAttribute('data-removed')).toBe('false');
+  dispatchTouch(front!, 'pointerup', 50, 300);
 });

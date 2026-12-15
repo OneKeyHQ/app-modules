@@ -32,6 +32,7 @@ export function WebCollapsiblePagerPage({
   isRouteActive,
   headerHeight,
   stickyHeaderHeight,
+  getExternalViewport,
   onBridge,
   onGeometryChange,
   onScroll,
@@ -42,6 +43,10 @@ export function WebCollapsiblePagerPage({
   isRouteActive: boolean;
   headerHeight: number;
   stickyHeaderHeight: number;
+  getExternalViewport?: (key: string) => {
+    page?: DOMRect;
+    stickyBottom?: number;
+  };
   onBridge: (key: string, bridge: WebCollapsiblePagerPageBridge | null) => void;
   onGeometryChange: (key: string) => void;
   onScroll: (key: string, top: number) => void;
@@ -70,6 +75,7 @@ export function WebCollapsiblePagerPage({
     pageKey,
     headerHeight,
     stickyHeaderHeight,
+    getExternalViewport,
     onGeometryChange,
     onScroll,
     onUserInput,
@@ -78,6 +84,7 @@ export function WebCollapsiblePagerPage({
     pageKey,
     headerHeight,
     stickyHeaderHeight,
+    getExternalViewport,
     onGeometryChange,
     onScroll,
     onUserInput,
@@ -91,19 +98,22 @@ export function WebCollapsiblePagerPage({
     const ownerRect = current.getBoundingClientRect();
     const candidate = registeredRef.current?.element;
     const content = candidate?.isConnected && current.contains(candidate) ? candidate : null;
-    const contentRect = (content ?? current.firstElementChild)?.getBoundingClientRect();
     const inputs = inputsRef.current;
-    const pinnedBottom =
-      ownerRect.top +
-      Math.max(0, inputs.headerHeight - current.scrollTop) +
-      inputs.stickyHeaderHeight;
+    const external = inputs.getExternalViewport?.(inputs.pageKey);
+    const contentRect = content?.getBoundingClientRect() ??
+      (external ? external.page : current.firstElementChild?.getBoundingClientRect());
+    const pinnedBottom = external
+      ? Math.max(ownerRect.top, external.stickyBottom ?? ownerRect.top)
+      : ownerRect.top +
+        Math.max(0, inputs.headerHeight - current.scrollTop) +
+        inputs.stickyHeaderHeight;
     const visibleTop = Math.max(
       ownerRect.top,
       pinnedBottom,
       contentRect?.top ?? 0,
     );
     const next = {
-      width: current.clientWidth,
+      width: external?.page?.width ?? current.clientWidth,
       height: Math.max(0, ownerRect.bottom - visibleTop),
       scrollTop: Math.max(0, pinnedBottom - (contentRect?.top ?? pinnedBottom)),
     };

@@ -40,17 +40,7 @@ static NSString *JPushHexFromData(NSData *data) {
     advertisingIdentifier:nil];
 }
 
-+ (void)setupWithOption:(NSDictionary *)launchingOption
-                 appKey:(NSString *)appKey
-                channel:(NSString *)channel
-       apsForProduction:(BOOL)isProduction
-  advertisingIdentifier:(NSString *)advertisingId {
-    JCOREConfiguration *config = [JCOREConfiguration shared];
-    [config configureWithAppKey:appKey ?: @""
-                        channel:channel
-                   isProduction:isProduction
-          advertisingIdentifier:advertisingId];
-
++ (void)ensureSharedBridgeObservers {
     Class rctModuleClass = NSClassFromString(@"RCTJPushModule");
     SEL ensureSelector = NSSelectorFromString(@"ensureSharedNativeObservers");
     if (rctModuleClass != Nil && [rctModuleClass respondsToSelector:ensureSelector]) {
@@ -59,6 +49,21 @@ static NSString *JPushHexFromData(NSData *data) {
         [rctModuleClass performSelector:ensureSelector];
 #pragma clang diagnostic pop
     }
+}
+
++ (void)setupWithOption:(NSDictionary *)launchingOption
+                 appKey:(NSString *)appKey
+                channel:(NSString *)channel
+       apsForProduction:(BOOL)isProduction
+  advertisingIdentifier:(NSString *)advertisingId {
+    [JCOREWireProtocol refreshCachedApplicationState];
+    JCOREConfiguration *config = [JCOREConfiguration shared];
+    [config configureWithAppKey:appKey ?: @""
+                        channel:channel
+                   isProduction:isProduction
+          advertisingIdentifier:advertisingId];
+
+    [self ensureSharedBridgeObservers];
 
     NSDictionary *remoteNotification = nil;
 #if __has_include(<UIKit/UIKit.h>)
@@ -89,6 +94,13 @@ static NSString *JPushHexFromData(NSData *data) {
 
 + (void)registerForRemoteNotificationConfig:(JPUSHRegisterEntity *)config
                                    delegate:(id<JPUSHRegisterDelegate>)delegate {
+    // Seed cached UIApplicationState and install bridge NSNotificationCenter
+    // observers at didFinishLaunching so early host-AppDelegate notifications
+    // (which post J_APNS_NOTIFICATION_ARRIVED_EVENT / OPENED_EVENT alongside
+    // receipt-only +handleRemoteNotification:) are queued before JS
+    // setupWithConfig runs.
+    [JCOREWireProtocol refreshCachedApplicationState];
+    [self ensureSharedBridgeObservers];
     [[JPUSHNotificationManager shared] registerWithConfig:config delegate:delegate];
 }
 
@@ -108,13 +120,12 @@ static NSString *JPushHexFromData(NSData *data) {
             pushToStartToken:(NSData *)pushToStartToken
                   completion:(JPUSHLiveActivityTokenCompletion)completion
                          seq:(NSInteger)seq {
-    NSString *tokenHex = JPushHexFromData(pushToStartToken);
-    NSData *body = [JCOREWireProtocol buildLiveActivityPayloadWithTokenHex:tokenHex
-                                                     aliasOrAttributesType:activityAttributes ?: @""
-                                                               isPushToken:NO];
-    [[JCORETcpSession shared] sendCommand:JCOREWireCommandLiveActivity
-                                  version:1
-                                 bodyData:body
+    NSString *identifier = [activityAttributes copy];
+    NSData *token = [pushToStartToken copy];
+    NSString *tokenHex = JPushHexFromData(token);
+    [[JCORETcpSession shared] reportLiveActivityTokenHex:tokenHex
+                                  aliasOrAttributesType:identifier ?: @""
+                                            isPushToken:NO
                                completion:^(JCOREWireFrame *responseFrame, NSError *error) {
         if (completion != nil) {
             JCORELiveActivityResponse *parsed = [JCOREWireProtocol parseLiveActivityResponse:responseFrame];
@@ -122,7 +133,7 @@ static NSString *JPushHexFromData(NSData *data) {
                 ? error.code
                 : (parsed != nil ? parsed.mappedErrorCode : (NSInteger)responseFrame.statusCode);
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(resCode, activityAttributes, pushToStartToken, seq);
+                completion(resCode, identifier, token, seq);
             });
         }
     }];
@@ -142,13 +153,12 @@ static NSString *JPushHexFromData(NSData *data) {
                      pushToken:(NSData *)pushToken
                     completion:(JPUSHLiveActivityTokenCompletion)completion
                            seq:(NSInteger)seq {
-    NSString *tokenHex = JPushHexFromData(pushToken);
-    NSData *body = [JCOREWireProtocol buildLiveActivityPayloadWithTokenHex:tokenHex
-                                                     aliasOrAttributesType:liveActivityId ?: @""
-                                                               isPushToken:YES];
-    [[JCORETcpSession shared] sendCommand:JCOREWireCommandLiveActivity
-                                  version:1
-                                 bodyData:body
+    NSString *identifier = [liveActivityId copy];
+    NSData *token = [pushToken copy];
+    NSString *tokenHex = JPushHexFromData(token);
+    [[JCORETcpSession shared] reportLiveActivityTokenHex:tokenHex
+                                  aliasOrAttributesType:identifier ?: @""
+                                            isPushToken:YES
                                completion:^(JCOREWireFrame *responseFrame, NSError *error) {
         if (completion != nil) {
             JCORELiveActivityResponse *parsed = [JCOREWireProtocol parseLiveActivityResponse:responseFrame];
@@ -156,7 +166,7 @@ static NSString *JPushHexFromData(NSData *data) {
                 ? error.code
                 : (parsed != nil ? parsed.mappedErrorCode : (NSInteger)responseFrame.statusCode);
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(resCode, liveActivityId, pushToken, seq);
+                completion(resCode, identifier, token, seq);
             });
         }
     }];
@@ -343,16 +353,14 @@ static NSString *JPushHexFromData(NSData *data) {
 }
 
 + (NSString *)registrationID {
-    JCOREConfiguration *config = [JCOREConfiguration shared];
-    return config.registrationID.length > 0 ? config.registrationID : @"";
+    return [[JCOREConfiguration shared] fallbackRegistrationID];
 }
 
 + (void)registrationIDCompletionHandler:(void (^)(int resCode, NSString *registrationID))completionHandler {
     if (completionHandler == nil) {
         return;
     }
-    JCOREConfiguration *config = [JCOREConfiguration shared];
-    NSString *regId = config.registrationID.length > 0 ? config.registrationID : @"";
+    NSString *regId = [self registrationID];
     int code = regId.length > 0 ? 0 : 1011;
     dispatch_async(dispatch_get_main_queue(), ^{
         completionHandler(code, regId);

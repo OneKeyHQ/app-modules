@@ -46,6 +46,24 @@ private data class NavigationBarAppearance(
 @DoNotStrip
 class ReactNativeDeviceUtils : HybridReactNativeDeviceUtilsSpec(), LifecycleEventListener {
 
+  override fun isFirstLaunch(): Boolean =
+    DeviceUtilsFirstLaunch.isFirstLaunch(NitroModules.applicationContext)
+
+  override fun isFirstLaunchForCurrentAppVersion(): Boolean =
+    DeviceUtilsFirstLaunch.isFirstLaunchForCurrentAppVersion(NitroModules.applicationContext)
+
+  override fun initFirstLaunchForBundle(bundleVersion: String) {
+    DeviceUtilsFirstLaunch.initForBundle(bundleVersion, NitroModules.applicationContext)
+  }
+
+  override fun isFirstLaunchForCurrentBundle(bundleVersion: String?): Boolean =
+    DeviceUtilsFirstLaunch.isFirstLaunchForBundle(bundleVersion, NitroModules.applicationContext)
+
+  override fun resetFirstLaunch(): Boolean {
+    val context = NitroModules.applicationContext ?: return false
+    return DeviceUtilsFirstLaunch.reset(context)
+  }
+
   override fun getInMemoryValue(key: String): InMemoryValue? = InMemoryStore.get(key)
 
   override fun setInMemoryValue(key: String, value: InMemoryValue) = InMemoryStore.set(key, value)
@@ -781,6 +799,22 @@ class ReactNativeDeviceUtils : HybridReactNativeDeviceUtilsSpec(), LifecycleEven
 
   override fun removeWindowControlsInsetsChangedListener(id: Double) {}
 
+  // Android window insets report a display cutout only on the side that has
+  // it, so no consumer needs the interface orientation: the value is always
+  // unknown, and listeners are accepted but never called.
+  override fun getInterfaceOrientation(): InterfaceOrientation =
+    InterfaceOrientation.UNKNOWN
+
+  override fun addInterfaceOrientationChangedListener(
+    callback: (orientation: InterfaceOrientation) -> Unit
+  ): Double = synchronized(this) {
+    val id = nextListenerId
+    nextListenerId++
+    return@synchronized id
+  }
+
+  override fun removeInterfaceOrientationChangedListener(id: Double) {}
+
   // Android has no app-owned main menu bar: the config is ignored, and
   // listeners are accepted but never called.
   override fun setMainMenuConfig(config: MainMenuConfig) {}
@@ -1337,6 +1371,14 @@ class ReactNativeDeviceUtils : HybridReactNativeDeviceUtilsSpec(), LifecycleEven
         return Promise.resolved(null)
     }
 
+    // SKAdNetwork is iOS-only.
+    override fun markSkanMilestones(
+        bits: Double,
+        coarseRule: SkanCoarseRule
+    ): Promise<SkanUpdateResult?> {
+        return Promise.resolved(null)
+    }
+
     // MARK: - Android Channel & Installer
 
     override fun getAndroidChannel(): AndroidChannel {
@@ -1436,6 +1478,32 @@ class ReactNativeDeviceUtils : HybridReactNativeDeviceUtilsSpec(), LifecycleEven
         } catch (e: Exception) {
             OneKeyLog.warn("DeviceUtils", "getInstallerPackageName failed: ${e.message}")
             InstallerPackageName.UNKNOWN
+        }
+    }
+
+    override fun getInstallerPackageNameAsync(): Promise<InstallerPackageName> {
+        return Promise.async {
+            getInstallerPackageName()
+        }
+    }
+
+    override fun getInstallationTime(): Promise<Double> {
+        return Promise.async {
+            val context = NitroModules.applicationContext
+                ?: throw IllegalStateException("Application context is unavailable")
+            val packageName = context.packageName
+            val pm = context.packageManager
+            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(packageName, 0)
+            }
+            val firstInstallTime = packageInfo.firstInstallTime
+            if (firstInstallTime <= 0L) {
+                throw IllegalStateException("App installation time is invalid")
+            }
+            firstInstallTime.toDouble()
         }
     }
 }

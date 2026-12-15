@@ -1,5 +1,6 @@
 import AdServices
 import NitroModules
+import StoreKit
 import UIKit
 import ReactNativeNativeLogger
 import os
@@ -74,9 +75,54 @@ class ReactNativeDeviceUtils: HybridReactNativeDeviceUtilsSpec {
 
     private static let userInterfaceStyleKey = "1k_user_interface_style"
 
+    // Set from this object's JS thread; read once more when it is released.
+    private var hasInterfaceOrientationListeners = false
+    private let injectedInterfaceOrientationObserver: InterfaceOrientationObserver?
+
+    // Resolved on first use, so creating DeviceUtils does not start observing.
+    private var interfaceOrientationObserver: InterfaceOrientationObserver {
+        injectedInterfaceOrientationObserver ?? InterfaceOrientationObserver.shared
+    }
+
+    func isFirstLaunch() throws -> Bool {
+        DeviceUtilsFirstLaunch.value
+    }
+
+    func isFirstLaunchForCurrentAppVersion() throws -> Bool {
+        DeviceUtilsFirstLaunch.forCurrentAppVersion
+    }
+
+    func initFirstLaunchForBundle(bundleVersion: String) throws {
+        DeviceUtilsFirstLaunch.initForBundle(bundleVersion)
+    }
+
+    func isFirstLaunchForCurrentBundle(bundleVersion: String?) throws -> Bool {
+        DeviceUtilsFirstLaunch.forBundle(bundleVersion)
+    }
+
+    func resetFirstLaunch() throws -> Bool {
+        DeviceUtilsFirstLaunch.reset()
+    }
+
     override init() {
+        injectedInterfaceOrientationObserver = nil
         super.init()
         restoreUserInterfaceStyle()
+    }
+
+    /// Tests pass an observer that does not watch a window scene.
+    init(interfaceOrientationObserver: InterfaceOrientationObserver) {
+        injectedInterfaceOrientationObserver = interfaceOrientationObserver
+        super.init()
+        restoreUserInterfaceStyle()
+    }
+
+    deinit {
+        // A JS runtime torn down without removing its listeners releases this
+        // object; its listeners must not outlive it in the process-wide table.
+        if hasInterfaceOrientationListeners {
+            interfaceOrientationObserver.removeListeners(ownedBy: self)
+        }
     }
 
     private func restoreUserInterfaceStyle() {
@@ -150,6 +196,19 @@ class ReactNativeDeviceUtils: HybridReactNativeDeviceUtilsSpec {
 
     func removeWindowControlsInsetsChangedListener(id: Double) throws -> Void {
         WindowControlsInsetsObserver.shared.removeListener(id)
+    }
+
+    func getInterfaceOrientation() throws -> InterfaceOrientation {
+        return interfaceOrientationObserver.currentOrientation
+    }
+
+    func addInterfaceOrientationChangedListener(callback: @escaping (InterfaceOrientation) -> Void) throws -> Double {
+        hasInterfaceOrientationListeners = true
+        return interfaceOrientationObserver.addListener(callback, owner: self)
+    }
+
+    func removeInterfaceOrientationChangedListener(id: Double) throws -> Void {
+        interfaceOrientationObserver.removeListener(id)
     }
 
     func setMainMenuConfig(config: MainMenuConfig) throws -> Void {
@@ -350,8 +409,8 @@ class ReactNativeDeviceUtils: HybridReactNativeDeviceUtilsSpec {
     }
 
     func getInstallerPackageName() throws -> InstallerPackageName {
-        // Mirror react-native-device-info: distinguish AppStore / TestFlight / Other
-        // via receipt path and embedded mobileprovision. Simulator has neither.
+        // Legacy synchronous fallback using receipt path and embedded mobileprovision.
+        // Prefer getInstallerPackageNameAsync() which uses StoreKit 2 AppTransaction.shared.
         #if targetEnvironment(simulator)
         return .unknown
         #else
@@ -364,6 +423,99 @@ class ReactNativeDeviceUtils: HybridReactNativeDeviceUtilsSpec {
         }
         return hasEmbeddedProvision ? .other : .unknown
         #endif
+    }
+
+    enum AppleStoreEnvironment: Sendable, Equatable {
+        case production
+        case sandbox
+        case xcode
+    }
+
+    func getInstallerPackageNameAsync() throws -> Promise<InstallerPackageName> {
+        #if targetEnvironment(simulator)
+        let isSimulator = true
+        #else
+        let isSimulator = false
+        #endif
+        let hasEmbeddedProvision = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision") != nil
+        return Self.resolveInstallerPackageName(
+            isSimulator: isSimulator,
+            hasEmbeddedProvision: hasEmbeddedProvision
+        ) {
+            guard #available(iOS 16.0, *) else {
+                return nil
+            }
+            guard case .verified(let transaction) = try await AppTransaction.shared else {
+                return nil
+            }
+            switch transaction.environment {
+            case .production:
+                return .production
+            case .sandbox:
+                return .sandbox
+            case .xcode:
+                return .xcode
+            default:
+                return nil
+            }
+        }
+    }
+
+    static func resolveInstallerPackageName(
+        isSimulator: Bool,
+        hasEmbeddedProvision: Bool,
+        environmentProvider: @escaping @Sendable () async throws -> AppleStoreEnvironment?
+    ) -> Promise<InstallerPackageName> {
+        if isSimulator {
+            return .resolved(withResult: .unknown)
+        }
+        if hasEmbeddedProvision {
+            return .resolved(withResult: .other)
+        }
+        return Promise.async {
+            do {
+                guard let environment = try await environmentProvider() else {
+                    return .unknown
+                }
+                switch environment {
+                case .production:
+                    return .appstore
+                case .sandbox:
+                    return .testflight
+                case .xcode:
+                    return .other
+                }
+            } catch {
+                OneKeyLog.warn("DeviceUtils", "getInstallerPackageNameAsync failed: \(error.localizedDescription)")
+                return .unknown
+            }
+        }
+    }
+
+    func getInstallationTime() throws -> Promise<Double> {
+        return Self.resolveInstallationTime {
+            guard let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).last else {
+                throw RuntimeError.error(withMessage: "Unable to locate Documents directory")
+            }
+            // Uses Required Reason API NSPrivacyAccessedAPICategoryFileTimestamp (C617.1).
+            let attributes = try FileManager.default.attributesOfItem(atPath: documentsURL.path)
+            return attributes[.creationDate] as? Date
+        }
+    }
+
+    static func resolveInstallationTime(
+        using provider: @escaping @Sendable () throws -> Date?
+    ) -> Promise<Double> {
+        return Promise.parallel(.global(qos: .utility)) {
+            guard let date = try provider() else {
+                throw RuntimeError.error(withMessage: "Unable to determine app installation time")
+            }
+            let timestampMs = date.timeIntervalSince1970 * 1000.0
+            guard timestampMs.isFinite && timestampMs > 0 else {
+                throw RuntimeError.error(withMessage: "App installation time is invalid")
+            }
+            return timestampMs
+        }
     }
 
     func getAppleAdsAttributionToken() throws -> Promise<String?> {
@@ -385,5 +537,43 @@ class ReactNativeDeviceUtils: HybridReactNativeDeviceUtilsSpec {
             }
             return token
         }
+    }
+
+    func markSkanMilestones(bits: Double, coarseRule: SkanCoarseRule) throws -> Promise<SkanUpdateResult?> {
+        guard #available(iOS 16.1, *) else {
+            return .resolved(withResult: nil)
+        }
+        return Self.markSkanMilestones(using: .shared, bits: bits, coarseRule: coarseRule)
+    }
+
+    static func markSkanMilestones(
+        using store: SkanConversionStore,
+        bits: Double,
+        coarseRule: SkanCoarseRule
+    ) -> Promise<SkanUpdateResult?> {
+        let promise = Promise<SkanUpdateResult?>()
+        store.mark(
+            bits: bits,
+            highMask: coarseRule.highMask,
+            mediumMask: coarseRule.mediumMask
+        ) { result in
+            switch result {
+            case .success(let outcome):
+                let coarseValue: SkanCoarseValue
+                switch outcome.coarse {
+                case .low: coarseValue = .low
+                case .medium: coarseValue = .medium
+                case .high: coarseValue = .high
+                }
+                promise.resolve(withResult: SkanUpdateResult(
+                    fineValue: Double(outcome.fineValue),
+                    coarseValue: coarseValue,
+                    updated: true
+                ))
+            case .failure(let error):
+                promise.reject(withError: error)
+            }
+        }
+        return promise
     }
 }

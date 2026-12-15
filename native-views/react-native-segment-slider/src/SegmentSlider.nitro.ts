@@ -59,6 +59,11 @@ export interface SegmentSliderProps extends HybridViewProps {
    * both apply. 0 = mark-only ticks.
    */
   hapticStep: number;
+  /**
+   * Master switch for every haptic tick (mark and step). False silences the
+   * slider entirely, e.g. when the app-level haptic setting is off.
+   */
+  hapticFeedbackEnabled: boolean;
 
   // --- Resolved theme colors (hex `#rgb`/`#rrggbb`/`#rrggbbaa` or rgba()) ---
   /** Active fill bar color (Tamagui `bgPrimary`). */
@@ -92,6 +97,8 @@ export interface SegmentSliderMethods extends HybridViewMethods {
   /**
    * Sets a controlled value silently while idle, provided the given ID is
    * still the latest native interaction (0 before the first interaction).
+   * The first matching update after completion confirms or discards any pending
+   * tap bubble, even when the controlled value is unchanged.
    */
   setValue(value: number, interactionId: number): void;
 }

@@ -1,4 +1,4 @@
-import { applyTextWeight } from './RowText';
+import { applyTextWeight, fontWeight } from './RowText';
 import { applyTabularNumbers, hasExplicitRowHeight } from './RowElements';
 import type {
   IdentityRow,
@@ -30,6 +30,81 @@ function toneColor(
   if (tone === 'secondary') return 'var(--nl-secondary)';
   return fallback === 'secondary' ? 'var(--nl-secondary)' : 'var(--nl-primary)';
 }
+// Hidden from sight, still read: the runs themselves are hidden from
+// assistive technology in favor of `title`.
+const VISUALLY_HIDDEN: Partial<CSSStyleDeclaration> = {
+  position: 'absolute',
+  width: '1px',
+  height: '1px',
+  overflow: 'hidden',
+  clip: 'rect(0 0 0 0)',
+  whiteSpace: 'nowrap',
+};
+function appendTitleRuns(
+  document: Document,
+  target: HTMLElement,
+  row: IdentityRow
+): void {
+  const runs = createElement(
+    document,
+    'span',
+    'ok-native-list-identity-title-runs'
+  );
+  runs.setAttribute('aria-hidden', 'true');
+  Object.assign(runs.style, {
+    display: 'flex',
+    flex: '1 1 auto',
+    minWidth: '0',
+    maxWidth: '100%',
+    overflow: 'hidden',
+  });
+  row.titleSegments?.forEach((segment) => {
+    const run = createElement(
+      document,
+      'span',
+      'ok-native-list-identity-title-run',
+      // A run is one line on every platform: `white-space: pre` would turn a
+      // hard break into a second line here.
+      segment.text.replace(/\r\n|[\r\n]/g, ' ')
+    );
+    // Only the shrinking run gives up width; a cap is a share of the line.
+    Object.assign(run.style, {
+      flex: segment.shrink ? '0 1 auto' : '0 0 auto',
+      minWidth: segment.shrink ? '0' : '',
+      maxWidth:
+        segment.maxWidthRatio === undefined
+          ? ''
+          : `${segment.maxWidthRatio * 100}%`,
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'pre',
+    });
+    if (segment.tone)
+      run.style.color =
+        segment.tone === 'secondary'
+          ? 'var(--nl-secondary)'
+          : 'var(--nl-primary)';
+    if (segment.fontWeight === 'medium') {
+      run.style.fontWeight = '500';
+      run.style.fontFamily = 'var(--nl-font-medium)';
+    } else if (segment.fontWeight === 'regular') {
+      run.style.fontWeight = '400';
+      run.style.fontFamily = 'var(--nl-font-regular)';
+    }
+    setData(run, 'tone', segment.tone);
+    runs.appendChild(run);
+  });
+  const spoken = createElement(
+    document,
+    'span',
+    'ok-native-list-identity-title-spoken',
+    row.title
+  );
+  Object.assign(spoken.style, VISUALLY_HIDDEN);
+  target.replaceChildren(runs, spoken);
+  target.style.display = 'flex';
+  target.style.minWidth = '0';
+}
 function appendAccessories(
   parent: HTMLElement,
   document: Document,
@@ -44,18 +119,27 @@ function appendAccessories(
     'ok-native-list-accessories'
   );
 
-  // ListItem's rename + drag pair sits in <XStack gap="$6">; iOS and Android
-  // lay the same pair out natively.
-  if (
+  const direction = row.style?.trailingDirection;
+  if (direction === 'horizontal') {
+    container.style.flexDirection = 'row';
+    container.style.alignItems = 'center';
+  } else if (direction === 'vertical') {
+    container.style.flexDirection = 'column';
+    container.style.alignItems = 'flex-end';
+    container.style.gap = '2px';
+  } else if (
     accessories.length === 2 &&
     accessories[0].kind === 'icon' &&
     accessories[0].name === 'PencilOutline' &&
     accessories[1].kind === 'drag'
-  )
+  ) {
+    // ListItem's legacy rename and drag spacing.
     container.style.gap = '24px';
+  }
 
   if (
-    row &&
+    direction !== 'horizontal' &&
+    direction !== 'vertical' &&
     hasExplicitRowHeight(row) &&
     'presentation' in row &&
     row.presentation === 'networkSelector'
@@ -80,6 +164,13 @@ function appendAccessories(
   let valueIndex = 0;
   accessories.forEach((accessory, slot) => {
     const element = primitives.accessory(row.key, accessory, slot);
+    if (
+      direction === 'vertical' &&
+      element.classList.contains('ok-native-list-icon-button')
+    ) {
+      // Keep the icon hit targets from overlapping along the stack.
+      element.style.marginBlock = '0px';
+    }
     if (accessory.kind === 'value' || accessory.kind === 'valuePair') {
       tagSlot(element, valueIndex++ === 0 ? 'value' : 'valueSecondary');
     }
@@ -90,7 +181,8 @@ function appendAccessories(
 function createIdentityRow(
   document: Document,
   primitives: RowPrimitives,
-  row: IdentityRow
+  row: IdentityRow,
+  hoverThumbnail: RowPrimitives['thumbnail']
 ): HTMLElement {
   const presentation = row.presentation;
   const body = createElement(
@@ -217,6 +309,18 @@ function createIdentityRow(
       fragment.appendChild(document.createTextNode(row.title.slice(offset)));
       textTarget.prepend(fragment);
     }
+    // The runs replace the plain title, except where `title` itself is
+    // highlighted or shown in the wallet sidebar.
+    const hasTitleRuns =
+      !!row.titleSegments?.length &&
+      presentation !== 'walletSidebar' &&
+      !row.titleMatch?.length;
+    if (hasTitleRuns) {
+      const textTarget =
+        titleElement.querySelector<HTMLElement>('[data-nl-slot="title"]') ??
+        titleElement;
+      appendTitleRuns(document, textTarget, row);
+    }
     if (row.subtitleSegments?.length) {
       column.querySelector('.ok-native-list-secondary')?.remove();
       const segments = createElement(
@@ -247,6 +351,76 @@ function createIdentityRow(
         segments.appendChild(text);
       });
       column.insertBefore(segments, titleElement.nextSibling);
+    }
+    // Web-only. While the row is under the pointer its subtitle
+    // gives way to a line of the row's own, as a Market table row's does.
+    const hoverSubtitle = row.hoverSubtitle;
+    const restingSubtitle = column.querySelector<HTMLElement>(
+      ':scope > .ok-native-list-secondary'
+    );
+    if (hoverSubtitle && restingSubtitle) {
+      const height = `${row.style?.subtitle?.lineHeight ?? 20}px`;
+      const clip = createElement(
+        document,
+        'span',
+        'ok-native-list-table-secondary ok-native-list-identity-hover-subtitle'
+      );
+      clip.style.height = height;
+      const track = createElement(
+        document,
+        'span',
+        'ok-native-list-table-secondary-track'
+      );
+      track.style.setProperty('--nl-table-secondary-height', height);
+      restingSubtitle.replaceWith(clip);
+      const line = createElement(document, 'span');
+      Object.assign(line.style, {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '4px',
+        height,
+        minWidth: '0',
+      });
+      line.appendChild(
+        tagSlot(
+          createElement(
+            document,
+            'span',
+            'ok-native-list-secondary',
+            hoverSubtitle.text
+          ),
+          'subtitle'
+        )
+      );
+      const images = hoverSubtitle.images ?? [];
+      // The line's gap stands between the text and the logos, not
+      // between one logo and the next.
+      const logos = createElement(document, 'span');
+      Object.assign(logos.style, {
+        display: 'flex',
+        alignItems: 'center',
+        flexShrink: '0',
+      });
+      images.forEach((image, index) => {
+        const logo = hoverThumbnail(image);
+        if (!logo) return;
+        // The logos overlap and are ringed in the row's color, as Market's.
+        Object.assign(logo.style, {
+          width: '16px',
+          height: '16px',
+          flex: '0 0 16px',
+          borderRadius: '50%',
+          border: '1px solid var(--nl-row)',
+          boxSizing: 'border-box',
+          objectFit: 'cover',
+          marginInlineEnd: index === images.length - 1 ? '0' : '-4px',
+          zIndex: String(images.length - index),
+        });
+        logos.appendChild(logo);
+      });
+      if (images.length) line.appendChild(logos);
+      track.append(restingSubtitle, line);
+      clip.appendChild(track);
     }
     if (row.titleIcon || row.secondaryTitleIcon || row.titleImage) {
       const badgeLine = titleElement.querySelector<HTMLElement>(
@@ -413,6 +587,69 @@ function createIdentityRow(
         badges.style.minWidth = '0';
       }
     }
+    if (hasTitleRuns) {
+      // The runs fill what the title line leaves, so a ratio is a share of
+      // that width and title accessories sit at the line's end.
+      const runs = titleElement.querySelector<HTMLElement>(
+        '.ok-native-list-identity-title-runs'
+      );
+      for (
+        let node = runs?.parentElement;
+        node && node !== titleElement;
+        node = node.parentElement
+      ) {
+        node.style.display = 'flex';
+        node.style.flex = '1 1 auto';
+        node.style.minWidth = '0';
+      }
+      titleElement.style.display = 'flex';
+      titleElement.style.alignItems = 'center';
+    }
+    if (row.titleLeadingIcon && presentation !== 'walletSidebar') {
+      const descriptor = row.titleLeadingIcon;
+      if (titleElement.hasAttribute('data-nl-slot')) {
+        // Keep the glyph out of the title slot that text styles apply to.
+        const titleText = tagSlot(
+          createElement(document, 'span', 'ok-native-list-identity-title-text'),
+          'title'
+        );
+        while (titleElement.firstChild)
+          titleText.appendChild(titleElement.firstChild);
+        if (hasTitleRuns) {
+          titleText.style.display = 'flex';
+          // Created after the loop above gave the runs' ancestors their share:
+          // without it a ratio would be a share of the text's own width.
+          titleText.style.flex = '1 1 auto';
+          titleText.style.minWidth = '0';
+        }
+        titleElement.removeAttribute('data-nl-slot');
+        titleElement.appendChild(titleText);
+      }
+      // A label makes the passive glyph an image with that name.
+      const icon = primitives.iconAction(
+        descriptor.name,
+        undefined,
+        undefined,
+        descriptor.tintColor,
+        descriptor.accessibilityLabel
+      );
+      icon.className = 'ok-native-list-identity-title-leading-icon';
+      if (!descriptor.accessibilityLabel)
+        icon.setAttribute('aria-hidden', 'true');
+      // The slot is 16px. Host artwork comes at 24px, and a name without
+      // artwork leaves the slot empty rather than a text glyph.
+      const artwork = icon.querySelector('svg');
+      if (artwork) {
+        artwork.setAttribute('width', '16');
+        artwork.setAttribute('height', '16');
+      } else icon.textContent = '';
+      titleElement.style.display = 'flex';
+      titleElement.style.alignItems = 'center';
+      // 6px to the title, whatever gap the title line already has.
+      const lineGap = Number.parseFloat(titleElement.style.gap || '0') || 0;
+      icon.style.marginInlineEnd = `${Math.max(0, 6 - lineGap)}px`;
+      titleElement.prepend(icon);
+    }
     if (presentation === 'walletSidebar' && row.badges?.length) {
       const badges = createElement(
         document,
@@ -425,6 +662,7 @@ function createIdentityRow(
       column.appendChild(badges);
     }
     for (const key of ['title', 'subtitle'] as const) {
+      if (key === 'title' && hasTitleRuns) continue;
       const lines = row.style?.[key]?.lines ?? row[`${key}Lines`];
       if (lines !== undefined)
         column
@@ -452,6 +690,9 @@ const ROW_BOX_STYLE_KEYS: ReadonlySet<string> = new Set([
   'lineGap',
   'titleBadgeGap',
   'trailingGap',
+  'trailingDirection',
+  'leadingInset',
+  'leadingActionSize',
   'image',
 ]);
 function applyIdentityStyle(body: HTMLElement, row: IdentityRow) {
@@ -497,6 +738,35 @@ function applyIdentityStyle(body: HTMLElement, row: IdentityRow) {
       : row.type === 'identity' && row.presentation === 'accountSelector'
       ? '8px'
       : '12px');
+  // The tertiary frame overhangs the glyph by 7 on each side, as it does
+  // at the list's own icon size.
+  const leadingActionSize = style.leadingActionSize;
+  const leadingAction = body.querySelector<HTMLElement>(
+    ':scope > [data-native-list-anchor-source="leadingAction"]'
+  );
+  if (typeof leadingActionSize === 'number' && leadingAction) {
+    const frame = String(leadingActionSize + 14) + 'px';
+    const glyph = String(leadingActionSize) + 'px';
+    leadingAction.style.flex = '0 0 ' + frame;
+    leadingAction.style.width = frame;
+    leadingAction.style.height = frame;
+    leadingAction
+      .querySelectorAll<HTMLElement | SVGElement>(
+        '.ok-native-list-action-glyph, svg'
+      )
+      .forEach((part) => {
+        part.style.width = glyph;
+        part.style.height = glyph;
+      });
+  }
+  const leadingInset = style.leadingInset;
+  if (typeof leadingInset === 'number' && leadingInset > 0 && !vertical) {
+    const inset = body.ownerDocument.createElement('span');
+    inset.setAttribute('aria-hidden', 'true');
+    inset.style.flex = '0 0 ' + String(leadingInset) + 'px';
+    inset.style.marginInlineEnd = 'calc(0px - ' + defaultGap + ')';
+    body.prepend(inset);
+  }
   if (box.lineGap !== undefined) {
     const targets = body.querySelectorAll<HTMLElement>(
       ':scope > .ok-native-list-flex'
@@ -581,9 +851,41 @@ function applyIdentityStyle(body: HTMLElement, row: IdentityRow) {
     body
       .querySelectorAll<HTMLElement>('[data-nl-slot="' + key + '"]')
       .forEach((element) => {
-        applyTextStyleToSlot(element, slotStyle);
+        if (
+          key === 'title' &&
+          element.querySelector('.ok-native-list-identity-title-runs')
+        )
+          applyTitleStyleToRuns(element, slotStyle);
+        else applyTextStyleToSlot(element, slotStyle);
       });
   });
+}
+// With runs, `style.title` only sets what a run inherits: a run that names its
+// tone or weight keeps it, and the runs stay on one line whatever `lines` says.
+function applyTitleStyleToRuns(
+  slot: HTMLElement,
+  style: NativeListTextStyle
+): void {
+  if (style.fontSize !== undefined)
+    slot.style.fontSize = String(style.fontSize) + 'px';
+  if (style.lineHeight !== undefined)
+    slot.style.lineHeight = String(style.lineHeight) + 'px';
+  if (style.fontWeight !== undefined)
+    applyTextWeight(slot, String(fontWeight(style.fontWeight, 400)));
+  if (style.color !== undefined) slot.style.color = style.color;
+  if (style.tabularNumbers !== undefined)
+    slot.style.fontVariantNumeric = style.tabularNumbers
+      ? 'tabular-nums'
+      : 'proportional-nums';
+  if (style.letterSpacing !== undefined)
+    slot.style.letterSpacing = String(style.letterSpacing) + 'px';
+  // Paint only, as for a plain title: the line keeps its place in the layout.
+  if (style.offsetY !== undefined) {
+    const runs = slot.querySelector<HTMLElement>(
+      '.ok-native-list-identity-title-runs'
+    );
+    if (runs) runs.style.transform = `translateY(${style.offsetY}px)`;
+  }
 }
 type Views = {
   visual?: {
@@ -597,6 +899,11 @@ type Views = {
 const views = new WeakMap<HTMLElement, Views>();
 function bind(body: HTMLElement, row: IdentityRow, primitives: RowPrimitives) {
   const v = views.get(body)!;
+  // Hover thumbnails have independent retry and avatar lifetimes.
+  const previous = body.querySelector<HTMLElement>(
+    '.ok-native-list-identity-hover-subtitle'
+  );
+  if (previous) v.primitives.dispose(previous);
   v.primitives = primitives;
   let used = false;
   let usedTitleImage = false;
@@ -634,7 +941,8 @@ function bind(body: HTMLElement, row: IdentityRow, primitives: RowPrimitives) {
         return v.visual.node;
       },
     },
-    row
+    row,
+    primitives.thumbnail
   );
   if (!used && v.visual) {
     primitives.dispose(v.visual.node);
@@ -737,8 +1045,7 @@ function create(
 }
 function recycle(body: HTMLElement) {
   const v = views.get(body);
-  if (v?.visual) v.primitives.dispose(v.visual.node);
-  if (v?.titleImage) v.primitives.dispose(v.titleImage.node);
+  v?.primitives.dispose(body);
   if (v) {
     v.visual = undefined;
     v.titleImage = undefined;

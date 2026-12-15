@@ -27,7 +27,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal class NativeListMarketRowView(context: ThemedReactContext, fonts: NativeListFonts) :
-  NativeListRendererRowView(context, fonts) {
+  NativeListMarketGestureRowView(context, fonts) {
   private val leadingFrame = NativeListLeadingVisual(context, fonts)
   private val leadingActionIcon = OneKeyIconView(context)
   private val mainColumn = LinearLayout(context)
@@ -50,14 +50,6 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
   private val marketBadgeGlyphs = List(3) { OneKeyIconView(context) }
   private val marketOriginalPaintFlags = mutableMapOf<TextView, Int>()
   private var imageSignature = ""
-  private var longPress: Runnable? = null
-  private val handler = Handler(Looper.getMainLooper())
-  private var held = false
-  private var longPressFired = false
-  private var startX = 0f
-  private var startY = 0f
-  private var touchX = 0f
-  private var touchY = 0f
   override val assetFields = listOf("leading", "badges")
 
   override fun usesSourceScale(item: NativeListItem, provided: Boolean) = true
@@ -227,8 +219,7 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
     layout: String,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
   ) {
-    cancelMarketHold()
-    longPressFired = false
+    bindMarketGesture(item)
     removeAllViews()
     marketOriginalPaintFlags.forEach { (view, flags) -> view.paintFlags = flags }
     marketOriginalPaintFlags.clear()
@@ -239,6 +230,7 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
       badge.visibility = GONE
       badge.setOnClickListener(null)
       marketBadgeGlyphs[index].visibility = GONE
+      marketBadgeGlyphs[index].iconName = ""
       marketBadgeImages[index].visibility = GONE
       marketBadgeLabels[index].setLineSpacing(0f, 1f)
       marketBadgeLabels[index].layoutParams = wrap()
@@ -256,6 +248,8 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
       view.opticalOffsetY = 0f
       view.gravity = Gravity.CENTER_VERTICAL or Gravity.START
     }
+    title.maxWidth = Int.MAX_VALUE
+    tertiary.maxWidth = Int.MAX_VALUE
     title.layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
     mainColumn.addView(titleLine)
     mainColumn.addView(subtitle)
@@ -289,88 +283,8 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
     }
   }
 
-  private fun cancelMarketHold() {
-    longPress?.let(handler::removeCallbacks)
-    longPress = null
-  }
-
-  override fun onRowTouch(event: MotionEvent) {
-    when (event.actionMasked) {
-      MotionEvent.ACTION_DOWN -> {
-        val item = tag as? NativeListItem
-        if (item?.isRowPressEnabled == true) {
-          held = true
-          longPressFired = false
-          startX = event.x
-          startY = event.y
-          touchX = event.x
-          touchY = event.y
-          item.json.optString("pressInActionKey").takeIf(String::isNotEmpty)?.let {
-            emitAction(it, this, "row")
-          }
-          item.json.optString("longPressActionKey").takeIf(String::isNotEmpty)?.let { key ->
-            val epoch = bindingEpoch
-            val task = Runnable {
-              val current = tag as? NativeListItem
-              if (held && current?.key == item.key && bindingEpoch == epoch) {
-                longPress = null
-                longPressFired = true
-                val location = IntArray(2)
-                getLocationInWindow(location)
-                onAction?.invoke(
-                  current,
-                  key,
-                  null,
-                  NativeListActionOrigin(
-                    this,
-                    this,
-                    bindingEpoch,
-                    "row",
-                    windowPointPixels =
-                      android.graphics.PointF(location[0] + touchX, location[1] + touchY),
-                  ),
-                )
-              }
-            }
-            longPress = task
-            handler.postDelayed(task, 800)
-          }
-        }
-      }
-      MotionEvent.ACTION_MOVE -> {
-        touchX = event.x
-        touchY = event.y
-        if (
-          event.x < 0 ||
-            event.y < 0 ||
-            event.x >= width ||
-            event.y >= height ||
-            kotlin.math.abs(event.x - startX) > dp(10) ||
-            kotlin.math.abs(event.y - startY) > dp(10)
-        ) {
-          cancelMarketHold()
-          held = false
-          setTouchPressed(false)
-        }
-      }
-      MotionEvent.ACTION_UP,
-      MotionEvent.ACTION_CANCEL -> {
-        cancelMarketHold()
-        held = false
-      }
-    }
-  }
-
-  override fun consumesRowClick(): Boolean {
-    val value = longPressFired
-    longPressFired = false
-    return value
-  }
-
   override fun recycleContent() {
-    cancelMarketHold()
-    held = false
-    longPressFired = false
+    resetMarketGesture()
     leadingFrame.recycle()
     badgeSlots.forEach { it.recycle() }
     (metricPrimaryViews + metricSecondaryViews).forEach { it.text = "" }
@@ -663,7 +577,10 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
         val badgeView = marketBadgeViews[index]
         val badgeLabel = marketBadgeLabels[index]
         val badgeStyle = badge.optJSONObject("style")
-        val hasGlyph = badge.optString("iconName") == "verified"
+        val rawIconName = badge.optString("iconName").trim()
+        val hasGlyph = rawIconName.isNotEmpty()
+        val resolvedIconName =
+          if (rawIconName == "verified") "BadgeVerifiedSolid" else rawIconName
         val remoteIcon = badge.optJSONObject("icon")
         val hasIcon = hasGlyph || remoteIcon != null
         val text = badge.optString("text")
@@ -675,9 +592,25 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
             "warning" -> color(theme, "primaryText", "#202020")
             else -> color(theme, "secondaryText", "#646464")
           }
-        val foreground = safeColor(badge.optString("textColor"), toneColor)
+        val tintHex = badge.optString("tintColor")
+        val textHex = badge.optString("textColor")
+        val textForeground = safeColor(textHex, toneColor)
+        val iconForeground = safeColor(tintHex.ifEmpty { textHex }, toneColor)
         badgeView.visibility = VISIBLE
         val iconOnly = hasIcon && text.isEmpty()
+        val styledHeight =
+          badgeStyle?.optDouble("height", Double.NaN)?.takeIf { it.isFinite() && it in 1.0..64.0 }
+        val defaultGlyphSize = if (rawIconName == "verified") 16.0 else styledHeight ?: 16.0
+        val glyphSize =
+          if (hasGlyph) {
+            (badge.opt("iconSize") as? Number)
+              ?.toDouble()
+              ?.takeIf { it.isFinite() && it in 1.0..64.0 }
+              ?: defaultGlyphSize
+          } else {
+            defaultGlyphSize
+          }
+        val glyphPx = dp(glyphSize.roundToInt())
         // OneKey patch: Market callers can request the original badge padding.
         val padding = badgeStyle?.optDouble("horizontalPadding", 5.0)?.roundToInt() ?: 5
         val leftPadding =
@@ -691,17 +624,21 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
           0,
         )
         badgeView.background =
-          roundedFill(
-              safeColor(
-                badge.optString("backgroundColor"),
-                if (hasIcon && text.isEmpty()) Color.TRANSPARENT
-                else color(theme, "strongBackground", "#0000000F"),
-              ),
-              4f,
-            )
-            .apply {
-              if (badgeStyle != null) this.cornerRadius = 4f * resources.displayMetrics.density
-            }
+          if (iconOnly && hasGlyph && badge.optString("backgroundColor").isEmpty()) {
+            null
+          } else {
+            roundedFill(
+                safeColor(
+                  badge.optString("backgroundColor"),
+                  if (hasIcon && text.isEmpty()) Color.TRANSPARENT
+                  else color(theme, "strongBackground", "#0000000F"),
+                ),
+                4f,
+              )
+              .apply {
+                if (badgeStyle != null) this.cornerRadius = 4f * resources.displayMetrics.density
+              }
+          }
         badgeLabel.text = text
         // OneKey patch: match SizableText's tabular numerals only for explicit Market metrics.
         badgeLabel.textSize = sp(badgeStyle?.optDouble("fontSize", 11.0)?.toFloat() ?: 11f)
@@ -714,12 +651,13 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
             dp(badgeStyle.optDouble("lineHeight").roundToInt()),
           )
         }
-        badgeLabel.setTextColor(foreground)
+        badgeLabel.setTextColor(textForeground)
         badgeLabel.visibility = if (text.isEmpty()) GONE else VISIBLE
         if (hasGlyph) {
           marketBadgeGlyphs[index].apply {
-            iconName = "BadgeVerifiedSolid"
-            tintColor = foreground
+            layoutParams = LayoutParams(glyphPx, glyphPx)
+            iconName = resolvedIconName
+            tintColor = iconForeground
             visibility = VISIBLE
           }
         }
@@ -737,6 +675,8 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
           }
         }
         badgeView.contentDescription = badge.optString("accessibilityLabel", text)
+        val defaultBadgeHeight = if (iconOnly && hasGlyph) glyphSize else 18.0
+        val badgeHeight = badgeStyle?.optDouble("height", defaultBadgeHeight) ?: defaultBadgeHeight
         titleLine.addView(
           badgeView,
           // OneKey patch: preserve 18dp unless the Market row opts into source metrics.
@@ -744,7 +684,7 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
           // },
           LayoutParams(
               LayoutParams.WRAP_CONTENT,
-              dp(badgeStyle?.optDouble("height", 18.0)?.roundToInt() ?: 18),
+              dp(maxOf(badgeHeight, if (hasGlyph) glyphSize else 0.0).roundToInt()),
             )
             .apply { marginStart = dp(titleBadgeGap) },
         )
@@ -1058,5 +998,115 @@ internal class NativeListMarketRowView(context: ThemedReactContext, fonts: Nativ
         }
       }
     }
+  }
+}
+
+internal abstract class NativeListMarketGestureRowView(context: ThemedReactContext, fonts: NativeListFonts) :
+  NativeListRendererRowView(context, fonts) {
+  private var longPress: Runnable? = null
+  private val handler = Handler(Looper.getMainLooper())
+  private var held = false
+  private var longPressFired = false
+  private var startX = 0f
+  private var startY = 0f
+  private var touchX = 0f
+  private var touchY = 0f
+
+  override fun onContextMenuShown() {
+    cancelMarketHold()
+    held = false
+  }
+
+  protected fun bindMarketGesture(item: NativeListItem) {
+    // The release still belongs to a hold that fired before a same-row content bind.
+    if (item.type == "market" && (tag as? NativeListItem)?.key == item.key) cancelMarketHold()
+    else resetMarketGesture()
+  }
+
+  protected fun resetMarketGesture() {
+    cancelMarketHold()
+    held = false
+    longPressFired = false
+  }
+
+  private fun cancelMarketHold() {
+    longPress?.let(handler::removeCallbacks)
+    longPress = null
+  }
+
+  override fun onRowTouch(event: MotionEvent) {
+    val item = tag as? NativeListItem ?: return
+    if (item.type != "market") return
+    when (event.actionMasked) {
+      MotionEvent.ACTION_DOWN -> {
+        if (item.isRowPressEnabled) {
+          held = true
+          longPressFired = false
+          startX = event.x
+          startY = event.y
+          touchX = event.x
+          touchY = event.y
+          item.json.optString("pressInActionKey").takeIf(String::isNotEmpty)?.let {
+            emitAction(it, this, "row")
+          }
+          item.json.optString("longPressActionKey")
+            .takeIf { it.isNotEmpty() && nativeListContextMenuActions(item).isEmpty() }
+            ?.let { key ->
+            val epoch = bindingEpoch
+            val task = Runnable {
+              val current = tag as? NativeListItem
+              if (held && current?.key == item.key && bindingEpoch == epoch) {
+                longPress = null
+                longPressFired = true
+                val location = IntArray(2)
+                getLocationInWindow(location)
+                onAction?.invoke(
+                  current,
+                  key,
+                  null,
+                  NativeListActionOrigin(
+                    this,
+                    this,
+                    bindingEpoch,
+                    "row",
+                    windowPointPixels =
+                      android.graphics.PointF(location[0] + touchX, location[1] + touchY),
+                  ),
+                )
+              }
+            }
+            longPress = task
+            handler.postDelayed(task, 800)
+          }
+        }
+      }
+      MotionEvent.ACTION_MOVE -> {
+        touchX = event.x
+        touchY = event.y
+        if (
+          event.x < 0 ||
+            event.y < 0 ||
+            event.x >= width ||
+            event.y >= height ||
+            kotlin.math.abs(event.x - startX) > dp(10) ||
+            kotlin.math.abs(event.y - startY) > dp(10)
+        ) {
+          cancelMarketHold()
+          held = false
+          setTouchPressed(false)
+        }
+      }
+      MotionEvent.ACTION_CANCEL -> resetMarketGesture()
+      MotionEvent.ACTION_UP -> {
+        cancelMarketHold()
+        held = false
+      }
+    }
+  }
+
+  override fun consumesRowClick(): Boolean {
+    val value = longPressFired
+    longPressFired = false
+    return value
   }
 }

@@ -21,6 +21,12 @@ The style changes the row allocation without changing its internal slot order.
 Declaring `sectionKey` never makes a business
 template the owner of sections or the indexed bar.
 
+Content rows (`identity`, `rail`, `activity`, `message`, `dataRow`, `mediaTile`,
+`metricCard`, `market`) also accept an optional `contextMenu` (1–8 entries). It
+opens a native long-press menu on iOS 16+ (system context menu) and Android
+(themed popup) and replaces `longPressActionKey` there; Web keeps the long-press
+action ([SPEC](SPEC.md#native-row-context-menu)).
+
 | Type | Purpose | Fixed structure |
 | --- | --- | --- |
 | [identity](#identity) | Asset, account, wallet or network | Leading visual + identity text + trailing accessories; named selector variants |
@@ -54,7 +60,14 @@ separately from source implementation in STYLE_SPEC §9.
 
 - **Use:** an identifiable asset, account, wallet, network or setting.
 - **Required data:** `leading`, `title`; optional `subtitle`, `tertiary`, `badges`,
-  `trailing`, `leadingAction`, `titleIcon`, Web-only `secondaryTitleIcon`, match ranges and structured subtitle segments.
+  `trailing`, `leadingAction`, `titleIcon`, Web-only `secondaryTitleIcon`, `titleSegments`,
+  `titleLeadingIcon`, match ranges and structured subtitle segments.
+- **Title runs:** optional `titleSegments` draw 1...4 runs with their own tone and
+  weight in place of `title`, on one line. One run may shrink; the others keep
+  their width under an optional `maxWidthRatio` cap. `title` stays the spoken
+  text. See SPEC.md.
+- **Leading title icon:** optional `titleLeadingIcon` draws a 16-point glyph 6
+  points before the title; it is decorative unless labelled.
 - **Static title icon:** optional 20-point icon immediately after the title with
   a 4-point gap. It has no click action; an optional Web `hoverActionKey`
   emits an icon-anchored tooltip request on hover or touch. A trailing `button` is the fixed small
@@ -468,3 +481,12 @@ while preserving a valid key/section does not introduce a new scroll API.
 
 For completion criteria and the source audit, return to
 [STYLE_SPEC §6–§9](STYLE_SPEC.md#65-consolidated-gap-audit).
+
+### Opt-in table cells for dataRow and market
+
+Supply `tableColumns` with 2–6 ordered cells on dataRow or 2–7 on market.
+Use the existing compact fields for the ordinary presentation. Fixed cells use
+`width` in layout units (up to 4096); other cells divide the remainder equally.
+Each cell can carry a leading visual and two formatted text lines, including
+subscript segments. Supply both `actionKey` and `accessibilityLabel` to make the
+cell independently actionable. Rows and column descriptors carry stable keys.

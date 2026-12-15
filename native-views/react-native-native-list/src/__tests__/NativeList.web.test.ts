@@ -762,6 +762,61 @@ describe('web row style', () => {
     }
   );
 
+  test('locks the list viewport in place and leaves an external owner alone', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const owner = document.createElement('div');
+    const standalone = document.createElement('div');
+    const embedded = document.createElement('div');
+    document.body.append(owner, standalone);
+    owner.append(embedded);
+    owner.style.overflowY = 'auto';
+    const data = snapshot({ kind: 'linear' }, []);
+    const list = new NativeListWebEngine(standalone, data, {}, false);
+    const external = new NativeListWebEngine(embedded, data, {}, false, null, '{}', {
+      scrollHost: owner,
+    });
+    const viewport = standalone.querySelector<HTMLElement>('.ok-native-list-viewport')!;
+    try {
+      viewport.scrollTop = 60;
+      list.setUserScrollEnabled(false);
+      external.setUserScrollEnabled(false);
+      expect(viewport.style.overflowY).toBe('hidden');
+      expect(viewport.scrollTop).toBe(60);
+      expect(owner.style.overflowY).toBe('auto');
+      list.setUserScrollEnabled(true);
+      expect(viewport.style.overflowY).toBe('');
+      expect(viewport.scrollTop).toBe(60);
+    } finally {
+      list.destroy();
+      external.destroy();
+    }
+  });
+
+  test('blocks section index input on a locked list', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const engine = new NativeListWebEngine(host, snapshot({ kind: 'sectioned' }, [
+      { type: 'sectionHeader', key: 'a', sectionKey: 'a', indexTitle: 'A', title: 'A' },
+      { type: 'sectionHeader', key: 'b', sectionKey: 'b', indexTitle: 'B', title: 'B' },
+    ]), {}, false);
+    const scrollToIndex = jest.spyOn(engine, 'scrollToIndex').mockImplementation(() => {});
+    const previousElement = global.Element;
+    global.Element = document.defaultView!.Element;
+    try {
+      const button = host.querySelector<HTMLElement>('[data-section-entry-index="1"]')!;
+      engine.setUserScrollEnabled(false);
+      button.click();
+      expect(scrollToIndex).not.toHaveBeenCalled();
+      engine.setUserScrollEnabled(true);
+      button.click();
+      expect(scrollToIndex).toHaveBeenCalledWith(1, expect.objectContaining({ animated: false }));
+    } finally {
+      engine.destroy();
+      global.Element = previousElement;
+    }
+  });
+
   test('renders and updates whitespace keys without changing action identity', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');
@@ -1161,6 +1216,29 @@ describe('web row style', () => {
       visual.querySelector<HTMLElement>('.ok-native-list-visual-corner')!.style
         .objectFit
     ).not.toBe('none');
+  });
+
+  it('clips a bordered Market image to the inset box with the inner radius', () => {
+    const body = render({
+      type: 'market',
+      key: 'market-bordered-image',
+      variant: 'token',
+      title: 'Market',
+      leading: { kind: 'token', image, borderColor: '#1f1f1f' },
+      price: '$1',
+      change: { text: '+1%', tone: 'positive' },
+      style: {
+        image: { width: 32, height: 32, shape: 'circle', cornerRadius: 16 },
+      },
+    });
+    const visual = body.querySelector<HTMLElement>('.ok-native-list-visual')!;
+    expect(visual.style.borderWidth).toBe('1px');
+    expect(visual.style.boxSizing).toBe('border-box');
+    const bitmap = visual.querySelector<HTMLElement>(
+      '.ok-native-list-visual-main'
+    )!;
+    // The bitmap ends at the inset box, so an outset clip leaves flat sides.
+    expect(bitmap.style.clipPath).toBe('inset(0 round 15px)');
   });
 
   it('keeps the compact Web quote when native Market metrics are present', () => {
@@ -4680,6 +4758,81 @@ describe('legacy default regressions', () => {
     return { window, host, engine };
   };
 
+  it('shows cache-hit images at once and never fades them in on a late load', () => {
+    const row: Extract<RowModel, { type: 'identity' }> = {
+      type: 'identity',
+      key: 'network',
+      title: 'Arbitrum',
+      leading: { kind: 'network', image },
+    };
+    const mountWith = (cached: boolean, selector = false) => {
+      const { window } = new JSDOM('<!doctype html><body></body>');
+      const view = window as unknown as {
+        HTMLImageElement: typeof HTMLImageElement;
+        HTMLElement: typeof HTMLElement;
+        Event: typeof Event;
+        performance: Performance;
+      };
+      const proto = view.HTMLImageElement.prototype;
+      const spies = [
+        jest.spyOn(proto, 'complete', 'get').mockReturnValue(cached),
+        jest
+          .spyOn(proto, 'naturalWidth', 'get')
+          .mockReturnValue(cached ? 32 : 0),
+      ];
+      let now = 1000;
+      spies.push(
+        jest.spyOn(view.performance, 'now').mockImplementation(() => now)
+      );
+      const animate = jest.fn();
+      (view.HTMLElement.prototype as unknown as { animate: unknown }).animate =
+        animate;
+      const host = window.document.createElement('div');
+      window.document.body.appendChild(host);
+      const engine = new NativeListWebEngine(
+        host,
+        snap([
+          selector
+            ? { ...row, presentation: 'accountSelector', height: 76 }
+            : row,
+        ]),
+        {},
+        false
+      );
+      const img = host.querySelector(
+        'img.ok-native-list-visual-main'
+      ) as HTMLImageElement;
+      const openingOpacity = img.style.opacity;
+      // The queued load event runs well after the 100 ms fade threshold.
+      now += 500;
+      img.dispatchEvent(new view.Event('load'));
+      const paint = host.querySelector<HTMLElement>(
+        '.ok-native-list-selector-image-background'
+      );
+      const result = { openingOpacity, img, paint, animate };
+      engine.destroy();
+      spies.forEach((spy) => spy.mockRestore());
+      return result;
+    };
+
+    const cached = mountWith(true);
+    expect(cached.openingOpacity).toBe('1');
+    expect(cached.img.style.opacity).toBe('1');
+    expect(cached.animate).not.toHaveBeenCalled();
+
+    // An image that really had to load keeps the fade-in.
+    const loaded = mountWith(false);
+    expect(loaded.openingOpacity).toBe('0');
+    expect(loaded.img.style.opacity).toBe('1');
+    expect(loaded.animate).toHaveBeenCalledTimes(1);
+
+    // Selector rows paint the image as a background; it must not fade either.
+    const selector = mountWith(true, true);
+    expect(selector.paint).not.toBeNull();
+    expect(selector.paint!.style.opacity).toBe('1');
+    expect(selector.animate).not.toHaveBeenCalled();
+  });
+
   it('keeps loaded MetricCard images visible across content and style rebinding', () => {
     const row: Extract<RowModel, { type: 'metricCard' }> = {
       type: 'metricCard',
@@ -5983,6 +6136,325 @@ describe('Web migration layout and table regressions', () => {
     }
   );
 
+  it.each([undefined, { width: 32 }])(
+    'fits bounded bitmaps and ignores hidden Web table interactions (%j)',
+    (imageStyle) => {
+      const { window } = new JSDOM('<!doctype html><body></body>');
+      const original = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+      Object.defineProperty(globalThis, 'Element', {
+        configurable: true,
+        value: window.document.defaultView!.Element,
+      });
+      const market = {
+        type: 'market',
+        key: 'quote',
+        variant: 'token',
+        leading: { kind: 'token' },
+        title: 'ETH',
+        price: '$1',
+        change: { text: '+1%', tone: 'positive' },
+        style: { image: imageStyle },
+        tableColumns: [
+          { key: 'asset', text: 'ETH', leading: { kind: 'token', image } },
+          { key: 'price', text: '$1' },
+        ],
+        webTable: {
+          draggable: true,
+          contextMenuActionKey: 'menu',
+          columns: [{ key: 'price', width: 80 }],
+          cells: [{ key: 'price', kind: 'text', primary: [{ text: '$1' }] }],
+        },
+      } as const;
+      const state = {
+        ...snapshot({ kind: 'linear' }, [market]),
+        capabilities: { reorderable: true },
+      };
+      const onRowAction = jest.fn();
+      const engine = new NativeListWebEngine(
+        window.document.body,
+        state,
+        { onRowAction },
+        false
+      );
+      try {
+        const bitmap = window.document.querySelector<HTMLImageElement>(
+          'img.ok-native-list-visual-main'
+        )!;
+        expect(bitmap.parentElement?.style.width).toBe(
+          (imageStyle?.width ?? 24) + 'px'
+        );
+        expect(bitmap.style.width).toBe('100%');
+        expect(bitmap.style.height).toBe('100%');
+        expect(isWebRowReorderable(state, market)).toBe(false);
+        bitmap.dispatchEvent(
+          new window.document.defaultView!.MouseEvent('contextmenu', {
+            bubbles: true,
+          })
+        );
+        expect(onRowAction).not.toHaveBeenCalled();
+      } finally {
+        engine.destroy();
+        if (original) Object.defineProperty(globalThis, 'Element', original);
+        else Reflect.deleteProperty(globalThis, 'Element');
+      }
+    }
+  );
+
+  it('announces complete subscript amounts and uses segments for ordinary lines', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const columns = [
+      {
+        key: 'asset',
+        text: 'fallback',
+        textSegments: [
+          { text: 'E' },
+          { text: '', style: 'subscript' as const },
+          { text: 'TH' },
+        ],
+      },
+      {
+        key: 'price',
+        text: '$0.000001',
+        textSegments: [
+          { text: '$0.0' },
+          { text: '5', style: 'subscript' as const },
+          { text: '1' },
+        ],
+        secondaryText: '0.000002 ETH',
+        secondaryTextSegments: [
+          { text: '0.0' },
+          { text: '5', style: 'subscript' as const },
+          { text: '2 ETH' },
+        ],
+      },
+      {
+        key: 'change',
+        text: '24h',
+        secondaryTextSegments: [
+          { text: '+' },
+          { text: '2%' },
+          { text: '', style: 'subscript' as const },
+        ],
+      },
+    ];
+    const detail = {
+      type: 'dataRow' as const,
+      key: 'detail',
+      columns,
+      tableColumns: columns,
+    };
+    const engine = new NativeListWebEngine(
+      document.body,
+      snapshot({ kind: 'sectioned' }, [
+        detail,
+        {
+          ...detail,
+          key: 'custom',
+          accessibilityLabel: 'My quote',
+        },
+      ]),
+      {},
+      false
+    );
+    try {
+      const label = (key: string) =>
+        document
+          .querySelector('[data-native-list-row-key="' + key + '"]')
+          ?.getAttribute('aria-label');
+      expect(label('detail')).toBe('ETH, $0.000001, 0.000002 ETH, 24h, +2%');
+      expect(
+        document.querySelector('[data-native-list-row-key="detail"]')
+          ?.textContent
+      ).toContain('$0.051');
+      expect(label('custom')).toBe('My quote');
+      engine.applyPatches([
+        {
+          type: 'dataRow',
+          key: 'custom',
+          changes: { accessibilityLabel: '  ' },
+        },
+      ]);
+      expect(label('custom')).toBe(label('detail'));
+    } finally {
+      engine.destroy();
+    }
+  });
+
+  it('dispatches both table column icons independently and preserves focus on quote updates', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+    Object.defineProperty(globalThis, 'Element', {
+      configurable: true,
+      value: document.defaultView!.Element,
+    });
+    const actions = [
+      { name: 'Copy3Outline', actionKey: 'copy', accessibilityLabel: 'Copy' },
+      {
+        name: 'OpenOutline',
+        actionKey: 'open',
+        accessibilityLabel: 'Explorer',
+      },
+    ];
+    const cols = [
+      {
+        key: 'address',
+        text: 'abc',
+        actions,
+        actionPlacement: 'below' as const,
+      },
+      { key: 'value', text: '$1' },
+    ];
+    const row = {
+      key: 'holder',
+      type: 'dataRow' as const,
+      columns: cols.map(({ key, text }) => ({ key, text })),
+      tableColumns: cols,
+    };
+    const onRowAction = jest.fn();
+    const engine = new NativeListWebEngine(
+      document.body,
+      snapshot({ kind: 'sectioned' }, [row]),
+      { onRowAction },
+      false
+    );
+    try {
+      const copy = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Copy"]'
+      )!;
+      const open = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Explorer"]'
+      )!;
+      const group = copy.parentElement!.parentElement!;
+      expect(group.style.flexDirection).toBe('column');
+      copy.click();
+      open.focus();
+      open.click();
+      engine.applyPatches([
+        {
+          key: row.key,
+          type: 'dataRow',
+          changes: { tableColumns: [cols[0], { key: 'value', text: '$2' }] },
+        },
+      ]);
+      expect(document.activeElement).toBe(open);
+      expect(
+        onRowAction.mock.calls.map(([event]) => [
+          event.actionKey,
+          event.anchor.slot,
+        ])
+      ).toEqual([
+        ['copy', 0],
+        ['open', 0],
+      ]);
+      engine.applyPatches([
+        { key: row.key, type: 'dataRow', changes: { disabled: true } },
+      ]);
+      expect(
+        document.querySelector<HTMLButtonElement>('button[aria-label="Copy"]')
+          ?.disabled
+      ).toBe(true);
+      engine.applyPatches([
+        {
+          key: row.key,
+          type: 'dataRow',
+          changes: { tableColumns: row.columns },
+        },
+      ]);
+      expect(
+        document.querySelector('button[aria-label="Explorer"]')
+      ).toBeNull();
+      expect(group.style.flexDirection).toBe('row');
+      expect(group.style.alignItems).toBe('center');
+    } finally {
+      engine.destroy();
+      if (original) Object.defineProperty(globalThis, 'Element', original);
+      else Reflect.deleteProperty(globalThis, 'Element');
+    }
+  });
+
+  it('keeps an inline table action independent of the row and updates the recycled cell', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+    Object.defineProperty(globalThis, 'Element', {
+      configurable: true,
+      value: document.defaultView!.Element,
+    });
+    const host = document.body.appendChild(document.createElement('div'));
+    const onRowAction = jest.fn();
+    const row = {
+      type: 'dataRow',
+      key: 'pool',
+      style: { container: { contentVerticalAlignment: 'top' } },
+      columns: [
+        { key: 'pool', text: 'Pool' },
+        { key: 'fee', text: '1%' },
+      ],
+      tableColumns: [
+        { key: 'pool', text: 'USDC/ETH', width: 140 },
+        {
+          key: 'address',
+          text: '0x123',
+          actionKey: 'copy',
+          accessibilityLabel: 'Copy address',
+        },
+      ],
+    } as const;
+    const engine = new NativeListWebEngine(
+      host,
+      snapshot({ kind: 'sectioned' }, [row]),
+      { onRowAction },
+      false
+    );
+    try {
+      const button = host.querySelector(
+        'button[data-native-list-action="copy"]'
+      ) as HTMLButtonElement;
+      expect(button.style.alignSelf).toBe('stretch');
+      expect(button.style.alignItems).toBe('flex-start');
+      button.click();
+      expect(onRowAction.mock.calls.map(([event]) => event.actionKey)).toEqual([
+        'copy',
+      ]);
+      expect(button.previousElementSibling?.getAttribute('style')).toContain(
+        '140px'
+      );
+      engine.applyPatches([
+        {
+          type: 'dataRow',
+          key: row.key,
+          changes: {
+            style: { container: { contentVerticalAlignment: 'bottom' } },
+            tableColumns: [
+              row.tableColumns[0],
+              {
+                ...row.tableColumns[1],
+                text: '0x456',
+                actionKey: 'explore',
+                accessibilityLabel: 'Open explorer',
+              },
+            ],
+          },
+        },
+      ]);
+      const updated = host.querySelector(
+        'button[data-native-list-action="explore"]'
+      ) as HTMLButtonElement;
+      expect(updated).toBe(button);
+      expect(updated.style.alignSelf).toBe('stretch');
+      expect(updated.style.alignItems).toBe('flex-end');
+      expect(updated.textContent).toContain('0x456');
+      updated.click();
+      expect(onRowAction.mock.calls.map(([event]) => event.actionKey)).toEqual([
+        'copy',
+        'explore',
+      ]);
+    } finally {
+      engine.destroy();
+      if (original) Object.defineProperty(globalThis, 'Element', original);
+      else Reflect.deleteProperty(globalThis, 'Element');
+    }
+  });
+
   it('keeps favorite focus and row/image identity through table quote patches', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const originalElement = Object.getOwnPropertyDescriptor(
@@ -6711,6 +7183,42 @@ describe.each([375, 1920])('ordered image fallback gaps at %ipx', (width) => {
       bitmap: host.querySelector<HTMLImageElement>('img')!,
     };
   };
+  it('retries hover logos independently from the title image and releases them on rebind', () => {
+    const item: IdentityRow = {
+      ...row([]),
+      subtitle: 'Balance',
+      titleImage: { image: { ...image, width: 16, height: 16 } },
+      hoverSubtitle: {
+        text: 'Tokens',
+        images: [{ ...image, uri: primary, fallbackUris: [fallback, primary] }],
+      },
+    };
+    const { window, host, engine } = mount(item);
+    try {
+      const title = host.querySelector(
+        '.ok-native-list-identity-title-image img'
+      );
+      const logo = host.querySelector<HTMLImageElement>(
+        '.ok-native-list-identity-hover-subtitle img'
+      )!;
+      expect(title).toBeTruthy();
+      logo.dispatchEvent(new window.Event('error'));
+      expect(logo.src).toBe(fallback);
+      expect(logo.style.width).toBe('16px');
+      engine.applySnapshot(
+        snapshot({ kind: 'sectioned' }, [{ ...item, hoverSubtitle: undefined }])
+      );
+      expect(
+        host.querySelector('.ok-native-list-identity-title-image img')
+      ).toBe(title);
+      expect(logo.isConnected).toBe(false);
+      host.appendChild(logo);
+      logo.dispatchEvent(new window.Event('error'));
+      expect(logo.src).toBe(fallback);
+    } finally {
+      engine.destroy();
+    }
+  });
   it('skips empty, whitespace and unsafe entries and preserves duplicate usable continuations', () => {
     const { window, host, engine, bitmap } = mount(
       row(['', '  ', 'data:text/html,ignored', fallback, fallback])
@@ -7353,7 +7861,7 @@ describe('NativeList web handle reorder and host icons', () => {
       window: { document: Document } & Window;
     };
   };
-  const handleRows: readonly RowModel[] = ['a', 'b', 'c'].map((key) => ({
+  const handleRows: readonly IdentityRow[] = ['a', 'b', 'c'].map((key) => ({
     type: 'identity',
     key,
     leading: { kind: 'icon', name: 'GlobusOutline' },
@@ -7367,7 +7875,11 @@ describe('NativeList web handle reorder and host icons', () => {
 
   function mount(
     reorderActivation?: 'row' | 'handle',
-    sourceRows: readonly RowModel[] = handleRows
+    sourceRows: readonly RowModel[] = handleRows,
+    options: Readonly<{
+      fixedFooter?: NativeListSnapshot['fixedFooter'];
+      virtualizationEnabled?: boolean;
+    }> = {}
   ) {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');
@@ -7379,9 +7891,10 @@ describe('NativeList web handle reorder and host icons', () => {
         ...base,
         selection: undefined,
         capabilities: { reorderable: true, reorderActivation },
+        fixedFooter: options.fixedFooter,
       },
       {},
-      false
+      options.virtualizationEnabled ?? false
     );
     const pointerDown = (target: Element) =>
       target.dispatchEvent(
@@ -7400,20 +7913,46 @@ describe('NativeList web handle reorder and host icons', () => {
     const dragging = () =>
       host.querySelector<HTMLElement>('.ok-native-list-root')!.dataset
         .nativeListDragging === 'true';
-    return { document, host, engine, pointerDown, dragging };
+    const rowElement = (key: string) =>
+      host.querySelector<HTMLElement>(`[data-native-list-row-key="${key}"]`)!;
+    const keyDown = (key: string, target = document.activeElement!) =>
+      target.dispatchEvent(
+        new document.defaultView!.KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    return {
+      document,
+      host,
+      engine,
+      pointerDown,
+      dragging,
+      rowElement,
+      keyDown,
+    };
   }
 
   function withElement<T>(document: Document, run: () => T): T {
-    const original = Object.getOwnPropertyDescriptor(globalThis, 'Element');
-    Object.defineProperty(globalThis, 'Element', {
-      configurable: true,
-      value: document.defaultView!.Element,
-    });
+    const names = ['Element', 'HTMLElement'] as const;
+    const originals = names.map((name) =>
+      Object.getOwnPropertyDescriptor(globalThis, name)
+    );
+    names.forEach((name) =>
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        value: document.defaultView![name],
+      })
+    );
     try {
       return run();
     } finally {
-      if (original) Object.defineProperty(globalThis, 'Element', original);
-      else Reflect.deleteProperty(globalThis, 'Element');
+      names.forEach((name, index) => {
+        const original = originals[index];
+        if (original) Object.defineProperty(globalThis, name, original);
+        else Reflect.deleteProperty(globalThis, name);
+      });
     }
   }
 
@@ -7930,6 +8469,550 @@ describe('NativeList web handle reorder and host icons', () => {
     }
   });
 
+  it.each(['wheel', 'Tab', 'another row receives a key'] as const)(
+    'does not commit a stale keyboard reorder after %s',
+    (interruption) => {
+      const { document, host, engine } = mount(
+        'handle',
+        handleRows.map((row) => ({ ...row, pressDisabled: true }))
+      );
+      const onReorder = jest.fn();
+      engine.updateCallbacks({ onReorder });
+      const original = Object.getOwnPropertyDescriptor(
+        globalThis,
+        'HTMLElement'
+      );
+      Object.defineProperty(globalThis, 'HTMLElement', {
+        configurable: true,
+        value: document.defaultView!.HTMLElement,
+      });
+      try {
+        const viewport = host.querySelector<HTMLElement>(
+          '.ok-native-list-viewport'
+        )!;
+        viewport.scrollTo = jest.fn();
+        const source = host.querySelector<HTMLElement>(
+          '[data-native-list-row-key="a"]'
+        )!;
+        const destination = host.querySelector<HTMLElement>(
+          '[data-native-list-row-key="b"]'
+        )!;
+        const keyDown = (key: string) =>
+          document.activeElement!.dispatchEvent(
+            new document.defaultView!.KeyboardEvent('keydown', {
+              key,
+              bubbles: true,
+              cancelable: true,
+            })
+          );
+
+        source.focus();
+        expect(document.activeElement).toBe(source);
+        keyDown(' ');
+        keyDown('ArrowDown');
+        expect(source.dataset.nativeListRowIndex).toBe('1');
+
+        if (interruption === 'wheel') {
+          source.dispatchEvent(
+            new document.defaultView!.WheelEvent('wheel', { bubbles: true })
+          );
+        } else if (interruption === 'Tab') {
+          expect(keyDown('Tab')).toBe(true);
+        }
+        if (interruption !== 'another row receives a key') {
+          expect(source.dataset.nativeListRowIndex).toBe('0');
+        }
+
+        destination.focus();
+        keyDown(' ');
+        expect(onReorder).not.toHaveBeenCalled();
+        expect(source.dataset.nativeListRowIndex).toBe('0');
+        expect(destination.getAttribute('aria-grabbed')).toBe('true');
+        expect(document.activeElement).toBe(destination);
+      } finally {
+        if (original)
+          Object.defineProperty(globalThis, 'HTMLElement', original);
+        else Reflect.deleteProperty(globalThis, 'HTMLElement');
+        engine.destroy();
+      }
+    }
+  );
+
+  it.each([false, true])(
+    'reveals a keyboard move past a tall row before checking overscan (measured: %s)',
+    (measureHeight) => {
+      const { document, host, engine, rowElement, keyDown } = mount(
+        'handle',
+        [
+          { ...handleRows[0]!, pressDisabled: true },
+          {
+            ...handleRows[1]!,
+            ...(measureHeight ? { contentHeight: 'auto' } : { height: 650 }),
+          },
+          ...handleRows.slice(2),
+        ],
+        { virtualizationEnabled: true }
+      );
+      const onReorder = jest.fn();
+      engine.updateCallbacks({ onReorder });
+      const viewport = host.querySelector<HTMLElement>(
+        '.ok-native-list-viewport'
+      )!;
+      Object.defineProperty(viewport, 'clientHeight', { value: 200 });
+      viewport.scrollTo = jest.fn((options?: ScrollToOptions | number) => {
+        if (typeof options === 'object') viewport.scrollTop = options.top ?? 0;
+      });
+      try {
+        withElement(document, () => {
+          document.defaultView!.dispatchEvent(
+            new document.defaultView!.Event('resize')
+          );
+          const source = rowElement('a');
+          source.focus();
+          keyDown(' ');
+          if (measureHeight) {
+            Object.defineProperty(
+              rowElement('b').firstElementChild,
+              'offsetHeight',
+              { value: 650 }
+            );
+          }
+          keyDown('ArrowDown');
+
+          expect(viewport.scrollTop).toBeGreaterThan(400);
+          expect(document.activeElement).toBe(source);
+          expect(source.dataset.nativeListRowIndex).toBe('1');
+          keyDown(' ');
+          expect(onReorder).toHaveBeenCalledTimes(1);
+          expect(onReorder).toHaveBeenCalledWith(
+            expect.objectContaining({ key: 'a', fromIndex: 0, toIndex: 1 })
+          );
+        });
+      } finally {
+        engine.destroy();
+      }
+    }
+  );
+
+  it('restores the keyboard source focus when Escape comes from another row', () => {
+    const { document, host, engine, rowElement, keyDown, dragging } =
+      mount('handle');
+    try {
+      withElement(document, () => {
+        host.querySelector<HTMLElement>('.ok-native-list-viewport')!.scrollTo =
+          jest.fn();
+        rowElement('a').focus();
+        keyDown(' ');
+        keyDown('ArrowDown');
+        rowElement('b').focus();
+
+        expect(keyDown('Escape')).toBe(false);
+        expect(dragging()).toBe(false);
+        expect(rowElement('a').dataset.nativeListRowIndex).toBe('0');
+        expect(document.activeElement).toBe(rowElement('a'));
+      });
+    } finally {
+      engine.destroy();
+    }
+  });
+
+  it('keeps a short handle click and starts a stationary touch reorder from the restored index', () => {
+    jest.useFakeTimers();
+    const {
+      document,
+      host,
+      engine,
+      rowElement,
+      keyDown,
+      pointerDown,
+      dragging,
+    } = mount('handle', [
+      ...handleRows.slice(0, 2),
+      { ...handleRows[2]!, trailing: [{ kind: 'drag', actionKey: 'info' }] },
+    ]);
+    const onReorder = jest.fn();
+    const onRowAction = jest.fn();
+    engine.updateCallbacks({ onReorder, onRowAction });
+    try {
+      withElement(document, () => {
+        const viewport = host.querySelector<HTMLElement>(
+          '.ok-native-list-viewport'
+        )!;
+        viewport.scrollTo = jest.fn();
+        rowElement('a').focus();
+        keyDown(' ');
+        keyDown('ArrowDown');
+        keyDown('ArrowDown');
+        const handle = rowElement('c').querySelector<HTMLButtonElement>(
+          '[data-native-list-reorder-handle]'
+        )!;
+        const release = () =>
+          viewport.dispatchEvent(
+            Object.assign(
+              new document.defaultView!.Event('pointerup', { bubbles: true }),
+              { pointerId: 1, pointerType: 'touch', clientX: 10, clientY: 20 }
+            )
+          );
+
+        pointerDown(handle);
+        expect(rowElement('a').dataset.nativeListRowIndex).toBe('2');
+        release();
+        handle.click();
+        expect(onRowAction).toHaveBeenCalledWith(
+          expect.objectContaining({ rowKey: 'c', actionKey: 'info' })
+        );
+
+        pointerDown(handle);
+        jest.advanceTimersByTime(800);
+        expect(rowElement('a').dataset.nativeListRowIndex).toBe('0');
+        expect(dragging()).toBe(true);
+        release();
+        expect(rowElement('c').dataset.nativeListRowIndex).toBe('2');
+        expect(onReorder).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(800);
+        expect(dragging()).toBe(false);
+      });
+    } finally {
+      engine.destroy();
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['Tab', 'snapshot', 'row patch'] as const)(
+    'cancels the pointer handoff when %s supersedes the keyboard layout',
+    (interruption) => {
+      jest.useFakeTimers();
+      const { document, host, engine, pointerDown, rowElement, keyDown } =
+        mount('handle');
+      const onReorder = jest.fn();
+      const onVisibleRangeChanged = jest.fn();
+      try {
+        withElement(document, () => {
+          const viewport = host.querySelector<HTMLElement>(
+            '.ok-native-list-viewport'
+          )!;
+          viewport.scrollTo = jest.fn();
+          const originalSnapshot = engine.currentSnapshot();
+          rowElement('a').focus();
+          keyDown(' ');
+          keyDown('ArrowDown');
+          const handle = rowElement('b').querySelector(
+            '[data-native-list-reorder-handle]'
+          )!;
+          engine.updateCallbacks({ onReorder });
+
+          if (interruption !== 'Tab') {
+            onVisibleRangeChanged.mockImplementationOnce(() => {
+              if (interruption === 'row patch') {
+                engine.applyPatches([
+                  { type: 'identity', key: 'b', changes: { disabled: true } },
+                ]);
+              } else {
+                engine.applySnapshot({
+                  ...originalSnapshot,
+                  rows: [handleRows[0]!, handleRows[2]!],
+                });
+              }
+            });
+            engine.updateCallbacks({ onReorder, onVisibleRangeChanged });
+          }
+          pointerDown(handle);
+          if (interruption === 'Tab') expect(keyDown('Tab')).toBe(true);
+          jest.advanceTimersByTime(800);
+
+          expect(
+            document.querySelector<HTMLElement>(
+              '.ok-native-list-reorder-preview'
+            )?.hidden
+          ).toBe(true);
+          viewport.dispatchEvent(
+            Object.assign(
+              new document.defaultView!.Event('pointerup', { bubbles: true }),
+              { pointerId: 1, pointerType: 'touch', clientX: 10, clientY: 20 }
+            )
+          );
+          expect(onReorder).not.toHaveBeenCalled();
+          if (interruption === 'snapshot') {
+            expect(onVisibleRangeChanged).toHaveBeenCalled();
+            expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual(
+              ['a', 'c']
+            );
+          } else {
+            if (interruption === 'row patch') {
+              expect(onVisibleRangeChanged).toHaveBeenCalled();
+              expect(engine.currentSnapshot().rows[1]).toMatchObject({
+                key: 'b',
+                disabled: true,
+              });
+            }
+            expect(rowElement('a').dataset.nativeListRowIndex).toBe('0');
+            expect(rowElement('b').dataset.nativeListRowIndex).toBe('1');
+          }
+        });
+      } finally {
+        engine.destroy();
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it.each([true, false])(
+    'suppresses the release click after a snapshot cancels a recognized handoff (pointer click: %s)',
+    (pointerClick) => {
+      jest.useFakeTimers();
+      const { document, host, engine, rowElement, keyDown, pointerDown } =
+        mount('row');
+      const onReorder = jest.fn();
+      const onRowAction = jest.fn();
+      try {
+        withElement(document, () => {
+          host.querySelector<HTMLElement>(
+            '.ok-native-list-viewport'
+          )!.scrollTo = jest.fn();
+          const original = engine.currentSnapshot();
+          rowElement('a').focus();
+          keyDown(' ');
+          keyDown('ArrowDown');
+          const pressedRow = rowElement('b');
+          engine.updateCallbacks({
+            onReorder,
+            onRowAction,
+            onVisibleRangeChanged: jest.fn().mockImplementationOnce(() => {
+              engine.applySnapshot({
+                ...original,
+                rows: [handleRows[0]!, handleRows[2]!],
+              });
+            }),
+          });
+
+          pointerDown(pressedRow);
+          jest.advanceTimersByTime(120);
+          expect(rowElement('c')).toBe(pressedRow);
+          const { Event, MouseEvent } = document.defaultView!;
+          const pointer = {
+            pointerId: 1,
+            pointerType: 'touch',
+            clientX: 10,
+            clientY: 20,
+          };
+          pressedRow.dispatchEvent(
+            Object.assign(new Event('pointerup', { bubbles: true }), {
+              ...pointer,
+              button: 0,
+            })
+          );
+          const click = new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            detail: 1,
+            clientX: pointer.clientX,
+            clientY: pointer.clientY,
+          });
+          expect(
+            pressedRow.dispatchEvent(
+              pointerClick ? Object.assign(click, { pointerId: 1 }) : click
+            )
+          ).toBe(false);
+          expect(onRowAction).not.toHaveBeenCalled();
+          expect(onReorder).not.toHaveBeenCalled();
+          pressedRow.click();
+          expect(onRowAction).toHaveBeenCalledWith(
+            expect.objectContaining({ rowKey: 'c', actionKey: 'press' })
+          );
+        });
+      } finally {
+        engine.destroy();
+        jest.useRealTimers();
+      }
+    }
+  );
+
+  it('lets a wallet group settle when Tab cancels a fresh pending press', () => {
+    jest.useFakeTimers();
+    const parent: IdentityRow = {
+      ...handleRows[0]!,
+      key: 'group',
+      presentation: 'walletSidebar',
+    };
+    const { document, host, engine, rowElement, keyDown, pointerDown } = mount(
+      'row',
+      [
+        {
+          type: 'walletGroup',
+          key: parent.key,
+          parent,
+          children: [{ ...parent, key: 'child' }],
+          draggable: true,
+        },
+        ...handleRows,
+      ]
+    );
+    try {
+      withElement(document, () => {
+        const viewport = host.querySelector<HTMLElement>(
+          '.ok-native-list-viewport'
+        )!;
+        viewport.scrollTo = jest.fn();
+        const preview = document.querySelector<HTMLElement>(
+          '.ok-native-list-reorder-preview'
+        )!;
+        pointerDown(rowElement('group'));
+        jest.advanceTimersByTime(120);
+        viewport.dispatchEvent(
+          Object.assign(
+            new document.defaultView!.Event('pointerup', { bubbles: true }),
+            { pointerId: 1, pointerType: 'touch', clientX: 10, clientY: 20 }
+          )
+        );
+        expect(preview.hidden).toBe(false);
+
+        rowElement('a').focus();
+        keyDown(' ');
+        keyDown('ArrowDown');
+        pointerDown(rowElement('b'));
+        expect(keyDown('Tab')).toBe(true);
+
+        expect(preview.hidden).toBe(false);
+        expect(rowElement('a').dataset.nativeListRowIndex).toBe('1');
+        jest.advanceTimersByTime(800);
+        expect(preview.hidden).toBe(true);
+      });
+    } finally {
+      engine.destroy();
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    { writingMode: 'vertical-lr', direction: 'rtl', wrap: 'nowrap' },
+    { writingMode: 'vertical-rl', direction: 'ltr', wrap: 'wrap-reverse' },
+  ])(
+    'keeps keyboard sorting when a $writingMode $direction $wrap sidecar scrolls',
+    ({ writingMode, direction, wrap }) => {
+      const { document, host, engine, rowElement, keyDown } = mount('handle');
+      try {
+        withElement(document, () => {
+          const viewport = host.querySelector<HTMLElement>(
+            '.ok-native-list-viewport'
+          )!;
+          viewport.scrollTo = jest.fn();
+          const sidecar = document.createElement('div');
+          sidecar.style.writingMode = writingMode;
+          sidecar.style.direction = direction;
+          sidecar.style.display = 'flex';
+          sidecar.style.flexDirection = 'row';
+          sidecar.style.flexWrap = wrap;
+          sidecar.style.overflowX = 'auto';
+          Object.defineProperties(sidecar, {
+            clientWidth: { value: 200 },
+            scrollWidth: { value: 400 },
+          });
+          sidecar.scrollLeft = 100;
+          viewport.appendChild(sidecar);
+          const source = rowElement('a');
+          source.focus();
+          keyDown(' ');
+          keyDown('ArrowDown');
+          sidecar.dispatchEvent(
+            new document.defaultView!.WheelEvent('wheel', {
+              bubbles: true,
+              deltaX: 60,
+            })
+          );
+          expect(source.dataset.nativeListRowIndex).toBe('1');
+          expect(source.getAttribute('aria-grabbed')).toBe('true');
+        });
+      } finally {
+        engine.destroy();
+      }
+    }
+  );
+
+  it('preserves a focused row action when sorting is disabled or enabled', () => {
+    const action: RowModel = {
+      type: 'action',
+      key: 'actions',
+      actionKey: 'press',
+      title: 'Actions',
+      pressDisabled: true,
+      trailing: [
+        { kind: 'icon', name: 'PencilOutline', actionKey: 'edit' },
+        { kind: 'drag' },
+      ],
+    };
+    const { document, engine, rowElement } = mount('handle', [action]);
+    try {
+      withElement(document, () => {
+        const row = rowElement('actions');
+        const edit = row.querySelector<HTMLElement>(
+          '[data-native-list-action="edit"]'
+        )!;
+        const current = engine.currentSnapshot();
+        edit.focus();
+        for (const reorderable of [false, true]) {
+          engine.applySnapshot({
+            ...current,
+            capabilities: { ...current.capabilities, reorderable },
+          });
+          expect(document.activeElement).toBe(edit);
+          expect(row.querySelector('[data-native-list-action="edit"]')).toBe(
+            edit
+          );
+          expect(row.tabIndex).toBe(reorderable ? 0 : -1);
+        }
+      });
+    } finally {
+      engine.destroy();
+    }
+  });
+
+  it('keeps a fixed footer out of keyboard sorting and preserves its own actions', () => {
+    const { document, host, engine, rowElement, keyDown, dragging } = mount(
+      'handle',
+      handleRows,
+      {
+        fixedFooter: {
+          type: 'action',
+          key: 'footer',
+          actionKey: 'press',
+          title: 'Footer',
+          pressDisabled: true,
+          trailing: [{ kind: 'drag', actionKey: 'footer.info' }],
+        },
+      }
+    );
+    const onRowAction = jest.fn();
+    engine.updateCallbacks({ onRowAction });
+    try {
+      withElement(document, () => {
+        const footer = rowElement('footer');
+        expect(footer.hasAttribute('tabindex')).toBe(false);
+        keyDown(' ', footer);
+        expect(dragging()).toBe(false);
+        const action = footer.querySelector<HTMLElement>(
+          '[data-native-list-action="footer.info"]'
+        )!;
+        host.querySelector<HTMLElement>('.ok-native-list-viewport')!.scrollTo =
+          jest.fn();
+        rowElement('a').focus();
+        keyDown(' ');
+        keyDown('ArrowDown');
+        expect(dragging()).toBe(true);
+
+        action.focus();
+        expect(keyDown('Enter')).toBe(true);
+        expect(dragging()).toBe(false);
+        expect(document.activeElement).toBe(action);
+        action.click();
+        expect(onRowAction).toHaveBeenCalledWith(
+          expect.objectContaining({ actionKey: 'footer.info' })
+        );
+      });
+    } finally {
+      engine.destroy();
+    }
+  });
+
   it('ends a keyboard reorder when a new handle-mode snapshot arrives', () => {
     const { document, host, engine, dragging } = mount('row', [
       { ...(handleRows[0] as IdentityRow), draggable: true, trailing: [] },
@@ -8097,6 +9180,72 @@ describe('NativeList web handle reorder and host icons', () => {
   });
 });
 
+describe('grouped row outlines', () => {
+  it('updates retained rows from list style and lets history rows inherit group corners', () => {
+    const { document } = new (require('jsdom').JSDOM)(
+      '<!doctype html><body></body>'
+    ).window;
+    const host: HTMLElement = document.createElement('div');
+    document.body.append(host);
+    const history: ActivityRow = {
+      type: 'activity',
+      key: 'history',
+      leading: { kind: 'icon', name: 'Document2Outline' },
+      title: 'History',
+      presentation: 'stacked',
+      groupId: 'card',
+      groupPosition: 'first',
+    };
+    const initial = validateSnapshot({
+      ...snapshot({ kind: 'linear' }, [
+        history,
+        {
+          ...history,
+          key: 'override',
+          groupPosition: 'last',
+          style: { container: { borderWidth: 0, cornerRadius: 4 } },
+        },
+        {
+          ...history,
+          key: 'ungrouped',
+          groupId: undefined,
+          groupPosition: undefined,
+        },
+      ]),
+      capabilities: {},
+    });
+    const engine = new NativeListWebEngine(host, initial, {}, false);
+    const item = (key: string) =>
+      host.querySelector<HTMLElement>(`[data-native-list-row-key="${key}"]`)!;
+    const body = (node: HTMLElement) =>
+      node.querySelector<HTMLElement>('.ok-native-list-history')!;
+    try {
+      const mounted = item('history');
+      const mountedBody = body(mounted);
+      const root = host.querySelector<HTMLElement>('.ok-native-list-root')!;
+      expect(root.dataset.groupBorderEnabled).toBe('false');
+      expect(mounted.dataset.groupBorder).toBe('true');
+      expect(mountedBody.style.borderRadius).toBe('');
+      expect(item('override').dataset.groupBorder).toBe('false');
+      expect(body(item('override')).style.borderRadius).toBe('4px');
+      expect(item('ungrouped').dataset.groupBorder).toBe('false');
+      expect(body(item('ungrouped')).style.borderRadius).toBe('12px');
+
+      engine.applySnapshot({
+        ...initial,
+        listStyle: { groupBorderWidth: 4, groupCornerRadius: 24 },
+      });
+      expect(body(item('history'))).toBe(mountedBody);
+      expect(root.dataset.groupBorderEnabled).toBe('true');
+      expect(root.style.getPropertyValue('--nl-group-border-width')).toBe('4px');
+      engine.applySnapshot(initial);
+      expect(root.dataset.groupBorderEnabled).toBe('false');
+    } finally {
+      engine.destroy();
+    }
+  });
+});
+
 describe('ListItem parity styles', () => {
   const { JSDOM } = require('jsdom') as {
     JSDOM: new (html: string) => {
@@ -8166,28 +9315,114 @@ describe('ListItem parity styles', () => {
     ).not.toThrow();
   });
 
-  it('spaces the rename + drag pair like ListItem on Web', () => {
+  it('applies, updates and clears the explicit trailing direction on Web', () => {
     const { document } = new JSDOM('<!doctype html><body></body>').window;
     const host = document.createElement('div');
     document.body.append(host);
+    const onRowAction = jest.fn();
+    const row = siteRow({
+      trailing: [
+        { kind: 'icon', name: 'PencilOutline', actionKey: 'rename' },
+        { kind: 'drag' },
+      ],
+    });
     const engine = new NativeListWebEngine(
       host,
-      linear([
-        siteRow({
-          trailing: [
-            { kind: 'icon', name: 'PencilOutline', actionKey: 'rename' },
-            { kind: 'drag' },
-          ],
-        }),
-      ]),
-      {},
+      linear([row]),
+      { onRowAction },
       false
     );
-    try {
-      const accessories = host.querySelector<HTMLElement>(
+    const accessories = () =>
+      host.querySelector<HTMLElement>(
         '[data-native-list-row-key="site"] .ok-native-list-accessories'
+      )!;
+    const setStyle = (style: IdentityRow['style'] | null) =>
+      engine.applyPatches([
+        { type: 'identity', key: row.key, changes: { style } },
+      ]);
+    const previousElement = global.Element;
+    global.Element = document.defaultView!.Element;
+    try {
+      expect(accessories().style.flexDirection).toBe('');
+      expect(accessories().style.gap).toBe('24px');
+
+      setStyle({ trailingDirection: 'vertical', trailingGap: 6 });
+      expect(accessories().style.flexDirection).toBe('column');
+      expect(accessories().style.alignItems).toBe('flex-end');
+      expect(accessories().style.gap).toBe('6px');
+
+      engine.applyPatches([
+        {
+          type: 'identity',
+          key: row.key,
+          changes: {
+            style: { trailingDirection: 'horizontal', trailingGap: 14 },
+            trailing: [
+              { kind: 'icon', name: 'DeleteOutline', actionKey: 'remove' },
+              { kind: 'drag' },
+            ],
+          },
+        },
+      ]);
+      expect(accessories().style.flexDirection).toBe('row');
+      expect(accessories().style.alignItems).toBe('center');
+      expect(accessories().style.gap).toBe('14px');
+      expect(
+        accessories().querySelector('[data-native-list-reorder-handle]')
+      ).not.toBeNull();
+      accessories()
+        .querySelector<HTMLElement>('[data-native-list-action="remove"]')!
+        .click();
+      expect(onRowAction).toHaveBeenCalledWith(
+        expect.objectContaining({ rowKey: row.key, actionKey: 'remove' })
       );
-      expect(accessories?.style.gap).toBe('24px');
+
+      setStyle(null);
+      expect(accessories().style.flexDirection).toBe('');
+      expect(accessories().style.alignItems).toBe('');
+      expect(accessories().style.gap).toBe('');
+    } finally {
+      engine.destroy();
+      global.Element = previousElement;
+    }
+  });
+
+  it('cancels vertical icon overhang only when trailing accessories stack', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const row = siteRow({
+      height: 112,
+      trailing: [
+        {
+          kind: 'icon',
+          name: 'PencilOutline',
+          actionKey: 'rename',
+          buttonStyle: 'tertiary',
+        },
+        {
+          kind: 'icon',
+          name: 'DeleteOutline',
+          actionKey: 'remove',
+          buttonStyle: 'tertiary',
+        },
+      ],
+      style: { trailingDirection: 'vertical' },
+    });
+    const engine = new NativeListWebEngine(host, linear([row]), {}, false);
+    const iconMargins = () =>
+      Array.from(
+        host.querySelectorAll<HTMLElement>(
+          '.ok-native-list-accessories > .ok-native-list-icon-button'
+        ),
+        (button) => button.style.marginBlock
+      );
+    try {
+      expect(iconMargins()).toEqual(['0px', '0px']);
+      engine.applyPatches([
+        { type: 'identity', key: row.key, changes: { style: null } },
+      ]);
+      expect(iconMargins()).toEqual(['', '']);
     } finally {
       engine.destroy();
     }
@@ -8345,6 +9580,270 @@ describe('ListItem parity styles', () => {
       expect(slot.style.letterSpacing).toBe('-0.5px');
       applyTextStyleToSlot(slot, { tabularNumbers: true });
       expect(slot.style.fontVariantNumeric).toBe('tabular-nums');
+    } finally {
+      engine.destroy();
+    }
+  });
+
+  it('renders named icon badges with tintColor, iconSize, and unclipped shape on Market rows and tables', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const compactStock: RowModel = {
+      type: 'market',
+      key: 'stock-247',
+      variant: 'stock',
+      leading: { kind: 'token', image },
+      title: 'Vanguard Morningstar Value ETF',
+      subtitle: 'VTV',
+      price: '$175.42',
+      change: { text: '-2.51%', tone: 'negative' },
+      badges: [
+        {
+          key: 'always-open',
+          iconName: 'ChartTrendingUpOutline',
+          tintColor: '#218358',
+          iconSize: 16,
+          accessibilityLabel: '24/7',
+        },
+        {
+          key: 'verified',
+          iconName: 'verified',
+          tone: 'success',
+        },
+      ],
+    };
+    const tableStock: RowModel = {
+      type: 'market',
+      key: 'stock-table-247',
+      variant: 'stock',
+      leading: { kind: 'token', image },
+      title: 'Apple Inc.',
+      subtitle: 'AAPL',
+      price: '$200.00',
+      change: { text: '+1.20%', tone: 'positive' },
+      webTable: {
+        columns: [{ key: 'name', width: 240 }],
+        cells: [
+          {
+            key: 'name',
+            kind: 'asset',
+            leading: { kind: 'token', image },
+            title: { text: 'Apple Inc.' },
+            badges: [
+              {
+                key: 'always-open',
+                iconName: 'ChartTrendingUpOutline',
+                tintColor: '#218358',
+                iconSize: 16,
+                accessibilityLabel: '24/7',
+              },
+              {
+                key: 'verified',
+                iconName: 'verified',
+                textColor: '#218358',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const engine = new NativeListWebEngine(
+      host,
+      linear([compactStock, tableStock]),
+      {},
+      false
+    );
+    try {
+      const compactBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-247"] .ok-native-list-market-badge'
+      );
+      expect(compactBadges).toHaveLength(2);
+      const compactNamed = compactBadges[0]!;
+      expect(compactNamed.style.color).toBe('rgb(33, 131, 88)');
+      expect(compactNamed.style.borderRadius).toBe('0');
+      expect(compactNamed.style.background).toContain('transparent');
+      expect(compactNamed.style.width).toBe('16px');
+      expect(compactNamed.style.height).toBe('16px');
+      expect(compactNamed.getAttribute('aria-label')).toBe('24/7');
+      expect(compactNamed.getAttribute('role')).toBe('img');
+      const compactSvg = compactNamed.querySelector('svg');
+      expect(compactSvg?.getAttribute('width')).toBe('16');
+      expect(compactSvg?.getAttribute('height')).toBe('16');
+      expect(compactSvg?.querySelector('use')?.getAttribute('href')).toContain(
+        'ChartTrendingUpOutline'
+      );
+      const compactVerifiedSvg = compactBadges[1]!.querySelector('svg');
+      expect(
+        compactVerifiedSvg?.querySelector('use')?.getAttribute('href')
+      ).toContain('BadgeRecognizedSolid');
+
+      const tableBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-table-247"] .ok-native-list-market-badge'
+      );
+      expect(tableBadges).toHaveLength(2);
+      const tableNamed = tableBadges[0]!;
+      expect(tableNamed.style.color).toBe('rgb(33, 131, 88)');
+      expect(tableNamed.style.borderRadius).toBe('0');
+      expect(tableNamed.style.width).toBe('16px');
+      expect(tableNamed.style.height).toBe('16px');
+      expect(tableNamed.getAttribute('aria-label')).toBe('24/7');
+      expect(tableNamed.getAttribute('role')).toBe('img');
+      const tableSvg = tableNamed.querySelector('svg');
+      expect(tableSvg?.getAttribute('width')).toBe('16');
+      expect(tableSvg?.style.width).toBe('16px');
+      expect(tableSvg?.querySelector('use')?.getAttribute('href')).toContain(
+        'ChartTrendingUpOutline'
+      );
+      const tableVerifiedSvg = tableBadges[1]!.querySelector('svg');
+      expect(tableVerifiedSvg?.getAttribute('width')).toBe('14');
+      expect(
+        tableVerifiedSvg?.querySelector('use')?.getAttribute('href')
+      ).toContain('BadgeRecognizedSolid');
+
+      const mixedAndLargeCompact: RowModel = {
+        ...compactStock,
+        key: 'stock-mixed-247',
+        badges: [
+          {
+            key: 'mixed-grow',
+            text: '24/7',
+            iconName: 'ChartTrendingUpOutline',
+            iconSize: 24,
+            style: { height: 16, horizontalPadding: 6 },
+          },
+          {
+            key: 'mixed-tall',
+            text: 'LIVE',
+            iconName: 'ChartTrendingUpOutline',
+            iconSize: 24,
+            style: { height: 30, horizontalPadding: 6 },
+          },
+        ],
+      };
+      const mixedAndLargeTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-large-247',
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              badges: [
+                {
+                  key: 'mixed-table',
+                  text: '24/7',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 24,
+                  style: { height: 16, horizontalPadding: 6 },
+                },
+                {
+                  key: 'large-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 32,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      const clippedGuardTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-tall-with-secondary',
+        height: 48,
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              secondary: [{ text: 'AAPL' }],
+              badges: [
+                {
+                  key: 'tall-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 40,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(
+        linear([mixedAndLargeCompact, mixedAndLargeTable, clippedGuardTable])
+      );
+      const mixedCompactBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-mixed-247"] .ok-native-list-market-badge'
+      );
+      expect(mixedCompactBadges).toHaveLength(2);
+      expect(mixedCompactBadges[0]!.style.height).toBe('24px');
+      expect(mixedCompactBadges[0]!.style.paddingInline).toBe('6px');
+      expect(mixedCompactBadges[1]!.style.height).toBe('30px');
+
+      const largeTableBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-table-large-247"] .ok-native-list-market-badge'
+      );
+      expect(largeTableBadges).toHaveLength(2);
+      expect(largeTableBadges[0]!.style.height).toBe('24px');
+      expect(largeTableBadges[0]!.style.paddingInline).toBe('6px');
+      expect(largeTableBadges[1]!.style.width).toBe('32px');
+      expect(largeTableBadges[1]!.style.height).toBe('32px');
+      expect(largeTableBadges[1]!.parentElement?.style.height).toBe('32px');
+
+      const guardedTableBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-tall-with-secondary"] .ok-native-list-market-badge'
+      );
+      // 48px row height minus 16px secondary line minus 4px lineGap = 28px max title height.
+      expect(guardedTableBadge?.parentElement?.style.height).toBe('28px');
+
+      const containerHeightTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-container-height',
+        style: { container: { height: 88 } },
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              secondary: [{ text: 'AAPL' }],
+              badges: [
+                {
+                  key: 'tall-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 64,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(linear([containerHeightTable]));
+      const tallContainerBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-container-height"] .ok-native-list-market-badge'
+      );
+      // 88px container height minus 16px secondary minus 4px gap = 68px, so 64px fits unclipped.
+      expect(tallContainerBadge?.parentElement?.style.height).toBe('64px');
+
+      engine.applySnapshot(
+        linear([
+          {
+            ...containerHeightTable,
+            style: { container: { height: 48 } },
+          },
+        ])
+      );
+      const shortContainerBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-container-height"] .ok-native-list-market-badge'
+      );
+      expect(shortContainerBadge?.parentElement?.style.height).toBe('28px');
     } finally {
       engine.destroy();
     }

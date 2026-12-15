@@ -218,17 +218,70 @@ legacy iOS asset comparisons, shared alpha semantics and real Web/Electron
 source/lib consumers. This is not full App, balance, transaction or signed
 release acceptance.
 
-Identity trailing accessories stack vertically, except for the pairs every
-platform lays out side by side: `value` + `checkbox`, `valuePair` + `menu`,
-`valuePair` + an `icon` named `DotVerSolid` whose `actionKey` is `menu`,
-`valuePair` + `chevron`, a `RefreshCcwOutline` icon without an action key +
-`chevron`, and a `PencilOutline` icon followed by a `DragOutline` icon or a
-`drag` accessory. iOS decides this in
-`configureTrailingStack`; Android in `nativeListIdentityTrailingIsHorizontal`
-(JVM test `NativeListIdentityTrailingAxisTest`). The `valuePair` + menu-icon
-pair is the Swap token selector's balance column and row menu; stacking it
-clipped both inside the fixed 60dp row on Android.
+### Web identity row details and structural updates
 
+Web identity rows can set `style.leadingInset` (0–128 px on horizontal rows)
+and `style.leadingActionSize` (12–24 px glyph with 7 px padding on each side).
+An optional `hoverSubtitle` replaces an existing subtitle on hover or keyboard
+focus. It supports up to four overlapping logos. Each uses the Web thumbnail
+loader for avatar resolution, fallback URIs and disposal independently of the
+title image.
+A trailing button can provide a `hoverActionKey` for help even when disabled.
+A letter fallback accepts `fallbackTextSize` and `fallbackTextBackgroundColor`
+without changing icon fallbacks. Omitted fields keep the previous appearance.
+Shared validation accepts these fields. Only Web renders them.
+
+During an opt-in linear structural transition, unchanged visible rows follow
+their keys. Mounted rows keep snapshot DOM and keyboard traversal order even
+after a middle insertion or reorder. Inserted and removed groups are revealed
+or clipped at the moving boundary, or fade if the offset changes. Retired rows are inert and hidden
+from accessibility. A stationary redraw may retain old visuals until replacement
+images and icons are ready, for at most 300 ms. Cancellation, disposal and
+missing animation support must leave only current rows. Test DOM reuse, inert
+cleanup, hover content, style limits and production sanitization. Visual
+continuity still requires browser verification.
+
+### Identity trailing accessory direction
+
+Status: implemented in the iOS, Android and Web renderers.
+
+`identity.style.trailingDirection` optionally sets the outer trailing accessory
+stack to `'horizontal'` or `'vertical'` on iOS, Android and Web. Horizontal
+accessories align on a shared vertical centerline. Vertical accessories align
+at the trailing edge. The explicit direction takes precedence over legacy
+layout rules, regardless of icon names or accessory kinds. In explicit layouts,
+controls follow the `trailing` descriptor order on both axes. A loading
+checkbox keeps the position of its descriptor. Accessory internal layout,
+action slots and drag activation stay independent. Title measurement uses the
+actual accessory stack width in explicit layouts. `style.trailingGap` overrides
+the stack spacing along the chosen axis. In the absence of a gap override,
+the renderer uses its default spacing for that axis.
+
+On Android, explicitly horizontal accessories keep disjoint hit regions.
+The renderer increases an inter-control gap only when the controls' margins
+would otherwise make their hit regions overlap. Tertiary icon action anchors
+continue to use the centered glyph slot when spacing changes.
+On Web, explicitly vertical stacks keep icon control hit regions disjoint
+and use the configured stack gap between their button frames.
+
+Omitting the field retains each platform's existing layout, spacing and order for
+all accessories. This includes the native horizontal layouts for
+`value` + `checkbox`, `valuePair` + `menu`, `valuePair` + a `DotVerSolid`
+icon with `actionKey: 'menu'`, `valuePair` + `chevron`, an actionless
+`RefreshCcwOutline` icon + `chevron`, and `PencilOutline` followed by
+`DragOutline` or a `drag` accessory.
+
+The field belongs to the Identity style in snapshots and row-style patches.
+The detailed validator accepts only the two direction strings. Replacing or
+clearing the style restores legacy behavior when the new style omits the
+direction. The field uses the existing JSON transport.
+
+Focused conformance checks cover both directions, omission and restoration
+after updates, mixed-control order and loading placement, independent action
+slots and drag actions, neighboring icon hit routing, and spacing and
+measurement along the selected axis.
+
+### Message layout and leading fallback visuals
 
 A `message` row may opt into `bodyLines: 0`; its complete body wraps within its
 existing text area and determines natural height unless an explicit row or
@@ -261,6 +314,112 @@ reuse, action isolation and height changing with width/text; real iOS, Android
 and Web acceptance must cover narrow addresses, dynamic type/fonts, long press
 versus tap, keyboard interaction, and the horizontal warning border. Source or
 build success alone is not runtime evidence.
+
+### Identity title segments and leading title icon
+
+Status: implemented in source for iOS, Android and Web; device and Web runtime
+acceptance is pending. These fields travel in snapshot/patch JSON and do not
+change the Nitro ABI. They serve recipient rows whose title is a wallet and an
+account name in two styles, and address book rows marked by an icon before the
+name.
+
+`identity.titleSegments` is an optional list of 1...4 runs drawn on the title
+line in place of `title`:
+
+```ts
+titleSegments?: readonly {
+  text: string;
+  tone?: 'primary' | 'secondary';
+  fontWeight?: 'regular' | 'medium';
+  shrink?: boolean;
+  maxWidthRatio?: number; // (0, 1]
+}[];
+```
+
+- `title` stays required. It is the spoken label and the fallback text, so it
+  carries the same words as the runs; every renderer exposes `title`, not the
+  runs, to accessibility.
+- Each run uses the title's font family, size and line height, including
+  `style.title` and the configured fonts. `tone` picks the primary or secondary
+  text color and defaults to the title color; `fontWeight` picks the weight and
+  defaults to the title weight. `style.title` only supplies those defaults: its
+  color and weight never replace a run's own `tone` or `fontWeight`, its
+  `lineHeight` is the line height of the runs on every platform, and its
+  `offsetY` moves the runs as it moves a plain title.
+- The runs share one line. `titleLines` and `style.title.lines` do not apply
+  to them, for drawing or for auto-height measurement; a row that draws `title`
+  instead (it has `titleMatch`, or is a wallet sidebar row) keeps them for
+  both. A hard line break inside a run's text is drawn as one space; `title`
+  keeps it for the spoken label.
+- Layout. The runs take the whole width the title line leaves after the
+  leading title icon and the title accessories (title icon, title image,
+  suffixes, badges), so those accessories sit at the line's end rather than
+  right after the text. W is that width:
+  1. A run's base width is its natural width, capped at `maxWidthRatio x W`
+     when given. A run longer than its cap truncates at the cap with a tail
+     ellipsis.
+  2. At most one run sets `shrink: true`. Every other run keeps its base width.
+  3. The shrinking run gets `min(base, W - sum of the other runs)` and
+     truncates with a tail ellipsis; it may shrink to zero width.
+  4. When the runs that do not shrink exceed W on their own, the line is cut at
+     its end. Native renderers end the last visible run with an ellipsis, also
+     when the cut falls exactly between two runs and that run fits in full; Web
+     clips it. This divergence is accepted: callers avoid the case with
+     `maxWidthRatio`. A shrinking run that gave up its whole width (rule 3) is
+     not such a cut: the runs that stay whole are drawn whole. A last visible
+     run narrower than the ellipsis is drawn whole as well, without one.
+- Development validation rejects an empty, sparse or oversized list, blank or
+  oversized text (the 4096-code-unit text bound), unknown keys, tones or
+  weights, a ratio outside `(0, 1]`, more than one shrinking run, `titleMatch`
+  on the same row (its ranges index `title`), and
+  `presentation: 'walletSidebar'`. Production treats the runs as decoration:
+  an invalid list is dropped and the row shows `title`. Renderers draw `title`
+  instead of runs on a row that also has `titleMatch`, and ignore runs and the
+  leading icon with `presentation: 'walletSidebar'`.
+
+`identity.titleLeadingIcon` is an optional `{ name, tintColor?,
+accessibilityLabel? }`: a 16-point glyph before the title text or its runs,
+with a 6-point gap, vertically centered on the title line. It keeps its 16
+points: a long title, or its shrinking run, truncates first, and auto-height
+measurement takes the glyph and its gap (22 points) out of the title's width.
+The name comes from the same closed icon set as `titleIcon`; an unmapped name
+leaves an empty 16-point slot, without a fallback text glyph. `tintColor` is a
+hex `#RRGGBB` or `#RRGGBBAA` color and defaults to the theme's `iconSubdued`.
+With `accessibilityLabel` the glyph is an image with that name; without it the
+glyph is hidden from accessibility. It has no action of its own. Development validation
+rejects unknown keys, a blank name, a malformed color and
+`presentation: 'walletSidebar'`; production drops an invalid icon.
+
+Both fields are identity patch fields. Omission in a full snapshot removes
+them; omission in a patch keeps the current value. Development validation of a
+patch on its own (`validatePatches`, `serializePatches`) applies the rules above
+to a replacement. A production patch that
+supplies an invalid replacement clears the current value, as `null` does, so
+the row shows `title` instead of stale runs or a stale glyph. Rebind and recycle remove the
+previous runs and glyph, so a row without them never shows another row's.
+
+| Platform | Title runs | Leading icon |
+| --- | --- | --- |
+| iOS | `NativeListTitleSegmentsLabel` draws the runs at the widths that `NativeListTitleSegmentLayout.swift` allocates for its bounds; it fills the title row in place of the row's filler. | `NativeListIconImageView`, first in the title row stack. A plain title beside it drops below required horizontal compression resistance, as beside `titleIcon`, so the title truncates before the glyph narrows. |
+| Android | `NativeListTitleSegmentsView`, a `TextView` whose text is rebuilt for each measured width from `NativeListTitleSegmentLayout.kt` and which measures to the width it is offered. `PackedTitleLineLayout.titleChild` names the flexible title view, so a view may precede it. | `OneKeyIconView`, first in the title line. |
+| Web | A flex line that fills the title line: the shrinking run is `flex: 0 1 auto; min-width: 0`, the others `flex: 0 0 auto` with a `max-width` percentage for a cap. | An icon element before the title text. |
+
+Conformance: `src/validation.ts` (`assertTitleSegments`,
+`assertTitleLeadingIcon`, production sanitizing) with `validation.test.ts`;
+`src/web/templates/IdentityRowRenderer.ts` with `IdentityTitleRunsWeb.test.ts`
+(run styles under `style.title`, flex behavior, glyph size, accessibility,
+rebind); `ios/NativeListTitleSegmentLayout.swift` (run widths, the overflow
+ellipsis, one-line run text, the glyph's width, and when the runs and the
+glyph show) with the SwiftPM `NativeListTitleSegmentLayoutTests`; the iOS
+leading glyph beside a long plain title, wallet sidebar rows and the measured
+height of a highlighted title, of a title beside the glyph and of runs with the
+XCTest
+`NativeListIdentityTitleIconLayoutTests`; `NativeListTitleSegmentLayout.kt`
+with the JVM `NativeListTitleSegmentLayoutTest`. iOS, Android and Web runtime acceptance is pending: recipient rows
+with long wallet and account names in both truncation directions, narrow rows,
+dark mode, dynamic type and configured fonts, and recycling between rows with
+and without runs or a leading icon. Source and build success alone are not
+runtime evidence.
 
 ### DeFi position row controls
 
@@ -472,7 +631,11 @@ Android (rounded up to at least one pixel) and a fractional CSS border on Web.
 Web insets the main image into the bordered frame's content box, as iOS and
 Android do, and a sized `fallbackIcon` keeps its requested size there instead
 of shrinking to the content box.
-The image is inset by that border width. An overlay may optionally set
+The image is inset by that border width and clipped to the inset box with the
+concentric inner radius (frame radius minus border width), so a circular or
+rounded frame keeps a whole circular or rounded image inside the ring; it is
+never cut to the inset square. This applies to every renderer that draws a
+bordered leading visual, including Market token rows. An overlay may optionally set
 `fontWeight` to one of the existing text weight names
 (`regular | medium | semibold | bold`). This changes only overlay text;
 omission retains the current platform default. Setting and clearing the field
@@ -544,6 +707,20 @@ migration itself does not change any other protocol field.
 
 ## Lifecycle and concurrency
 
+### Android account-selector subtitle updates
+
+An already bound `identity` row with `presentation: 'accountSelector'` updates
+its existing subtitle labels in place when only their text, formatted text
+segments, tone, or the row's accessibility label changes. The same avatar
+view and its active or completed request stay in place. Selection and
+accessibility reflect the accepted row, and the updated labels are remeasured
+to allocate their new widths. The comparison uses the last rendered content
+even when a newer selection callback has arrived. Row selection and existing
+checkbox state are applied separately and do not require a rebuild. A
+different key, subtitle slot structure, other row content, or binding inputs
+(such as theme or layout) uses the normal binding path. Recycling still
+releases the row's image work.
+
 ### Updates before native host binding
 
 Status: implemented in local source, unreleased. The delayed-host regression fails
@@ -576,7 +753,9 @@ style set/change/clear and content A → B. A binding epoch invalidates stale
 image callbacks and action anchors. Recycling/disposal releases pending work
 through the existing image/host lifecycle. Image loading visibility belongs to
 the image lifecycle: restoring template defaults on rebind must never hide an
-image that already loaded. Common container styling clears what it wrote on the
+image that already loaded. On Web, an image that is already complete when its
+source is assigned (a memory-cache hit) is visible immediately, without waiting
+for its queued load event or playing the fade-in. Common container styling clears what it wrote on the
 next bind, including properties it set on template children. UI mutation remains on the platform
 UI thread; [DESIGN.md](DESIGN.md) describes update and event ownership.
 
@@ -727,9 +906,40 @@ and retain the currently accepted snapshot.
 Toggling `reorderActivation` or `reorderable` cancels pending and active
 pointer reorder without emitting a reorder event. An accepted full Web
 snapshot supersedes a provisional reorder; accepted row patches retain their
-content even if a gesture is cancelled. Web keyboard sorting remains available
-from the focused row if it has a rendered handle in `handle` mode. The
-capability travels in snapshot JSON; the Nitro ABI is unchanged.
+content even if a gesture is cancelled. The capability travels in snapshot JSON;
+the Nitro ABI is unchanged.
+
+Web reorderable data rows, including wallet groups, show a visible focus
+indicator and can receive keyboard focus even when `pressDisabled`. In
+`handle` mode the focused row must have a rendered handle to start keyboard
+sorting. Fixed footers and other rows outside the reorderable data set follow
+their ordinary focus and action rules. Toggling sorting eligibility preserves
+focus on unchanged inline controls.
+
+Space starts the keyboard preview with the source row and its handle visible.
+Arrow keys move it and reveal the new position using measured row heights.
+Space on the focused source row commits. Escape restores the original order
+and returns focus to the source while it is mounted, including when focus has
+moved to another row. Tab, wheel input directed to the list's scroll owner,
+virtualization of the source by another scroll, or recognition of a pointer
+reorder discards the preview without emitting `onReorder` or reclaiming focus.
+Independent nested scroll areas keep their own wheel input according to their
+physical scroll direction, including vertical writing modes. A key event from
+another row cannot commit the previous source's preview. An unchanged fixed
+footer keeps its focused control and accepts its normal keyboard action after
+rollback. If rollback recycles the key event's target, that event cannot
+activate the newly bound row or control.
+
+A short pointer click keeps its normal action during a keyboard preview.
+A keyboard move or independent rollback invalidates any pending pointer
+reorder from the previous geometry and lets a previous drop animation finish.
+Once the pointer gesture qualifies as a reorder, it restores the original
+order and reveals the selected row if needed. A full snapshot accepted during
+that rollback supersedes the handoff, and the recognized gesture still
+suppresses its release click.
+Pointer displacement, including movement beyond the viewport edge, determines
+movement from the restored position. A stationary long press keeps the
+restored order.
 
 Leading visual `borderWidth` supports values in (0, 4]. Development rejects
 out-of-range widths; production discards the invalid width in full snapshots
@@ -874,6 +1084,20 @@ valid business content: invalid colors/styles are omitted, invalid images use
 existing placeholders, and positive title-image dimensions are clamped to a
 square of 1...40 logical units. Image headers are string dictionaries, never
 interpreted as geometry. Unsafe object graphs are rejected before normalization.
+
+The snapshot `theme` and `listStyle` follow their own contracts, not row
+decoration rules. Production applies the decoration color rules to the theme:
+a `*Background` value must be `#RRGGBB` or `#RRGGBBAA`, and the other theme
+colors keep their format, so Web themes may use CSS colors such as `white`.
+`theme.separator` is a color (unlike a row's boolean `separator`) and is kept
+like the other theme colors. Production keeps `listStyle.groupCornerRadius`,
+`groupBorderWidth`, `groupBorderColor` and the separator style's `inset` and
+`color` within their development bounds.
+Only invalid values are omitted.
+Before this rule, production dropped `theme.separator` and the whole list
+style, so native renderers drew the `#E0E0E0` fallback for wallet-group
+borders and row separators while development showed the theme color.
+Acceptance: `validation.test.ts` checks both environments.
 
 Shared image URI validation accepts the entire `onekey-avatar:` scheme,
 case-insensitively, in snapshots and row patches on iOS, Android and Web. It does
@@ -1084,8 +1308,8 @@ a JVM policy test (`NativeListPressPolicyTest`); iOS Simulator acceptance on the
 app's network selector is recorded in the changelog entry (2026-10-26). Android
 device acceptance pending.
 
-A trailing text accessory (`value`, `valuePair`, `progress`, and a `radio` or
-`switch` without an action key) is display only. It MUST NOT own touches: a tap
+A trailing text accessory (`value`, `valuePair`, `progress`, `badge`, and a
+`radio` or `switch` without an action key) is display only. It MUST NOT own touches: a tap
 on it is a row press, so the whole row, including its value column, is the hit
 area on iOS, Android and Web. Only a text accessory that carries an action key
 (`radio`, `switch`) handles its own tap and emits that action instead of the row
@@ -1919,7 +2143,12 @@ secondary text and subscript text segments. Segments are caller-formatted and
 never interpreted as numbers by NativeList. Omission preserves the legacy tree.
 
 `presentation: stacked` places the amount lines after the identity column and
-right-aligns them. In `table`, the identity column includes its leading visual
+right-aligns them. In stacked presentation the amount and fee columns stay at
+the width of their content (the widest amount line, including its 20pt icon);
+the identity column receives the remaining row width. That is the width measure
+uses for the description, on iOS and Android. On iOS the stacked amount column is
+capped at half the row width; amounts wider than that truncate.
+In `table`, the identity column includes its leading visual
 and gap; identity, amounts and an optional fee use stable widths in the ratio
 `1:1:0.6` after inter-column gaps. Without fee, identity and amounts split the
 remaining width equally. Amount content stays start-aligned within its column;
@@ -1928,7 +2157,14 @@ Fee text length and leading visibility cannot move the amount column. These
 native widths match the existing Web table layout. Fee supports label, primary
 and secondary text with their own segments; `hidden` preserves its column width
 while hiding its contents. Up to four uniquely keyed title badges use declared
-tones. `descriptionActionKey` makes only the description emit that action with
+tones. The badges follow the title text directly: while badges are present the
+title line packs at its start on every platform (iOS a slack-absorbing filler at
+the end of the title line, Android `PackedTitleLineLayout`, Web flex `0 1 auto`),
+so badges never drift toward the amount column, and a long title truncates in
+front of its badges (OK-67497). On iOS and Android the title spans the line when
+there are no badges, so `style.title.alignment` keeps its effect and a recycled row
+that lost its badges lays out the title exactly like a fresh row; Web keeps its
+existing content-sized title element. `descriptionActionKey` makes only the description emit that action with
 source `description`; footer actions retain their existing source/keys and
 disabled behavior. All actions use the current host binding epoch.
 
@@ -1998,7 +2234,8 @@ legacy Activity rows without rich fields retain their existing behavior.
 
 Acceptance: 1/2/6/32 lines, changed keys/order, paired icons and network overlays,
 small-number segments in amounts/fiat/fee (ceil(0.6 × parent font size), unchanged
-baseline, matching NumberSizeableText), badge tone/clear, hidden fee, disabled
+baseline, matching NumberSizeableText), badge tone/clear, badges adjacent to
+short and truncated long titles, centered title after badges are cleared, hidden fee, disabled
 actions, description anchors, dark/RTL/font scaling and explicit/automatic height.
 
 
@@ -2319,6 +2556,113 @@ Compact Web Market network corners honor the declared ImageSource dimensions
 (default 16px), with the existing corner padding outside the image. Native image
 rendering is unchanged. Consumer Web presentation permits its original SVG image
 sources without changing default native mapper output.
+
+
+### Native row context menu
+
+Status: implemented in source for iOS and Android, unreleased. Runtime
+acceptance is recorded under Conformance below; Web is out of scope.
+
+**Purpose.** A content row may declare a native long-press menu so the platform
+presents the menu itself (iOS: lifted row preview, blurred backdrop, system
+materials; Android: a themed popup surface) instead of the consumer drawing an
+overlay from a `longPressActionKey` anchor. The contract is the same for every
+content row, so a list adopts it with row data and an `onRowAction` case.
+
+**Public API.** `contextMenu?: NativeListContextMenu` on `identity`, `rail`,
+`activity`, `message`, `dataRow`, `mediaTile`, `metricCard` and `market` rows:
+
+- `title?: string` is an optional localized header (`MAX_TEXT_LENGTH`); iOS
+  shows it, Android does not.
+- `actions` holds 1–8 ordered entries. Each entry has a nonblank `actionKey`
+  (unique within the menu, key length bound), a nonblank localized `title`,
+  optional `iosSystemImage` (an SF Symbol name, iOS only), optional `icon` (a
+  NativeList icon name, Android only), optional `destructive` and optional
+  `disabled` (shown, not selectable).
+- `contextMenu` is a row field and a patch field of those types; a `null` patch
+  value clears it. `sectionHeader`, `action`, `buttonGroup`, `system` and
+  `walletGroup` rows do not have it. A row nested in a wallet group accepts the
+  data but presents no menu, whatever its key.
+- Choosing an enabled entry emits one `onRowAction` with the row's current
+  `rowKey`, the entry's `actionKey` and `sectionKey` when present. It carries no
+  anchor: the menu is native and needs no consumer positioning.
+
+**Validation.** Development rejects the field on other row types, unknown
+menu/entry keys, an empty or oversized entry list, blank keys or titles,
+duplicate action keys, a blank `iosSystemImage` or `icon` and non-boolean flags,
+in snapshots and patches. Production keeps the first eight valid, uniquely keyed
+entries with their valid optional fields and drops a menu that keeps none.
+
+**Precedence.** One long press has one owner:
+
+- A nested control (button, badge, accessory, reorder handle) keeps a long press
+  that starts on it.
+- A draggable row keeps the long press that starts a reorder: with
+  `reorderActivation: 'row'` it presents no menu; with `'handle'` the menu opens
+  from the rest of the row.
+- Otherwise a presented menu replaces the row's `longPressActionKey`.
+
+**Platform contract.**
+
+| Platform | Behavior |
+| --- | --- |
+| iOS 16+ | `UICollectionView` context menu for a press-enabled, non-retiring content row with at least one presentable entry. That row's `longPressActionKey` recognizer does not begin, so one gesture never produces both. |
+| iOS 15 | `contextMenu` is ignored; `longPressActionKey` behaves as before. |
+| Android | The row's platform long click (system timeout, touch slop, haptic feedback, accessibility long press) opens a focusable popup next to the row: below it when it fits, otherwise above, centered on the touch (row center for a keyboard or accessibility long press). The popup stays inside the window; entries that do not fit scroll. Colors come from the snapshot theme (`background`, `primaryText`, `icon`, `negative`); dark themes lift the surface tone instead of relying on shadow. The row keeps its pressed fill while the menu is open, and `longPressActionKey` is not emitted for that row. Back and outside touches dismiss without an action. |
+| Web | `contextMenu` is ignored; `longPressActionKey` and `webTable.contextMenuActionKey` are unchanged. |
+
+A consumer that already uses `longPressActionKey` keeps sending it beside
+`contextMenu`, so a binary without this support, or a platform that ignores the
+menu, still opens the consumer's own menu.
+
+**Lifecycle.** The menu is identified by row key. Data updates (patches and
+snapshot replacements) keep an open menu while its row is still present, still
+offers a presentable menu and keeps its renderer; quote and content updates
+refresh the row in place (on iOS the lifted preview is live). A removed row, a
+row that no longer offers a menu, a renderer change (its cell is reloaded) and
+disposal close it; on Android, list scrolling and window detachment also close
+it. When an entry is chosen, the action runs after the menu closes and only if
+the row is still in the list and still offers that entry enabled. An update that
+closes the menu while a chosen entry waits for it to leave drops that choice.
+
+On iOS the preview is the row's own cell. An edge-to-edge row lifts as a rounded
+card inset by 8pt; a narrower row (a padded row, card or grid tile) lifts in its
+own bounds. Both use the row's resting corner radius, or 16pt without one. The
+fill behind the cell is its resting background, so a pressed highlight never
+shows behind the card, and a see-through row lifts over the list's `background`.
+While the menu is open a dark fill rises one tone, like the system's elevated
+backgrounds, because a shadow alone does not separate the card from a dark,
+dimmed page; light fills do not change. A cell that is offscreen or now bound to
+another key yields no preview and the system fades instead.
+
+Known gap: inside OneKey's collapsible pager iOS logs "Presenting view controller
+... from detached view controller ... is not supported" for each menu and warns
+that this will become a hard exception in a future release. On iOS 26.5, 27.0
+and 27.1 it is a log and the menu works. The pager source never adds its page
+view controllers to a parent, which matches that warning; the fix belongs to the
+pager's view-controller containment.
+
+**Conformance.**
+
+- Source: iOS `NativeListItem.supportsContextMenu`, `RNCNativeListView.swift`
+  (`contextMenuConfigurationForItemsAt`, highlight/dismissal previews, display
+  tracking, `nativeContextMenuStaysOpen`, `performNativeContextMenuAction`,
+  long-press gate) and the resting and lifted appearance in
+  `NativeListRendererCell`; Android `NativeListItem.supportsContextMenu`,
+  `NativeListContextMenu.kt`, `NativeListView.showContextMenu` /
+  `reconcileContextMenu` and the base row's long click in
+  `NativeListRendererRowView`; shared `validation.ts` (`assertContextMenu`,
+  `sanitizeContextMenu`).
+- Automated: `validation.test.ts` (*native row context menu*) covers every
+  content row, the rejected row types, both validation modes and patches;
+  `NativeListContextMenuTests.swift` covers entry filtering, row eligibility,
+  reorder and nested-control precedence, emitted payloads, stale and disabled
+  entries, menu retention across data updates, configuration identity and
+  preview shape and fill; `NativeListContextMenuActionsTest.kt` covers Android
+  entry filtering and row eligibility.
+- Runtime: OneKey Favorites list on iOS simulators and an Android API 36
+  emulator (see the consumer change for evidence). Device haptics and screen
+  reader access remain to be checked on hardware.
 
 
 ### Web ordered image fallback sources
@@ -2651,3 +2995,179 @@ Internal Pod edges use unversioned CocoaPods dependencies, matching the npm
 internal `*` policy while retaining external constraints. Real specification
 readback is `>= 0`; normal SDK example and consumer Pod installs passed. This
 does not retroactively make alpha.445's invalid `*` Pod requirement usable.
+
+### Bounded table presentation (OK-67420)
+
+A dataRow or market row may supply ordered tableColumns to replace its ordinary
+content on Web, iOS and Android. The ordinary template fields remain required.
+A detail row accepts 2–6 cells and a market row accepts 2–7. Keys are unique
+within a row. Width is in logical layout units and includes the cell's visual
+and text. Adjacent cells are separated by style.columnGap (default 8 logical units, range 0–64). Unspecified widths share the remaining space equally after gaps. The caller
+computes widths from its container and owns horizontal scrolling. Each formatted line accepts up to 64 segments totaling at most 4096 characters.
+Only the active presentation supplies table-specific interactions. A cell
+supports formatted primary and secondary text, alignment, tones and an optional
+leading visual. An actionable cell supplies actionKey and accessibilityLabel
+together. Unless an explicit row accessibility label is supplied, the row announces
+the primary and secondary lines in column order. Ordinary segments announce their
+concatenated text. Empty subscript runs do not affect the spoken line. For a line
+with a nonempty subscript run, the row announces the corresponding plain text
+(`text` or `secondaryText`). Development validation requires nonblank plain text for each such line after
+merging unless the row supplies a nonblank accessibility label. In production
+the formatted line still renders when its spoken text is missing. A blank row
+label clears the override and restores the generated label. Activating a cell
+delivers the existing row action event with `anchor.source = "leadingAction"`
+and `anchor.slot` equal to its zero-based column index, including right-hand cells.
+
+A passive column can instead present up to two independent icon buttons in
+`actions`. Each has a glyph `name`, a nonblank `actionKey` unique within the
+column, and a nonblank `accessibilityLabel`. The default `actionPlacement`
+is `inline` after the labels. With `below`, both buttons appear side by side
+under the labels. Each emits its own key with the column index as the anchor
+slot. On iOS and Android, touches up to 8 logical units outside the glyph
+can activate the button within its cell. The nearest button owns overlapping
+touch regions. Glyph layout and action anchor rectangles stay unchanged.
+Native presses are canceled if a patch replaces or removes the pressed action.
+Updates that retain its key preserve the press even when the two buttons swap
+positions. Clearing the buttons may retain either valid placement on a passive
+column. On Web, a row with below-text buttons and no explicit height grows to
+fit its rendered content and padding. In horizontal lists it fills at least the
+viewport height available after list padding. Clearing the buttons restores the
+ordinary cell alignment and row sizing. On iOS, the default row height
+accommodates below-text buttons, wrapped labels and padding, with a minimum
+of 56 points, including for small rows. Explicit heights retain precedence. Android uses the default subdued
+tint if the supplied icon tint cannot be parsed. A tap on an enabled
+icon counts as handled with the keyboard open, including in offset windows.
+A disabled row disables both buttons. Development rejects whole-cell actions
+combined with icon buttons. Production keeps the whole-cell action in that
+case and discards malformed or duplicate buttons. An invalid placement in a
+production snapshot or patch falls back to inline and preserves other updates.
+
+In production, snapshots and patches discard unknown column and visual fields,
+drop incomplete cell actions, and truncate each text line to 4096 characters
+and each formatted line to 64 segments and 4096 characters in total.
+Image-like extra fields on a column are discarded while its nested leading
+image is normalized. If the retained segments contain no text, display and
+generated announcements use the corresponding plain text for that line.
+Column geometry and identity still require a valid structural snapshot.
+
+Replacing cell values can use a row patch. Entering or leaving table mode or
+changing cell keys, order, widths or alignment requires a structural snapshot.
+The table takes precedence over webTable. Without it, existing templates and
+their limits apply. Runtime acceptance requires narrow/wide comparisons,
+recycling, inline actions and real native builds on both mobile platforms.
+
+
+### User scroll lock — Implemented
+
+`scrollEnabled` defaults to true. Setting it to false on a list that owns
+its viewport stops its current drag or momentum in place and prevents new
+user-driven scrolling and pull-to-refresh gestures. Row taps, snapshot
+updates and subsequent explicit scroll commands remain available. Enabling
+scrolling again resumes user input from the settled offset. Native views
+apply the change on the UI thread. The lock cancels an unfinished refresh or
+section-index gesture, while an already accepted refresh remains active. On Web
+it covers the list-owned slot viewport as well as the internal viewport.
+The slot viewport scrolls vertically and reserves its vertical scrollbar
+gutter when locked, so classic scrollbars do not change its width, visible
+height, or bottom offset. The pager respects the viewport lock when
+forwarding header gestures. An
+external owner supplied through `webScrollHost` remains controlled by its caller.
+
+## Trailing badge accessory and grouped history rows (2026-12-07)
+
+`TrailingAccessory` adds `{ kind: 'badge'; text; textColor?; backgroundColor? }`:
+a display-only chip matching the App's small `Badge` — 12/16 medium text, 2/8
+padding, radius 4 — drawn at the trailing edge of an identity or action row. The
+colors default to `strongBackground` and `secondaryText`; both must be `#RRGGBB`
+or `#RRGGBBAA`, the text is non-blank and within the text limit, and no other key
+(including `actionKey`) is accepted. It never owns touches. iOS reuses the
+accessory button with interaction disabled, Android the trailing `TextView`, Web a
+`span`. A row's title badges (`badges`) are unchanged.
+
+An action row can display trailing badges with a standalone `checkbox`. Both
+badge slots remain available and selection updates preserve the checkbox's
+own target and action. On iOS and Android, the standalone checkbox retains its
+existing precedence over other trailing accessory kinds.
+
+On Web an `activity` row in history mode (`presentation` or `amounts` set) keeps
+the Home history card chrome (8-point side margin, radius 12, a body 8 points
+shorter than the row) unless it is a `groupId` member. A grouped member fills its
+row and takes `style.horizontalPadding` / `verticalPadding` (defaults 12 / 8, 12
+in a table), as iOS and Android already do. On Web its outer corners follow
+`groupCornerRadius` unless the row overrides `style.container.cornerRadius`.
+Ungrouped rows render as before.
+
+Group outlines follow the normalized group position even when a row template
+uses a different background shape. Changes to the list outline style apply to
+mounted rows and sticky headers with the same row data. On Web, keyboard focus
+remains visible above the group outline on actionable and reorderable rows.
+Each Web list applies its own outline settings, including when nested in a slot.
+
+`validation.test.ts` covers the new list style keys and the badge rules. Device
+acceptance: the app-monorepo Settings → Signature record screen on Web (Chrome),
+the iOS Simulator and an Android emulator.
+
+## Market compact quote layout & named icon badges (OK-69211, OK-69007) — Implemented
+
+### Compact Market row compression priority (OK-69211)
+
+In compact `market` rows (no `metrics` / `tableColumns` / `webTable`), the
+trailing quote (`price` and `change`) MUST keep its full intrinsic / declared
+width while long `title` text truncates with a tail ellipsis in the remaining
+space, including when title `badges` are present.
+
+- **iOS (`NativeListMarketRenderer.swift`)**: `titleLabel` uses horizontal
+  compression resistance `.defaultLow` (never `.required`), while `price` sets
+  horizontal content hugging and compression resistance to `.required` and
+  `change` remains governed by its explicit declared width constraint
+  (`style.changeWidth ?? 80`) without conflicting intrinsic priorities. Short
+  titles retain their natural width with no layout change; long titles truncate
+  cleanly before badges, price, and change without compressing `price` to zero
+  or conflicting with `metrics` column constraints.
+- **Android (`NativeListMarketRenderer.kt`)**: `mainColumn` already receives
+  remaining width after `trailingColumn` via `weight = 1f`, so long titles
+  cannot squeeze `price`. On every `bindContent`, `title.maxWidth` and
+  `tertiary.maxWidth` are reset to `Int.MAX_VALUE` so a recycled row moving from
+  a badged row (`PackedTitleLineLayout` capping `maxWidth`) to a badge-less row
+  does not keep a stale narrower cap.
+
+### Market badge named icons (OK-69007)
+
+`MarketBadgeModel` (and `WebMarketTableCell` `asset.badges`) supports rendering
+arbitrary icon names from the host icon registry in addition to the legacy
+`'verified'` alias:
+
+- `iconName?: string`: non-blank icon name from the host icon catalog.
+  `'verified'` continues to map to the legacy verified glyph
+  (`BadgeVerifiedSolid` / `BadgeRecognizedSolid`). Cannot be combined with
+  `icon`.
+- `tintColor?: string`: optional `#RRGGBB` or `#RRGGBBAA` color applied to
+  `iconName` (precedence: `tintColor ?? textColor ?? toneColor`); when a badge
+  carries both text and `iconName`, `textColor` continues to color the text.
+- `iconSize?: number`: optional square icon edge in logical units within
+  `1...64`, scoped to `iconName` (ignored for remote `icon` badges). Defaults
+  preserve existing behavior: `'verified'` defaults to `16` on `MarketRow` (iOS,
+  Android, Web) and `14` on `WebMarketTableCell`; other named icons default to
+  `badge.style?.height ?? 16`. Mixed text-and-icon badges expand container
+  height to at least `iconSize` across Web, iOS, and Android, and Web table
+  asset title lines expand beyond `24px` when a badge exceeds `24px`.
+- Icon-only named badges (`iconName` without `text` and without an explicit
+  `backgroundColor`) render the icon in its native shape with no circular
+  clipping, `borderRadius = 0`, transparent background, and zero padding across
+  Web (`MarketRowRenderer`, `MarketTableRowRenderer`), iOS
+  (`NativeListMarketRenderer.swift`), and Android
+  (`NativeListMarketRenderer.kt`). Remote image `icon` badges keep their
+  existing circular presentation.
+- Development validation rejects blank/non-string `iconName`, malformed
+  `tintColor`, out-of-range `iconSize`, and `iconName` combined with `icon`.
+  Production sanitization preserves valid `tintColor` and `iconSize` on `badges`
+  (including `WebMarketTableCell` `asset.badges`), drops `icon` when combined
+  with `iconName`, and drops malformed values.
+- Acceptance: `validation.test.ts` (schema + sanitization), `NativeList.web.test.ts`
+  (Web `MarketRow` + `MarketTableRow` named icon badges), iOS XCTest
+  `NativeListMarketMetricsTests.swift` (long title + badge quote preservation
+  and named icon badge sizing/color/radius), and Android unit test for
+  `title.maxWidth` reset and named icon badge binding. Device verification on
+  iOS Simulator and Android emulator remains pending native rebuild.
+
+

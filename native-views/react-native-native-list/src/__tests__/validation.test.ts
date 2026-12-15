@@ -100,6 +100,77 @@ const snapshot = (
 });
 
 describe.each([true, false])(
+  'Web identity options in development=%s',
+  (development) => {
+    const env = globalThis as typeof globalThis & { __DEV__: boolean };
+    const original = env.__DEV__;
+    beforeEach(() => {
+      env.__DEV__ = development;
+    });
+    afterEach(() => {
+      env.__DEV__ = original;
+    });
+
+    const image = {
+      uri: 'https://example.com/token.png',
+      width: 16,
+      height: 16,
+    };
+    const group: IdentityRow = {
+      ...row('group'),
+      style: { leadingInset: 24, leadingActionSize: 16 },
+      leading: {
+        kind: 'token',
+        fallbackText: 'T',
+        fallbackTextSize: 22,
+        fallbackTextBackgroundColor: '#112233',
+      },
+      trailing: [
+        {
+          kind: 'button',
+          label: 'Swap',
+          actionKey: 'swap',
+          disabled: true,
+          hoverActionKey: 'help',
+        },
+      ],
+      subtitle: 'Balance',
+      hoverSubtitle: { text: '1 token', images: [image] },
+    };
+
+    it('retains identity styles, fallback, hover images and disabled help', () => {
+      expect(validateSnapshot(snapshot([group])).rows[0]).toMatchObject(group);
+    });
+
+    it('rejects invalid decorations in development and drops them in production', () => {
+      for (const images of [
+        Array(5).fill(image),
+        [{ ...image, uri: 'unsupported:bad' }],
+      ]) {
+        const invalid = snapshot([
+          { ...group, hoverSubtitle: { text: 'Group', images } },
+        ]);
+        if (development)
+          expect(() => validateSnapshot(invalid)).toThrow(/hoverSubtitle/);
+        else
+          expect(validateSnapshot(invalid).rows[0]).not.toHaveProperty(
+            'hoverSubtitle'
+          );
+      }
+      const invalid = snapshot([
+        { ...group, style: { leadingInset: 129, leadingActionSize: 11 } },
+      ]);
+      if (development)
+        expect(() => validateSnapshot(invalid)).toThrow(/leadingInset/);
+      else
+        expect(validateSnapshot(invalid).rows[0].style).not.toHaveProperty(
+          'leadingActionSize'
+        );
+    });
+  }
+);
+
+describe.each([true, false])(
   'account avatar image URIs in development=%s',
   (development) => {
     const environment = globalThis as typeof globalThis & { __DEV__: boolean };
@@ -312,6 +383,216 @@ describe.each([true, false])(
       } finally {
         environment.__DEV__ = original;
       }
+    });
+  }
+);
+
+describe.each([true, false])(
+  'identity title segments protocol in development=%s',
+  (development) => {
+    const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+    const titleSegments: NonNullable<IdentityRow['titleSegments']> = [
+      {
+        text: 'Wallet',
+        tone: 'secondary',
+        fontWeight: 'regular',
+        shrink: true,
+      },
+      { text: ' / ', tone: 'secondary', fontWeight: 'regular' },
+      { text: 'Account #1', maxWidthRatio: 0.7 },
+    ];
+    const titleLeadingIcon = { name: 'BookOpenOutline', tintColor: '#8D8D8D' };
+    const recipient = (patch: Partial<IdentityRow> = {}): IdentityRow => ({
+      ...row('recipient'),
+      title: 'Wallet / Account #1',
+      titleSegments,
+      titleLeadingIcon,
+      ...patch,
+    });
+    const inMode = (run: () => void) => {
+      const original = environment.__DEV__;
+      environment.__DEV__ = development;
+      try {
+        run();
+      } finally {
+        environment.__DEV__ = original;
+      }
+    };
+
+    it('serializes runs and the leading icon and keeps them through other patches', () => {
+      inMode(() => {
+        const initial = snapshot([recipient()]);
+        const serialized = JSON.parse(serializeSnapshot(initial)).rows[0];
+        expect(serialized.titleSegments).toEqual(titleSegments);
+        expect(serialized.titleLeadingIcon).toEqual(titleLeadingIcon);
+        const unchanged = applyRowPatches(initial, [
+          {
+            type: 'identity',
+            key: 'recipient',
+            changes: { subtitle: '0x1234...5678' },
+          },
+        ]);
+        expect(unchanged.rows[0]).toMatchObject({
+          titleSegments,
+          titleLeadingIcon,
+        });
+        const replacement = [{ text: 'Account #2' }];
+        const patched = applyRowPatches(initial, [
+          {
+            type: 'identity',
+            key: 'recipient',
+            changes: { titleSegments: replacement },
+          },
+        ]);
+        expect((patched.rows[0] as IdentityRow).titleSegments).toEqual(
+          replacement
+        );
+      });
+    });
+
+    it('rejects malformed runs and icons in development and drops them in production', () => {
+      inMode(() => {
+        const invalidRuns: unknown[] = [
+          [],
+          [{ text: '' }],
+          [{ text: '   ' }],
+          [{ text: 'a', tone: 'info' }],
+          [{ text: 'a', fontWeight: 'bold' }],
+          [{ text: 'a', shrink: 'yes' }],
+          [{ text: 'a', maxWidthRatio: 0 }],
+          [{ text: 'a', maxWidthRatio: 1.5 }],
+          [
+            { text: 'a', shrink: true },
+            { text: 'b', shrink: true },
+          ],
+          [{ text: 'a', color: '#000000' }],
+          Array.from({ length: 5 }, (_, index) => ({ text: `${index}` })),
+          // A hole, which `forEach` would skip.
+          Object.assign(new Array(2), { 1: { text: 'Wallet' } }),
+        ];
+        for (const runs of invalidRuns) {
+          const value = runs as IdentityRow['titleSegments'];
+          const validate = () =>
+            validateSnapshot(snapshot([recipient({ titleSegments: value })]));
+          if (development) expect(validate).toThrow();
+          else
+            expect(
+              (validate().rows[0] as IdentityRow).titleSegments
+            ).toBeUndefined();
+        }
+        const invalidIcons: unknown[] = [
+          { name: '' },
+          { name: 'BookOpenOutline', tintColor: 'gray' },
+          { name: 'BookOpenOutline', accessibilityLabel: 3 },
+          { name: 'BookOpenOutline', size: 20 },
+        ];
+        for (const icon of invalidIcons) {
+          const value = icon as IdentityRow['titleLeadingIcon'];
+          const validate = () =>
+            validateSnapshot(
+              snapshot([recipient({ titleLeadingIcon: value })])
+            );
+          if (development) expect(validate).toThrow();
+          else
+            expect(
+              (validate().rows[0] as IdentityRow).titleLeadingIcon
+            ).toBeUndefined();
+        }
+      });
+    });
+
+    it('rejects a malformed decoration in a standalone patch in development', () => {
+      inMode(() => {
+        if (!development) return;
+        const invalidChanges: Record<string, unknown>[] = [
+          { titleSegments: [{ text: '   ' }] },
+          { titleLeadingIcon: { name: '' } },
+        ];
+        for (const changes of invalidChanges) {
+          const patches = [
+            { type: 'identity', key: 'recipient', changes },
+          ] as unknown as readonly RowPatch[];
+          expect(() => validatePatches(patches)).toThrow();
+          expect(() => serializePatches(patches)).toThrow();
+        }
+      });
+    });
+
+    it('clears a decoration whose patch replacement is invalid in production', () => {
+      inMode(() => {
+        const initial = ownValidatedNativeSnapshot(
+          validateSnapshot(snapshot([recipient(), row('untouched')]))
+        );
+        const invalidChanges: Record<string, unknown>[] = [
+          { titleSegments: [] },
+          { titleSegments: [{ text: '   ' }] },
+          {
+            title: 'Wallet / Account #2',
+            titleSegments: [{ text: 'Account #2', tone: 'info' }],
+          },
+          { titleLeadingIcon: { name: '' } },
+          { titleLeadingIcon: { name: 'BookOpenOutline', tintColor: 'gray' } },
+        ];
+        for (const changes of invalidChanges) {
+          const patches = [
+            { type: 'identity', key: 'recipient', changes },
+          ] as unknown as readonly RowPatch[];
+          if (development) {
+            expect(() => applyOwnedNativePatches(initial, patches)).toThrow();
+            continue;
+          }
+          const expected = [
+            {
+              type: 'identity',
+              key: 'recipient',
+              changes: Object.fromEntries(
+                Object.entries(changes).map(([field, value]) => [
+                  field,
+                  field === 'title' ? value : null,
+                ])
+              ),
+            },
+          ];
+          expect(validatePatches(patches)).toEqual(expected);
+          const accepted = applyOwnedNativePatches(initial, patches);
+          expect(JSON.parse(accepted.json)).toEqual(expected);
+          const patched = accepted.snapshot.rows[0] as IdentityRow;
+          expect(patched.title).toBe(changes.title ?? 'Wallet / Account #1');
+          for (const [field, value] of [
+            ['titleSegments', titleSegments],
+            ['titleLeadingIcon', titleLeadingIcon],
+          ] as const) {
+            if (field in changes) expect(patched).not.toHaveProperty(field);
+            else expect(patched[field]).toEqual(value);
+          }
+          expect(accepted.snapshot.rows[1]).toBe(initial.rows[1]);
+          expect(initial.rows[0]).toMatchObject({
+            titleSegments,
+            titleLeadingIcon,
+          });
+        }
+      });
+    });
+
+    it('rejects runs with title highlights or the wallet sidebar in development', () => {
+      inMode(() => {
+        const invalid: IdentityRow[] = [
+          recipient({ titleMatch: [{ start: 0, end: 6 }] }),
+          recipient({
+            presentation: 'walletSidebar',
+            titleLeadingIcon: undefined,
+          }),
+          recipient({
+            presentation: 'walletSidebar',
+            titleSegments: undefined,
+          }),
+        ];
+        for (const identity of invalid) {
+          const validate = () => validateSnapshot(snapshot([identity]));
+          if (development) expect(validate).toThrow();
+          else expect(validate().rows).toHaveLength(1);
+        }
+      });
     });
   }
 );
@@ -1378,7 +1659,7 @@ describe('NativeList model validation', () => {
     ).toThrow('loadingStyle');
   });
 
-  it('rejects arbitrary Market glyphs and out-of-range styles', () => {
+  it('rejects blank or malformed Market icon badges and out-of-range styles', () => {
     expect(() =>
       validateSnapshot(
         snapshot([
@@ -1398,11 +1679,143 @@ describe('NativeList model validation', () => {
         snapshot([
           {
             ...marketRow(),
-            badges: [{ key: 'bad', iconName: 'star' }],
+            badges: [{ key: 'bad', iconName: '   ' }],
           } as unknown as MarketRow,
         ])
       )
     ).toThrow('iconName');
+    expect(() =>
+      validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            badges: [
+              {
+                key: 'bad-tint',
+                iconName: 'Clock247Outline',
+                tintColor: 'green',
+              },
+            ],
+          } as unknown as MarketRow,
+        ])
+      )
+    ).toThrow('tintColor');
+    expect(() =>
+      validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            badges: [
+              { key: 'bad-size', iconName: 'Clock247Outline', iconSize: 0 },
+            ],
+          } as unknown as MarketRow,
+        ])
+      )
+    ).toThrow('iconSize');
+    expect(() =>
+      validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            badges: [
+              {
+                key: 'both',
+                iconName: 'Clock247Outline',
+                icon: {
+                  uri: 'https://example.com/issuer.png',
+                  width: 14,
+                  height: 14,
+                },
+              },
+            ],
+          } as unknown as MarketRow,
+        ])
+      )
+    ).toThrow('cannot be combined with iconName');
+    const namedBadgeRow: MarketRow = {
+      ...marketRow(),
+      badges: [
+        {
+          key: 'always-open',
+          iconName: 'Clock247Outline',
+          tintColor: '#218358',
+          iconSize: 16,
+          accessibilityLabel: '24/7',
+        },
+      ],
+    };
+    const namedTableRow: MarketRow = {
+      ...marketRow(),
+      key: 'market-aapl',
+      webTable: {
+        columns: [{ key: 'name', width: 240 }],
+        cells: [
+          {
+            key: 'name',
+            kind: 'asset',
+            leading: marketRow().leading,
+            title: { text: 'Apple Inc.' },
+            badges: [
+              {
+                key: 'always-open',
+                iconName: 'Clock247Outline',
+                tintColor: '#218358',
+                iconSize: 16,
+                accessibilityLabel: '24/7',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    expect(
+      validateSnapshot(snapshot([namedBadgeRow, namedTableRow])).rows
+    ).toEqual([namedBadgeRow, namedTableRow]);
+    const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+    const previousDev = environment.__DEV__;
+    environment.__DEV__ = false;
+    try {
+      const sanitized = validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            badges: [
+              {
+                key: 'always-open',
+                iconName: 'Clock247Outline',
+                tintColor: '#218358',
+                iconSize: 16,
+              },
+              {
+                key: 'malformed-extras',
+                iconName: 'Clock247Outline',
+                icon: {
+                  uri: 'https://example.com/issuer.png',
+                  width: 14,
+                  height: 14,
+                },
+                tintColor: 'not-a-hex',
+                iconSize: 999,
+              },
+            ],
+          } as unknown as MarketRow,
+        ])
+      );
+      expect((sanitized.rows[0] as MarketRow).badges).toEqual([
+        {
+          key: 'always-open',
+          iconName: 'Clock247Outline',
+          tintColor: '#218358',
+          iconSize: 16,
+        },
+        {
+          key: 'malformed-extras',
+          iconName: 'Clock247Outline',
+        },
+      ]);
+    } finally {
+      environment.__DEV__ = previousDev;
+    }
     expect(() =>
       validateSnapshot(
         snapshot([{ ...marketRow(), style: { changeWidth: 240 } } as MarketRow])
@@ -2881,6 +3294,34 @@ describe('NativeList style contract', () => {
     );
   });
 
+  it.each(['horizontal', 'vertical'] as const)(
+    'keeps the %s identity trailing direction in snapshots and patches',
+    (trailingDirection) => {
+      const style = { trailingDirection, trailingGap: 8 };
+      expect(validateSnapshot(styled(style)).rows[0]).toMatchObject({ style });
+      expect(
+        validatePatches([
+          { type: 'identity', key: 'btc', changes: { style } },
+        ])[0]
+      ).toMatchObject({ changes: { style } });
+    }
+  );
+
+  it('rejects invalid or out-of-template trailing directions', () => {
+    expect(() =>
+      validateSnapshot(styled({ trailingDirection: 'diagonal' }))
+    ).toThrow('style.trailingDirection: must be horizontal or vertical');
+    expect(() =>
+      validatePatches([
+        {
+          type: 'dataRow',
+          key: 'btc',
+          changes: { style: { trailingDirection: 'vertical' } },
+        },
+      ] as unknown as RowPatch[])
+    ).toThrow('style.trailingDirection');
+  });
+
   it.each([
     ['title', null],
     ['title', 'large'],
@@ -3020,6 +3461,63 @@ describe('NativeList style contract', () => {
     expect(() =>
       validateSnapshot(withChrome({ separator: { thickness: 2 } }))
     ).toThrow('is not a separator style key');
+  });
+
+  it('accepts the group outline and rejects malformed values', () => {
+    const withChrome = (listStyle: unknown): NativeListSnapshot =>
+      ({ ...snapshot(), listStyle } as NativeListSnapshot);
+    expect(
+      validateSnapshot(
+        withChrome({ groupBorderWidth: 0.5, groupBorderColor: '#0000001F' })
+      ).listStyle
+    ).toEqual({ groupBorderWidth: 0.5, groupBorderColor: '#0000001F' });
+    expect(() =>
+      validateSnapshot(withChrome({ groupBorderWidth: 5 }))
+    ).toThrow('groupBorderWidth');
+    expect(() =>
+      validateSnapshot(withChrome({ groupBorderColor: 'red' }))
+    ).toThrow('listStyle.groupBorderColor: must be #RRGGBB or #RRGGBBAA');
+  });
+
+  it('validates the trailing badge accessory', () => {
+    const withTrailing = (trailing: unknown): NativeListSnapshot =>
+      ({
+        ...snapshot(),
+        rows: [
+          {
+            type: 'identity',
+            key: 'badge',
+            leading: { kind: 'token' },
+            title: 'Address',
+            trailing,
+          },
+        ],
+      } as unknown as NativeListSnapshot);
+    expect(() =>
+      validateSnapshot(
+        withTrailing([
+          {
+            kind: 'badge',
+            text: 'PermitSingle',
+            textColor: '#0D74CE',
+            backgroundColor: '#E6F4FE',
+          },
+        ])
+      )
+    ).not.toThrow();
+    expect(() =>
+      validateSnapshot(withTrailing([{ kind: 'badge', text: ' ' }]))
+    ).toThrow('text: must be non-blank');
+    expect(() =>
+      validateSnapshot(
+        withTrailing([{ kind: 'badge', text: 'A', textColor: 'blue' }])
+      )
+    ).toThrow('textColor: must be #RRGGBB or #RRGGBBAA');
+    expect(() =>
+      validateSnapshot(
+        withTrailing([{ kind: 'badge', text: 'A', actionKey: 'press' }])
+      )
+    ).toThrow('is not a badge key');
   });
 
   it('validates the separator color with the shared row color format', () => {
@@ -3568,6 +4066,231 @@ describe('native Market metric columns', () => {
   });
 });
 
+describe('native row context menu', () => {
+  const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+  const menu: NonNullable<MarketRow['contextMenu']> = {
+    title: 'BTC',
+    actions: [
+      {
+        actionKey: 'market.moveToTop',
+        title: 'Move to top',
+        iosSystemImage: 'arrow.up.to.line',
+        icon: 'AlignTopOutline',
+        disabled: true,
+      },
+      {
+        actionKey: 'market.remove',
+        title: 'Remove from watchlist',
+        iosSystemImage: 'star.slash',
+        icon: 'DeleteOutline',
+        destructive: true,
+      },
+    ],
+  };
+  const withEnvironment = (development: boolean, run: () => void) => {
+    const previous = environment.__DEV__;
+    environment.__DEV__ = development;
+    try {
+      run();
+    } finally {
+      environment.__DEV__ = previous;
+    }
+  };
+  type ContentRow = Extract<RowModel, { contextMenu?: unknown }>;
+  const contentRows: readonly ContentRow[] = [
+    row('identity'),
+    {
+      type: 'rail',
+      key: 'rail',
+      visual: { kind: 'token', fallbackText: 'BTC' },
+      title: 'BTC',
+    },
+    {
+      type: 'activity',
+      key: 'activity',
+      leading: { kind: 'token', fallbackText: 'ETH' },
+      title: 'Send',
+    },
+    {
+      type: 'message',
+      key: 'message',
+      title: 'Sent',
+      body: 'Body',
+      time: '1 day ago',
+    },
+    {
+      type: 'dataRow',
+      key: 'data',
+      columns: [
+        { key: 'asset', text: 'BTC' },
+        { key: 'price', text: '80,922.00' },
+      ],
+    },
+    {
+      type: 'mediaTile',
+      key: 'media',
+      variant: 'gallery',
+      imageState: 'empty',
+      title: 'NFT',
+    },
+    { type: 'metricCard', key: 'metric', title: 'PNL', value: '1' },
+    marketRow('market'),
+  ];
+  const otherRows: readonly RowModel[] = [
+    {
+      type: 'sectionHeader',
+      key: 'header',
+      sectionKey: 'assets',
+      title: 'Assets',
+    },
+    { type: 'action', key: 'action', title: 'Add', actionKey: 'add' },
+    {
+      type: 'buttonGroup',
+      key: 'buttons',
+      buttons: [{ key: 'a', label: 'A', actionKey: 'a' }],
+    },
+    { type: 'system', key: 'system', variant: 'end' },
+  ];
+
+  it.each(
+    contentRows.flatMap((item) =>
+      [true, false].map((development) => ({ item, development }))
+    )
+  )(
+    'accepts and patches the menu of a $item.type row (development=$development)',
+    ({ item, development }) =>
+      withEnvironment(development, () => {
+        const withMenu: ContentRow = { ...item, contextMenu: menu };
+        const next = validateSnapshot(snapshot([withMenu]));
+        expect((next.rows[0] as ContentRow).contextMenu).toEqual(menu);
+        const [patch] = validatePatches([
+          {
+            type: item.type,
+            key: item.key,
+            changes: { contextMenu: menu },
+          } as RowPatch,
+        ]);
+        expect(patch?.changes).toEqual({ contextMenu: menu });
+        const cleared = applyRowPatches(snapshot([withMenu]), [
+          {
+            type: item.type,
+            key: item.key,
+            changes: { contextMenu: null },
+          } as RowPatch,
+        ]);
+        expect(cleared.rows[0]).not.toHaveProperty('contextMenu');
+      })
+  );
+
+  it.each(otherRows)('does not accept a menu on a $type row', (item) => {
+    const withMenu = { ...item, contextMenu: menu } as unknown as RowModel;
+    withEnvironment(true, () =>
+      expect(() => validateSnapshot(snapshot([withMenu]))).toThrow()
+    );
+    withEnvironment(false, () =>
+      expect(validateSnapshot(snapshot([withMenu])).rows[0]).not.toHaveProperty(
+        'contextMenu'
+      )
+    );
+  });
+
+  it.each([true, false])(
+    'keeps a valid menu beside the long-press key (development=%s)',
+    (development) =>
+      withEnvironment(development, () => {
+        const next = validateSnapshot(
+          snapshot([{ ...marketRow(), contextMenu: menu }])
+        );
+        expect((next.rows[0] as MarketRow).contextMenu).toEqual(menu);
+        expect((next.rows[0] as MarketRow).longPressActionKey).toBe(
+          'market.menu'
+        );
+        expect(
+          validateSnapshot(snapshot([marketRow()])).rows[0]
+        ).not.toHaveProperty('contextMenu');
+      })
+  );
+
+  it('rejects malformed menus in development', () =>
+    withEnvironment(true, () => {
+      const action = menu.actions[1]!;
+      for (const contextMenu of [
+        { actions: [] },
+        {
+          actions: Array.from({ length: 9 }, (_, index) => ({
+            ...action,
+            actionKey: `a${index}`,
+          })),
+        },
+        { actions: [action, action] },
+        { actions: [{ ...action, actionKey: ' ' }] },
+        { actions: [{ ...action, title: ' ' }] },
+        { actions: [{ ...action, destructive: 'yes' }] },
+        { actions: [{ ...action, iosSystemImage: '' }] },
+        { actions: [{ ...action, icon: ' ' }] },
+        { actions: [{ ...action, systemImage: 'star' }] },
+        { actions: [action], subtitle: 'x' },
+      ]) {
+        expect(() =>
+          validateSnapshot(
+            snapshot([{ ...marketRow(), contextMenu } as unknown as MarketRow])
+          )
+        ).toThrow();
+        expect(() =>
+          validatePatches([
+            {
+              type: 'market',
+              key: 'market-btc',
+              changes: { contextMenu },
+            } as unknown as RowPatch,
+          ])
+        ).toThrow();
+      }
+    }));
+
+  it('keeps only valid unique entries in production and drops an empty menu', () =>
+    withEnvironment(false, () => {
+      const action = menu.actions[1]!;
+      const next = validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            contextMenu: {
+              actions: [
+                action,
+                { ...action, title: 'Duplicate' },
+                { ...action, actionKey: 'market.blank', title: ' ' },
+                { ...action, actionKey: 'market.flag', destructive: 'yes' },
+                ...Array.from({ length: 10 }, (_, index) => ({
+                  actionKey: `market.extra${index}`,
+                  title: `Extra ${index}`,
+                })),
+              ],
+            },
+          } as unknown as MarketRow,
+        ])
+      );
+      const actions = (next.rows[0] as MarketRow).contextMenu?.actions ?? [];
+      expect(actions).toHaveLength(8);
+      expect(actions[0]).toEqual(action);
+      expect(actions[1]).toEqual({
+        actionKey: 'market.flag',
+        title: action.title,
+        iosSystemImage: action.iosSystemImage,
+        icon: action.icon,
+      });
+      const dropped = validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            contextMenu: { actions: [{ ...action, title: '' }] },
+          },
+        ])
+      );
+      expect(dropped.rows[0]).not.toHaveProperty('contextMenu');
+    }));
+});
+
 describe.each([true, false])(
   'canonical input and partial patches (development=%s)',
   (development) => {
@@ -4049,3 +4772,642 @@ it('clears an existing production title image when its replacement cannot be san
     environment.__DEV__ = original;
   }
 });
+
+describe.each([true, false])(
+  'bounded tables in development=%s',
+  (development) => {
+    const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+    const columns = Array.from({ length: 7 }, (_, n) => ({
+      key: 'col-' + n,
+      text: String(n),
+    }));
+    const compact: DataRow = {
+      type: 'dataRow',
+      key: 'tx',
+      columns: columns.slice(0, 2),
+    };
+    const original = environment.__DEV__;
+    beforeEach(() => {
+      environment.__DEV__ = development;
+    });
+    afterEach(() => {
+      environment.__DEV__ = original;
+    });
+    it('requires nonblank spoken text when a subscript line relies on the generated label', () => {
+      const subscript = [{ text: '5', style: 'subscript' as const }];
+      const detail = {
+        ...compact,
+        tableColumns: [
+          { ...columns[0], secondaryTextSegments: subscript },
+          columns[1],
+        ],
+      };
+      for (const accessibilityLabel of [undefined, '  ']) {
+        const validate = () =>
+          validateSnapshot(snapshot([{ ...detail, accessibilityLabel }]));
+        if (development) expect(validate).toThrow(/secondaryText/);
+        else expect(validate().rows[0]).toEqual(detail);
+      }
+      expect(() =>
+        validateSnapshot(
+          snapshot([{ ...detail, accessibilityLabel: 'Complete balance' }])
+        )
+      ).not.toThrow();
+      const blankPrimary = {
+        ...detail,
+        tableColumns: [
+          { ...columns[0], text: '  ', textSegments: subscript },
+          columns[1],
+        ],
+      };
+      const validatePrimary = () => validateSnapshot(snapshot([blankPrimary]));
+      if (development) expect(validatePrimary).toThrow(/tableColumns.*text/);
+      else expect(validatePrimary().rows[0]).toEqual(blankPrimary);
+      expect(() =>
+        validateSnapshot(
+          snapshot([
+            {
+              ...detail,
+              tableColumns: [
+                {
+                  ...columns[0],
+                  secondaryText: '0.000001 ETH',
+                  secondaryTextSegments: subscript,
+                },
+                columns[1],
+              ],
+            },
+          ])
+        )
+      ).not.toThrow();
+    });
+
+    it('checks spoken text after merging table and label patches', () => {
+      const detail = { ...compact, tableColumns: columns.slice(0, 2) };
+      const before = snapshot([detail]);
+      const tableColumns = [
+        {
+          ...columns[0],
+          secondaryTextSegments: [{ text: '5', style: 'subscript' as const }],
+        },
+        columns[1],
+      ];
+      const patch: RowPatch = {
+        type: 'dataRow',
+        key: detail.key,
+        changes: { tableColumns },
+      };
+      const applyWithoutLabel = () => applyRowPatches(before, [patch]);
+      if (development) expect(applyWithoutLabel).toThrow(/secondaryText/);
+      else expect(applyWithoutLabel().rows[0]).toMatchObject({ tableColumns });
+
+      const withLabel = applyRowPatches(before, [
+        patch,
+        {
+          type: 'dataRow',
+          key: detail.key,
+          changes: { accessibilityLabel: 'Complete balance' },
+        },
+      ]);
+      expect(withLabel.rows[0]).toMatchObject({
+        tableColumns,
+        accessibilityLabel: 'Complete balance',
+      });
+
+      const clearLabel: RowPatch = {
+        type: 'dataRow',
+        key: detail.key,
+        changes: { accessibilityLabel: null },
+      };
+      const applyClear = () => applyRowPatches(withLabel, [clearLabel]);
+      if (development) expect(applyClear).toThrow(/secondaryText/);
+      else expect(applyClear().rows[0]).toEqual({ ...detail, tableColumns });
+
+      const completeColumns = [
+        { ...tableColumns[0], secondaryText: '0.000001 ETH' },
+        columns[1],
+      ];
+      const completed = applyRowPatches(withLabel, [
+        clearLabel,
+        {
+          type: 'dataRow',
+          key: detail.key,
+          changes: { tableColumns: completeColumns },
+        },
+      ]);
+      expect(completed.rows[0].accessibilityLabel).toBeUndefined();
+      expect(completed.rows[0]).toMatchObject({
+        tableColumns: completeColumns,
+      });
+    });
+
+    it('clears blank table labels in snapshots and label-only wire patches', () => {
+      const detail = { ...compact, tableColumns: columns.slice(0, 2) };
+      expect(
+        validateSnapshot(snapshot([{ ...detail, accessibilityLabel: '  ' }]))
+          .rows[0]
+      ).toEqual(detail);
+      const before = snapshot([{ ...detail, accessibilityLabel: 'Override' }]);
+      const result = applyOwnedNativePatches(before, [
+        {
+          type: 'dataRow',
+          key: detail.key,
+          changes: { accessibilityLabel: '  ' },
+        },
+      ]);
+      expect(result.snapshot.rows[0]).toEqual(detail);
+      expect(JSON.parse(result.json)[0].changes).toEqual({
+        accessibilityLabel: null,
+      });
+    });
+
+    it('keeps displayable table data in production snapshots and wire patches', () => {
+      const base = { ...compact, tableColumns: columns.slice(0, 2) };
+      const long = 'x'.repeat(4096);
+      const malformed = {
+        ...columns[0],
+        text: long + 'x',
+        unknown: 'discard',
+        leading: { kind: 'token' as const, unknown: true },
+        actionKey: 'copy',
+        accessibilityLabel: '  ',
+        textSegments: Array.from({ length: 65 }, () => ({ text: 'x' })),
+        secondaryTextSegments: [{ text: long.slice(1) }, { text: 'yz' }],
+      };
+      const changes = {
+        tableColumns: [malformed, columns[1]],
+        style: { columnGap: 72 },
+      };
+      const validate = () =>
+        validateSnapshot(snapshot([{ ...base, ...changes }, row('other')]));
+      const apply = () =>
+        applyOwnedNativePatches(snapshot([base]), [
+          { type: 'dataRow', key: base.key, changes },
+        ]);
+      if (development) {
+        for (const field of [
+          { unknown: true },
+          { leading: { kind: 'token' as const, unknown: true } },
+          { actionKey: 'copy', accessibilityLabel: '' },
+          { text: long + 'x' },
+          { textSegments: malformed.textSegments },
+          { secondaryTextSegments: malformed.secondaryTextSegments },
+        ]) {
+          expect(() =>
+            validateSnapshot(
+              snapshot([
+                {
+                  ...base,
+                  tableColumns: [{ ...columns[0], ...field }, columns[1]],
+                },
+              ])
+            )
+          ).toThrow();
+        }
+        expect(() =>
+          validateSnapshot(snapshot([{ ...base, style: changes.style }]))
+        ).toThrow(/columnGap/);
+        expect(apply).toThrow();
+      } else {
+        const expected = {
+          tableColumns: [
+            {
+              key: columns[0].key,
+              text: long,
+              leading: { kind: 'token' },
+              textSegments: malformed.textSegments.slice(0, 64),
+              secondaryTextSegments: [{ text: long.slice(1) }, { text: 'y' }],
+            },
+            columns[1],
+          ],
+          style: { columnGap: 64 },
+        };
+        expect(validate().rows).toEqual([
+          { ...base, ...expected },
+          row('other'),
+        ]);
+        const result = apply();
+        expect(result.snapshot.rows[0]).toEqual({ ...base, ...expected });
+        expect(JSON.parse(result.json)[0].changes).toEqual(expected);
+        expect(malformed.text.length).toBe(4097);
+        const runs = [{ text: 'x'.repeat(4095) + '💰', style: 'subscript' }];
+        const withoutPlainText = { key: columns[0].key, textSegments: runs };
+        const raw = [
+          withoutPlainText,
+          columns[1],
+        ] as unknown as DataRow['tableColumns'];
+        const accepted = validateSnapshot(
+          snapshot([{ ...base, tableColumns: raw }])
+        );
+        expect(accepted.rows[0]).toMatchObject({
+          tableColumns: [
+            {
+              key: columns[0].key,
+              text: '',
+              textSegments: [{ text: 'x'.repeat(4095), style: 'subscript' }],
+            },
+            columns[1],
+          ],
+        });
+      }
+    });
+
+    it('updates visible quotes while retaining the inactive Web presentation', () => {
+      const selector = {
+        ...marketRow(),
+        tableColumns: columns,
+        webTable: {
+          columns: [{ key: 'price', width: 80 }],
+          cells: [
+            { key: 'price', kind: 'text' as const, primary: [{ text: '$1' }] },
+          ],
+        },
+      };
+      const next = {
+        ...selector,
+        price: '$2',
+        tableColumns: [{ ...columns[0], text: '$2' }, ...columns.slice(1)],
+      };
+      const before = validateSnapshot(snapshot([selector]));
+      const after = validateSnapshot(snapshot([next]));
+      const patches = planNativeListPatches(before, after);
+      expect(patches).toHaveLength(1);
+      expect(applyRowPatches(before, patches!).rows).toEqual(after.rows);
+    });
+
+    it.each(['inline', 'below'] as const)(
+      'clears table buttons while retaining %s placement',
+      (actionPlacement) => {
+        const first = { ...columns[0], actionPlacement };
+        const action = {
+          name: 'Copy3Outline',
+          actionKey: 'copy',
+          accessibilityLabel: 'Copy',
+        };
+        const before = validateSnapshot(
+          snapshot([{
+            ...compact,
+            tableColumns: [{ ...first, actions: [action] }, columns[1]],
+          }])
+        );
+        const tableColumns = [{ ...first, actions: [] }, columns[1]];
+        const result = applyOwnedNativePatches(before, [
+          { type: 'dataRow', key: compact.key, changes: { tableColumns } },
+        ]);
+        expect(result.snapshot.rows[0]).toMatchObject({ tableColumns });
+        expect(JSON.parse(result.json)[0].changes.tableColumns).toEqual(
+          tableColumns
+        );
+      }
+    );
+
+    it('requires a table patch array before normalizing nested images', () => {
+      const before = snapshot([
+        {
+          ...compact,
+          tableColumns: [
+            { ...columns[0], actionKey: 'copy', accessibilityLabel: 'Copy' },
+            columns[1],
+          ],
+        },
+      ]);
+      const apply = () =>
+        applyRowPatches(before, [
+          {
+            type: 'dataRow',
+            key: compact.key,
+            // @ts-expect-error Malformed input at the JSON boundary.
+            changes: { tableColumns: { uri: '', width: 24, height: 24 } },
+          },
+        ]);
+      if (development) expect(apply).toThrow(/tableColumns/);
+      else expect(apply().rows).toEqual(before.rows);
+    });
+
+    it.each([
+      {
+        scenario: 'array-valued icon placement',
+        extra: {
+          actions: [
+            {
+              name: 'Copy3Outline',
+              actionKey: 'copy',
+              accessibilityLabel: 'Copy',
+            },
+          ],
+          // Malformed input from a JSON snapshot or wire patch.
+          actionPlacement: ['inline'] as unknown as 'inline',
+        },
+        retained: {
+          actions: [
+            {
+              name: 'Copy3Outline',
+              actionKey: 'copy',
+              accessibilityLabel: 'Copy',
+            },
+          ],
+        },
+        devError: /actionPlacement/,
+      },
+      {
+        scenario: 'duplicate icon actions',
+        extra: {
+          actions: [
+            {
+              name: 'Copy3Outline',
+              actionKey: 'copy',
+              accessibilityLabel: 'Copy',
+            },
+            {
+              name: 'OpenOutline',
+              actionKey: 'copy',
+              accessibilityLabel: 'Open',
+            },
+          ],
+        },
+        retained: {
+          actions: [
+            {
+              name: 'Copy3Outline',
+              actionKey: 'copy',
+              accessibilityLabel: 'Copy',
+            },
+          ],
+        },
+        devError: /duplicate action key/,
+      },
+      {
+        scenario: 'image-like column metadata',
+        extra: {
+          uri: '',
+          height: 24,
+          leading: {
+            kind: 'token' as const,
+            image: { uri: '', width: 24, height: 24 },
+          },
+        },
+        retained: { leading: { kind: 'token' } },
+        devError: /table column field/,
+      },
+      {
+        scenario: 'empty runs at the segment limit',
+        extra: {
+          textSegments: [
+            ...Array.from({ length: 64 }, () => ({ text: '' })),
+            { text: '$42' },
+          ],
+          secondaryTextSegments: [{ text: '', style: 'subscript' as const }],
+        },
+        retained: {},
+        devError: /64 segments/,
+      },
+    ])(
+      'preserves table values for $scenario in snapshots and wire patches',
+      ({ extra, retained, devError }) => {
+        const initial = { ...columns[0], width: 80 };
+        const updated = { ...initial, text: '$42', secondaryText: 'USD' };
+        const tableColumns = [{ ...updated, ...extra }, columns[1]];
+        const before = snapshot([
+          { ...compact, tableColumns: [initial, columns[1]] },
+        ]);
+        const validate = () =>
+          validateSnapshot(snapshot([{ ...compact, tableColumns }]));
+        const apply = () =>
+          applyOwnedNativePatches(before, [
+            { type: 'dataRow', key: compact.key, changes: { tableColumns } },
+          ]);
+        if (development) {
+          expect(validate).toThrow(devError);
+          expect(apply).toThrow(devError);
+        } else {
+          const expected = [{ ...updated, ...retained }, columns[1]];
+          expect(validate().rows[0]).toEqual({
+            ...compact,
+            tableColumns: expected,
+          });
+          const result = apply();
+          expect(result.snapshot.rows[0]).toEqual({
+            ...compact,
+            tableColumns: expected,
+          });
+          expect(JSON.parse(result.json)).toEqual([
+            {
+              type: 'dataRow',
+              key: compact.key,
+              changes: { tableColumns: expected },
+            },
+          ]);
+        }
+      }
+    );
+
+    it('normalizes unavailable cell images identically in snapshots and patches', () => {
+      const before = validateSnapshot(
+        snapshot([{ ...compact, tableColumns: columns.slice(0, 2) }])
+      );
+      for (const uri of development
+        ? ['']
+        : ['', 'ftp://example.org/coin.png']) {
+        const tableColumns = [
+          {
+            ...columns[0],
+            text: 'updated',
+            leading: {
+              kind: 'token' as const,
+              image: { uri, width: 24, height: 24 },
+            },
+          },
+          columns[1],
+        ];
+        const expected = validateSnapshot(
+          snapshot([{ ...compact, tableColumns }])
+        );
+        expect(
+          applyRowPatches(before, [
+            { key: compact.key, type: 'dataRow', changes: { tableColumns } },
+          ]).rows
+        ).toEqual(expected.rows);
+      }
+    });
+
+    it('rejects nameless icons and bounds both formatted lines', () => {
+      const invalidIcon = {
+        ...compact,
+        tableColumns: [
+          { ...columns[0], leading: { kind: 'icon' as const, name: '  ' } },
+          columns[1],
+        ],
+      };
+      if (development)
+        expect(() => validateSnapshot(snapshot([invalidIcon]))).toThrow();
+      else
+        expect(validateSnapshot(snapshot([invalidIcon])).rows[0]).toMatchObject(
+          {
+            tableColumns: [{ leading: { kind: 'token' } }, columns[1]],
+          }
+        );
+    });
+
+    it('bounds detail and selector columns separately and rejects duplicate identities', () => {
+      const detail = { ...compact, tableColumns: columns.slice(0, 6) };
+      const selector = { ...marketRow(), tableColumns: columns };
+      expect(validateSnapshot(snapshot([detail, selector])).rows).toEqual([
+        detail,
+        selector,
+      ]);
+      expect(() =>
+        validateSnapshot(snapshot([{ ...detail, tableColumns: columns }]))
+      ).toThrow();
+      expect(() =>
+        validateSnapshot(
+          snapshot([{ ...selector, tableColumns: [...columns, columns[0]] }])
+        )
+      ).toThrow();
+      expect(() =>
+        validateSnapshot(
+          snapshot([{ ...detail, tableColumns: [columns[0], columns[0]] }])
+        )
+      ).toThrow();
+    });
+    it('validates table geometry and patches selector prices with their fallback', () => {
+      const selector = {
+        ...marketRow(),
+        tableColumns: columns,
+        style: { columnGap: 4 },
+      };
+      expect(() =>
+        validateSnapshot(
+          snapshot([
+            {
+              ...selector,
+              tableColumns: [{ ...columns[0], width: 0 }, columns[1]],
+            },
+          ])
+        )
+      ).toThrow();
+      const next = {
+        ...selector,
+        price: '$101',
+        tableColumns: columns.map((col, i) =>
+          i === 2 ? { ...col, text: '$101' } : col
+        ),
+      };
+      const before = snapshot([selector]);
+      const after = snapshot([next]);
+      const patches = planNativeListPatches(before, after)!;
+      expect(patches).toHaveLength(1);
+      expect(applyRowPatches(before, patches).rows).toEqual(after.rows);
+    });
+    it('patches values and requires structural snapshots for widths and reorder', () => {
+      const detail = { ...compact, tableColumns: columns.slice(0, 6) };
+      const before = snapshot([detail]);
+      const changed = detail.tableColumns.map((col, i) =>
+        i === 3 ? { ...col, text: '$37' } : col
+      );
+      const after = snapshot([
+        {
+          ...detail,
+          tableColumns: changed,
+          columns: [columns[0], { ...columns[1], text: '$37' }],
+        },
+      ]);
+      const patches = planNativeListPatches(before, after)!;
+      expect(patches).toHaveLength(1);
+      expect(applyRowPatches(before, patches).rows).toEqual(after.rows);
+      for (const structural of [
+        changed.slice().reverse(),
+        changed.map((col) => ({ ...col, width: 42 })),
+      ]) {
+        expect(
+          planNativeListPatches(
+            before,
+            snapshot([{ ...detail, tableColumns: structural }])
+          )
+        ).toBeUndefined();
+      }
+    });
+  }
+);
+
+describe.each([true, false])(
+  'list-level theme and list style in development=%s',
+  (development) => {
+    const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+    let original: boolean;
+    beforeEach(() => {
+      original = environment.__DEV__;
+      environment.__DEV__ = development;
+    });
+    afterEach(() => {
+      environment.__DEV__ = original;
+    });
+
+    const theme: NativeListTheme = {
+      background: '#191919',
+      rowBackground: '#191919',
+      rowSelectedBackground: '#ffffff1b',
+      subduedBackground: '#191919',
+      primaryText: '#ffffffed',
+      secondaryText: '#ffffffaf',
+      separator: '#ffffff22',
+      accent: '#ffffffed',
+      positive: '#46fea5d4',
+      negative: '#ff9592',
+    };
+
+    it('keeps every valid theme color, including the separator', () => {
+      // Rows use `separator` as a boolean; the theme uses it as a color.
+      expect(validateSnapshot({ ...snapshot(), theme }).theme).toEqual(theme);
+    });
+
+    it('keeps a valid list style separator and group corner radius', () => {
+      const listStyle = {
+        groupCornerRadius: 12,
+        separator: { inset: 16, color: '#ffffff22' },
+      };
+      expect(
+        validateSnapshot({ ...snapshot(), theme, listStyle }).listStyle
+      ).toEqual(listStyle);
+    });
+
+    if (!development) {
+      it('keeps a named text color on a dark list in production', () => {
+        // Web resolves a missing text color to its dark default, which would
+        // hide the titles on this background.
+        const dark = {
+          ...theme,
+          rowBackground: '#111111',
+          primaryText: 'white',
+          accent: 'rgba(255, 255, 255, 0.93)',
+          separator: 'rgba(255, 255, 255, 0.13)',
+        };
+        expect(validateSnapshot({ ...snapshot(), theme: dark }).theme).toEqual(
+          dark
+        );
+      });
+
+      it('still omits a background that is not hex in production', () => {
+        const accepted = validateSnapshot({
+          ...snapshot(),
+          theme: { ...theme, subduedBackground: 'red' },
+        });
+        expect(accepted.theme).toEqual({
+          ...theme,
+          subduedBackground: undefined,
+        });
+        expect(accepted.theme).not.toHaveProperty('subduedBackground');
+        expect(accepted.theme?.separator).toBe('#ffffff22');
+      });
+
+      it('omits list style values outside their bounds in production', () => {
+        const listStyle = {
+          groupCornerRadius: 41,
+          separator: { inset: -1, color: 'red' },
+        };
+        expect(
+          validateSnapshot({ ...snapshot(), theme, listStyle }).listStyle
+        ).toEqual({ separator: {} });
+      });
+    }
+  }
+);

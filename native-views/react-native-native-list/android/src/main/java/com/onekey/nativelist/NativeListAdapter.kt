@@ -70,6 +70,7 @@ internal class NativeListAdapter(
   var onRowPress: ((NativeListItem, NativeListActionOrigin) -> Unit)? = null
   var onAction: ((NativeListItem, String, NativeSelectionTarget?, NativeListActionOrigin?) -> Unit)? = null
   var onBindingInvalidated: ((NativeListRowHost, Long) -> Unit)? = null
+  var onContextMenu: ((NativeListItem, NativeListActionOrigin, Float) -> Boolean)? = null
 
   override fun getItemCount(): Int = reorderItems?.size ?: differ.currentList.size
 
@@ -87,6 +88,7 @@ internal class NativeListAdapter(
       onAction?.invoke(item, actionKey, target, origin)
     }
     view.onBindingInvalidated = { row, epoch -> onBindingInvalidated?.invoke(row, epoch) }
+    view.onContextMenu = { item, origin, touchX -> onContextMenu?.invoke(item, origin, touchX) == true }
     createdRows.add(view)
     return NativeListViewHolder(view)
   }
@@ -239,7 +241,7 @@ internal class NativeListAdapter(
         ) SELECTION_ECHO_PAYLOAD else if (isMarketQuoteUpdate(oldItem, newItem)) MARKET_QUOTE_PAYLOAD else null
 
       private fun isMarketQuoteUpdate(oldItem: NativeListItem, newItem: NativeListItem): Boolean {
-        if (oldItem.type != "market" || newItem.type != "market") return false
+        if (oldItem.rendererKey != NativeListRendererKey.MARKET || newItem.rendererKey != NativeListRendererKey.MARKET) return false
         if (!hasSameMarketMetricStructure(oldItem, newItem)) return false
         fun stableContent(item: NativeListItem): String {
           val value = JSONObject(item.json.toString())

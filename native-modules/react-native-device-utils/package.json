@@ -1,6 +1,6 @@
 {
   "name": "@onekeyfe/react-native-device-utils",
-  "version": "6.8.0-1",
+  "version": "6.9.0-1",
   "description": "Native device, launch, system appearance and boot recovery utilities for OneKey",
   "main": "./lib/module/index.js",
   "types": "./lib/typescript/src/index.d.ts",
@@ -9,6 +9,21 @@
       "source": "./src/index.tsx",
       "types": "./lib/typescript/src/index.d.ts",
       "default": "./lib/module/index.js"
+    },
+    "./first-launch": {
+      "browser": {
+        "types": "./lib/typescript/src/firstLaunch.web.d.ts",
+        "source": "./src/firstLaunch.web.ts",
+        "default": "./lib/module/firstLaunch.web.js"
+      },
+      "react-native": {
+        "types": "./lib/typescript/src/firstLaunch.native.d.ts",
+        "source": "./src/firstLaunch.native.ts",
+        "default": "./lib/module/firstLaunch.native.js"
+      },
+      "types": "./lib/typescript/src/firstLaunch.web.d.ts",
+      "source": "./src/firstLaunch.web.ts",
+      "default": "./lib/module/firstLaunch.web.js"
     },
     "./package.json": "./package.json"
   },

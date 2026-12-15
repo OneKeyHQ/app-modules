@@ -1,5 +1,9 @@
 package test;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -40,6 +44,7 @@ import com.facebook.react.bridge.ReadableMap;
 import com.facebook.react.bridge.WritableArray;
 import com.facebook.react.bridge.WritableMap;
 import com.margelo.nitro.nativelogger.OneKeyLog;
+import com.margelo.nitro.reactnativejpush.ReactNativeJpushProtocolTest;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -64,6 +69,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -77,6 +83,7 @@ import javax.net.ssl.SSLSessionContext;
 import javax.security.cert.X509Certificate;
 
 public final class SdkHostRegressionTest {
+    private static final String CLOUD_FIXTURE_TOKEN = "f" + String.join("", Collections.nCopies(141, "c"));
     private static void check(boolean condition, String message) {
         if (!condition) {
             throw new AssertionError("Assertion failed: " + message);
@@ -265,12 +272,13 @@ public final class SdkHostRegressionTest {
             check(
                 parsedLoginReq != null
                     && parsedLoginReq.passwordMd5.equals(JCoreCrypto.md5Hex("pw_secret"))
-                    && "5.1.1|5.9.0".equals(parsedLoginReq.sdkVerInfo)
+                    && "328192|329984".equals(parsedLoginReq.sdkVerInfo)
                     && "appkey_123".equals(parsedLoginReq.appKey)
                     && "srv_dev_001".equals(parsedLoginReq.deviceId)
                     && "US".equals(parsedLoginReq.countryCode)
                     && parsedLoginReq.loginFlag == 1
-                    && "1".equals(parsedLoginReq.gSdkTypeInfo),
+                    && parsedLoginReq.romPlatformMask == 8
+                    && "4|64".equals(parsedLoginReq.gSdkTypeInfo),
                 "Login v27 payload fields must match production spec"
             );
 
@@ -695,7 +703,7 @@ public final class SdkHostRegressionTest {
                     byte[] received = Arrays.copyOf(pkt.getData(), pkt.getLength());
                     String reqJson = JCoreWireCodec.decodeUdpSisPacket(received);
                     sisReceivedReqRef.set(reqJson);
-                    String respJson = "{\"ips\":[\"" + liveEndpoint + "\"],\"ssl_ips\":[\"" + liveEndpoint
+                    String respJson = "{\"ips\":[\"invalid,127.0.0.1:1\",\"" + liveEndpoint + "\"],\"ssl_ips\":[\"" + liveEndpoint
                         + "\"],\"sis_ips\":[\"127.0.0.1:" + sisPort
                         + "\"],\"http_report\":[\"127.0.0.1:18080\"],\"https_report\":[\"127.0.0.1:18443\"],\"cert_ver\":2,\"data_report\":true}";
                     byte[] respBytes = JCoreWireCodec.encodeUdpSisPacket(respJson, 7777L);
@@ -710,9 +718,28 @@ public final class SdkHostRegressionTest {
         sisThread.setDaemon(true);
         sisThread.start();
 
+        String legacyLiveEndpoint = "127.0.0.1:0" + tcpPort;
+        JCoreStorage.putSpValue(reactContext, "sis_last_good_ip", legacyLiveEndpoint);
+        JCoreStorage.putSpValue(reactContext, "sis_ips_list", legacyLiveEndpoint + "," + liveEndpoint);
+        JCoreStorage.putSpValue(reactContext, "sis_failed_ips", deadEndpoint + "," + legacyLiveEndpoint + "," + liveEndpoint);
+        check(liveEndpoint.equals(JCoreStorage.getLastGoodIp(reactContext))
+            && JCoreStorage.getSisIps(reactContext).equals(Collections.singletonList(liveEndpoint)),
+            "The last-good and cached aliases must reload as one canonical candidate");
+        check(JCoreStorage.getFailedIps(reactContext).equals(Arrays.asList(deadEndpoint, liveEndpoint)),
+            "Legacy and canonical failure spellings must reload as one entry");
+
         String[] resolvedSis = JCoreTcpEngine.getInstance().resolveUdpSisEndpoint(reactContext, "127.0.0.1", sisPort);
         check("127.0.0.1".equals(resolvedSis[0]) && String.valueOf(tcpPort).equals(resolvedSis[1]), "UDP SIS loopback resolution");
-        check(sisReceivedReqRef.get().contains(deadEndpoint), "UDP SIS request must include recorded fail_ips");
+        check(sisReceivedReqRef.get().contains(deadEndpoint) && sisReceivedReqRef.get().contains(liveEndpoint)
+            && !sisReceivedReqRef.get().contains(legacyLiveEndpoint), "UDP SIS must report canonical failed endpoints");
+        check(JCoreStorage.getSisIps(reactContext).equals(Collections.singletonList(liveEndpoint)),
+            "A comma-bearing SIS host must never enter candidate selection or the cache");
+        check(JCoreStorage.getFailedIps(reactContext).equals(Collections.singletonList(deadEndpoint)),
+            "Fresh SIS must clear both spellings of the recovered endpoint and keep other failures");
+        JCoreStorage.putSpValue(reactContext, "sis_failed_ips", deadEndpoint + "," + legacyLiveEndpoint);
+        JCoreStorage.removeFailedIp(reactContext, liveEndpoint);
+        check(JCoreStorage.getFailedIps(reactContext).equals(Collections.singletonList(deadEndpoint)),
+            "A successful login must remove a legacy failure without needing a fresh SIS response");
         check(JCoreStorage.getSisCertVer(reactContext) == 2 && JCoreStorage.getSisDataReport(reactContext), "SIS config must be persisted in JCoreStorage");
 
         // Verify MessageReceipt (cmd=4, ver=3), CtrlAck (cmd=25, ver=1), and ThirdToken callback (CmdMessage 10000)
@@ -1616,6 +1643,7 @@ public final class SdkHostRegressionTest {
         final AtomicInteger connections = new AtomicInteger(), registrations = new AtomicInteger(), binds = new AtomicInteger();
         final java.util.Set<Long> boundUids = java.util.concurrent.ConcurrentHashMap.<Long>newKeySet();
         final AtomicBoolean failLogin = new AtomicBoolean(false), done = new AtomicBoolean(false);
+        final AtomicBoolean reregisterNextLogin = new AtomicBoolean(false);
         final AtomicReference<Throwable> serverError = new AtomicReference<Throwable>();
         final AtomicReference<Socket> active = new AtomicReference<Socket>();
         try (ServerSocket listener = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
@@ -1632,8 +1660,13 @@ public final class SdkHostRegressionTest {
                                 int registration = registrations.incrementAndGet(); uid = 880000L + registration;
                                 body = JCoreWireCodec.buildRegisterResponsePayload(uid, "loopback_password", "rebind_rid_" + registration, "loopback_device");
                             } else if (frame.command == JCoreWireCodec.CMD_LOGIN) {
-                                status = failLogin.get() ? 1005 : 0;
-                                body = JCoreWireCodec.buildLoginResponsePayload(9001, 520, "", 1700000000);
+                                uid = frame.uid;
+                                JCoreWireCodec.LoginRequest login = JCoreWireCodec.parseLoginRequest(frame.body);
+                                boolean requiresRegister = reregisterNextLogin.compareAndSet(true, false);
+                                check(login != null && (login.romPlatformMask & 0xFF) == (requiresRegister ? 0x28 : 0x08),
+                                    "The uploaded FCM bit must apply only to the current registration");
+                                status = failLogin.get() ? 1005 : requiresRegister ? 108 : 0;
+                                if (status == 0) body = JCoreWireCodec.buildLoginResponsePayload(9001, 520, "", 1700000000);
                             }
                             socket.getOutputStream().write(JCoreWireCodec.encodeResponseFrame(frame.command, frame.version,
                                 frame.requestId, frame.command == JCoreWireCodec.CMD_REGISTER ? frame.sessionId : 9001, uid, status, body));
@@ -1660,7 +1693,8 @@ public final class SdkHostRegressionTest {
                 String initialRid = JCoreStorage.getRegistrationId(context);
                 engine.start(context); engine.start(context);
                 check(connections.get() == 1, "Repeated init must not establish another connection");
-                engine.stop(context); JCoreStorage.clearRegistration(context); engine.start(context);
+                reregisterNextLogin.set(true);
+                engine.triggerReconnectNow(context);
                 awaitCondition(() -> engine.isLoggedIn() && boundUids.contains(880002L)
                     && tokenRequests.get() == initialRequests + 1 && binds.get() == initialRequests + 1
                     && acknowledgedBinds.get() == initialRequests + 1, "Second real registration must complete its new-UID bind acknowledgement callback");
@@ -2134,6 +2168,9 @@ public final class SdkHostRegressionTest {
         engine.stop(context); engine.setAutoReconnectEnabled(false); engine.setDefaultRequestTimeoutMs(200L);
         JCoreStorage.setAppKey(context, "configuration-A-fixture");
         JCoreStorage.setCollectionAuth(context, true); JCoreStorage.setPushStopped(context, false); JCoreStorage.clearRegistration(context);
+        String oldDeviceId = "configuration-A-device";
+        JCoreStorage.updateRegistration(context, 0L, null, null, oldDeviceId);
+        AtomicReference<String> replacementDeviceId = new AtomicReference<>();
         CountDownLatch oldRead = new CountDownLatch(1), releaseOldFailure = new CountDownLatch(1), finish = new CountDownLatch(1);
         AtomicReference<Throwable> serverError = new AtomicReference<Throwable>();
         try (ServerSocket listener = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
@@ -2144,6 +2181,8 @@ public final class SdkHostRegressionTest {
                         oldSocket.setSoTimeout(2000);
                         JCoreWireCodec.DecodedFrame oldRegister = JCoreWireCodec.readClientFrameFromStream(oldSocket.getInputStream(), 0L);
                         check(oldRegister != null && oldRegister.command == JCoreWireCodec.CMD_REGISTER, "Configuration A must really begin Register");
+                        check(oldDeviceId.equals(JCoreWireCodec.parseRegisterRequest(oldRegister.body).deviceId),
+                            "Configuration A must send its saved device ID");
                         oldRead.countDown(); check(releaseOldFailure.await(2000L, TimeUnit.MILLISECONDS), "Configuration change release missing");
                         writeLoopbackAck(oldSocket, oldRegister, 0L, oldRegister.sessionId, 1005, new byte[0]);
                     }
@@ -2151,10 +2190,15 @@ public final class SdkHostRegressionTest {
                         currentSocket.setSoTimeout(2000);
                         JCoreWireCodec.DecodedFrame register = JCoreWireCodec.readClientFrameFromStream(currentSocket.getInputStream(), 0L);
                         check(register != null && register.command == JCoreWireCodec.CMD_REGISTER, "Configuration B must be allowed to register");
+                        String deviceId = JCoreWireCodec.parseRegisterRequest(register.body).deviceId;
+                        check(deviceId.length() == 24 && !oldDeviceId.equals(deviceId), "Configuration B must send a newly derived device ID");
+                        replacementDeviceId.set(deviceId);
                         writeLoopbackAck(currentSocket, register, 795001L, register.sessionId, 0,
-                            JCoreWireCodec.buildRegisterResponsePayload(795001L, "configuration-B-password", "configuration-B-rid", "configuration-B-device"));
+                            JCoreWireCodec.buildRegisterResponsePayload(795001L, "configuration-B-password", "configuration-B-rid"));
                         JCoreWireCodec.DecodedFrame login = JCoreWireCodec.readClientFrameFromStream(currentSocket.getInputStream(), 795001L);
                         check(login != null && login.command == JCoreWireCodec.CMD_LOGIN, "Configuration B must complete login");
+                        check(deviceId.equals(JCoreWireCodec.parseLoginRequest(login.body).deviceId),
+                            "Login must keep the new device ID if Register does not return one");
                         writeLoopbackAck(currentSocket, login, 795001L, 7951, 0, JCoreWireCodec.buildLoginResponsePayload(7951, 520, "", 1700000000));
                         JCoreWireCodec.DecodedFrame heartbeat = JCoreWireCodec.readClientFrameFromStream(currentSocket.getInputStream(), 795001L);
                         check(heartbeat != null && heartbeat.command == JCoreWireCodec.CMD_HEARTBEAT, "Configuration B must send its own heartbeat");
@@ -2173,6 +2217,8 @@ public final class SdkHostRegressionTest {
                 engine.start(context);
                 check(engine.awaitHandshake(2000L) && engine.isLoggedIn() && JCoreStorage.getUid(context) == 795001L,
                     "A terminal reply for configuration A must not mark B terminal or reserve its start");
+                check(JCoreStorage.getDeviceId(context).equals(replacementDeviceId.get()),
+                    "Configuration B must retain its derived device ID in source storage");
             } finally {
                 releaseOldFailure.countDown(); finish.countDown(); engine.stop(context); server.join(3000L);
                 engine.setAutoReconnectEnabled(true); engine.setDefaultRequestTimeoutMs(5000L);
@@ -2384,6 +2430,7 @@ public final class SdkHostRegressionTest {
                 Thread server = new Thread(() -> {
                     try (Socket socket = listener.accept()) {
                         socket.setSoTimeout(3000);
+                        if (mode == 2) acknowledgeRegistration(socket, 860001L, "policy-password", "policy-rid");
                         JCoreWireCodec.DecodedFrame login = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), 860001L);
                         check(login != null && login.command == JCoreWireCodec.CMD_LOGIN, "Policy fixture must login normally");
                         writeLoopbackAck(socket, login, 860001L, 8601, 0, JCoreWireCodec.buildLoginResponsePayload(8601, 520, "", 1700000000));
@@ -2436,6 +2483,197 @@ public final class SdkHostRegressionTest {
                 }
                 check(serverError.get() == null && !server.isAlive(), "Policy queue fixture failed: " + serverError.get());
             }
+        }
+    }
+
+    private static volatile Runnable loginLogBarrier;
+
+    public static void recordLoginFixtureLog(String tag, String message) {
+        Runnable barrier = loginLogBarrier;
+        if (barrier != null && message.startsWith("TCP login success")) barrier.run();
+    }
+
+    @org.junit.Test
+    public void testLoginAckThenEofDeliversConnectionEventsInOrder() throws Exception {
+        Context context = new Context();
+        JCoreTcpEngine engine = JCoreTcpEngine.getInstance();
+        prepareResumeRaceFixture(context, engine, "login-eof-fixture");
+        Field eventsField = JCoreTcpEngine.class.getDeclaredField("connectionEvents");
+        eventsField.setAccessible(true);
+        java.util.concurrent.ExecutorService eventExecutor = (java.util.concurrent.ExecutorService) eventsField.get(engine);
+        eventExecutor.submit(() -> {}).get(3000L, TimeUnit.MILLISECONDS);
+        Field infoField = JLogger.class.getDeclaredField("sInfoMethod");
+        infoField.setAccessible(true);
+        Object originalInfo = infoField.get(null);
+        boolean originalLogging = JLogger.isLoggerEnable();
+        CountDownLatch loginCommitted = new CountDownLatch(1);
+        CountDownLatch releaseLogin = new CountDownLatch(1);
+        CountDownLatch disconnected = new CountDownLatch(1);
+        List<Boolean> events = new CopyOnWriteArrayList<>();
+        AtomicReference<Throwable> serverError = new AtomicReference<>();
+        JPushMessageReceiver receiver = new JPushMessageReceiver() {
+            @Override
+            public void onConnected(Context ctx, boolean connected) {
+                events.add(connected);
+                if (!connected) disconnected.countDown();
+            }
+        };
+
+        try (ServerSocket listener = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+            listener.setSoTimeout(3000);
+            Thread server = new Thread(() -> {
+                try (Socket socket = listener.accept()) {
+                    socket.setSoTimeout(3000);
+                    JCoreWireCodec.DecodedFrame login = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), RESUME_FIXTURE_UID);
+                    check(login != null && login.command == JCoreWireCodec.CMD_LOGIN, "Expected fast-login before EOF");
+                    writeLoopbackAck(socket, login, RESUME_FIXTURE_UID, 8830, 0,
+                        JCoreWireCodec.buildLoginResponsePayload(8830, 520, "", 1700000000));
+                    check(loginCommitted.await(3000L, TimeUnit.MILLISECONDS), "Login never reached the state transition");
+                    socket.shutdownOutput();
+                } catch (Throwable failure) {
+                    serverError.set(failure);
+                }
+            }, "test-login-ack-eof");
+            server.setDaemon(true);
+            loginLogBarrier = () -> {
+                loginCommitted.countDown();
+                try { releaseLogin.await(4000L, TimeUnit.MILLISECONDS); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            };
+            // Resolve the normal logger before installing the blocking hook.
+            JLogger.setLoggerEnable(true);
+            JLogger.i("Starting login EOF fixture");
+            infoField.set(null, SdkHostRegressionTest.class.getMethod("recordLoginFixtureLog", String.class, String.class));
+            ActionHelper.getInstance().registerReceiver(receiver);
+            try {
+                server.start();
+                engine.setCustomEndpoint("127.0.0.1", listener.getLocalPort());
+                engine.start(context);
+                check(disconnected.await(3000L, TimeUnit.MILLISECONDS), "EOF did not close the logged-in socket: " + serverError.get());
+                releaseLogin.countDown();
+                check(engine.awaitHandshake(3000L), "Old login worker did not finish");
+                eventExecutor.submit(() -> {}).get(3000L, TimeUnit.MILLISECONDS);
+                check(events.equals(Arrays.asList(true, false)) && !engine.isLoggedIn(),
+                    "Login and EOF must deliver true then false with no stale true: " + events);
+            } finally {
+                releaseLogin.countDown();
+                engine.stop(context);
+                server.join(3500L);
+                ActionHelper.getInstance().unregisterReceiver(receiver);
+                loginLogBarrier = null;
+                infoField.set(null, originalInfo);
+                JLogger.setLoggerEnable(originalLogging);
+                engine.setAutoReconnectEnabled(true);
+                engine.setDefaultRequestTimeoutMs(5000L);
+            }
+            check(serverError.get() == null && !server.isAlive(), "Login EOF fixture failed: " + serverError.get());
+        }
+    }
+
+    @org.junit.Test
+    public void testSdkInitRegistersForegroundProbeAndStopIgnoresBlockedReceivers() throws Exception {
+        android.app.Application app = new android.app.Application();
+        android.app.Activity activity = new android.app.Activity(app);
+        JCoreTcpEngine engine = JCoreTcpEngine.getInstance();
+        Field appContext = JCoreStorage.class.getDeclaredField("sAppContext");
+        appContext.setAccessible(true);
+        Object previousContext = appContext.get(null);
+        appContext.set(null, app);
+        Field registered = cn.jpush.android.local.ActivityLifeCallBack.class.getDeclaredField("registered");
+        registered.setAccessible(true);
+        boolean previouslyRegistered = registered.getBoolean(null);
+        registered.setBoolean(null, false);
+        prepareResumeRaceFixture(app, engine, "foreground-probe-fixture");
+
+        CountDownLatch initialHeartbeat = new CountDownLatch(1);
+        CountDownLatch foregroundDuringLogin = new CountDownLatch(1);
+        CountDownLatch foregroundHeartbeat = new CountDownLatch(1);
+        CountDownLatch connected = new CountDownLatch(1);
+        CountDownLatch disconnectEntered = new CountDownLatch(1);
+        CountDownLatch releaseDisconnect = new CountDownLatch(1);
+        CountDownLatch socketClosed = new CountDownLatch(1);
+        AtomicReference<Throwable> serverError = new AtomicReference<>();
+        JPushMessageReceiver receiver = new JPushMessageReceiver() {
+            @Override
+            public void onConnected(Context context, boolean connectedState) {
+                if (connectedState) {
+                    connected.countDown();
+                } else if (connected.getCount() == 0) {
+                    disconnectEntered.countDown();
+                    try { releaseDisconnect.await(2500L, TimeUnit.MILLISECONDS); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                }
+            }
+        };
+        ActionHelper.getInstance().registerReceiver(receiver);
+        try (ServerSocket listener = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            listener.setSoTimeout(4000);
+            Thread server = new Thread(() -> {
+                try (Socket socket = listener.accept()) {
+                    socket.setSoTimeout(3000);
+                    InputStream in = socket.getInputStream();
+                    JCoreWireCodec.DecodedFrame login = JCoreWireCodec.readClientFrameFromStream(in, RESUME_FIXTURE_UID);
+                    check(login != null && login.command == JCoreWireCodec.CMD_LOGIN, "Expected Login");
+                    writeLoopbackAck(socket, login, RESUME_FIXTURE_UID, 8820, 0,
+                        JCoreWireCodec.buildLoginResponsePayload(8820, 520, "", 1700000000));
+                    JCoreWireCodec.DecodedFrame first = JCoreWireCodec.readClientFrameFromStream(in, RESUME_FIXTURE_UID);
+                    check(first != null && first.command == JCoreWireCodec.CMD_HEARTBEAT, "Expected initial heartbeat");
+                    initialHeartbeat.countDown();
+                    check(foregroundDuringLogin.await(3000L, TimeUnit.MILLISECONDS), "Foreground callback not exercised");
+                    socket.setSoTimeout(150);
+                    try {
+                        in.read();
+                        throw new AssertionError("Foreground must not send another frame during initial heartbeat");
+                    } catch (java.net.SocketTimeoutException expectedQuiet) {
+                        socket.getOutputStream().write(JCoreWireCodec.encodeResponseFrame(19, 8, 0, 0,
+                            RESUME_FIXTURE_UID, 0, new byte[0]));
+                    }
+                    socket.setSoTimeout(3000);
+                    JCoreWireCodec.DecodedFrame probe = JCoreWireCodec.readClientFrameFromStream(in, RESUME_FIXTURE_UID);
+                    check(probe != null && probe.command == JCoreWireCodec.CMD_HEARTBEAT && probe.sessionId == 8820,
+                        "Foreground must probe the ready socket with its session ID");
+                    writeLoopbackAck(socket, probe, RESUME_FIXTURE_UID, 8820, 0, new byte[0]);
+                    foregroundHeartbeat.countDown();
+                    JCoreWireCodec.DecodedFrame stop = JCoreWireCodec.readClientFrameFromStream(in, RESUME_FIXTURE_UID);
+                    check(stop == null || stop.command == JCoreWireCodec.CMD_PUSH_CTRL, "Unexpected request during stop");
+                    if (stop != null) check(in.read() == -1, "Socket must close after stop control");
+                    socketClosed.countDown();
+                } catch (Throwable failure) {
+                    serverError.set(failure);
+                }
+            }, "test-foreground-lifecycle");
+            server.setDaemon(true);
+            server.start();
+            try {
+                engine.setCustomEndpoint("127.0.0.1", listener.getLocalPort());
+                JPushInterface.init(app);
+                JPushInterface.init(app);
+                check(app.registeredActivityCallbacks() == 1, "SDK init must register one process-wide lifecycle callback");
+                check(initialHeartbeat.await(3000L, TimeUnit.MILLISECONDS), "Initial heartbeat missing: " + serverError.get());
+                app.startActivityForTest(activity);
+                foregroundDuringLogin.countDown();
+                check(engine.awaitHandshake(3000L) && engine.isLoggedIn(), "Zero-RID initial heartbeat must finish");
+                app.stopActivityForTest(activity);
+                app.startActivityForTest(activity);
+                check(foregroundHeartbeat.await(3000L, TimeUnit.MILLISECONDS), "Lifecycle foreground probe missing: " + serverError.get());
+                check(connected.await(3000L, TimeUnit.MILLISECONDS), "Initial connection event missing");
+                JPushInterface.stopPush(app);
+                check(disconnectEntered.await(1000L, TimeUnit.MILLISECONDS), "Disconnect callback did not block as expected");
+                check(socketClosed.await(750L, TimeUnit.MILLISECONDS), "Blocked disconnect callback delayed socket shutdown");
+            } finally {
+                releaseDisconnect.countDown();
+                engine.stop(app);
+                server.join(3500L);
+            }
+            check(serverError.get() == null && !server.isAlive(), "Foreground/stop fixture failed: " + serverError.get());
+        } finally {
+            app.stopActivityForTest(activity);
+            ActionHelper.getInstance().unregisterReceiver(receiver);
+            JCoreStorage.setPushStopped(app, false);
+            engine.setAutoReconnectEnabled(true);
+            engine.setDefaultRequestTimeoutMs(5000L);
+            registered.setBoolean(null, previouslyRegistered);
+            appContext.set(null, previousContext);
         }
     }
 
@@ -2670,7 +2908,8 @@ public final class SdkHostRegressionTest {
                     try (Socket socket1 = listener.accept()) {
                         socket1.setSoTimeout(3000);
                         JCoreWireCodec.DecodedFrame login1 = JCoreWireCodec.readClientFrameFromStream(socket1.getInputStream(), 870001L);
-                        check(login1 != null && login1.command == JCoreWireCodec.CMD_LOGIN, "Expected fast login on connection #1");
+                        check(login1 != null && login1.command == JCoreWireCodec.CMD_LOGIN && login1.sessionId == 0,
+                            "Expected fast login with sessionId=0 on connection #1");
                         writeLoopbackAck(socket1, login1, 870001L, 8701, 0, JCoreWireCodec.buildLoginResponsePayload(8701, 520, "", 1700000000));
 
                         JCoreWireCodec.DecodedFrame initialHb = JCoreWireCodec.readClientFrameFromStream(socket1.getInputStream(), 870001L);
@@ -2724,7 +2963,8 @@ public final class SdkHostRegressionTest {
                     try (Socket socket2 = listener.accept()) {
                         socket2.setSoTimeout(3000);
                         JCoreWireCodec.DecodedFrame login2 = JCoreWireCodec.readClientFrameFromStream(socket2.getInputStream(), 870001L);
-                        check(login2 != null && login2.command == JCoreWireCodec.CMD_LOGIN, "Expected fast login on connection #2");
+                        check(login2 != null && login2.command == JCoreWireCodec.CMD_LOGIN && login2.sessionId == 0,
+                            "Expected fast login with sessionId=0 on connection #2");
                         writeLoopbackAck(socket2, login2, 870001L, 8702, 0, JCoreWireCodec.buildLoginResponsePayload(8702, 520, "", 1700000001));
 
                         JCoreWireCodec.DecodedFrame hb2 = JCoreWireCodec.readClientFrameFromStream(socket2.getInputStream(), 870001L);
@@ -2761,8 +3001,8 @@ public final class SdkHostRegressionTest {
                         try (Socket socket3 = listener.accept()) {
                             socket3.setSoTimeout(3000);
                             JCoreWireCodec.DecodedFrame login3 = JCoreWireCodec.readClientFrameFromStream(socket3.getInputStream(), 870001L);
-                            check(login3 != null && login3.command == JCoreWireCodec.CMD_LOGIN,
-                                "Expected fast login on connection #3 after heartbeat timeout");
+                            check(login3 != null && login3.command == JCoreWireCodec.CMD_LOGIN && login3.sessionId == 0,
+                                "Expected fast login with sessionId=0 on connection #3 after heartbeat timeout");
                             writeLoopbackAck(socket3, login3, 870001L, 8703, 0, JCoreWireCodec.buildLoginResponsePayload(8703, 520, "", 1700000002));
                             reconnectedAfterHbTimeout.countDown();
                         }
@@ -2824,6 +3064,13 @@ public final class SdkHostRegressionTest {
                     "Engine must auto-reconnect when periodic heartbeat ACK times out");
                 check(com.margelo.nitro.nativelogger.OneKeyLog.getCapturedLogs().toString().contains("TCP heartbeat timed out, scheduling reconnect"),
                     "OneKeyLog must record WARN when periodic heartbeat ACK times out");
+                byte[] encodedLoginWithStaleSid = JCoreWireCodec.encodeClientFrame(
+                    JCoreWireCodec.CMD_LOGIN, JCoreWireCodec.VER_LOGIN, JCoreWireCodec.ALG_AES_CBC, 0,
+                    99L, 46453, 870001L, JCoreWireCodec.buildLoginPayload("hb-password", "hb-ack-and-resume-noop", "hb-device", "US")
+                );
+                JCoreWireCodec.DecodedFrame decodedLoginWithStaleSid = JCoreWireCodec.decodeClientFrame(encodedLoginWithStaleSid, 870001L);
+                check(decodedLoginWithStaleSid != null && decodedLoginWithStaleSid.sessionId == 0,
+                    "encodeClientFrame must force sessionId=0 on CMD_LOGIN frames");
             } finally {
                 engine.stop(context);
                 server.join(3000L);
@@ -2839,6 +3086,189 @@ public final class SdkHostRegressionTest {
     private static final long RESUME_FIXTURE_UID = 880001L;
     private static final String PENDING_RESUME_APP_KEY = "pending_push_resume_app_key";
     private static volatile Runnable resumeLogBarrier;
+
+    private static void acknowledgeRegistration(Socket socket, long uid, String password, String id) throws Exception {
+        JCoreWireCodec.DecodedFrame register = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), 0L);
+        check(register != null && register.command == JCoreWireCodec.CMD_REGISTER, "Expected a fresh registration");
+        writeLoopbackAck(socket, register, uid, 0, 0, JCoreWireCodec.buildRegisterResponsePayload(uid, password, id));
+    }
+
+    private static SharedPreferences fixturePreferences(Map<String, Object> values) {
+        ClassLoader loader = SdkHostRegressionTest.class.getClassLoader();
+        return (SharedPreferences) Proxy.newProxyInstance(loader, new Class<?>[] {SharedPreferences.class},
+            (pref, method, args) -> {
+                if ("edit".equals(method.getName())) {
+                    Map<String, Object> pending = new LinkedHashMap<>();
+                    return Proxy.newProxyInstance(loader, new Class<?>[] {SharedPreferences.Editor.class},
+                        (editor, operation, fields) -> {
+                            if (operation.getName().startsWith("put")) {
+                                pending.put((String) fields[0], fields[1]);
+                                return editor;
+                            }
+                            if ("remove".equals(operation.getName())) {
+                                pending.put((String) fields[0], null);
+                                return editor;
+                            }
+                            if ("apply".equals(operation.getName())) {
+                                pending.forEach((key, value) -> {
+                                    if (value == null) values.remove(key);
+                                    else values.put(key, value);
+                                });
+                            }
+                            return null;
+                        });
+                }
+                return values.getOrDefault(args[0], args[1]);
+            });
+    }
+
+    @org.junit.Test
+    @SuppressWarnings("unchecked")
+    public void testUpgradePrefersOriginalRegistrationAndRetiresRejectedSession() throws Exception {
+        final String legacyAppKey = "f00000000000000000000001";
+        final long legacyUid = 900345678L;
+        final String legacyId = "synthetic-android-legacy-rid";
+        final String legacyPassword = "synthetic-android-legacy-password";
+        final long sourceUid = 900345679L;
+        final String sourceId = "synthetic-android-source-rid";
+        final String sourcePassword = "synthetic-android-source-password";
+        final long freshUid = 900345680L;
+        final String freshId = "synthetic-android-fresh-rid";
+        final String freshPassword = "synthetic-android-fresh-password";
+        Field contextField = JCoreStorage.class.getDeclaredField("sAppContext");
+        contextField.setAccessible(true);
+        Field cacheField = JCoreStorage.class.getDeclaredField("MEMORY_FALLBACK");
+        cacheField.setAccessible(true);
+        Field checkedField = JCoreStorage.class.getDeclaredField("lastLegacyRegistrationCheck");
+        checkedField.setAccessible(true);
+        Map<String, Object> cache = (Map<String, Object>) cacheField.get(null);
+        Map<String, Object> originalCache = new LinkedHashMap<>(cache);
+        Object originalContext = contextField.get(null);
+        Object originalChecked = checkedField.get(null);
+        JCoreTcpEngine engine = JCoreTcpEngine.getInstance();
+        try {
+            for (String scenario : Arrays.asList("legacy only", "both", "source only", "different AppKey", "corrupt", "fresh", "rejected")) {
+                boolean hasLegacy = !"source only".equals(scenario) && !"fresh".equals(scenario);
+                boolean hasSource = Arrays.asList("both", "source only", "different AppKey", "rejected").contains(scenario);
+                boolean migrate = Arrays.asList("legacy only", "both", "rejected").contains(scenario);
+                boolean rejected = "rejected".equals(scenario);
+                String appKey = "different AppKey".equals(scenario) ? "f00000000000000000000002" : legacyAppKey.toUpperCase(java.util.Locale.ROOT);
+                Map<String, Object> source = Collections.synchronizedMap(new LinkedHashMap<>());
+                source.put("app_key", appKey);
+                if (hasSource) {
+                    source.put("uid", sourceUid);
+                    source.put("registration_id", sourceId);
+                    source.put("password", sourcePassword);
+                    source.put("server_registered", true);
+                }
+                Map<String, Object> config = new LinkedHashMap<>();
+                Map<String, Object> profile = new LinkedHashMap<>();
+                if (hasLegacy) {
+                    // These synthetic ciphertexts were emitted by the original JCore 5.2.0 JAR on Android.
+                    config.put("device_config_appkey_n", "ApohZpKZpp3X7DVjOF0qUqd1ivrAqUHLHOUXgVxQlCY=");
+                    profile.put("key_uid_e", "ikdrMchNpwHN6H/2Wtp8kQ==");
+                    profile.put("key_rid_e", "bGBUqVLOtMv+GUnmnhaebd1N3BuI1P/5/cojjfNfHPY=");
+                    profile.put("key_ww", "corrupt".equals(scenario) ? "%INVALID%" :
+                        "bGBUqVLOtMv+GUnmnhaebVza3Lxz4jwcmEvklr5KhZSuDjN88OHwVOYxzPkY8kI2");
+                }
+                Map<String, Object> originalProfile = new LinkedHashMap<>(profile);
+                Map<String, SharedPreferences> prefs = new LinkedHashMap<>();
+                prefs.put("cn.jiguang.sdk.clean.prefs", fixturePreferences(source));
+                prefs.put("cn.jiguang.sdk.user.profile", fixturePreferences(profile));
+                prefs.put("cn.jpush.preferences.v2", fixturePreferences(config));
+                Context context = new Context() {
+                    @Override public SharedPreferences getSharedPreferences(String name, int mode) { return prefs.get(name); }
+                };
+                engine.stop(context);
+                cache.clear();
+                contextField.set(null, context);
+                checkedField.set(null, "");
+                engine.setAutoReconnectEnabled(false);
+                engine.setDefaultRequestTimeoutMs(1500L);
+                AtomicReference<Throwable> serverError = new AtomicReference<>();
+                CountDownLatch finish = new CountDownLatch(1);
+                try (ServerSocket listener = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+                    listener.setSoTimeout(3000);
+                    Thread server = new Thread(() -> {
+                        try (Socket socket = listener.accept()) {
+                            socket.setSoTimeout(3000);
+                            if (!migrate && !hasSource) acknowledgeRegistration(socket, freshUid, freshPassword, freshId);
+                            long firstUid = migrate ? legacyUid : hasSource ? sourceUid : freshUid;
+                            String firstPassword = migrate ? legacyPassword : hasSource ? sourcePassword : freshPassword;
+                            JCoreWireCodec.DecodedFrame login = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), firstUid);
+                            check(login != null && login.command == JCoreWireCodec.CMD_LOGIN && login.uid == firstUid,
+                                scenario + " must log in with the selected UID");
+                            JCoreWireCodec.LoginRequest payload = JCoreWireCodec.parseLoginRequest(login.body);
+                            check(payload != null && JCoreCrypto.md5Hex(firstPassword).equals(payload.passwordMd5)
+                                && appKey.equals(payload.appKey), scenario + " must send the matching password and AppKey");
+                            long uid = firstUid;
+                            if (rejected) {
+                                writeLoopbackAck(socket, login, firstUid, 0, 108, new byte[0]);
+                                acknowledgeRegistration(socket, freshUid, freshPassword, freshId);
+                                uid = freshUid;
+                                login = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), freshUid);
+                                check(login != null && login.command == JCoreWireCodec.CMD_LOGIN && login.uid == freshUid,
+                                    "Re-registration must be followed by Login with the replacement UID");
+                            }
+                            writeLoopbackAck(socket, login, uid, 8901, 0, JCoreWireCodec.buildLoginResponsePayload(8901, 520, "", 1700000000));
+                            JCoreWireCodec.DecodedFrame heartbeat = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), uid);
+                            check(heartbeat != null && heartbeat.command == JCoreWireCodec.CMD_HEARTBEAT, "Expected initial heartbeat");
+                            writeLoopbackAck(socket, heartbeat, uid, 8901, 0, new byte[0]);
+                            check(finish.await(3000L, TimeUnit.MILLISECONDS), "Upgrade fixture did not finish");
+                        } catch (Throwable error) { serverError.set(error); }
+                    }, "test-registration-upgrade");
+                    server.setDaemon(true);
+                    server.start();
+                    try {
+                        engine.setCustomEndpoint("127.0.0.1", listener.getLocalPort());
+                        JPushInterface.init(context);
+                        if (migrate && !rejected) check(legacyId.equals(JPushInterface.getRegistrationID(context)),
+                            "Initialized host must see the legacy ID before login");
+                        check(engine.awaitHandshake(3000L) && engine.isLoggedIn(), scenario + " must login: " + serverError.get());
+                        String expectedId = rejected || (!migrate && !hasSource) ? freshId : migrate ? legacyId : sourceId;
+                        check(expectedId.equals(JPushInterface.getRegistrationID(context)), scenario + " selected the wrong public ID");
+                        check(expectedId.equals(source.get("registration_id")) && Boolean.TRUE.equals(source.get("server_registered")),
+                            scenario + " must persist the selected ID and registered flag");
+                        check(profile.equals(originalProfile), "Legacy profile must be read-only");
+                        if ("both".equals(scenario)) {
+                            engine.stop(context);
+                            String oldDeviceId = JCoreStorage.getDeviceId(context);
+                            JCoreStorage.setAppKey(context, "f00000000000000000000002");
+                            check(JPushInterface.getRegistrationID(context).isEmpty()
+                                && !oldDeviceId.equals(JCoreStorage.getDeviceId(context)), "AppKey B must start with its own device identity");
+                            JCoreStorage.setAppKey(context, appKey);
+                            cache.clear();
+                            JCoreStorage.migrateLegacyRegistrationIfNeeded(context);
+                            check(JCoreStorage.isServerRegistered(context) && JCoreStorage.getUid(context) == legacyUid
+                                && legacyPassword.equals(JCoreStorage.getPassword(context))
+                                && legacyId.equals(JPushInterface.getRegistrationID(context))
+                                && oldDeviceId.equals(JCoreStorage.getDeviceId(context)),
+                                "Switching back after imported Login must restore the complete registration and device ID from disk");
+                        }
+                        if (rejected) {
+                            engine.stop(context);
+                            cache.clear();
+                            checkedField.set(null, "");
+                            JCoreStorage.migrateLegacyRegistrationIfNeeded(context);
+                            check(freshId.equals(JPushInterface.getRegistrationID(context)), "Restart must not restore a rejected legacy ID");
+                        }
+                    } finally {
+                        finish.countDown();
+                        engine.stop(context);
+                        server.join(3500L);
+                    }
+                    check(serverError.get() == null && !server.isAlive(), scenario + " server failed: " + serverError.get());
+                }
+            }
+        } finally {
+            engine.setAutoReconnectEnabled(true);
+            engine.setDefaultRequestTimeoutMs(5000L);
+            cache.clear();
+            cache.putAll(originalCache);
+            contextField.set(null, originalContext);
+            checkedField.set(null, originalChecked);
+        }
+    }
 
     public static void recordResumeFixtureLog(String tag, String message) {
         Runnable barrier = resumeLogBarrier;
@@ -2872,8 +3302,10 @@ public final class SdkHostRegressionTest {
     @SuppressWarnings("unchecked")
     public void testColdAppKeyReadCannotOverwriteAnExplicitKey() throws Exception {
         String appKeyPref = "app_key";
+        String deviceIdPref = "device_id";
         String explicitKey = "new-explicit-key";
         AtomicReference<String> persistedKey = new AtomicReference<>("old-persisted-key");
+        AtomicReference<String> persistedDeviceId = new AtomicReference<>("old-device-id");
         CountDownLatch oldRead = new CountDownLatch(1);
         CountDownLatch releaseOldRead = new CountDownLatch(1);
         ClassLoader loader = getClass().getClassLoader();
@@ -2881,6 +3313,10 @@ public final class SdkHostRegressionTest {
             new Class<?>[] {SharedPreferences.Editor.class}, (self, method, args) -> {
                 if ("putString".equals(method.getName())) {
                     if (appKeyPref.equals(args[0])) persistedKey.set((String) args[1]);
+                    return self;
+                }
+                if ("remove".equals(method.getName()) && deviceIdPref.equals(args[0])) {
+                    persistedDeviceId.set(null);
                     return self;
                 }
                 return null;
@@ -2904,6 +3340,7 @@ public final class SdkHostRegressionTest {
         Map<String, Object> cache = (Map<String, Object>) cacheField.get(null);
         Object originalContext = appContextField.get(null);
         Object originalAppKey = cache.remove(appKeyPref);
+        Object originalDeviceId = cache.put(deviceIdPref, persistedDeviceId.get());
         Object originalPendingKey = cache.remove(PENDING_RESUME_APP_KEY);
         appContextField.set(null, context);
         Thread getter = new Thread(() -> JCoreStorage.getAppKey(context), "test-cold-app-key-reader");
@@ -2922,12 +3359,15 @@ public final class SdkHostRegressionTest {
             check(!getter.isAlive() && !setter.isAlive(), "Concurrent AppKey operations must finish");
             check(explicitKey.equals(persistedKey.get()), "Explicit AppKey must be persisted");
             check(explicitKey.equals(JCoreStorage.getAppKey(context)), "An old cold read must not replace the explicit AppKey in memory");
+            check(persistedDeviceId.get() == null && !cache.containsKey(deviceIdPref),
+                "Changing AppKey must clear the device ID in preferences and memory");
         } finally {
             releaseOldRead.countDown();
             getter.join(3000L);
             setter.join(3000L);
             appContextField.set(null, originalContext);
             if (originalAppKey == null) cache.remove(appKeyPref); else cache.put(appKeyPref, originalAppKey);
+            if (originalDeviceId == null) cache.remove(deviceIdPref); else cache.put(deviceIdPref, originalDeviceId);
             if (originalPendingKey == null) cache.remove(PENDING_RESUME_APP_KEY); else cache.put(PENDING_RESUME_APP_KEY, originalPendingKey);
         }
     }
@@ -3212,6 +3652,8 @@ public final class SdkHostRegressionTest {
                         check(old.getInputStream().read() == -1, "Old connection must close without sending resume");
                     }
                     try (Socket replacement = listener.accept()) {
+                        replacement.setSoTimeout(3000);
+                        acknowledgeRegistration(replacement, RESUME_FIXTURE_UID, "resume-password", "resume-new-rid");
                         acknowledgeResumeFixtureLogin(replacement, 8812);
                         JCoreWireCodec.DecodedFrame request =
                             JCoreWireCodec.readClientFrameFromStream(replacement.getInputStream(), RESUME_FIXTURE_UID);
@@ -3284,6 +3726,267 @@ public final class SdkHostRegressionTest {
     }
 
     @org.junit.Test
+    public void testLoginSdkVerParityAndDownlinkMsgType4Filtering() throws Exception {
+        final Context context = new Context();
+        final JCoreTcpEngine engine = JCoreTcpEngine.getInstance();
+        prepareResumeRaceFixture(context, engine, "login-parity-app-key");
+        JCoreStorage.updateRegistration(context, 88971093104L, "parity_pw", "100d8559081eb0a0367", "parity_dev");
+        JCoreStorage.setServerRegistered(context, true);
+
+        final List<String> customMessageIds = new CopyOnWriteArrayList<>();
+        final CountDownLatch validCustomReceived = new CountDownLatch(2);
+        final CountDownLatch allReceiptsSeen = new CountDownLatch(4);
+        final CountDownLatch thirdTokenAcked = new CountDownLatch(3);
+        final AtomicInteger thirdTokenCode = new AtomicInteger(-1);
+        final AtomicReference<JCoreWireCodec.MessageAck> msgType2AckRef =
+            new AtomicReference<JCoreWireCodec.MessageAck>();
+        final AtomicReference<Throwable> serverError = new AtomicReference<Throwable>();
+        final CountDownLatch finish = new CountDownLatch(1);
+
+        JPushMessageReceiver receiver = new JPushMessageReceiver() {
+            @Override
+            public void onMessage(Context ctx, CustomMessage customMessage) {
+                if (customMessage != null) {
+                    customMessageIds.add(customMessage.messageId);
+                    if ("777002".equals(customMessage.messageId) || "777004".equals(customMessage.messageId)) {
+                        validCustomReceived.countDown();
+                    }
+                }
+            }
+
+            @Override
+            public void onCommandResult(Context ctx, CmdMessage cmdMessage) {
+                if (cmdMessage != null && cmdMessage.cmd == 10000) {
+                    thirdTokenCode.set(cmdMessage.errorCode);
+                    thirdTokenAcked.countDown();
+                }
+            }
+        };
+        ActionHelper.getInstance().registerReceiver(receiver);
+
+        try (ServerSocket listener = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+            listener.setSoTimeout(4000);
+            Thread server = new Thread(() -> {
+                try {
+                    try (Socket socket = listener.accept()) {
+                        socket.setSoTimeout(3000);
+                        InputStream in = socket.getInputStream();
+                        OutputStream out = socket.getOutputStream();
+
+                        long uid = 88971093104L;
+                        JCoreWireCodec.DecodedFrame login = readParityLogin(in, uid);
+                        ByteArrayOutputStream initialFrames = new ByteArrayOutputStream();
+                        initialFrames.write(JCoreWireCodec.encodeResponseFrame(
+                            JCoreWireCodec.CMD_LOGIN, JCoreWireCodec.VER_LOGIN, login.requestId, 55215, uid, 0,
+                            JCoreWireCodec.buildLoginResponsePayload(55215, 1, "", 1700000000)));
+                        initialFrames.write(parityPush(uid, 10000L, 4, 999999L, "pkg\napp-key"));
+                        initialFrames.write(parityPush(uid, 10001L, 2, 777002L,
+                            "pkg\napp-key\n{\"_j_data_\":\"jdata_ext_01\",\"message\":\"real_payload\"}"));
+                        initialFrames.write(parityPush(uid, 10002L, 2, 777003L, "{}"));
+                        initialFrames.write(parityPush(uid, 10003L, 4, 777004L,
+                            "pkg\napp-key\n{\n\"extras\":{\"route\":\"test\"}\n}\n"));
+                        out.write(initialFrames.toByteArray());
+                        out.flush();
+
+                        int[] types = {4, 2, 2, 4};
+                        long[] ids = {999999L, 777002L, 777003L, 777004L};
+                        boolean[] receiptsSeen = new boolean[ids.length];
+                        int tokenBinds = 0;
+                        JCoreWireCodec.DecodedFrame clientFrame;
+                        while ((clientFrame = JCoreWireCodec.readClientFrameFromStream(in, 88971093104L)) != null) {
+                            if (clientFrame.command == JCoreWireCodec.CMD_MESSAGE_ACK) {
+                                JCoreWireCodec.MessageAck ack = JCoreWireCodec.parseMessageAck(clientFrame);
+                                long index = clientFrame.requestId - 10000L;
+                                check(clientFrame.sessionId == 55215 && index >= 0 && index < ids.length,
+                                    "A push behind the Login ACK must use the newly negotiated session ID");
+                                int i = (int) index;
+                                check(ack != null && ack.messageType == types[i] && ack.messageId == ids[i] && !receiptsSeen[i],
+                                    "Expected exactly one matching ACK for each push");
+                                receiptsSeen[i] = true;
+                                if (i == 1) msgType2AckRef.set(ack);
+                                allReceiptsSeen.countDown();
+                            } else if (clientFrame.command == JCoreWireCodec.CMD_HEARTBEAT) {
+                                check(clientFrame.sessionId == 55215, "Initial heartbeat must use the new session ID");
+                                writeLoopbackAck(socket, clientFrame, uid, 55215, 0, new byte[0]);
+                            } else {
+                                JCoreWireCodec.DeviceTokenPayload token = JCoreWireCodec.parseDeviceTokenPayload(clientFrame.body);
+                                check(clientFrame.command == JCoreWireCodec.CMD_THIRD_TOKEN
+                                    && clientFrame.version == JCoreWireCodec.VER_THIRD_TOKEN
+                                    && clientFrame.body.length == 146 && token != null && token.platform == 8 && !token.unbind
+                                    && CLOUD_FIXTURE_TOKEN.equals(token.token), "Third-token bind bytes do not match the expected payload");
+                                tokenBinds++;
+                                writeLoopbackAck(socket, clientFrame, 88971093104L, 55215, 0, new byte[0]);
+                            }
+                        }
+                        check(tokenBinds == 3, "Expected three matching third-token bind requests");
+                    }
+                    try (Socket second = listener.accept()) {
+                        second.setSoTimeout(3000);
+                        acknowledgeParityLogin(second, 55216);
+                        check(finish.await(3000L, TimeUnit.MILLISECONDS), "Fast-Login fixture did not finish");
+                    }
+                } catch (Throwable error) {
+                    serverError.set(error);
+                }
+            }, "test-login-parity-and-msgtype4");
+            server.setDaemon(true);
+            server.start();
+
+            try {
+                engine.setCustomEndpoint("127.0.0.1", listener.getLocalPort());
+                engine.start(context);
+                check(engine.awaitHandshake(3000L) && engine.isLoggedIn(), "Login parity handshake must succeed");
+                for (int i = 0; i < 3; i++) {
+                    ActionHelper.getInstance().setThirdTokenWithCallBack(context, CLOUD_FIXTURE_TOKEN, (byte) 8, false);
+                }
+                check(allReceiptsSeen.await(3000L, TimeUnit.MILLISECONDS), "All four pushes must be ACKed on wire: " + serverError.get());
+                check(msgType2AckRef.get() != null && "jdata_ext_01".equals(msgType2AckRef.get().extData),
+                    "CMD_MESSAGE_ACK must echo _j_data_ in extData");
+                check(validCustomReceived.await(3000L, TimeUnit.MILLISECONDS), "Both payload-bearing custom messages must be delivered");
+                check(customMessageIds.equals(Arrays.asList("777002", "777004")),
+                    "Only the message and extras-only push may dispatch: " + customMessageIds);
+                check(thirdTokenAcked.await(3000L, TimeUnit.MILLISECONDS) && thirdTokenCode.get() == 0,
+                    "CMD_THIRD_TOKEN must succeed with code=0 and keep TCP connection open");
+                check(CLOUD_FIXTURE_TOKEN.equals(JCoreStorage.getThirdToken(context, (byte) 8)),
+                    "Only an acknowledged bind must persist the token");
+                check(engine.isLoggedIn(), "Connection must remain logged in after CMD_THIRD_TOKEN");
+                engine.triggerReconnectNow(context);
+                check(engine.awaitHandshake(3000L) && engine.isLoggedIn() && engine.getSessionId() == 55216,
+                    "Fast-Login must complete and own the second session");
+            } finally {
+                finish.countDown();
+                JCoreStorage.saveThirdToken(context, (byte) 8, "");
+                ActionHelper.getInstance().unregisterReceiver(receiver);
+                engine.stop(context);
+                server.join(3000L);
+            }
+            check(serverError.get() == null, "Login parity server error: " + serverError.get());
+        }
+    }
+
+    private static byte[] parityPush(long uid, long rid, int type, long messageId, String content) {
+        return JCoreWireCodec.encodeServerFrame(JCoreWireCodec.CMD_PUSH_MESSAGE, 1, JCoreWireCodec.ALG_AES_CBC,
+            0, rid, uid, 0, JCoreWireCodec.buildPushMessagePayload((byte) type, messageId, content));
+    }
+
+    private static JCoreWireCodec.DecodedFrame readParityLogin(InputStream in, long uid) throws Exception {
+        JCoreWireCodec.DecodedFrame frame = JCoreWireCodec.readClientFrameFromStream(in, uid);
+        check(frame != null && frame.uid == uid && frame.command == JCoreWireCodec.CMD_LOGIN
+            && frame.version == JCoreWireCodec.VER_LOGIN && frame.sessionId == 0, "Expected Fast-Login with a zero header session ID");
+        JCoreWireCodec.LoginRequest login = JCoreWireCodec.parseLoginRequest(frame.body);
+        check(login != null && "328192|329984".equals(login.sdkVerInfo) && "4|64".equals(login.gSdkTypeInfo)
+            && login.romPlatformMask == 0, "Both sessions must advertise packed SDK versions and no FCM capability on TCP-only hosts");
+        return frame;
+    }
+
+    private static void acknowledgeParityLogin(Socket socket, int sessionId) throws Exception {
+        long uid = 88971093104L;
+        InputStream in = socket.getInputStream();
+        JCoreWireCodec.DecodedFrame frame = readParityLogin(in, uid);
+        writeLoopbackAck(socket, frame, uid, sessionId, 0,
+            JCoreWireCodec.buildLoginResponsePayload(sessionId, 1, "", 1700000000));
+        JCoreWireCodec.DecodedFrame heartbeat = JCoreWireCodec.readClientFrameFromStream(in, uid);
+        check(heartbeat != null && heartbeat.command == JCoreWireCodec.CMD_HEARTBEAT && heartbeat.sessionId == sessionId,
+            "Expected initial heartbeat for the assigned session");
+        writeLoopbackAck(socket, heartbeat, uid, sessionId, 0, new byte[0]);
+    }
+
+    @org.junit.Test
+    public void liveEngineEndToEndLifecycle() throws Exception {
+        boolean enabled = "1".equals(System.getenv("JPUSH_LIVE_TESTS"));
+        org.junit.Assume.assumeTrue("External cloud handshake requires JPUSH_LIVE_TESTS=1", enabled);
+
+        final JCoreTcpEngine engine = JCoreTcpEngine.getInstance();
+        final JPushModuleReceiver receiver = new JPushModuleReceiver();
+        final List<String> receivedEvents = new CopyOnWriteArrayList<String>();
+        final CountDownLatch connectedLatch = new CountDownLatch(1);
+        final CountDownLatch thirdTokenLatch = new CountDownLatch(3);
+        int listenerId = 0;
+
+        try {
+            engine.stop(null);
+            engine.setCustomEndpoint("", 0);
+            engine.setCustomSisUrl("");
+            engine.setDefaultSisUdpEndpoint("s.jpush.cn", 19000);
+            engine.setTestConnectionEnabled(false);
+            engine.setAutoReconnectEnabled(false);
+            JCoreStorage.resetSisCache(null);
+            JCoreStorage.clearRegistration(null);
+            JCoreStorage.setPushStopped(null, false);
+            JCoreStorage.setCollectionAuth(null, true);
+            JCoreStorage.setAppKey(null, ReactNativeJpushProtocolTest.DEMO_TEST_APP_KEY);
+            JCoreStorage.setChannel(null, "developer-default");
+            JCoreStorage.saveThirdToken(null, (byte) 8, "");
+
+            ActionHelper.getInstance().clearRegisteredReceivers();
+            ActionHelper.getInstance().registerReceiver(receiver);
+            listenerId = JPushHelper.registerNitroListener(new JPushHelper.NitroEventListener() {
+                @Override
+                public void onEvent(String eventName, String payloadJson) {
+                    receivedEvents.add(eventName + ":" + payloadJson);
+                    if ("ConnectEvent".equals(eventName) && payloadJson.contains("true")) {
+                        connectedLatch.countDown();
+                    }
+                    if ("CommandEvent".equals(eventName) && payloadJson.contains("10000") && payloadJson.contains("\"commandResult\":0")) {
+                        thirdTokenLatch.countDown();
+                    }
+                }
+            });
+
+            Context testCtx = new Context();
+            AtomicInteger registrations = new AtomicInteger();
+            JPushMessageReceiver registerReceiver = new JPushMessageReceiver() {
+                @Override
+                public void onRegister(Context context, String registrationId) {
+                    registrations.incrementAndGet();
+                }
+            };
+            ActionHelper.getInstance().registerReceiver(registerReceiver);
+            try {
+                JPushInterface.resumePush(testCtx);
+                assertTrue("Live JCoreTcpEngine handshake must complete", engine.awaitHandshake(15000L));
+                assertTrue("Live JCoreTcpEngine must be logged in", engine.isLoggedIn());
+                assertTrue("ConnectEvent(true) must fire", connectedLatch.await(5000L, TimeUnit.MILLISECONDS));
+
+                // Simulate 3 concurrent 142-byte FCM token bindings after login (matching Android cold-start behavior)
+                ActionHelper.getInstance().setThirdTokenWithCallBack(testCtx, CLOUD_FIXTURE_TOKEN, (byte) 8, false);
+                ActionHelper.getInstance().setThirdTokenWithCallBack(testCtx, CLOUD_FIXTURE_TOKEN, (byte) 8, false);
+                ActionHelper.getInstance().setThirdTokenWithCallBack(testCtx, CLOUD_FIXTURE_TOKEN, (byte) 8, false);
+                assertTrue("All 3 CMD_THIRD_TOKEN callbacks must succeed with errorCode=0", thirdTokenLatch.await(10000L, TimeUnit.MILLISECONDS));
+                assertEquals("Third token must be saved on statusCode == 0", CLOUD_FIXTURE_TOKEN, JCoreStorage.getThirdToken(testCtx, (byte) 8));
+                assertTrue("TCP session must remain logged in after CMD_THIRD_TOKEN", engine.isLoggedIn());
+
+                long uid = JCoreStorage.getUid(testCtx);
+                String registrationId = JCoreStorage.getRegistrationId(testCtx);
+                assertEquals("Cold connection must register once", 1, registrations.get());
+                engine.triggerReconnectNow(testCtx);
+                assertTrue("Fast-Login reconnect handshake must complete", engine.awaitHandshake(15000L));
+                assertTrue("Fast-Login must succeed against live server", engine.isLoggedIn());
+                assertEquals("Fast-Login must skip Register", 1, registrations.get());
+                assertEquals(uid, JCoreStorage.getUid(testCtx));
+                assertEquals(registrationId, JCoreStorage.getRegistrationId(testCtx));
+
+                for (String ev : receivedEvents) {
+                    assertFalse("Must never emit spurious msgId=999999 CustomMessageEvent: " + ev, ev.contains("999999"));
+                    assertFalse("Must never emit CMD_THIRD_TOKEN 6002 timeout: " + ev, ev.contains("6002"));
+                }
+                System.out.println("Live JCoreTcpEngine register/login/third-token/fast-login lifecycle passed");
+            } finally {
+                ActionHelper.getInstance().unregisterReceiver(registerReceiver);
+            }
+        } finally {
+            if (listenerId > 0) {
+                JPushHelper.unregisterNitroListener(listenerId);
+            }
+            ActionHelper.getInstance().unregisterReceiver(receiver);
+            JCoreStorage.saveThirdToken(null, (byte) 8, "");
+            engine.stop(null);
+            engine.setAutoReconnectEnabled(true);
+            JCoreStorage.resetSisCache(null);
+            JCoreStorage.clearRegistration(null);
+        }
+    }
+    @org.junit.Test
     public void testSdkHostRegressions() throws Exception {
         testCryptoParity();
         testUdpSis10ByteAndAsymmetricTcpWireCodec();
@@ -3294,6 +3997,7 @@ public final class SdkHostRegressionTest {
         testAutoReconnectScheduleAndBinderSecurity();
         testStoppedInitAndRealLoginFcmRebind();
         testContentQueueInvalidation();
+        testLoginSdkVerParityAndDownlinkMsgType4Filtering();
 
     }
 }

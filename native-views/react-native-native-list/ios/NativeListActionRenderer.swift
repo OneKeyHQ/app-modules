@@ -47,15 +47,15 @@ final class NativeListActionCell: NativeListRendererCell {
         ? .bottom : .center
     let selector = item.data.string("presentation") == "accountSelector"
     let icon = item.data.dictionary("icon")
-    let descriptors =
-      item.data.dictionary("checkbox").map { checkbox -> [[String: Any]] in
-        var checkbox = checkbox
-        if checkbox["kind"] == nil { checkbox["kind"] = "checkbox" }
-        return [checkbox]
-      } ?? item.data.dictionaries("trailing")
+    let checkbox = item.data.dictionary("checkbox")
+    let trailing = item.data.dictionaries("trailing")
+    let descriptors = checkbox == nil ? trailing : trailing.filter { $0.string("kind") == "badge" }
+    let combinesCheckboxAndBadges = checkbox != nil && !descriptors.isEmpty
+    accessories.axis = combinesCheckboxAndBadges ? .horizontal : .vertical
+    accessories.alignment = combinesCheckboxAndBadges ? .center : .trailing
     accessories.bind(
       item, descriptors: descriptors, theme: theme, style: style, checkboxState: checkboxState,
-      fonts: fonts)
+      fonts: fonts, standaloneCheckbox: checkbox)
     let hp = CGFloat(style.double("horizontalPadding", default: layout == "table" ? 16 : 12))
     let vp = CGFloat(style.double("verticalPadding", default: 8))
     let end =
@@ -102,7 +102,8 @@ final class NativeListActionCell: NativeListRendererCell {
     _ item: NativeListItem,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String
   ) {
-    accessories.updateSelection(item, checkboxState: checkboxState)
+    accessories.updateSelection(
+      item, checkboxState: checkboxState, standaloneCheckbox: item.data.dictionary("checkbox"))
   }
   override func recycleContent() {
     visual.recycle()

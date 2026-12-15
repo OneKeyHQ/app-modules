@@ -114,6 +114,25 @@ static JCOREWireFrame *readSingleClientFrameOnServer(int clientFd) {
     return frames.firstObject;
 }
 
+static void assertEnvironment(NSData *body, NSUInteger offset, uint8_t expected) {
+    const uint8_t *bytes = body.bytes;
+    ASSERT_TRUE(body.length >= offset + 2 && bytes[offset] == expected && bytes[offset + 1] == expected,
+                "Unexpected buildType/apsType at offset %lu, expected %u in both fields",
+                (unsigned long)offset, expected);
+}
+
+static NSUInteger skipWireStrings(NSData *body, NSUInteger count) {
+    NSUInteger offset = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        ASSERT_TRUE(body.length >= offset + 2, "Missing wire string length");
+        const uint8_t *bytes = body.bytes;
+        NSUInteger length = ((NSUInteger)bytes[offset] << 8) | bytes[offset + 1];
+        offset += 2 + length;
+        ASSERT_TRUE(body.length >= offset, "Truncated wire string");
+    }
+    return offset;
+}
+
 static void testCryptoPrimitives(void) {
     NSString *seedKey0 = [JCORECrypto generateSeedKey:123456789ULL];
     NSString *seedKey0Again = [JCORECrypto seedKeyForSeed:123456789ULL];
@@ -214,8 +233,60 @@ static void testSisWireFormatAndUdpLoopback(void) {
     ASSERT_TRUE([parsedDict isKindOfClass:[NSDictionary class]], "UDP SIS packet parse failed");
     NSArray<JCORESisEndpoint *> *endpoints = [[JCORESisResolver shared] parseSisResponseDictionary:parsedDict];
     ASSERT_TRUE(endpoints.count == 3, "Expected 3 SIS endpoints, got %lu", (unsigned long)endpoints.count);
+    ASSERT_TRUE(!endpoints[2].useSSL, "Built-in Jiguang ssl_ips on port 7002 uses plain TCP");
+    NSArray<JCORESisEndpoint *> *customEndpoints =
+        [[JCORESisResolver shared] parseSisResponseDictionary:@{@"ssl_ips": @[@"gateway.example:8443", @"gateway.example:7002"]}
+                                                  customSis:YES];
+    ASSERT_TRUE(customEndpoints.count == 2 && customEndpoints[0].useSSL && customEndpoints[1].useSSL,
+                "Custom SIS ssl_ips must keep TLS on non-443 ports");
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *sslIpsKey = @"com.onekey.jcore.sis.ssl_ips";
+    NSString *sourceKey = @"com.onekey.jcore.sis.custom_ssl_ips";
+    id oldSslIps = [defaults objectForKey:sslIpsKey];
+    id oldSource = [defaults objectForKey:sourceKey];
+    [defaults setObject:@[@"gateway.example:7002"] forKey:sslIpsKey];
+    [defaults removeObjectForKey:sourceKey];
+    JCOREConfiguration *legacyCache = [[JCOREConfiguration alloc] init];
+    ASSERT_TRUE([legacyCache.sslIps isEqualToArray:@[@"gateway.example:7002"]] && legacyCache.cachedSslIpsRequireTls,
+                "An upgraded SSL cache with unknown provenance must preserve TLS");
+    [defaults setObject:@NO forKey:sourceKey];
+    ASSERT_TRUE(![[[JCOREConfiguration alloc] init] cachedSslIpsRequireTls],
+                "A known built-in cache may use the Jiguang plain TCP exceptions");
+    if (oldSslIps != nil) [defaults setObject:oldSslIps forKey:sslIpsKey];
+    else [defaults removeObjectForKey:sslIpsKey];
+    if (oldSource != nil) [defaults setObject:oldSource forKey:sourceKey];
+    else [defaults removeObjectForKey:sourceKey];
+
+    JCOREConfiguration *config = [JCOREConfiguration shared];
+    config.collectionAuthorized = YES;
+    config.pushStopped = NO;
+    [config addFailedIp:endpoints[2].addressString];
+    [config addFailedIp:@"198.51.100.2:7000"];
+    ASSERT_TRUE([config commitSisDictionary:parsedDict addresses:[endpoints valueForKey:@"addressString"] udpServer:nil
+                                  customSis:NO appKey:config.appKey policyGeneration:config.policyGeneration],
+                "Current SIS response should commit");
+    ASSERT_TRUE(![config.failedIps containsObject:endpoints[2].addressString] && [config.failedIps containsObject:@"198.51.100.2:7000"],
+                "Only refreshed endpoint failures should be removed");
+    [config addFailedIp:endpoints[2].addressString];
+    NSUInteger oldPolicy = config.policyGeneration;
+    config.collectionAuthorized = NO;
+    config.collectionAuthorized = YES;
+    ASSERT_TRUE(![config commitSisDictionary:parsedDict addresses:[endpoints valueForKey:@"addressString"] udpServer:nil
+                                   customSis:NO appKey:config.appKey policyGeneration:oldPolicy],
+                "Stale SIS response should not commit under the new policy");
+    ASSERT_TRUE([config.failedIps containsObject:endpoints[2].addressString], "Stale response erased a newer failure");
+
     ASSERT_TRUE([JCOREPersistence shared].certVer == 2 && [JCOREPersistence shared].dataReport == YES,
                 "SIS fields not persisted to JCOREPersistence");
+    NSDictionary *customResponse = @{@"ips": @[], @"ssl_ips": @[@"gateway.example:8443", @"gateway.example:7002"]};
+    ASSERT_TRUE([config commitSisDictionary:customResponse addresses:[customEndpoints valueForKey:@"addressString"]
+                                  udpServer:nil customSis:YES appKey:config.appKey policyGeneration:config.policyGeneration],
+                "Custom SIS response should commit");
+    NSArray<JCORESisEndpoint *> *cachedEndpoints = [[JCORESisResolver shared] defaultFallbackEndpoints];
+    ASSERT_TRUE(cachedEndpoints.count >= 2 && cachedEndpoints[0].port == 8443 && cachedEndpoints[0].useSSL &&
+                cachedEndpoints[1].port == 7002 && cachedEndpoints[1].useSSL,
+                "Cached custom SIS endpoints must keep their TLS policy");
 
     NSString *aesKey = [JCORECrypto httpSeedKeyWithOutSeed:NULL];
     NSString *authHeader = nil;
@@ -246,7 +317,7 @@ static void testSisWireFormatAndUdpLoopback(void) {
             NSData *reqData = [NSData dataWithBytes:buf length:(NSUInteger)n];
             NSDictionary *reqDict = [JCORESisResolver parseUdpSisPacket:reqData];
             if (reqDict != nil) {
-                NSData *respData = [JCORESisResolver assembleUdpSisPacketWithPayload:@{@"ssl_ips": @[@"127.0.0.1:28888"]}
+                NSData *respData = [JCORESisResolver assembleUdpSisPacketWithPayload:@{@"ssl_ips": @[@"127.0.0.1:8003"]}
                                                                                magic:'U'
                                                                                 seed:0x123456];
                 sendto(udpFd, respData.bytes, respData.length, 0, (struct sockaddr *)&clientAddr, clientLen);
@@ -266,8 +337,8 @@ static void testSisWireFormatAndUdpLoopback(void) {
     }];
     ASSERT_TRUE(dispatch_semaphore_wait(udpSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) == 0,
                 "UDP SIS loopback timed out");
-    ASSERT_TRUE(resolvedUdp.count == 1 && [resolvedUdp[0].host isEqualToString:@"127.0.0.1"] && resolvedUdp[0].port == 28888,
-                "UDP SIS loopback resolved unexpected endpoint");
+    ASSERT_TRUE(resolvedUdp.count == 1 && [resolvedUdp[0].host isEqualToString:@"127.0.0.1"] && resolvedUdp[0].port == 8003 && resolvedUdp[0].useSSL == NO,
+                "UDP SIS loopback resolved unexpected endpoint or wrongly enabled standard TLS on non-443 ssl_ips port");
 
     // Verify stale SIS cache fallback in resolveEndpointsWithCompletion: when all cached ips/ssl_ips are in failedIps
     int staleUdpFd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -323,6 +394,18 @@ static void testSisWireFormatAndUdpLoopback(void) {
 }
 
 static void testWireProtocolFraming(void) {
+    NSString *metadata = [@"" stringByPaddingToLength:10907 withString:@"界" startingAtIndex:0];
+    NSData *maximalAck = [JCOREWireProtocol buildMessageAckPayloadWithStatusCode:0 messageType:2 messageId:8 msgData:metadata];
+    NSData *oversizedAck = [JCOREWireProtocol buildMessageAckPayloadWithStatusCode:0 messageType:2 messageId:8
+                                                                         msgData:[metadata stringByAppendingString:@"界"]];
+    ASSERT_TRUE(maximalAck.length == 11 + 2 + 10907 * 3 && oversizedAck.length == 11,
+                "Receipt metadata must fit in the encrypted UTF-8 frame");
+    for (NSNumber *algorithm in @[@1, @2]) {
+        NSData *wire = [JCOREWireProtocol encodeClientFrameWithCommand:JCOREWireCommandMessageAck version:3 requestId:14
+                                                            sessionId:8 uid:909 algorithm:algorithm.unsignedCharValue bodyData:maximalAck];
+        ASSERT_TRUE(wire.length > 0 && wire.length <= 0x7FFF, "Largest receipt must fit in the 15-bit frame length");
+    }
+
     uint64_t uid = 888999000ULL;
     NSData *tagPayload = [JCOREWireProtocol buildTagOperationPayloadWithOperator:@"add"
                                                                             tags:@[@"alpha", @"beta"]
@@ -481,6 +564,7 @@ static void testEndToEndMockServerHandshake(void) {
         ASSERT_TRUE(regFrame != nil && regFrame.command == JCOREWireCommandRegister && regFrame.version == 30,
                     "Expected Register(cmd=0, ver=30), got cmd=%u ver=%u", regFrame.command, regFrame.version);
         ASSERT_TRUE(regFrame.sessionId > 0, "Expected non-zero random register seed in bytes 12..15");
+        assertEnvironment(regFrame.bodyData, skipWireStrings(regFrame.bodyData, 5), 2);
         serverRegistered = YES;
 
         NSData *regRespBody = [JCOREWireProtocol buildRegisterResponsePayloadWithStatusCode:0
@@ -527,6 +611,7 @@ static void testEndToEndMockServerHandshake(void) {
             ASSERT_TRUE(req.sessionId == assignedSessionId, "Expected sessionId=0x%x in client header, got 0x%x", assignedSessionId, req.sessionId);
             if (req.command == JCOREWireCommandDeviceToken) {
                 ASSERT_TRUE(req.version == 3, "DeviceToken version must be 3");
+                assertEnvironment(req.bodyData, skipWireStrings(req.bodyData, 1), 2);
                 serverDeviceToken = [JCOREWireProtocol parseDeviceTokenFromFrame:req];
                 NSData *ack = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandDeviceToken
                                                                       version:req.version
@@ -611,6 +696,7 @@ static void testEndToEndMockServerHandshake(void) {
                 off += 2 + aLen;
                 uint8_t laFlag = 0;
                 [req.bodyData getBytes:&laFlag range:NSMakeRange(off, 1)];
+                assertEnvironment(req.bodyData, off + 1, 2);
                 if (laFlag == 0) {
                     serverSawLiveActivityStart = YES;
                 } else if (laFlag == 1) {
@@ -627,9 +713,8 @@ static void testEndToEndMockServerHandshake(void) {
                 ASSERT_TRUE(writeExactBytes(clientFd, ack.bytes, ack.length), "Failed writing LiveActivity ack");
             } else if (req.command == JCOREWireCommandPushCtrl) {
                 ASSERT_TRUE(req.version == 1, "PushCtrl version must be 1");
-                NSDictionary *pushCtrlJson = [JCOREWireProtocol parseJsonBodyFromFrame:req];
-                ASSERT_TRUE([pushCtrlJson[@"type"] isEqualToString:@"notif_state"] && [pushCtrlJson[@"enabled"] boolValue] == YES,
-                            "PushCtrl turnONPush body must have type=notif_state and enabled=YES, got %@", pushCtrlJson);
+                ASSERT_TRUE(req.bodyData.length == 1 && ((const uint8_t *)req.bodyData.bytes)[0] == 1,
+                            "PushCtrl turnONPush body must be 1-byte 0x01, got %@", req.bodyData);
                 serverSawPushCtrlResume = YES;
             } else {
                 ASSERT_TRUE(NO, "Unexpected command from client: %u", req.command);
@@ -678,12 +763,35 @@ static void testEndToEndMockServerHandshake(void) {
         [ctrlAckFrame.bodyData getBytes:&rawCtrlReqId range:NSMakeRange(2, 8)];
         serverCtrlAckReqId = CFSwapInt64BigToHost(rawCtrlReqId);
 
+        NSData *finalBody = [JCOREWireProtocol buildPushMessagePayloadWithMessageType:4
+                                                                           messageId:expectedMsgId + 1
+                                                                             content:@"com.example\napp-key\n{\n  \"title\": \"Final push\", \"_j_data_\": \"回执\"\n}\n"];
+        NSData *finalFrame = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandPushMessage version:4
+                                                                   requestId:903 uid:assignedUid algorithm:1 statusCode:0 bodyData:finalBody];
+        ASSERT_TRUE(writeExactBytes(clientFd, finalFrame.bytes, finalFrame.length), "Failed writing final PushMessage");
+        ASSERT_TRUE(shutdown(clientFd, SHUT_WR) == 0, "Server could not half-close its write side");
+        JCOREWireFrame *finalAck = readSingleClientFrameOnServer(clientFd);
+        uint8_t finalType = 0;
+        uint64_t finalId = 0;
+        ASSERT_TRUE(finalAck.requestId == 903 &&
+                    [JCOREWireProtocol parseMessageAckFrame:finalAck outMessageType:&finalType outMessageId:&finalId] &&
+                    finalType == 4 && finalId == expectedMsgId + 1, "Final push must be ACKed after peer half-close");
+        const uint8_t expectedMetadata[] = {0, 6, 0xe5, 0x9b, 0x9e, 0xe6, 0x89, 0xa7};
+        NSData *expectedExtension = [NSData dataWithBytes:expectedMetadata length:sizeof(expectedMetadata)];
+        ASSERT_TRUE(finalAck.bodyData.length == 11 + sizeof(expectedMetadata) &&
+                    [[finalAck.bodyData subdataWithRange:NSMakeRange(11, sizeof(expectedMetadata))] isEqualToData:expectedExtension],
+                    "Receipt must echo the UTF-8 _j_data_ field");
+
         close(clientFd);
         close(listenFd);
         dispatch_semaphore_signal(serverDoneSem);
     });
 
     // Reset client state & point SIS override to our loopback mock server
+    [JCOREConfiguration shared].pushStopped = NO;
+    [JCOREConfiguration shared].collectionAuthorized = YES;
+    [[JCOREConfiguration shared] configureWithAppKey:@"1f2027d3cfb1b51dac664c42"
+        channel:@"App Store" isProduction:YES advertisingIdentifier:nil];
     [[JCOREConfiguration shared] resetRegistration];
     ASSERT_TRUE([[JPUSHService registrationID] isEqualToString:@""],
                 "Expected empty registrationID before TCP Register (cmd=0), got %@", [JPUSHService registrationID]);
@@ -696,6 +804,7 @@ static void testEndToEndMockServerHandshake(void) {
     __block BOOL sawRegister = NO;
     __block BOOL sawLogin = NO;
     __block NSDictionary *receivedMessagePayload = nil;
+    __block BOOL receivedFinalType4 = NO;
     __block NSDictionary *receivedCtrlPayload = nil;
     dispatch_semaphore_t loginSem = dispatch_semaphore_create(0);
     dispatch_semaphore_t pushMsgSem = dispatch_semaphore_create(0);
@@ -716,8 +825,12 @@ static void testEndToEndMockServerHandshake(void) {
         dispatch_semaphore_signal(loginSem);
     }];
     id obs5 = [nc addObserverForName:kJPFNetworkDidReceiveMessageNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
-        receivedMessagePayload = note.userInfo;
-        dispatch_semaphore_signal(pushMsgSem);
+        if ([note.userInfo[@"_j_msgid"] unsignedLongLongValue] == expectedMsgId + 1) {
+            receivedFinalType4 = [note.userInfo[@"title"] isEqualToString:@"Final push"];
+        } else {
+            receivedMessagePayload = note.userInfo;
+            dispatch_semaphore_signal(pushMsgSem);
+        }
     }];
     id obs6 = [nc addObserverForName:@"kJPFNetworkDidReceiveCtrlCommandNotification" object:nil queue:nil usingBlock:^(NSNotification *note) {
         receivedCtrlPayload = note.userInfo;
@@ -729,7 +842,7 @@ static void testEndToEndMockServerHandshake(void) {
     [JPUSHService setupWithOption:@{}
                            appKey:@"1f2027d3cfb1b51dac664c42"
                           channel:@"App Store"
-                 apsForProduction:NO];
+                 apsForProduction:YES];
     [JPUSHService turnONPush];
 
     uint8_t rawToken[32];
@@ -823,6 +936,10 @@ static void testEndToEndMockServerHandshake(void) {
         ASSERT_TRUE([[NSDate date] compare:deadline] == NSOrderedAscending, "Timed out waiting for mock server completion");
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
     }
+    while (!receivedFinalType4) {
+        ASSERT_TRUE([deadline timeIntervalSinceNow] > 0, "Multiline type-4 push was not delivered");
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
 
     [nc removeObserver:obs1];
     [nc removeObserver:obs2];
@@ -911,13 +1028,22 @@ static void testFailoverFastLoginReRegisterAndHttpReport(void) {
     getsockname(liveFd, (struct sockaddr *)&liveAddr, &liveLen);
     uint16_t livePort = ntohs(liveAddr.sin_port);
 
+    int eofFd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in eofAddr = liveAddr;
+    eofAddr.sin_port = 0;
+    socklen_t eofLen = sizeof(eofAddr);
+    ASSERT_TRUE(eofFd >= 0 && bind(eofFd, (struct sockaddr *)&eofAddr, eofLen) == 0 &&
+                listen(eofFd, 2) == 0 && getsockname(eofFd, (struct sockaddr *)&eofAddr, &eofLen) == 0,
+                "Could not start the pre-login EOF candidate");
+    NSString *expectedEofIpPort = [NSString stringWithFormat:@"127.0.0.1:%u", ntohs(eofAddr.sin_port)];
     NSString *expectedDeadIpPort = [NSString stringWithFormat:@"127.0.0.1:%u", deadPort];
     NSString *expectedErrIpPort = [NSString stringWithFormat:@"127.0.0.1:%u", errPort];
 
     // Client already has stored registration from Suite 4 (uid=900100200).
     // Candidate 0 (deadPort): TCP connect fails -> advances to Candidate 1
     // Candidate 1 (errPort): TCP connect succeeds, Fast-Login returns statusCode=1005 -> advances to Candidate 2
-    // Candidate 2 (livePort):
+    // Candidate 2 (eofPort): TCP connects, receives Fast-Login, and closes without a response.
+    // Candidate 3 (livePort):
     //   - On connection #1:
     //     - Client fast-logs-in (first frame is Login cmd=1, NOT Register cmd=0!)
     //     - Server replies with Login statusCode=108 (invalid uid), triggering automatic re-Register(cmd=0) -> Login(cmd=1)
@@ -965,8 +1091,17 @@ static void testFailoverFastLoginReRegisterAndHttpReport(void) {
         close(cErrFd);
         close(errFd);
 
+        int cEofFd = accept(eofFd, (struct sockaddr *)&cAddr, &cLen);
+        ASSERT_TRUE(cEofFd >= 0, "accept on EOF candidate failed");
+        setsockopt(cEofFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *eofLogin = readSingleClientFrameOnServer(cEofFd);
+        ASSERT_TRUE(eofLogin != nil && eofLogin.command == JCOREWireCommandLogin, "EOF candidate must receive Login before closing");
+        close(cEofFd);
+        // Keep the listener alive so retrying the same candidate cannot pass via connection refusal.
+
         int cFd1 = accept(liveFd, (struct sockaddr *)&cAddr, &cLen);
         ASSERT_TRUE(cFd1 >= 0, "accept #1 failed");
+        close(eofFd);
         setsockopt(cFd1, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
         // Connection #1: Expect Fast-Login (cmd=1) first!
@@ -976,7 +1111,8 @@ static void testFailoverFastLoginReRegisterAndHttpReport(void) {
         firstFrameWasFastLogin = YES;
         NSSet<NSString *> *failedBeforeLogin = [NSSet setWithArray:[JCOREConfiguration shared].failedIps];
         sawFailedIpsBeforeLogin = [failedBeforeLogin containsObject:expectedDeadIpPort] &&
-                                  [failedBeforeLogin containsObject:expectedErrIpPort];
+                                  [failedBeforeLogin containsObject:expectedErrIpPort] &&
+                                  [failedBeforeLogin containsObject:expectedEofIpPort];
 
         // Return statusCode = 108 to force re-registration
         NSData *err108Body = [JCOREWireProtocol buildLoginResponsePayloadWithStatusCode:108
@@ -1065,6 +1201,7 @@ static void testFailoverFastLoginReRegisterAndHttpReport(void) {
         @"ips": @[
             expectedDeadIpPort,
             expectedErrIpPort,
+            expectedEofIpPort,
             [NSString stringWithFormat:@"127.0.0.1:%u", livePort],
         ],
     }];
@@ -1097,8 +1234,8 @@ static void testFailoverFastLoginReRegisterAndHttpReport(void) {
     [[JCORETcpSession shared] disconnect];
 
     ASSERT_TRUE(errCandidateAdvanced && sawFailedIpsBeforeLogin,
-                "Failed endpoints (%@, %@) must be recorded in failedIps before login succeeds",
-                expectedDeadIpPort, expectedErrIpPort);
+                "Failed endpoints (%@, %@, %@) must be recorded in failedIps before login succeeds",
+                expectedDeadIpPort, expectedErrIpPort, expectedEofIpPort);
     ASSERT_TRUE(config.failedIps.count == 0,
                 "failedIps must be cleared upon successful CMD_LOGIN, got: %@", config.failedIps);
     ASSERT_TRUE(firstFrameWasFastLogin && reRegisteredAfter108 && autoReconnectedAndLoggedIn,
@@ -1615,6 +1752,7 @@ static void testTokenAcknowledgementAndConnectedPolicy(void) {
     NSData *deviceTokenB = [NSData dataWithBytes:"\x05\x06\x07\x08" length:4];
     NSData *voipToken = [NSData dataWithBytes:"\xa0\xa1\xa2\xa3" length:4];
     config.collectionAuthorized = NO;
+    [config configureWithAppKey:@"1f2027d3cfb1b51dac664c42" channel:@"test" isProduction:YES advertisingIdentifier:nil];
     config.deviceTokenHex = @"01020304";
     config.voipTokenHex = @"a0a1a2a3";
     [config updateRegistrationWithUid:900100200 password:@"fixture-password" registrationID:@"fixture-rid"];
@@ -1662,6 +1800,11 @@ static void testTokenAcknowledgementAndConnectedPolicy(void) {
                 if (request == nil) { break; }
                 uint16_t status = 0;
                 if (request.command == JCOREWireCommandDeviceToken) {
+                    assertEnvironment(request.bodyData, skipWireStrings(request.bodyData, 1), 2);
+                    if (deviceCount == 0 && connectionIndex == 0) {
+                        ASSERT_TRUE([[JCOREWireProtocol parseDeviceTokenFromFrame:request] isEqualToString:@"01020304"],
+                                    "First login must re-report the saved token before another APNs callback");
+                    }
                     deviceCount++;
                     if (connectionIndex == 0 && deviceCount == 1) { status = 500; }
                     if (connectionIndex == 0 && deviceCount == 3) {
@@ -1699,7 +1842,8 @@ static void testTokenAcknowledgementAndConnectedPolicy(void) {
                                 ((const uint8_t *)request.bodyData.bytes)[0] == 0,
                                 "Stop control must send cmd=40, ver=1 with 1-byte action=0 (stopPush)");
                     uint8_t byte = 0;
-                    ASSERT_TRUE(recv(fd, &byte, 1, 0) == 0, "Stop control must be followed by connection close");
+                    ssize_t closeRc = recv(fd, &byte, 1, 0);
+                    ASSERT_TRUE(closeRc == 0 || (closeRc < 0 && errno == ECONNRESET), "Stop control must be followed by connection close");
                     break;
                 } else {
                     ASSERT_TRUE(NO, "Unexpected token fixture command %u", request.command);
@@ -1723,7 +1867,7 @@ static void testTokenAcknowledgementAndConnectedPolicy(void) {
         close(listenFd);
         dispatch_semaphore_signal(serverDone);
     });
-    [JPUSHService setupWithOption:@{} appKey:@"1f2027d3cfb1b51dac664c42" channel:@"test" apsForProduction:NO];
+    [JPUSHService setupWithOption:@{} appKey:@"1f2027d3cfb1b51dac664c42" channel:@"test" apsForProduction:YES];
     config.collectionAuthorized = YES;
     runUntil(^BOOL{ return dispatch_semaphore_wait(initialReports, DISPATCH_TIME_NOW) == 0; }, 3, @"Initial token reports missing");
     NSDate *timeoutDeadline = [NSDate dateWithTimeIntervalSinceNow:0.4];
@@ -1795,6 +1939,7 @@ static void testHeartbeatGeneralAckTimeoutReconnectAndPushCtrlResume(void) {
     config.voipTokenHex = nil;
     config.collectionAuthorized = NO;
     config.pushStopped = YES;
+    [config configureWithAppKey:@"1f2027d3cfb1b51dac664c42" channel:@"test" isProduction:NO advertisingIdentifier:nil];
     [config updateRegistrationWithUid:900100255 password:@"hb-pwd-2026" registrationID:@"hb-rid-2026"];
     config.requestTimeoutInterval = 0.25;
     config.requestResendInterval = 0.1;
@@ -1825,8 +1970,8 @@ static void testHeartbeatGeneralAckTimeoutReconnectAndPushCtrlResume(void) {
         setsockopt(fd1, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
         JCOREWireFrame *login1 = readSingleClientFrameOnServer(fd1);
-        ASSERT_TRUE(login1 != nil && login1.command == JCOREWireCommandLogin && login1.version == 27,
-                    "Suite 9 expected Fast-Login on connection #1");
+        ASSERT_TRUE(login1 != nil && login1.command == JCOREWireCommandLogin && login1.version == 27 && login1.sessionId == 0,
+                    "Suite 9 expected Fast-Login with sessionId=0 on connection #1");
         NSData *loginAck1 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin
                                                                     version:27
                                                                   requestId:login1.requestId
@@ -1885,8 +2030,8 @@ static void testHeartbeatGeneralAckTimeoutReconnectAndPushCtrlResume(void) {
         ASSERT_TRUE(fd2 >= 0, "Suite 9 accept #2 (reconnect after heartbeat timeout) failed");
         setsockopt(fd2, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         JCOREWireFrame *login2 = readSingleClientFrameOnServer(fd2);
-        ASSERT_TRUE(login2 != nil && login2.command == JCOREWireCommandLogin && login2.uid == config.uid,
-                    "Expected Fast-Login on connection #2 after heartbeat timeout");
+        ASSERT_TRUE(login2 != nil && login2.command == JCOREWireCommandLogin && login2.uid == config.uid && login2.sessionId == 0,
+                    "Expected Fast-Login with sessionId=0 (never stale sid=301) on connection #2 after heartbeat timeout");
         NSData *loginAck2 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin
                                                                     version:27
                                                                   requestId:login2.requestId
@@ -1957,8 +2102,654 @@ static void testHeartbeatGeneralAckTimeoutReconnectAndPushCtrlResume(void) {
     printf("[PASS] Suite 9: PushCtrl(cmd=40, body={1}) resume, Heartbeat cmd=0/ver=0 general ACK, and Heartbeat timeout auto-reconnect verified\n");
 }
 
+static void testSisSetupAndAppKeyReplacement(void) {
+    JCOREConfiguration *config = [JCOREConfiguration shared];
+    [config configureWithAppKey:@"sis-before" channel:@"test" isProduction:NO advertisingIdentifier:nil];
+    NSUInteger policy = config.policyGeneration;
+    dispatch_queue_t workers = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_group_t concurrentSetup = dispatch_group_create();
+    dispatch_group_async(concurrentSetup, workers, ^{
+        for (int i = 0; i < 50; i++) {
+            [config configureWithAppKey:@"sis-before" channel:@"test" isProduction:NO advertisingIdentifier:nil];
+        }
+    });
+    dispatch_group_async(concurrentSetup, workers, ^{
+        for (int i = 0; i < 50; i++) {
+            ASSERT_TRUE([config commitSisDictionary:@{@"ips": @[]} addresses:@[] udpServer:nil customSis:NO
+                                             appKey:@"sis-before" policyGeneration:policy], "Same-AppKey SIS commit should succeed");
+        }
+    });
+    ASSERT_TRUE(dispatch_group_wait(concurrentSetup, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0,
+                "Concurrent setup and SIS commits must complete without a lock-order deadlock");
+
+    int udpFd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t addressLen = sizeof(address);
+    struct timeval timeout = {.tv_sec = 5, .tv_usec = 0};
+    ASSERT_TRUE(udpFd >= 0 && bind(udpFd, (struct sockaddr *)&address, addressLen) == 0 &&
+                getsockname(udpFd, (struct sockaddr *)&address, &addressLen) == 0 &&
+                setsockopt(udpFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
+                "Could not open loopback SIS fixture");
+    JCORESisResolver *resolver = [JCORESisResolver shared];
+    [resolver clearCustomConnectEndpoint];
+    resolver.customSisHost = @"127.0.0.1";
+    resolver.customSisPort = ntohs(address.sin_port);
+    JCORETcpSession *session = [JCORETcpSession shared];
+    [session reconnect];
+
+    uint8_t bytes[4096];
+    struct sockaddr_in peer;
+    socklen_t peerLen = sizeof(peer);
+    ssize_t size = recvfrom(udpFd, bytes, sizeof(bytes), 0, (struct sockaddr *)&peer, &peerLen);
+    ASSERT_TRUE(size > 0, "Initial SIS request did not reach the loopback server");
+    NSDictionary *before = [JCORESisResolver parseUdpSisPacket:[NSData dataWithBytes:bytes length:(NSUInteger)size]];
+    ASSERT_TRUE([before[@"appkey"] isEqualToString:@"sis-before"], "Expected SIS for original AppKey");
+
+    [config configureWithAppKey:@"sis-after" channel:@"test" isProduction:NO advertisingIdentifier:nil];
+    [session startIfNeeded];
+    NSData *late = [JCORESisResolver assembleUdpSisPacketWithPayload:@{@"ips": @[@"127.0.0.1:7005"]} magic:'U' seed:17];
+    ASSERT_TRUE(sendto(udpFd, late.bytes, late.length, 0, (struct sockaddr *)&peer, peerLen) == (ssize_t)late.length,
+                "Could not deliver old AppKey's late SIS response");
+    size = recvfrom(udpFd, bytes, sizeof(bytes), 0, (struct sockaddr *)&peer, &peerLen);
+    ASSERT_TRUE(size > 0, "New AppKey must initiate SIS despite the superseded attempt");
+    NSDictionary *after = [JCORESisResolver parseUdpSisPacket:[NSData dataWithBytes:bytes length:(NSUInteger)size]];
+    ASSERT_TRUE([after[@"appkey"] isEqualToString:@"sis-after"] && ![config.ips containsObject:@"127.0.0.1:7005"],
+                "New AppKey must start discovery without committing the stale endpoint");
+
+    [session disconnect];
+    resolver.customSisHost = nil;
+    resolver.customSisPort = 0;
+    close(udpFd);
+    printf("[PASS] Suite 10: concurrent SIS commits and discovery restart on AppKey replacement verified\n");
+}
+
+static void testIosUpgradeSessionAndTokenReports(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *registrationsKey = @"com.onekey.jcore.registrations_by_app_key";
+    NSString *lastConfiguredAppKey = @"com.onekey.jcore.last_configured_app_key";
+    NSArray<NSString *> *keys = @[registrationsKey, lastConfiguredAppKey, @"com.onekey.jcore.uid", @"com.onekey.jcore.password",
+        @"com.onekey.jcore.registration_id", @"com.onekey.jcore.device_id"];
+    NSMutableDictionary *saved = [NSMutableDictionary dictionary];
+    for (NSString *key in keys) {
+        saved[key] = [defaults objectForKey:key];
+        [defaults removeObjectForKey:key];
+    }
+
+    // Synthetic tuple written by the original JCore 5.2.1 simulator library.
+    NSData *legacyCache = [[NSData alloc] initWithBase64EncodedString:
+        @"Bfxoo7d2Za8SnEnaIfNHvGRfKMdJJNZv1BISNfIuHhvL+JcUylsFp1ib7REz/lNsSMy/DDRiCWoSuTUu7XFH36jor7eClJEM7F4SKXW3quC7Nn8ZHaKamDSvZpf7bg/vO5yZ/9vfY5RkuLjfY4k81A=="
+        options:0];
+    NSString *appKey = [[[NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""] substringToIndex:24] lowercaseString];
+    NSURL *library = [[NSFileManager defaultManager] URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *legacyDir = [library URLByAppendingPathComponent:appKey isDirectory:YES];
+    NSURL *legacyFile = [legacyDir URLByAppendingPathComponent:@"io.jiguang.plist"];
+    ASSERT_TRUE([[NSFileManager defaultManager] createDirectoryAtURL:legacyDir withIntermediateDirectories:YES attributes:nil error:nil] &&
+                [legacyCache writeToURL:legacyFile atomically:YES], "Could not stage original SDK cache fixture");
+
+    JCOREConfiguration *config = [JCOREConfiguration shared];
+    JCORETcpSession *session = [JCORETcpSession shared];
+    config.appKey = nil;
+    config.collectionAuthorized = YES;
+    config.pushStopped = NO;
+    [config configureWithAppKey:@"" channel:@"test" isProduction:YES advertisingIdentifier:nil];
+    config.deviceTokenHex = @"0102";
+    config.voipTokenHex = nil;
+    for (NSUInteger scenario = 0; scenario < 3; scenario++) {
+        BOOL expectLegacy = scenario < 2;
+        NSString *expectedRID = expectLegacy ? @"synthetic-legacy-rid" : @"synthetic-source-rid";
+        uint64_t expectedUID = expectLegacy ? 900123456 : 900123457;
+        if (scenario > 0) {
+            [defaults removeObjectForKey:registrationsKey];
+            [defaults removeObjectForKey:lastConfiguredAppKey];
+            [defaults setObject:@900123457 forKey:@"com.onekey.jcore.uid"];
+            [defaults setObject:@"synthetic-source-password" forKey:@"com.onekey.jcore.password"];
+            [defaults setObject:@"synthetic-source-rid" forKey:@"com.onekey.jcore.registration_id"];
+            JCOREConfiguration *unscopedStart = [JCOREConfiguration new];
+            ASSERT_TRUE(unscopedStart.fallbackRegistrationID.length == 0 &&
+                        unscopedStart.uid == 0 && unscopedStart.password.length == 0 && unscopedStart.registrationID.length == 0,
+                        "Pre-setup lookup must defer the unscoped ID and credentials until registration selection");
+        }
+        if (scenario == 2) {
+            ASSERT_TRUE([[NSData dataWithContentsOfURL:legacyFile] isEqualToData:legacyCache], "Legacy cache must remain read-only");
+            ASSERT_TRUE([[NSFileManager defaultManager] removeItemAtURL:legacyFile error:nil], "Could not remove test cache");
+        }
+
+        int listener = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in address = {0};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof(address);
+        ASSERT_TRUE(listener >= 0 && bind(listener, (struct sockaddr *)&address, length) == 0 &&
+                    listen(listener, 1) == 0 && getsockname(listener, (struct sockaddr *)&address, &length) == 0,
+                    "Could not start upgrade fixture listener");
+        [[JCORESisResolver shared] setCustomConnectHost:@"127.0.0.1" port:ntohs(address.sin_port) useSSL:NO];
+        dispatch_semaphore_t reports = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            int fd = accept(listener, NULL, NULL);
+            ASSERT_TRUE(fd >= 0, "Upgrade fixture accept failed");
+            struct timeval timeout = {.tv_sec = 3};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            JCOREWireFrame *login = readSingleClientFrameOnServer(fd);
+            ASSERT_TRUE(login.command == JCOREWireCommandLogin && login.uid == expectedUID,
+                        "Upgrade must log in with the saved UID before sending any Register command");
+            NSData *loginAcknowledgement = [JCOREWireProtocol buildLoginResponsePayloadWithSessionId:123 serverVersion:600 serverTimestamp:1];
+            NSData *reply = [JCOREWireProtocol encodeServerFrameWithCommand:login.command version:login.version
+                requestId:login.requestId uid:login.uid algorithm:login.algorithm statusCode:0 bodyData:loginAcknowledgement];
+            ASSERT_TRUE(writeExactBytes(fd, reply.bytes, reply.length), "Upgrade fixture login ACK failed");
+            BOOL sawApns = NO;
+            BOOL sawActivityStart = NO;
+            BOOL sawActivityUpdate = NO;
+            while (!sawApns || !sawActivityStart || !sawActivityUpdate) {
+                JCOREWireFrame *frame = readSingleClientFrameOnServer(fd);
+                ASSERT_TRUE(frame != nil && frame.uid == expectedUID, "Upgrade reports must use the saved UID");
+                NSData *body = [NSData data];
+                if (frame.command == JCOREWireCommandDeviceToken) {
+                    ASSERT_TRUE([[JCOREWireProtocol parseDeviceTokenFromFrame:frame] isEqualToString:@"0102"], "Upgrade lost the saved APNs token");
+                    assertEnvironment(frame.bodyData, skipWireStrings(frame.bodyData, 1), 2);
+                    sawApns = YES;
+                } else if (frame.command == JCOREWireCommandLiveActivity) {
+                    NSUInteger aliasOffset = skipWireStrings(frame.bodyData, 1);
+                    NSUInteger flagOffset = skipWireStrings(frame.bodyData, 2);
+                    assertEnvironment(frame.bodyData, flagOffset + 1, 2);
+                    NSString *tokenHex = [[NSString alloc] initWithData:[frame.bodyData subdataWithRange:NSMakeRange(2, aliasOffset - 2)]
+                                                               encoding:NSUTF8StringEncoding];
+                    NSString *alias = [[NSString alloc] initWithData:[frame.bodyData subdataWithRange:NSMakeRange(aliasOffset + 2, flagOffset - aliasOffset - 2)]
+                                                           encoding:NSUTF8StringEncoding];
+                    uint8_t flag = ((const uint8_t *)frame.bodyData.bytes)[flagOffset];
+                    ASSERT_TRUE([tokenHex isEqualToString:@"746f6b656e"], "Queued Live Activity must retain its original token");
+                    if (flag == 0) {
+                        ASSERT_TRUE([alias isEqualToString:@"upgrade-attributes"], "Queued start token must retain its original attributes type");
+                        sawActivityStart = YES;
+                    } else {
+                        ASSERT_TRUE(flag == 1 && [alias isEqualToString:@"upgrade-activity"], "Queued update token must retain its original activity ID");
+                        sawActivityUpdate = YES;
+                    }
+                    body = [JCOREWireProtocol buildLiveActivityResponsePayloadWithStatusCode:0 alias:alias];
+                }
+                uint8_t version = frame.command == JCOREWireCommandHeartbeat ? 0 : frame.version;
+                NSData *ack = [JCOREWireProtocol encodeServerFrameWithCommand:frame.command version:version
+                    requestId:frame.requestId uid:frame.uid algorithm:frame.algorithm statusCode:0 bodyData:body];
+                ASSERT_TRUE(writeExactBytes(fd, ack.bytes, ack.length), "Upgrade fixture report ACK failed");
+            }
+            dispatch_semaphore_signal(reports);
+            close(fd);
+            close(listener);
+        });
+
+        [config configureWithAppKey:@"" channel:@"test" isProduction:NO advertisingIdentifier:nil];
+        [session startIfNeeded];
+        __block BOOL startAcknowledged = NO;
+        __block BOOL updateAcknowledged = NO;
+        NSMutableString *attributes = [NSMutableString stringWithString:@"upgrade-attributes"];
+        NSMutableString *activity = [NSMutableString stringWithString:@"upgrade-activity"];
+        NSData *expectedToken = [@"token" dataUsingEncoding:NSUTF8StringEncoding];
+        NSMutableData *mutableToken = [expectedToken mutableCopy];
+        [JPUSHService registerLiveActivity:attributes pushToStartToken:mutableToken
+            completion:^(NSInteger code, NSString *activityID, NSData *token, NSInteger sequence) {
+                ASSERT_TRUE(code == 0 && [activityID isEqualToString:@"upgrade-attributes"] &&
+                            [token isEqualToData:expectedToken] && sequence == 1,
+                            "Start token ACK must echo the submitted attributes type and token");
+                startAcknowledged = YES;
+            } seq:1];
+        [JPUSHService registerLiveActivity:activity pushToken:mutableToken
+            completion:^(NSInteger code, NSString *activityID, NSData *token, NSInteger sequence) {
+                ASSERT_TRUE(code == 0 && [activityID isEqualToString:@"upgrade-activity"] &&
+                            [token isEqualToData:expectedToken] && sequence == 2,
+                            "Update token ACK must echo the submitted activity ID and token");
+                updateAcknowledged = YES;
+            } seq:2];
+        [attributes setString:@"different-attributes"];
+        [activity setString:@"different-activity"];
+        [mutableToken setData:[@"changed-token" dataUsingEncoding:NSUTF8StringEncoding]];
+        [JPUSHService setupWithOption:nil appKey:appKey.uppercaseString channel:@"test" apsForProduction:YES];
+        ASSERT_TRUE([[JPUSHService registrationID] isEqualToString:expectedRID], "Upgrade changed the Registration ID");
+        for (NSString *obsoleteKey in @[@"com.onekey.jcore.uid", @"com.onekey.jcore.password",
+                                        @"com.onekey.jcore.registration_id", @"com.onekey.jcore.device_id"]) {
+            ASSERT_TRUE([defaults objectForKey:obsoleteKey] == nil, "Scoped migration left a stale unscoped value");
+        }
+        runUntil(^BOOL{ return startAcknowledged && updateAcknowledged; }, 4, @"Upgrade Live Activity reports not acknowledged");
+        runUntil(^BOOL{ return dispatch_semaphore_wait(reports, DISPATCH_TIME_NOW) == 0; }, 2, @"Upgrade reports were not observed");
+        JCOREConfiguration *coldStart = [JCOREConfiguration new];
+        ASSERT_TRUE([coldStart.fallbackRegistrationID isEqualToString:expectedRID] &&
+                    coldStart.uid == 0 && coldStart.password.length == 0 && coldStart.registrationID.length == 0,
+                    "Pre-setup lookup must expose the last configured ID without loading active credentials");
+        [coldStart configureWithAppKey:appKey channel:@"test" isProduction:YES advertisingIdentifier:nil];
+        ASSERT_TRUE(coldStart.uid == expectedUID && [coldStart.registrationID isEqualToString:expectedRID] &&
+                    [coldStart.password isEqualToString:expectLegacy ? @"synthetic-legacy-password" : @"synthetic-source-password"],
+                    "Upgrade session must survive a fresh configuration");
+        [session disconnect];
+        config.appKey = nil;
+    }
+    ASSERT_TRUE([legacyCache writeToURL:legacyFile atomically:YES], "Could not restore legacy cache fixture");
+    JCOREConfiguration *reset = [JCOREConfiguration new];
+    [reset configureWithAppKey:appKey channel:@"test" isProduction:YES advertisingIdentifier:nil];
+    [reset resetRegistration];
+    JCOREConfiguration *afterReset = [JCOREConfiguration new];
+    ASSERT_TRUE(afterReset.fallbackRegistrationID.length == 0, "Cold lookup must not return a reset registration ID");
+    [afterReset configureWithAppKey:appKey channel:@"test" isProduction:NO advertisingIdentifier:nil];
+    ASSERT_TRUE(afterReset.uid == 0 && afterReset.registrationID.length == 0, "Reset must not resurrect a legacy session");
+    [afterReset configureWithAppKey:@"f00000000000000000000002" channel:@"test" isProduction:NO advertisingIdentifier:nil];
+    ASSERT_TRUE(afterReset.uid == 0, "An unscoped source tuple must not be adopted by another AppKey");
+    ASSERT_TRUE(afterReset.fallbackRegistrationID.length == 0, "Configured lookup must not return another AppKey's ID");
+    [config configureWithAppKey:@"" channel:@"test" isProduction:NO advertisingIdentifier:nil];
+    NSData *sandboxPayload = [JCOREWireProtocol buildDeviceTokenPayloadWithTokenHex:@"01"];
+    assertEnvironment(sandboxPayload, skipWireStrings(sandboxPayload, 1), 1);
+    NSData *sandboxRegister = [JCOREWireProtocol buildRegisterPayloadWithAppKey:@"test" channel:@"test" bundleIdHash:@"com.example"];
+    assertEnvironment(sandboxRegister, skipWireStrings(sandboxRegister, 5), 1);
+    NSData *sandboxActivity = [JCOREWireProtocol buildLiveActivityPayloadWithTokenHex:@"01" aliasOrAttributesType:@"activity" isPushToken:YES];
+    assertEnvironment(sandboxActivity, skipWireStrings(sandboxActivity, 2) + 1, 1);
+    [[JCORESisResolver shared] clearCustomConnectEndpoint];
+    [[NSFileManager defaultManager] removeItemAtURL:legacyDir error:nil];
+    for (NSString *key in keys) {
+        if (saved[key] != nil) [defaults setObject:saved[key] forKey:key];
+        else [defaults removeObjectForKey:key];
+    }
+    printf("[PASS] Suite 11: Legacy and earlier-source upgrade fast-login, APNs re-report, pre-setup Live Activity report, and AppKey isolation verified\n");
+}
+
+static void testIosTokenEnvironmentIsolation(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *deviceKey = @"com.onekey.jcore.device_token";
+    NSString *voipKey = @"com.onekey.jcore.voip_token";
+    id savedDevice = [defaults objectForKey:deviceKey];
+    id savedVoip = [defaults objectForKey:voipKey];
+    id savedAppKey = [defaults objectForKey:@"com.onekey.jcore.last_configured_app_key"];
+    [defaults setObject:@"1234" forKey:deviceKey];
+    [defaults setObject:@"5678" forKey:voipKey];
+    JCOREConfiguration *config = [JCOREConfiguration new];
+    [config configureWithAppKey:@"token-environment-test" channel:@"test" isProduction:NO advertisingIdentifier:nil];
+    ASSERT_TRUE([config.deviceTokenHex isEqualToString:@"1234"] && [config.voipTokenHex isEqualToString:@"5678"],
+                "First setup must adopt unscoped tokens for the configured environment");
+    [config configureWithAppKey:@"token-environment-test" channel:@"test" isProduction:YES advertisingIdentifier:nil];
+    ASSERT_TRUE(config.deviceTokenHex == nil && config.voipTokenHex == nil,
+                "Changing the environment must hide cached tokens from Register and re-report");
+    config.deviceTokenHex = @"abcd";
+    JCOREConfiguration *coldStart = [JCOREConfiguration new];
+    [coldStart configureWithAppKey:@"token-environment-test" channel:@"test" isProduction:YES advertisingIdentifier:nil];
+    ASSERT_TRUE([coldStart.deviceTokenHex isEqualToString:@"abcd"] && coldStart.voipTokenHex == nil,
+                "Cold start must respect the independent saved APNs and VoIP environments");
+    [coldStart configureWithAppKey:@"token-environment-test" channel:@"test" isProduction:NO advertisingIdentifier:nil];
+    ASSERT_TRUE(coldStart.deviceTokenHex == nil && [coldStart.voipTokenHex isEqualToString:@"5678"],
+                "Development may reuse only its own saved token");
+    if (savedDevice != nil) [defaults setObject:savedDevice forKey:deviceKey]; else [defaults removeObjectForKey:deviceKey];
+    if (savedVoip != nil) [defaults setObject:savedVoip forKey:voipKey]; else [defaults removeObjectForKey:voipKey];
+    if (savedAppKey != nil) [defaults setObject:savedAppKey forKey:@"com.onekey.jcore.last_configured_app_key"];
+    else [defaults removeObjectForKey:@"com.onekey.jcore.last_configured_app_key"];
+    printf("[PASS] Suite 12: APNs and VoIP tokens stay scoped to their saved environment\n");
+}
+
+@interface JPushAuthCallbackSpyDelegate : NSObject <JPUSHRegisterDelegate>
+@property (nonatomic, assign) BOOL called;
+@property (nonatomic, assign) JPAuthorizationStatus status;
+@property (nonatomic, copy) NSDictionary *info;
+@end
+
+@implementation JPushAuthCallbackSpyDelegate
+- (void)jpushNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(NSInteger))completionHandler {
+    (void)center; (void)notification; completionHandler(0);
+}
+- (void)jpushNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completionHandler {
+    (void)center; (void)response; completionHandler();
+}
+- (void)jpushNotificationCenter:(UNUserNotificationCenter *)center openSettingsForNotification:(UNNotification *)notification {
+    (void)center; (void)notification;
+}
+- (void)jpushNotificationAuthorization:(JPAuthorizationStatus)status withInfo:(NSDictionary *)info {
+    self.called = YES;
+    self.status = status;
+    self.info = info;
+}
+@end
+
+static void testIosStartupBridgeHardeningAndReconnectDedupe(void) {
+    JCOREConfiguration *config = [JCOREConfiguration shared];
+    [RCTJPushModule clearActiveModules];
+    [[RCTJPushEventQueue sharedInstance]._notificationQueue removeAllObjects];
+    [[RCTJPushEventQueue sharedInstance]._localNotificationQueue removeAllObjects];
+    config.collectionAuthorized = YES;
+    config.pushStopped = NO;
+
+    // 1. P1-1 & P1-2: registerForRemoteNotificationConfig with types=0 installs
+    // bridge observers early and invokes jpushNotificationAuthorization:withInfo:.
+    JPushAuthCallbackSpyDelegate *authDelegate = [[JPushAuthCallbackSpyDelegate alloc] init];
+    JPUSHRegisterEntity *entity = [[JPUSHRegisterEntity alloc] init];
+    entity.types = 0;
+    [JPUSHService registerForRemoteNotificationConfig:entity delegate:authDelegate];
+    runUntil(^BOOL{ return authDelegate.called; }, 2, @"types=0 must invoke jpushNotificationAuthorization:withInfo:");
+    ASSERT_TRUE([authDelegate.info[@"type"] integerValue] == 0,
+                "types=0 authorization callback must report type=0, got %@", authDelegate.info);
+
+    // Post an early APNs arrived event (as silent-push cold launch does before setupWithConfig)
+    // and verify it is queued and later flushed to a Nitro listener.
+    NSDictionary *earlyPayload = @{
+        @"_j_msgid": @9876543210ULL,
+        @"aps": @{
+            @"alert": @{@"title": @"Silent", @"body": @"Wake"},
+            @"badge": @"12",
+            @"sound": @{@"name": @"critical.caf", @"critical": @1}
+        },
+        @"when": [NSDate dateWithTimeIntervalSince1970:1700000000],
+        @"link": [NSURL URLWithString:@"https://onekey.so/tx"],
+        @"rawBytes": [@"hi" dataUsingEncoding:NSUTF8StringEncoding],
+        @42: @"numeric-key-value",
+    };
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"J_APNS_NOTIFICATION_ARRIVED_EVENT"
+                                                        object:earlyPayload];
+    ASSERT_TRUE([RCTJPushEventQueue sharedInstance]._notificationQueue.count == 1,
+                "Early APNs event before JS listener must be queued in RCTJPushEventQueue");
+
+    // Also verify local notification payload fallback from userInfo[@"body"] and non-JSON sanitization.
+    NSDictionary *wrappedLocalPayload = @{
+        @"body": @{
+            @"messageID": @"local-body-fallback-1",
+            @"title": @"LocalTitle",
+            @"content": @"LocalBody",
+            @"extras": @{
+                @"msgId": @"local-body-fallback-1",
+                @"url": [NSURL URLWithString:@"onekey://notify"],
+            },
+        },
+    };
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"J_LOCAL_NOTIFICATION_OPENED_EVENT"
+                                                        object:wrappedLocalPayload];
+
+    __block NSDictionary *receivedRemote = nil;
+    __block NSDictionary *receivedLocal = nil;
+    NSInteger nitroListener = [RCTJPushModule registerNitroEventListener:^(NSString *eventName, NSString *payloadJson) {
+        NSData *jsonData = [payloadJson dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *parsed = jsonData ? [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil] : nil;
+        if ([eventName isEqualToString:@"NotificationEvent"]) {
+            receivedRemote = parsed;
+        } else if ([eventName isEqualToString:@"LocalNotificationEvent"]) {
+            receivedLocal = parsed;
+        }
+    }];
+    runUntil(^BOOL{ return receivedRemote != nil && receivedLocal != nil; }, 2,
+             @"Queued early remote and local events did not flush to Nitro listener");
+    ASSERT_TRUE([receivedRemote[@"messageID"] isEqualToString:@"9876543210"] &&
+                [receivedRemote[@"badge"] isEqualToString:@"12"] &&
+                [receivedRemote[@"ring"] isEqualToString:@"critical.caf"] &&
+                [receivedRemote[@"notificationEventType"] isEqualToString:@"notificationArrived"] &&
+                [receivedRemote[@"extras"][@"link"] isEqualToString:@"https://onekey.so/tx"] &&
+                [receivedRemote[@"extras"][@"42"] isEqualToString:@"numeric-key-value"],
+                "Sanitized APNs payload mismatch: %@", receivedRemote);
+    ASSERT_TRUE([receivedLocal[@"messageID"] isEqualToString:@"local-body-fallback-1"] &&
+                [receivedLocal[@"title"] isEqualToString:@"LocalTitle"] &&
+                [receivedLocal[@"notificationEventType"] isEqualToString:@"notificationOpened"] &&
+                [receivedLocal[@"extras"][@"url"] isEqualToString:@"onekey://notify"],
+                "Body-fallback local payload mismatch: %@", receivedLocal);
+    [RCTJPushModule unregisterNitroEventListener:nitroListener];
+
+    // 2. P2-2: Cached application state updates via lifecycle notifications without main-thread sync,
+    // and normal TCP reconnect deduplicates unchanged APNs/VoIP tokens, suppresses duplicate ConnectEvent(false),
+    // invalidates token acknowledgements on status-108 same-UID re-registration, and keeps timers paused in background.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationDidEnterBackgroundNotification" object:nil];
+    NSData *bgLoginBody = [JCOREWireProtocol buildLoginPayloadWithPassword:@"pwd" appKey:@"appkey"];
+    ASSERT_TRUE(bgLoginBody.length >= 4 && ((const uint8_t *)bgLoginBody.bytes)[bgLoginBody.length - 5] == 2,
+                "Background lifecycle notification must update cached wire appState=2");
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationWillEnterForegroundNotification" object:nil];
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationDidBecomeActiveNotification" object:nil];
+    NSData *fgLoginBody = [JCOREWireProtocol buildLoginPayloadWithPassword:@"pwd" appKey:@"appkey"];
+    ASSERT_TRUE(fgLoginBody.length >= 4 && ((const uint8_t *)fgLoginBody.bytes)[fgLoginBody.length - 5] == 1,
+                "Active lifecycle notification must update cached wire appState=1");
+
+    config.appKey = nil;
+    [config configureWithAppKey:@"1f2027d3cfb1b51dac664c42" channel:@"test" isProduction:YES advertisingIdentifier:nil];
+    config.deviceTokenHex = @"deadbeef";
+    config.voipTokenHex = @"cafebabe";
+    [config updateRegistrationWithUid:900100333 password:@"dedupe-pwd" registrationID:@"dedupe-rid"];
+    config.requestTimeoutInterval = 0.25;
+    config.requestResendInterval = 0.1;
+    config.reconnectBaseInterval = 0.08;
+    config.heartbeatInterval = 240.0;
+
+    int listenFd = socket(AF_INET, SOCK_STREAM, 0);
+    int reuse = 1;
+    setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_TRUE(bind(listenFd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(listenFd, 8) == 0,
+                "Suite 13 listener failed");
+    socklen_t addrLen = sizeof(addr);
+    getsockname(listenFd, (struct sockaddr *)&addr, &addrLen);
+    [[JCORESisResolver shared] setCustomConnectHost:@"127.0.0.1" port:ntohs(addr.sin_port) useSSL:NO];
+
+    dispatch_semaphore_t firstTokenAcked = dispatch_semaphore_create(0);
+    dispatch_semaphore_t reconnectChecked = dispatch_semaphore_create(0);
+    dispatch_semaphore_t allowCloseConn3 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t reRegisterTokensAcked = dispatch_semaphore_create(0);
+    dispatch_semaphore_t allowCloseConn4 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t backgroundSilenceVerified = dispatch_semaphore_create(0);
+    dispatch_semaphore_t foregroundReconnected = dispatch_semaphore_create(0);
+    dispatch_semaphore_t allowCloseConn5 = dispatch_semaphore_create(0);
+    __block NSUInteger deviceTokenFrames = 0;
+    __block NSUInteger voipTokenFrames = 0;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+        // Conn 1: login + APNs & VoIP token ACKs, then close socket to simulate drop.
+        int fd1 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd1 >= 0, "Suite 13 accept #1 failed");
+        setsockopt(fd1, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *login1 = readSingleClientFrameOnServer(fd1);
+        ASSERT_TRUE(login1.command == JCOREWireCommandLogin, "Suite 13 expected login #1");
+        NSData *loginAck1 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login1.requestId uid:config.uid algorithm:login1.algorithm statusCode:0
+            bodyData:[JCOREWireProtocol buildLoginResponsePayloadWithSessionId:401 serverVersion:600 serverTimestamp:1]];
+        ASSERT_TRUE(writeExactBytes(fd1, loginAck1.bytes, loginAck1.length), "Suite 13 loginAck1 failed");
+        for (int i = 0; i < 2; i++) {
+            JCOREWireFrame *tok = readSingleClientFrameOnServer(fd1);
+            ASSERT_TRUE(tok != nil && (tok.command == JCOREWireCommandDeviceToken || tok.command == JCOREWireCommandVoipToken),
+                        "Suite 13 expected initial APNs/VoIP token, got cmd=%u", tok ? tok.command : 255);
+            if (tok.command == JCOREWireCommandDeviceToken) deviceTokenFrames++;
+            if (tok.command == JCOREWireCommandVoipToken) voipTokenFrames++;
+            NSData *tokAck = [JCOREWireProtocol encodeServerFrameWithCommand:tok.command version:tok.version
+                requestId:tok.requestId uid:config.uid algorithm:tok.algorithm statusCode:0 bodyData:[NSData data]];
+            ASSERT_TRUE(writeExactBytes(fd1, tokAck.bytes, tokAck.length), "Suite 13 tokAck1 failed");
+        }
+        dispatch_semaphore_signal(firstTokenAcked);
+        // Drop conn 1 cleanly after client records token ACKs.
+        usleep(120000);
+        close(fd1);
+
+        // Conn 2: accept TCP, read login, then close BEFORE sending login ACK (pre-login failure).
+        // Must NOT emit a second consecutive ConnectEvent(false).
+        int fd2 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd2 >= 0, "Suite 13 accept #2 failed");
+        setsockopt(fd2, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)readSingleClientFrameOnServer(fd2);
+        close(fd2);
+
+        // Conn 3: accept reconnect, ACK login, then verify next client frame is a Heartbeat (NOT duplicate tokens).
+        int fd3 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd3 >= 0, "Suite 13 accept #3 failed");
+        setsockopt(fd3, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *login3 = readSingleClientFrameOnServer(fd3);
+        ASSERT_TRUE(login3.command == JCOREWireCommandLogin, "Suite 13 expected login #3");
+        NSData *loginAck3 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login3.requestId uid:config.uid algorithm:login3.algorithm statusCode:0
+            bodyData:[JCOREWireProtocol buildLoginResponsePayloadWithSessionId:403 serverVersion:600 serverTimestamp:3]];
+        ASSERT_TRUE(writeExactBytes(fd3, loginAck3.bytes, loginAck3.length), "Suite 13 loginAck3 failed");
+        JCOREWireFrame *probe = readSingleClientFrameOnServer(fd3);
+        ASSERT_TRUE(probe != nil && probe.command == JCOREWireCommandHeartbeat,
+                    "Same-policy reconnect must skip duplicate APNs/VoIP tokens and send heartbeat next, got cmd=%u",
+                    probe ? probe.command : 255);
+        NSData *hbAck = [JCOREWireProtocol encodeServerFrameWithCommand:0 version:0
+            requestId:probe.requestId uid:config.uid algorithm:probe.algorithm statusCode:0 bodyData:nil];
+        ASSERT_TRUE(writeExactBytes(fd3, hbAck.bytes, hbAck.length), "Suite 13 hbAck failed");
+        dispatch_semaphore_signal(reconnectChecked);
+        dispatch_semaphore_wait(allowCloseConn3, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        close(fd3);
+
+        // Conn 4: reject login with status 108 -> Register returns SAME UID with a replacement RID ->
+        // client must invalidate prior token acknowledgements and re-report both APNs and VoIP tokens.
+        int fd4 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd4 >= 0, "Suite 13 accept #4 failed");
+        setsockopt(fd4, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *login4 = readSingleClientFrameOnServer(fd4);
+        ASSERT_TRUE(login4 != nil && login4.command == JCOREWireCommandLogin, "Suite 13 expected login #4");
+        NSData *err108 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login4.requestId uid:login4.uid algorithm:login4.algorithm statusCode:108
+            bodyData:[NSData data]];
+        ASSERT_TRUE(writeExactBytes(fd4, err108.bytes, err108.length), "Suite 13 err108 failed");
+
+        JCOREWireFrame *reg4 = readSingleClientFrameOnServer(fd4);
+        ASSERT_TRUE(reg4 != nil && reg4.command == JCOREWireCommandRegister, "Suite 13 expected register after 108");
+        NSData *regRespBody = [JCOREWireProtocol buildRegisterResponsePayloadWithUid:900100333
+                                                                            password:@"dedupe-pwd-2"
+                                                                      registrationID:@"dedupe-rid-2"];
+        NSData *regRespFrame = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandRegister version:30
+            requestId:reg4.requestId uid:900100333 algorithm:reg4.algorithm statusCode:0 bodyData:regRespBody];
+        ASSERT_TRUE(writeExactBytes(fd4, regRespFrame.bytes, regRespFrame.length), "Suite 13 regResp4 failed");
+
+        JCOREWireFrame *login4b = readSingleClientFrameOnServer(fd4);
+        ASSERT_TRUE(login4b != nil && login4b.command == JCOREWireCommandLogin, "Suite 13 expected post-108 login");
+        NSData *loginAck4 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login4b.requestId uid:900100333 algorithm:login4b.algorithm statusCode:0
+            bodyData:[JCOREWireProtocol buildLoginResponsePayloadWithSessionId:404 serverVersion:600 serverTimestamp:4]];
+        ASSERT_TRUE(writeExactBytes(fd4, loginAck4.bytes, loginAck4.length), "Suite 13 loginAck4 failed");
+
+        NSUInteger reReportedDevice = 0;
+        NSUInteger reReportedVoip = 0;
+        for (int i = 0; i < 2; i++) {
+            JCOREWireFrame *tok = readSingleClientFrameOnServer(fd4);
+            ASSERT_TRUE(tok != nil && (tok.command == JCOREWireCommandDeviceToken || tok.command == JCOREWireCommandVoipToken),
+                        "Replacement registration with reused UID must re-report APNs/VoIP tokens, got cmd=%u",
+                        tok ? tok.command : 255);
+            if (tok.command == JCOREWireCommandDeviceToken) { deviceTokenFrames++; reReportedDevice++; }
+            if (tok.command == JCOREWireCommandVoipToken) { voipTokenFrames++; reReportedVoip++; }
+            NSData *tokAck = [JCOREWireProtocol encodeServerFrameWithCommand:tok.command version:tok.version
+                requestId:tok.requestId uid:900100333 algorithm:tok.algorithm statusCode:0 bodyData:[NSData data]];
+            ASSERT_TRUE(writeExactBytes(fd4, tokAck.bytes, tokAck.length), "Suite 13 tokAck4 failed");
+        }
+        ASSERT_TRUE(reReportedDevice == 1 && reReportedVoip == 1,
+                    "Expected 1 APNs and 1 VoIP token report after same-UID re-registration");
+        dispatch_semaphore_signal(reRegisterTokensAcked);
+
+        // Wait until main thread transitions app to background, then drop conn 4 and verify no
+        // reconnect timer fires while in background.
+        dispatch_semaphore_wait(allowCloseConn4, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        close(fd4);
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(listenFd, &rfds);
+        struct timeval bgWait = {.tv_sec = 0, .tv_usec = 350000};
+        int ready = select(listenFd + 1, &rfds, NULL, NULL, &bgWait);
+        ASSERT_TRUE(ready == 0,
+                    "Background socket drop must keep reconnect timer paused until foreground return (ready=%d)", ready);
+        dispatch_semaphore_signal(backgroundSilenceVerified);
+
+        // Conn 5: explicit reconnect while still in background must NOT arm heartbeat timer
+        // after login finishes; returning to foreground must resume heartbeat immediately.
+        int fd5 = accept(listenFd, NULL, NULL);
+        ASSERT_TRUE(fd5 >= 0, "Suite 13 accept #5 failed");
+        setsockopt(fd5, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        JCOREWireFrame *login5 = readSingleClientFrameOnServer(fd5);
+        ASSERT_TRUE(login5 != nil && login5.command == JCOREWireCommandLogin, "Suite 13 expected login #5");
+        NSData *loginAck5 = [JCOREWireProtocol encodeServerFrameWithCommand:JCOREWireCommandLogin version:27
+            requestId:login5.requestId uid:900100333 algorithm:login5.algorithm statusCode:0
+            bodyData:[JCOREWireProtocol buildLoginResponsePayloadWithSessionId:405 serverVersion:600 serverTimestamp:5]];
+        ASSERT_TRUE(writeExactBytes(fd5, loginAck5.bytes, loginAck5.length), "Suite 13 loginAck5 failed");
+
+        fd_set hbRfds;
+        FD_ZERO(&hbRfds);
+        FD_SET(fd5, &hbRfds);
+        struct timeval bgHbWait = {.tv_sec = 0, .tv_usec = 250000};
+        int hbReady = select(fd5 + 1, &hbRfds, NULL, NULL, &bgHbWait);
+        ASSERT_TRUE(hbReady == 0,
+                    "Background login completion must not arm heartbeat timer until foreground return (ready=%d)", hbReady);
+        dispatch_semaphore_signal(foregroundReconnected);
+
+        JCOREWireFrame *fgHb = readSingleClientFrameOnServer(fd5);
+        ASSERT_TRUE(fgHb != nil && fgHb.command == JCOREWireCommandHeartbeat,
+                    "Foreground return must resume heartbeat after background login, got cmd=%u",
+                    fgHb ? fgHb.command : 255);
+        NSData *fgHbAck = [JCOREWireProtocol encodeServerFrameWithCommand:0 version:0
+            requestId:fgHb.requestId uid:900100333 algorithm:fgHb.algorithm statusCode:0 bodyData:nil];
+        ASSERT_TRUE(writeExactBytes(fd5, fgHbAck.bytes, fgHbAck.length), "Suite 13 fgHbAck failed");
+        dispatch_semaphore_signal(allowCloseConn5);
+        close(fd5);
+        close(listenFd);
+    });
+
+    NSMutableArray<NSNumber *> *connectEvents = [NSMutableArray array];
+    NSInteger connectListener = [RCTJPushModule registerNitroEventListener:^(NSString *eventName, NSString *payloadJson) {
+        if ([eventName isEqualToString:@"ConnectEvent"]) {
+            NSData *data = [payloadJson dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            if (parsed[@"connectEnable"] != nil) {
+                [connectEvents addObject:parsed[@"connectEnable"]];
+            }
+        }
+    }];
+    [connectEvents removeAllObjects];
+
+    [JPUSHService setupWithOption:nil appKey:@"1f2027d3cfb1b51dac664c42" channel:@"test" apsForProduction:YES];
+    runUntil(^BOOL{ return dispatch_semaphore_wait(firstTokenAcked, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 initial token ACK missing");
+    // Wait until Conn 3 completes login (connectEvents reaches [YES, NO, YES]).
+    runUntil(^BOOL{ return connectEvents.count >= 3; }, 5,
+             @"Suite 13 reconnect did not complete");
+    // Trigger foreground probe so server can verify no duplicate APNs/VoIP tokens preceded the heartbeat.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationWillEnterForegroundNotification" object:nil];
+    runUntil(^BOOL{ return dispatch_semaphore_wait(reconnectChecked, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 reconnect heartbeat barrier failed");
+    NSArray<NSNumber *> *expected = @[@YES, @NO, @YES];
+    ASSERT_TRUE([connectEvents isEqualToArray:expected],
+                "Pre-login socket failure must not emit duplicate ConnectEvent(false); got %@", connectEvents);
+    ASSERT_TRUE(deviceTokenFrames == 1 && voipTokenFrames == 1,
+                "Expected exactly 1 APNs and 1 VoIP token report across same-policy reconnect, got apns=%lu voip=%lu",
+                (unsigned long)deviceTokenFrames, (unsigned long)voipTokenFrames);
+
+    // Trigger Conn 4 (status 108 -> same-UID replacement registration -> fresh APNs & VoIP binds).
+    dispatch_semaphore_signal(allowCloseConn3);
+    runUntil(^BOOL{ return dispatch_semaphore_wait(reRegisterTokensAcked, DISPATCH_TIME_NOW) == 0; }, 5,
+             @"Suite 13 same-UID re-registration token reports missing");
+    ASSERT_TRUE(deviceTokenFrames == 2 && voipTokenFrames == 2,
+                "Expected APNs and VoIP tokens to re-report after 108 same-UID re-registration, got apns=%lu voip=%lu",
+                (unsigned long)deviceTokenFrames, (unsigned long)voipTokenFrames);
+    ASSERT_TRUE([config.registrationID isEqualToString:@"dedupe-rid-2"],
+                "Expected updated registrationID dedupe-rid-2, got %@", config.registrationID);
+
+    // Transition to background before dropping Conn 4; reconnect timer must stay paused until foreground return.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationDidEnterBackgroundNotification" object:nil];
+    usleep(80000);
+    dispatch_semaphore_signal(allowCloseConn4);
+    runUntil(^BOOL{ return dispatch_semaphore_wait(backgroundSilenceVerified, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 background timer pause check failed");
+
+    // Also verify a login completing during a background execution window keeps the heartbeat
+    // timer paused until UIApplicationWillEnterForegroundNotification clears background state.
+    config.heartbeatInterval = 0.08;
+    [[JCORETcpSession shared] reconnect];
+    runUntil(^BOOL{ return dispatch_semaphore_wait(foregroundReconnected, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 background login heartbeat pause check failed");
+
+    // Return to foreground and verify heartbeat resumes immediately on Conn 5.
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"UIApplicationWillEnterForegroundNotification" object:nil];
+    runUntil(^BOOL{ return dispatch_semaphore_wait(allowCloseConn5, DISPATCH_TIME_NOW) == 0; }, 3,
+             @"Suite 13 foreground heartbeat resume failed");
+
+    [RCTJPushModule unregisterNitroEventListener:connectListener];
+    config.requestTimeoutInterval = 20;
+    config.requestResendInterval = 10;
+    config.reconnectBaseInterval = 3.0;
+    config.heartbeatInterval = 240.0;
+    [[JCORETcpSession shared] disconnect];
+    [[JCORESisResolver shared] clearCustomConnectEndpoint];
+    config.appKey = nil;
+    config.deviceTokenHex = nil;
+    config.voipTokenHex = nil;
+    printf("[PASS] Suite 13: Early bridge observers, types=0 auth callback, defensive JSON/APNs parsing, reconnect token dedupe, 108 re-bind, background timer pause, and paired ConnectEvents verified\n");
+}
+
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
+        // Run Suite 13 first so registerForRemoteNotificationConfig:delegate: is
+        // exercised on a truly cold process before any other suite touches RCTJPushModule.
+        testIosStartupBridgeHardeningAndReconnectDedupe();
         testCryptoPrimitives();
         testSisWireFormatAndUdpLoopback();
         testWireProtocolFraming();
@@ -1968,6 +2759,9 @@ int main(int argc, const char * argv[]) {
         testPolicyAndPendingContentCleanup();
         testTokenAcknowledgementAndConnectedPolicy();
         testHeartbeatGeneralAckTimeoutReconnectAndPushCtrlResume();
+        testSisSetupAndAppKeyReplacement();
+        testIosUpgradeSessionAndTokenReports();
+        testIosTokenEnvironmentIsolation();
     }
     return 0;
 }

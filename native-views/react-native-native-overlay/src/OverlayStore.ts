@@ -9,6 +9,8 @@ import type {
 } from './types';
 
 export interface IOverlayEntryHandlers {
+  /** Web only. Keep document references out of snapshots. */
+  getHostDocument?: () => Document | undefined;
   /** Called once when the entry leaves the store (finalized or dropped from the queue). */
   onRemoved?: (reason: IOverlayDismissReason) => void;
 }
@@ -63,6 +65,10 @@ export class OverlayStore {
   >();
 
   private readonly pageVisibility = new Map<string, boolean>();
+
+  private focusedPageHost: string | null | undefined;
+
+  private isPageHostAvailable?: (hostKey: string | undefined) => boolean;
 
   private readonly listeners = new Set<() => void>();
 
@@ -198,6 +204,25 @@ export class OverlayStore {
     dropped.forEach((e) => this.notifyRemoved(e.id, reason));
   }
 
+  setFocusedPageHost(hostKey: string | null | undefined): void {
+    if (this.focusedPageHost === hostKey) return;
+    this.focusedPageHost = hostKey;
+    this.emit();
+  }
+
+  isPageHostFocused(hostKey: string | undefined): boolean {
+    return (
+      this.focusedPageHost === undefined || this.focusedPageHost === hostKey
+    );
+  }
+
+  /** @internal Web supplies its DOM host check for blocking and Escape. */
+  setPageHostAvailabilityCheck(
+    isAvailable: (hostKey: string | undefined) => boolean
+  ): void {
+    this.isPageHostAvailable = isAvailable;
+  }
+
   /** Native / navigation signal: the owning page was covered, detached or restored. */
   setPageVisible(ownerKey: string, visible: boolean): void {
     if ((this.pageVisibility.get(ownerKey) ?? true) === visible) {
@@ -239,7 +264,10 @@ export class OverlayStore {
    * entries; `focusedHostKey` limits page entries to the focused root route
    * (split view has one host per pane).
    */
-  resolveBack(focusedHostKey?: string): IOverlayBackResolution {
+  resolveBack(
+    focusedHostKey?: string,
+    acceptsEntry?: (id: string) => boolean
+  ): IOverlayBackResolution {
     // Non-blocking entries take back / Escape only when they ask to be
     // dismissible (an anchored popover); toasts do not.
     const candidates = this.snapshot.entries.filter(
@@ -247,9 +275,10 @@ export class OverlayStore {
         e.phase === 'active' &&
         !e.suspended &&
         (e.blocking || e.dismissible) &&
+        (!acceptsEntry || acceptsEntry(e.id)) &&
         (e.scope === 'global' ||
-          focusedHostKey === undefined ||
-          e.hostKey === focusedHostKey)
+          (this.isPageHostInteractive(e.hostKey) &&
+            (focusedHostKey === undefined || e.hostKey === focusedHostKey)))
     );
     const top = candidates[candidates.length - 1];
     if (!top) {
@@ -260,13 +289,14 @@ export class OverlayStore {
       : { kind: 'block' };
   }
 
-  /** Topmost visible blocking entry; everything rendered below it is inert. */
   /** The entry whose `statusBarStyle` applies (see `findStatusBarOwner`). */
   getStatusBarOwner(): IOverlayEntry | undefined {
     return findStatusBarOwner(this.snapshot);
   }
 
-  getBlockingTop(): IOverlayEntry | undefined {
+  /** Topmost visible blocking entry; everything rendered below it is inert. */
+  getBlockingTop(owner?: Document): IOverlayEntry | undefined {
+    const primary = typeof document === 'undefined' ? undefined : document;
     const { entries } = this.snapshot;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
@@ -274,12 +304,22 @@ export class OverlayStore {
         entry &&
         entry.phase !== 'closing' &&
         !entry.suspended &&
-        entry.blocking
+        entry.blocking &&
+        (this.handlers.get(entry.id)?.getHostDocument?.() ?? primary) ===
+          (owner ?? primary) &&
+        (entry.scope === 'global' || this.isPageHostInteractive(entry.hostKey))
       ) {
         return entry;
       }
     }
     return undefined;
+  }
+
+  private isPageHostInteractive(hostKey: string | undefined): boolean {
+    return (
+      this.isPageHostFocused(hostKey) &&
+      (this.isPageHostAvailable?.(hostKey) ?? true)
+    );
   }
 
   private dismissWithoutEmit(

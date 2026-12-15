@@ -339,6 +339,12 @@ Dynamic header measurements clamp any in-flight target to the latest D.
 This command allows a focused input inside the shared header to move above a
 keyboard without replacing the pager's sole vertical scroll owner.
 
+On Web, the header and sticky slot heights are layout heights, independent of
+ancestor transforms: a measurement taken while a modal is still scaling in divides
+the rendered rect by the element's scale, so the slot keeps the header's real
+height (previously a 48 px header measured at 0.95 scale kept a 45.6 px slot and
+clipped the header).
+
 ## Independent NativeScroller migration
 
 Status: implemented in source. Both native builds pass. Android focused emulator
@@ -1036,10 +1042,11 @@ introduced. This change makes no frame-rate claim.
 
 - Source: android/src/main/java/com/reactnativepagerview/CollapsiblePagerHost.kt,
   removeAllReactChildren and onDetachedFromWindow.
-- Focused JVM regression: tests/kotlin/WeakPaddingSnapshotTest.kt checks a
-  shrinking weak-key collection and restoration that removes snapshot entries.
-- The same regression passed seven assertions on Android 36 ART using Kotlin
-  2.1.20. Compile it without additional dependencies, then run its main function.
+- Focused JVM regression: tests/kotlin/WeakPaddingSnapshotTest.kt compiles
+  the production snapshot helper used by both cleanup paths. It covers shrinking
+  weak-key collections and restoration that removes snapshot entries.
+- The earlier standalone collection reproduction passed on Android 36 ART
+  using Kotlin 2.1.20. Device acceptance of the current host remains open.
 - Android acceptance: build the native host, repeatedly navigate from a populated
   Market pager into stock/token details and back, and exercise modal dismissal.
   Check native fatal logs and pager scroll/header state after returning.
@@ -1231,6 +1238,16 @@ Identity notifications and DOM owner listeners are internal implementation detai
 - Reordering or removing keyed pages must save the previously configured key and owner, rather than resolving the old selected index against new children. Caller index synchronization preserves keyed body offsets and shared header collapse.
 - For an explicit NativeScroller, Pager chrome insets apply to the existing ScrollView content element, not its viewport. Insets taller than the available window cannot enlarge the scroll viewport. Existing owner/content padding is preserved and restored separately from Pager insets; direct NativeList/page-host fallback retains its prior layout path.
 - The Pager root clips without becoming a programmatically scrollable overflow box. Browser focus and descendant scrollIntoView cannot add a second horizontal page offset outside the selected-page transform.
+
+## First paint of a Web collapsible pager
+
+At mount measure the connected header and sticky content before paint. A
+self-scrolling page must receive its current insets when its owner connects or
+the measured heights change. On selection restore its saved offset in the
+same commit and retry on the next frame under the existing cancellation and
+identity checks. Keep resize observation, untransformed measurements, explicit
+height precedence and external scroll ownership intact. Test before flushing
+animation frames and after a selection. Native scroll behavior is unchanged.
 
 ## Web page geometry and route restoration
 
@@ -1606,3 +1623,73 @@ tab bar. Swiping the pages still moves the pages; only the tab bar snaps.
 `contentMaxWidth` and `indicatorAnimationEnabled` travel to native code inside the existing
 `nativeTabBarConfig` JSON (colors through `processColor`), so the codegen props
 and native component schema stay the same. Existing variants keep their defaults.
+
+
+## Web pager with an external scroll owner — Implemented
+
+`externalScrollHost` is an optional Web-only ancestor DOM element. Undefined
+retains the self-scrolling pager. Null renders the pager in the document flow
+while waiting for its owner's ref. The active page uses the ancestor viewport
+and its measured sticky chrome. Inactive pages retain their mounted state
+according to the retention policy and contribute no scroll extent. The
+external owner keeps its dimensions, styles and scroll position on tab
+selection and handles route restoration. Tab changes are immediate in
+this mode. The pager reserves only the page extent needed to keep the current
+ancestor offset valid and gives back that extent when the caller scrolls back.
+If a selected page fits in the viewport or ends above the pinned chrome,
+the pager moves its body below that chrome without changing the ancestor
+offset. The alignment is included in page viewport measurements, and the
+leading space gives way as the caller scrolls back.
+An explicit sticky height occupies space in the normal flow, and a controlled
+toolbar follows the settled selected page. Explicit page-top and relative
+header commands use the pager's actual origin inside the scroll owner.
+Ordinary self-scrolling pager behavior remains unchanged.
+
+## Web ordinary PagerView parity
+
+Status: Implemented; unit/DOM verified.
+
+`PagerView` on Web (`src/PagerView.web.tsx`) keeps all child pages mounted while
+enforcing native-parity defaults without introducing new public props:
+
+- **Offscreen page isolation (default on)**: Inactive page wrappers are marked
+  `aria-hidden="true"`, `pointerEvents="none"`, and DOM `inert` before descendants
+  can autofocus on mount and on every page change, with both React DOM 18 and
+  19. This prevents offscreen inputs from stealing focus or scrolling the
+  clipped `overflow: hidden` container. Leaving a page blurs
+  `document.activeElement` when focus resides inside the departing page.
+- **Axis-locked touch swiping and cancellation (default on)**: Touch swipes
+  switch pages only when the primary-axis displacement meets the threshold
+  (`>= 40px`) and strictly dominates the cross-axis displacement
+  (`|primary| > |cross|`), preventing diagonal vertical list scrolling from
+  triggering horizontal page switches. The pager measures the same contact
+  from the browser's `touches` and `changedTouches` lists. Touch cancellation,
+  a second contact, or disabling scrolling during the gesture clears it and
+  returns `pageScrollState` to `"idle"`. For nested ordinary pagers, the nearest
+  enabled pager with pages owns the contact from touch start through its end
+  or cancellation. Ancestor pagers do not join the drag or switch pages for
+  that contact, including if the owning pager rejects the swipe at its edge.
+- **`keyboardDismissMode="on-drag"` on Web**: `onTouchStart` does not eagerly
+  call `Keyboard.dismiss()` before an actual swipe commits; `Keyboard.dismiss()`
+  fires when a touch swipe switches pages.
+- **Full cross-axis page sizing (default on)**: Horizontal page wrappers declare
+  explicit `height: "100%"` (and vertical page wrappers `width: "100%"`) so
+  nested `flex: 1` scroll containers (such as `NativeList`) establish a definite
+  viewport extent in WebKit and Electron.
+- **Transition timing and reduced motion (default on)**: Animated page
+  transitions use `cubic-bezier(0.2, 0, 0, 1)` over 240 ms and honor
+  `prefers-reduced-motion: reduce` by settling immediately without animation.
+  When animated, `onPageScrollStateChanged("idle")` fires once when the
+  track's `transform` transition finishes (or on a 272 ms fallback timeout).
+  If removing pages makes the selected index invalid or leaves the pager empty
+  during settlement, it clamps the selection without animation and emits one
+  terminal `"idle"`.
+  Starting a new drag or selecting another page supersedes the old settlement.
+  Unmount clears its timer and removes the track listener.
+- **Selection after page removal**: When the selected index becomes invalid,
+  the pager clamps it without animation and reports the new valid index once
+  via `onPageScroll` (offset zero) followed by `onPageSelected`. An empty pager
+  resets the index to zero. If that reset changes the index, the selection
+  callbacks fire once when a page is available again. Initial mount and page
+  count changes that leave the selected index valid do not emit selection
+  callbacks.

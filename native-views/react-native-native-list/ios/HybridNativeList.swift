@@ -94,6 +94,16 @@ final class HybridNativeList: HybridNativeListSpec {
     }
   }
 
+  var scrollEnabled = true {
+    didSet {
+      guard scrollEnabled != oldValue else { return }
+      runOnMain { [weak self] in
+        guard let self else { return }
+        self.hostView?.setUserScrollEnabled(self.scrollEnabled)
+      }
+    }
+  }
+
   var keyboardDismissMode: NativeListKeyboardDismissMode = .none {
     didSet {
       guard keyboardDismissMode != oldValue else { return }

@@ -7,9 +7,12 @@ import type {
   LeadingVisual,
   MarketRow,
   MarketRowStyle,
+  NativeListContextMenu,
+  NativeListTableColumn,
   NativeListListStyle,
   NativeListSnapshot,
   NativeListTextStyle,
+  NativeListTheme,
   NativeListTypographyToken,
   RowBoxStyle,
   RowModel,
@@ -33,6 +36,16 @@ const MAX_HEADER_LENGTH = 4096;
 const MAX_SPACER_HEIGHT = 512;
 const MAX_SECTION_INDEX_TITLE_LENGTH = 8;
 const MAX_MARKET_BADGES = 3;
+const MAX_CONTEXT_MENU_ACTIONS = 8;
+const CONTEXT_MENU_FIELDS = ['title', 'actions'] as const;
+const CONTEXT_MENU_ACTION_FIELDS = [
+  'actionKey',
+  'title',
+  'iosSystemImage',
+  'icon',
+  'destructive',
+  'disabled',
+] as const;
 const MARKET_METRIC_FIELDS = [
   'key',
   'text',
@@ -43,6 +56,28 @@ const MARKET_METRIC_FIELDS = [
   'alignment',
   'tone',
   'secondaryTone',
+] as const;
+
+const TABLE_ACTION_FIELDS = [
+  'name',
+  'actionKey',
+  'accessibilityLabel',
+] as const;
+const TABLE_COLUMN_FIELDS = [
+  'key',
+  'text',
+  'secondaryText',
+  'textSegments',
+  'secondaryTextSegments',
+  'tone',
+  'secondaryTone',
+  'alignment',
+  'width',
+  'actionKey',
+  'accessibilityLabel',
+  'leading',
+  'actions',
+  'actionPlacement',
 ] as const;
 
 function isDevelopment(): boolean {
@@ -248,7 +283,12 @@ const TEXT_STYLE_KEYS_BY_ROW_TYPE: Readonly<
 const EXTRA_STYLE_KEYS_BY_ROW_TYPE: Readonly<
   Partial<Record<RowModel['type'], readonly string[]>>
 > = {
-  identity: ['leadingContentMaxWidthRatio'],
+  identity: [
+    'leadingContentMaxWidthRatio',
+    'trailingDirection',
+    'leadingInset',
+    'leadingActionSize',
+  ],
   market: [
     'titleBadgeLayout',
     'contentTrailingGap',
@@ -420,6 +460,7 @@ function assertBoxStyle(style: RowBoxStyle, path: string): void {
   for (const field of [
     'horizontalPadding',
     'verticalPadding',
+    'columnGap',
     'leadingGap',
     'titleBadgeGap',
     'trailingGap',
@@ -530,7 +571,12 @@ function assertRowStyle(row: RowModel, path: string): void {
   if (row.type === 'market') return;
   assertBoxStyle(style as RowBoxStyle, `${path}.style`);
   if (row.type === 'identity') {
-    const ratio = (style as IdentityRow['style'])?.leadingContentMaxWidthRatio;
+    const {
+      leadingContentMaxWidthRatio: ratio,
+      trailingDirection,
+      leadingInset,
+      leadingActionSize,
+    } = style as NonNullable<IdentityRow['style']>;
     if (
       ratio !== undefined &&
       (!Number.isFinite(ratio) || ratio <= 0 || ratio > 1)
@@ -539,6 +585,24 @@ function assertRowStyle(row: RowModel, path: string): void {
         `${path}.style.leadingContentMaxWidthRatio`,
         'must be within (0, 1]'
       );
+    if (
+      trailingDirection !== undefined &&
+      trailingDirection !== 'horizontal' &&
+      trailingDirection !== 'vertical'
+    )
+      fail(`${path}.style.trailingDirection`, 'must be horizontal or vertical');
+    assertBoundedStyleNumber(
+      leadingInset,
+      `${path}.style.leadingInset`,
+      0,
+      128
+    );
+    assertBoundedStyleNumber(
+      leadingActionSize,
+      `${path}.style.leadingActionSize`,
+      12,
+      24
+    );
   }
   if (row.type === 'sectionHeader') {
     const sectionStyle = style as Extract<
@@ -562,8 +626,17 @@ function assertRowStyle(row: RowModel, path: string): void {
   );
 }
 
-const LIST_STYLE_KEYS: readonly string[] = ['separator', 'groupCornerRadius'];
+const LIST_STYLE_KEYS: readonly string[] = [
+  'separator',
+  'groupCornerRadius',
+  'groupBorderWidth',
+  'groupBorderColor',
+];
 const SEPARATOR_STYLE_KEYS: readonly string[] = ['inset', 'color'];
+// Development asserts these bounds; production drops values outside them.
+const GROUP_CORNER_RADIUS_MAX = 40;
+const GROUP_BORDER_WIDTH_MAX = 4;
+const SEPARATOR_INSET_MAX = 64;
 
 function assertUnknownKeys(
   value: Record<string, unknown>,
@@ -598,8 +671,21 @@ function assertListStyle(
     listStyle.groupCornerRadius,
     `${path}.groupCornerRadius`,
     0,
-    40
+    GROUP_CORNER_RADIUS_MAX
   );
+  assertBoundedStyleNumber(
+    listStyle.groupBorderWidth,
+    `${path}.groupBorderWidth`,
+    0,
+    GROUP_BORDER_WIDTH_MAX
+  );
+  if (
+    listStyle.groupBorderColor !== undefined &&
+    (typeof listStyle.groupBorderColor !== 'string' ||
+      !HEX_COLOR_PATTERN.test(listStyle.groupBorderColor))
+  ) {
+    fail(`${path}.groupBorderColor`, 'must be #RRGGBB or #RRGGBBAA');
+  }
   const separator = listStyle.separator;
   if (separator === undefined) return;
   if (
@@ -615,7 +701,12 @@ function assertListStyle(
     `${path}.separator`,
     'separator style key'
   );
-  assertBoundedStyleNumber(separator.inset, `${path}.separator.inset`, 0, 64);
+  assertBoundedStyleNumber(
+    separator.inset,
+    `${path}.separator.inset`,
+    0,
+    SEPARATOR_INSET_MAX
+  );
   // Same format as every row style color; renderers parse it directly.
   if (
     separator.color !== undefined &&
@@ -730,9 +821,20 @@ function assertMarketBadges(badges: MarketRow['badges'], path: string): void {
       0,
       32
     );
-    if (badge.iconName !== undefined && badge.iconName !== 'verified') {
-      fail(`${badgePath}.iconName`, 'must be verified when provided');
+    if (badge.iconName !== undefined) {
+      if (typeof badge.iconName !== 'string' || !badge.iconName.trim()) {
+        fail(`${badgePath}.iconName`, 'must be non-blank when provided');
+      }
+      assertText(badge.iconName, `${badgePath}.iconName`);
     }
+    if (
+      badge.tintColor !== undefined &&
+      (typeof badge.tintColor !== 'string' ||
+        !/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(badge.tintColor))
+    ) {
+      fail(`${badgePath}.tintColor`, 'must be #RRGGBB or #RRGGBBAA');
+    }
+    assertBoundedStyleNumber(badge.iconSize, `${badgePath}.iconSize`, 1, 64);
     if (badge.iconName !== undefined && badge.icon !== undefined) {
       fail(`${badgePath}.icon`, 'cannot be combined with iconName');
     }
@@ -944,6 +1046,8 @@ function assertWebMarketTable(
               'key',
               'text',
               'iconName',
+              'tintColor',
+              'iconSize',
               'icon',
               'textColor',
               'backgroundColor',
@@ -1007,6 +1111,137 @@ function assertWebMarketTable(
   });
 }
 
+function assertTableColumns(
+  columns: readonly NativeListTableColumn[] | undefined,
+  type: 'market' | 'dataRow',
+  path: string,
+  requireSpokenText = false
+): void {
+  if (columns === undefined) return;
+  const limit = type === 'market' ? 7 : 6;
+  if (!Array.isArray(columns) || columns.length < 2 || columns.length > limit)
+    fail(path, `must contain 2...${limit} columns`);
+  const keys = new Set<string>();
+  for (const [index, column] of columns.entries()) {
+    const field = `${path}[${index}]`;
+    const value = protocolObject(column, field);
+    if (isDevelopment())
+      assertUnknownKeys(
+        value,
+        TABLE_COLUMN_FIELDS,
+        field,
+        'table column field'
+      );
+    protocolKey(column.key, field + '.key');
+    if (keys.has(column.key)) fail(field, 'duplicate column key');
+    keys.add(column.key);
+    if (
+      column.width !== undefined &&
+      !(
+        Number.isFinite(column.width) &&
+        column.width > 0 &&
+        column.width <= 4096
+      )
+    )
+      fail(field + '.width', 'must be positive and at most 4096');
+    if (
+      column.actionKey !== undefined ||
+      column.accessibilityLabel !== undefined
+    ) {
+      protocolKey(column.actionKey, field + '.actionKey');
+      protocolKey(column.accessibilityLabel, field + '.accessibilityLabel');
+    }
+    if (column.actions !== undefined) {
+      if (
+        column.actionKey !== undefined ||
+        !Array.isArray(column.actions) ||
+        column.actions.length > 2
+      )
+        fail(field + '.actions', 'supports up to two icons on a passive cell');
+      const actionKeys = new Set<string>();
+      for (const [i, action] of column.actions.entries()) {
+        const path = field + '.actions[' + i + ']';
+        const descriptor = protocolObject(action, path);
+        assertUnknownKeys(
+          descriptor,
+          TABLE_ACTION_FIELDS,
+          path,
+          'table action field'
+        );
+        for (const key of TABLE_ACTION_FIELDS)
+          protocolKey(action[key], path + '.' + key);
+        if (actionKeys.has(action.actionKey))
+          fail(path, 'duplicate action key');
+        actionKeys.add(action.actionKey);
+      }
+    }
+    if (
+      column.actionPlacement !== undefined &&
+      (column.actionKey !== undefined ||
+        !['inline', 'below'].includes(column.actionPlacement))
+    )
+      fail(
+        field + '.actionPlacement',
+        'requires a passive cell and inline or below placement'
+      );
+    if (column.leading !== undefined) {
+      const leading = protocolObject(column.leading, field + '.leading');
+      if (isDevelopment())
+        assertUnknownKeys(
+          leading,
+          VISUAL_FIELDS,
+          field + '.leading',
+          'visual field'
+        );
+      if (
+        ![
+          'token',
+          'account',
+          'wallet',
+          'network',
+          'image',
+          'icon',
+          'stackedImages',
+        ].includes(String(leading.kind))
+      )
+        fail(field + '.leading.kind', 'unsupported visual kind');
+      if (leading.kind === 'icon')
+        protocolKey(leading.name, field + '.leading.name');
+      assertLeadingVisual(column.leading, field + '.leading');
+    }
+    assertText(column.text, field + '.text');
+    assertText(column.secondaryText, field + '.secondaryText');
+    assertMetricColumn(column, field);
+    for (const textField of ['text', 'secondaryText'] as const) {
+      const key = `${textField}Segments` as const;
+      const segments: readonly ValueTextSegment[] | undefined = column[key];
+      if (
+        segments &&
+        (segments.length > 64 ||
+          segments.reduce(
+            (length, segment) => length + segment.text.length,
+            0
+          ) > MAX_TEXT_LENGTH)
+      )
+        fail(
+          field + '.' + key,
+          'supports up to 64 segments totaling at most 4096 characters'
+        );
+      if (
+        requireSpokenText &&
+        segments?.some(
+          (run) => run.style === 'subscript' && run.text.length > 0
+        ) &&
+        !column[textField]?.trim()
+      )
+        fail(
+          `${field}.${textField}`,
+          'must contain nonblank spoken text for subscript segments'
+        );
+    }
+  }
+}
+
 function assertMarketMetrics(
   metrics: MarketRow['metrics'],
   path: string
@@ -1022,43 +1257,98 @@ function assertMarketMetrics(
       protocolKey(value.key, `${columnPath}.key`);
       if (keys.has(column.key)) fail(`${columnPath}.key`, 'must be unique');
       keys.add(column.key);
-      if (typeof value.text !== 'string')
-        fail(`${columnPath}.text`, 'must be a string');
-      for (const field of ['textSegments', 'secondaryTextSegments'] as const) {
-        const segments = column[field];
-        if (segments !== undefined && !Array.isArray(segments))
-          fail(`${columnPath}.${field}`, 'must be an array');
-        segments?.forEach((segment: ValueTextSegment, segmentIndex: number) => {
-          const segmentPath = `${columnPath}.${field}[${segmentIndex}]`;
-          protocolObject(segment, segmentPath);
-          if (typeof segment.text !== 'string')
-            fail(`${segmentPath}.text`, 'must be a string');
-          if (segment.style !== undefined && segment.style !== 'subscript')
-            fail(`${segmentPath}.style`, 'must be subscript');
-        });
-      }
-      if (
-        value.weight !== undefined &&
-        ![1, 2, 3].includes(value.weight as number)
-      )
-        fail(`${columnPath}.weight`, 'must be 1, 2, or 3');
-      if (
-        value.alignment !== undefined &&
-        !['start', 'center', 'end'].includes(value.alignment as string)
-      )
-        fail(`${columnPath}.alignment`, 'must be start, center, or end');
-      if (
-        value.secondaryText !== undefined &&
-        typeof value.secondaryText !== 'string'
-      )
-        fail(`${columnPath}.secondaryText`, 'must be a string');
-      assertTextTone(value.tone as string | undefined, `${columnPath}.tone`);
-      assertTextTone(
-        value.secondaryTone as string | undefined,
-        `${columnPath}.secondaryTone`
-      );
+      assertMetricColumn(column, columnPath);
     }
   );
+}
+
+function assertMetricColumn(
+  column: NonNullable<MarketRow['metrics']>[number],
+  columnPath: string
+) {
+  const value = protocolObject(column, columnPath);
+  if (typeof value.text !== 'string')
+    fail(`${columnPath}.text`, 'must be a string');
+  for (const field of ['textSegments', 'secondaryTextSegments'] as const) {
+    const segments = column[field];
+    if (segments !== undefined && !Array.isArray(segments))
+      fail(`${columnPath}.${field}`, 'must be an array');
+    segments?.forEach((segment: ValueTextSegment, segmentIndex: number) => {
+      const segmentPath = `${columnPath}.${field}[${segmentIndex}]`;
+      protocolObject(segment, segmentPath);
+      if (typeof segment.text !== 'string')
+        fail(`${segmentPath}.text`, 'must be a string');
+      if (segment.style !== undefined && segment.style !== 'subscript')
+        fail(`${segmentPath}.style`, 'must be subscript');
+    });
+  }
+  if (value.weight !== undefined && ![1, 2, 3].includes(value.weight as number))
+    fail(`${columnPath}.weight`, 'must be 1, 2, or 3');
+  if (
+    value.alignment !== undefined &&
+    !['start', 'center', 'end'].includes(value.alignment as string)
+  )
+    fail(`${columnPath}.alignment`, 'must be start, center, or end');
+  if (
+    value.secondaryText !== undefined &&
+    typeof value.secondaryText !== 'string'
+  )
+    fail(`${columnPath}.secondaryText`, 'must be a string');
+  assertTextTone(value.tone as string | undefined, `${columnPath}.tone`);
+  assertTextTone(
+    value.secondaryTone as string | undefined,
+    `${columnPath}.secondaryTone`
+  );
+}
+
+function assertContextMenu(
+  menu: NativeListContextMenu | null | undefined,
+  path: string
+): void {
+  // A patch clears the menu with null.
+  if (menu === undefined || menu === null) return;
+  assertUnknownKeys(
+    protocolObject(menu, path),
+    CONTEXT_MENU_FIELDS,
+    path,
+    'context menu key'
+  );
+  assertText(menu.title, `${path}.title`);
+  if (
+    !Array.isArray(menu.actions) ||
+    menu.actions.length === 0 ||
+    menu.actions.length > MAX_CONTEXT_MENU_ACTIONS
+  ) {
+    fail(
+      `${path}.actions`,
+      `must contain 1 to ${MAX_CONTEXT_MENU_ACTIONS} actions`
+    );
+  }
+  const actionKeys = new Set<string>();
+  menu.actions.forEach((action, index) => {
+    const actionPath = `${path}.actions[${index}]`;
+    assertUnknownKeys(
+      protocolObject(action, actionPath),
+      CONTEXT_MENU_ACTION_FIELDS,
+      actionPath,
+      'context menu action key'
+    );
+    assertKey(action.actionKey, `${actionPath}.actionKey`);
+    if (actionKeys.has(action.actionKey))
+      fail(`${actionPath}.actionKey`, 'must be unique within the menu');
+    actionKeys.add(action.actionKey);
+    if (typeof action.title !== 'string' || !action.title.trim())
+      fail(`${actionPath}.title`, 'must be a non-blank string');
+    assertText(action.title, `${actionPath}.title`);
+    for (const field of ['iosSystemImage', 'icon'] as const) {
+      if (action[field] !== undefined)
+        assertKey(action[field], `${actionPath}.${field}`);
+    }
+    for (const flag of ['destructive', 'disabled'] as const) {
+      if (action[flag] !== undefined && typeof action[flag] !== 'boolean')
+        fail(`${actionPath}.${flag}`, 'must be boolean');
+    }
+  });
 }
 
 function assertMarketRow(row: MarketRow, path: string): void {
@@ -1201,6 +1491,7 @@ function assertTrailingAccessories(
           'label',
           'actionKey',
           'disabled',
+          'hoverActionKey',
           'testID',
           'accessibilityLabel',
           'textColor',
@@ -1215,6 +1506,8 @@ function assertTrailingAccessories(
       if (typeof accessory.label !== 'string' || !accessory.label.trim())
         fail(`${accessoryPath}.label`, 'must be non-blank');
       assertKey(accessory.actionKey, `${accessoryPath}.actionKey`);
+      if (accessory.hoverActionKey !== undefined)
+        assertKey(accessory.hoverActionKey, `${accessoryPath}.hoverActionKey`);
       if (
         accessory.disabled !== undefined &&
         typeof accessory.disabled !== 'boolean'
@@ -1232,6 +1525,25 @@ function assertTrailingAccessories(
           value !== undefined &&
           (typeof value !== 'string' ||
             !/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value))
+        )
+          fail(`${accessoryPath}.${field}`, 'must be #RRGGBB or #RRGGBBAA');
+      }
+    }
+    if (accessory.kind === 'badge') {
+      assertUnknownKeys(
+        accessory as Record<string, unknown>,
+        ['kind', 'text', 'textColor', 'backgroundColor'],
+        accessoryPath,
+        'badge key'
+      );
+      if (typeof accessory.text !== 'string' || !accessory.text.trim())
+        fail(`${accessoryPath}.text`, 'must be non-blank');
+      assertText(accessory.text, `${accessoryPath}.text`);
+      for (const field of ['textColor', 'backgroundColor'] as const) {
+        const value = accessory[field];
+        if (
+          value !== undefined &&
+          (typeof value !== 'string' || !HEX_COLOR_PATTERN.test(value))
         )
           fail(`${accessoryPath}.${field}`, 'must be #RRGGBB or #RRGGBBAA');
       }
@@ -1357,6 +1669,110 @@ function assertButtonGroup(
   });
 }
 
+const MAX_TITLE_SEGMENTS = 4;
+const HEX_COLOR_PATTERN = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
+
+function assertTitleSegments(value: unknown, path: string): void {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_TITLE_SEGMENTS
+  )
+    fail(path, `must hold 1...${MAX_TITLE_SEGMENTS} segments`);
+  let shrinking = 0;
+  // Array.from also visits holes, so a sparse list is rejected here and the
+  // production sanitizer drops it before protocol validation walks it.
+  Array.from(value as readonly unknown[]).forEach((item, index) => {
+    const segmentPath = `${path}[${index}]`;
+    const segment = protocolObject(item, segmentPath);
+    assertUnknownKeys(
+      segment,
+      ['text', 'tone', 'fontWeight', 'shrink', 'maxWidthRatio'],
+      segmentPath,
+      'title segment key'
+    );
+    const { text, tone, fontWeight, shrink, maxWidthRatio } = segment;
+    if (typeof text !== 'string' || !text.trim())
+      fail(`${segmentPath}.text`, 'must be non-blank');
+    assertText(text, `${segmentPath}.text`);
+    if (tone !== undefined && tone !== 'primary' && tone !== 'secondary')
+      fail(`${segmentPath}.tone`, 'must be primary or secondary');
+    if (
+      fontWeight !== undefined &&
+      fontWeight !== 'regular' &&
+      fontWeight !== 'medium'
+    )
+      fail(`${segmentPath}.fontWeight`, 'must be regular or medium');
+    if (shrink !== undefined && typeof shrink !== 'boolean')
+      fail(`${segmentPath}.shrink`, 'must be a boolean');
+    if (shrink) shrinking += 1;
+    if (
+      maxWidthRatio !== undefined &&
+      (typeof maxWidthRatio !== 'number' ||
+        !Number.isFinite(maxWidthRatio) ||
+        maxWidthRatio <= 0 ||
+        maxWidthRatio > 1)
+    )
+      fail(`${segmentPath}.maxWidthRatio`, 'must be finite within (0, 1]');
+  });
+  if (shrinking > 1) fail(path, 'allows at most one shrinking segment');
+}
+
+function assertTitleLeadingIcon(value: unknown, path: string): void {
+  const icon = protocolObject(value, path);
+  assertUnknownKeys(
+    icon,
+    ['name', 'tintColor', 'accessibilityLabel'],
+    path,
+    'title leading icon key'
+  );
+  const { name, tintColor, accessibilityLabel } = icon;
+  if (typeof name !== 'string' || !name.trim())
+    fail(`${path}.name`, 'must be non-blank');
+  if (
+    tintColor !== undefined &&
+    (typeof tintColor !== 'string' || !HEX_COLOR_PATTERN.test(tintColor))
+  )
+    fail(`${path}.tintColor`, 'must be #RRGGBB or #RRGGBBAA');
+  if (
+    accessibilityLabel !== undefined &&
+    typeof accessibilityLabel !== 'string'
+  )
+    fail(`${path}.accessibilityLabel`, 'must be a string');
+}
+
+function assertIdentityTitleRuns(
+  row: Pick<
+    IdentityRow,
+    'titleSegments' | 'titleLeadingIcon' | 'titleMatch' | 'presentation'
+  >,
+  path: string
+): void {
+  if (row.titleSegments !== undefined) {
+    assertTitleSegments(row.titleSegments, `${path}.titleSegments`);
+    // titleMatch ranges index `title`, which the runs replace on screen.
+    if (row.titleMatch?.length)
+      fail(`${path}.titleMatch`, 'cannot be combined with titleSegments');
+    if (row.presentation === 'walletSidebar')
+      fail(`${path}.titleSegments`, 'is not supported with walletSidebar');
+  }
+  if (row.titleLeadingIcon !== undefined) {
+    assertTitleLeadingIcon(row.titleLeadingIcon, `${path}.titleLeadingIcon`);
+    if (row.presentation === 'walletSidebar')
+      fail(`${path}.titleLeadingIcon`, 'is not supported with walletSidebar');
+  }
+}
+
+/** Production keeps decorative title runs only when they pass the rules. */
+function passesTitleRunRules(check: () => void): boolean {
+  try {
+    check();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // A passive label: its text and two caller colors, with no action or style slot.
 function assertWebLeadingBadge(value: unknown, path: string): void {
   if (value === undefined) return;
@@ -1381,6 +1797,26 @@ function assertWebLeadingBadge(value: unknown, path: string): void {
     )
       fail(`${path}.${field}`, 'must be #RRGGBB or #RRGGBBAA');
   }
+}
+
+function assertHoverSubtitle(value: unknown, path: string) {
+  if (value === undefined) return;
+  const descriptor = protocolObject(value, path);
+  assertUnknownKeys(descriptor, ['text', 'images'], path, 'hover subtitle key');
+  if (typeof descriptor.text !== 'string')
+    fail(`${path}.text`, 'must be a string');
+  assertText(descriptor.text, `${path}.text`);
+  const images = descriptor.images;
+  if (images === undefined) return;
+  if (!Array.isArray(images) || images.length > 4)
+    fail(`${path}.images`, 'must be an array of at most 4 images');
+  images.forEach((image: unknown, index: number) => {
+    const imagePath = `${path}.images[${index}]`;
+    const source = protocolObject(image, imagePath);
+    if (typeof source.uri !== 'string')
+      fail(`${imagePath}.uri`, 'must be a string');
+    assertImage(source as ImageSource, imagePath);
+  });
 }
 
 function assertIdentityExtras(
@@ -1840,6 +2276,8 @@ function assertRow(
     fail(`${path}.groupId`, 'is required when groupPosition is present');
   }
   assertRowStyle(row, path);
+  if ('contextMenu' in row)
+    assertContextMenu(row.contextMenu, `${path}.contextMenu`);
   assertVisual(row, path);
 
   switch (row.type) {
@@ -1891,7 +2329,9 @@ function assertRow(
             'must be finite within 0...4096'
           );
       });
+      assertHoverSubtitle(row.hoverSubtitle, `${path}.hoverSubtitle`);
       assertIdentityExtras(row, path);
+      assertIdentityTitleRuns(row, path);
       assertText(row.subtitle, `${path}.subtitle`);
       // OneKey patch: selector text segments truncate independently.
       row.subtitleSegments?.forEach((segment, segmentIndex) => {
@@ -2467,16 +2907,18 @@ const COMMON_ROW_FIELDS = [
   'type',
   'style',
 ];
+const CONTENT_ROW_FIELDS = [...COMMON_ROW_FIELDS, 'contextMenu'];
 
 const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
   identity: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'contentHeight',
     'longPressActionKey',
     'titleMatch',
     'titleActionKey',
     'titleActionOnHover',
     'subtitleSegments',
+    'hoverSubtitle',
     'presentation',
     'leading',
     'leadingAction',
@@ -2485,6 +2927,8 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'titleIcon',
     'secondaryTitleIcon',
     'titleImage',
+    'titleSegments',
+    'titleLeadingIcon',
     'subtitle',
     'tertiary',
     'tertiaryTone',
@@ -2497,7 +2941,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
   ],
   walletGroup: [...COMMON_ROW_FIELDS, 'parent', 'children', 'draggable'],
   rail: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'visual',
     'title',
     'status',
@@ -2505,7 +2949,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'draggable',
   ],
   activity: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'leading',
     'hideLeading',
     'secondaryLeading',
@@ -2523,7 +2967,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'footerActions',
   ],
   message: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'presentation',
     'unread',
     'leading',
@@ -2534,7 +2978,8 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'thumbnail',
   ],
   dataRow: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
+    'tableColumns',
     'leading',
     'columns',
     'trailing',
@@ -2546,7 +2991,8 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'favoriteActive',
   ],
   market: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
+    'tableColumns',
     'variant',
     'webTable',
     'metrics',
@@ -2566,7 +3012,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'diagnostics',
   ],
   mediaTile: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'variant',
     'media',
     'image',
@@ -2578,7 +3024,7 @@ const ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'closeActionKey',
   ],
   metricCard: [
-    ...COMMON_ROW_FIELDS,
+    ...CONTENT_ROW_FIELDS,
     'variant',
     'title',
     'value',
@@ -2647,10 +3093,11 @@ const COMMON_PATCH_FIELDS = [
   'separator',
   'style',
 ];
+const CONTENT_PATCH_FIELDS = [...COMMON_PATCH_FIELDS, 'contextMenu'];
 
 const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
   identity: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'contentHeight',
     'longPressActionKey',
     'titleMatch',
@@ -2664,6 +3111,8 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'titleIcon',
     'secondaryTitleIcon',
     'titleImage',
+    'titleSegments',
+    'titleLeadingIcon',
     'subtitle',
     'tertiary',
     'tertiaryTone',
@@ -2672,9 +3121,9 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'badges',
     'trailing',
   ],
-  rail: [...COMMON_PATCH_FIELDS, 'title', 'visual', 'status', 'badge'],
+  rail: [...CONTENT_PATCH_FIELDS, 'title', 'visual', 'status', 'badge'],
   activity: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'presentation',
     'leading',
     'title',
@@ -2692,7 +3141,7 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'footerActions',
   ],
   message: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'presentation',
     'title',
     'unread',
@@ -2702,7 +3151,8 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'thumbnail',
   ],
   dataRow: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
+    'tableColumns',
     'leading',
     'badges',
     'trailing',
@@ -2714,7 +3164,8 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'favoriteActive',
   ],
   market: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
+    'tableColumns',
     'longPressActionKey',
     'subtitleSegments',
     'leading',
@@ -2732,7 +3183,7 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'diagnostics',
   ],
   mediaTile: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'title',
     'subtitle',
     'badge',
@@ -2743,7 +3194,7 @@ const PATCH_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'closeActionKey',
   ],
   metricCard: [
-    ...COMMON_PATCH_FIELDS,
+    ...CONTENT_PATCH_FIELDS,
     'title',
     'subtitle',
     'visual',
@@ -2797,6 +3248,7 @@ function protocolKey(value: unknown, path: string): void {
 const PROTOCOL_ARRAY_FIELDS = new Set([
   'columns',
   'titleSuffixes',
+  'titleSegments',
   'cells',
   'points',
   'images',
@@ -2836,6 +3288,7 @@ const PROTOCOL_NUMBER_FIELDS = new Set([
   'borderWidth',
   'horizontalPadding',
   'verticalPadding',
+  'columnGap',
   'leadingGap',
   'lineGap',
   'titleBadgeGap',
@@ -3042,7 +3495,11 @@ function assertRowProtocol(row: RowModel, path: string): void {
   if (row.height !== undefined && row.height < 0)
     fail(`${path}.height`, 'must be non-negative');
   if (row.type === 'identity') {
-    if (isDevelopment()) assertIdentityExtras(row, path);
+    if (isDevelopment()) {
+      assertHoverSubtitle(row.hoverSubtitle, `${path}.hoverSubtitle`);
+      assertIdentityExtras(row, path);
+      assertIdentityTitleRuns(row, path);
+    }
     if (row.titleSuffixes !== undefined && !Array.isArray(row.titleSuffixes))
       fail(`${path}.titleSuffixes`, 'must be an array');
     row.titleSuffixes?.forEach((suffix, index) => {
@@ -3099,6 +3556,17 @@ function assertRowProtocol(row: RowModel, path: string): void {
         fail(path, 'invalid wallet member identity');
       keys.add(member.key);
     });
+  }
+  if (row.type === 'dataRow' || row.type === 'market') {
+    const hasExplicitLabel =
+      typeof row.accessibilityLabel === 'string' &&
+      row.accessibilityLabel.trim().length > 0;
+    assertTableColumns(
+      row.tableColumns,
+      row.type,
+      path + '.tableColumns',
+      isDevelopment() && !hasExplicitLabel
+    );
   }
   if (row.type === 'dataRow') {
     if (!Array.isArray(row.columns))
@@ -3316,6 +3784,8 @@ const VISUAL_FIELDS = [
   'fallbackIcon',
   'fallbackText',
   'fallbackTextColor',
+  'fallbackTextSize',
+  'fallbackTextBackgroundColor',
   'overlays',
   'borderStyle',
   'borderColor',
@@ -3354,6 +3824,7 @@ const ACCESSORY_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'label',
     'actionKey',
     'disabled',
+    'hoverActionKey',
     'testID',
     'accessibilityLabel',
     'textColor',
@@ -3381,6 +3852,7 @@ const ACCESSORY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   drag: ['kind', 'actionKey'],
   spinner: ['kind'],
   progress: ['kind', 'value'],
+  badge: ['kind', 'text', 'textColor', 'backgroundColor'],
 };
 
 const REQUIRED_ROW_FIELDS: Readonly<Record<string, readonly string[]>> = {
@@ -3630,6 +4102,8 @@ const NESTED_DECORATION_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'text',
     'tone',
     'iconName',
+    'tintColor',
+    'iconSize',
     'icon',
     'textColor',
     'backgroundColor',
@@ -3660,6 +4134,20 @@ const NESTED_DECORATION_FIELDS: Readonly<Record<string, readonly string[]>> = {
 
 function sanitizeDecoration(value: unknown, field: string): unknown {
   if (value === undefined || value === null) return undefined;
+  if (field === 'tableColumns' && Array.isArray(value))
+    return sanitizeTableColumns(value);
+  if (field === 'hoverSubtitle')
+    return passesTitleRunRules(() => assertHoverSubtitle(value, field))
+      ? value
+      : undefined;
+  if (field === 'titleSegments')
+    return passesTitleRunRules(() => assertTitleSegments(value, field))
+      ? value
+      : undefined;
+  if (field === 'titleLeadingIcon')
+    return passesTitleRunRules(() => assertTitleLeadingIcon(value, field))
+      ? value
+      : undefined;
   // All or nothing: a badge without valid text and both colors is dropped, and
   // only its three declared fields are kept.
   if (field === 'webLeadingBadge') {
@@ -3924,6 +4412,21 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
       continue;
     if (key === 'accessibilityLabel' && typeof item !== 'string') continue;
     if (
+      key === 'leadingInset' &&
+      (typeof item !== 'number' || item < 0 || item > 128)
+    )
+      continue;
+    if (
+      key === 'leadingActionSize' &&
+      (typeof item !== 'number' || item < 12 || item > 24)
+    )
+      continue;
+    if (field === 'style' && key === 'columnGap') {
+      if (typeof item === 'number' && Number.isFinite(item))
+        next[key] = Math.min(64, Math.max(0, item));
+      continue;
+    }
+    if (
       (field === 'style' || PROTOCOL_NUMBER_FIELDS.has(key)) &&
       typeof item !== 'object' &&
       typeof item === 'number' &&
@@ -3940,6 +4443,13 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
     if (
       key === 'leadingContentMaxWidthRatio' &&
       (typeof item !== 'number' || item <= 0 || item > 1)
+    )
+      continue;
+    if (
+      field === 'style' &&
+      key === 'trailingDirection' &&
+      item !== 'horizontal' &&
+      item !== 'vertical'
     )
       continue;
     const normalized = sanitizeDecoration(
@@ -3962,6 +4472,8 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
           'fallbackIcon',
           'fallbackText',
           'fallbackTextColor',
+          'fallbackTextSize',
+          'fallbackTextBackgroundColor',
         ]),
       };
     if (
@@ -4015,16 +4527,44 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
       'icon',
       'spinner',
       'progress',
+      'badge',
     ].includes(next.kind as string) &&
     !('actionKey' in value)
   )
     return undefined;
-  if (
-    field === 'badges' &&
-    (typeof next.key !== 'string' ||
-      (!next.text && !next.iconName && !next.icon))
-  )
-    return undefined;
+  if (field === 'badges') {
+    if (
+      next.iconName !== undefined &&
+      (typeof next.iconName !== 'string' || !next.iconName.trim())
+    ) {
+      delete next.iconName;
+    }
+    if (next.iconName !== undefined && next.icon !== undefined) {
+      delete next.icon;
+    }
+    if (
+      next.tintColor !== undefined &&
+      (typeof next.tintColor !== 'string' ||
+        !/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(next.tintColor))
+    ) {
+      delete next.tintColor;
+    }
+    if (
+      next.iconSize !== undefined &&
+      (typeof next.iconSize !== 'number' ||
+        !Number.isFinite(next.iconSize) ||
+        next.iconSize < 1 ||
+        next.iconSize > 64)
+    ) {
+      delete next.iconSize;
+    }
+    if (
+      typeof next.key !== 'string' ||
+      (!next.text && !next.iconName && !next.icon)
+    ) {
+      return undefined;
+    }
+  }
   if (next.kind === 'sparkline') {
     const points = Array.isArray(value.points)
       ? value.points
@@ -4041,6 +4581,87 @@ function sanitizeDecoration(value: unknown, field: string): unknown {
   return next;
 }
 
+/** Keep UTF-16 surrogate pairs intact when the native wire limit splits one. */
+function truncateTableText(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  const next = text.charCodeAt(limit);
+  const splitsPair =
+    last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+  return text.slice(0, splitsPair ? limit - 1 : limit);
+}
+
+function sanitizeTableColumns(columns: unknown[]) {
+  return columns.map((column) => {
+    if (!isRecord(column)) return column;
+    const next = pickFields(column, TABLE_COLUMN_FIELDS);
+    for (const key of Object.keys(next))
+      if (next[key] == null) delete next[key];
+    if (next.leading !== undefined)
+      next.leading = sanitizeDecoration(next.leading, 'leading');
+    if (
+      typeof next.actionKey !== 'string' ||
+      !next.actionKey.trim() ||
+      typeof next.accessibilityLabel !== 'string' ||
+      !next.accessibilityLabel.trim()
+    ) {
+      delete next.actionKey;
+      delete next.accessibilityLabel;
+    }
+    if (Array.isArray(next.actions) && !next.actionKey) {
+      const keys = new Set<string>();
+      next.actions = next.actions.slice(0, 2).flatMap((item: unknown) => {
+        if (
+          !isRecord(item) ||
+          !TABLE_ACTION_FIELDS.every(
+            (key) => typeof item[key] === 'string' && item[key].trim()
+          ) ||
+          typeof item.actionKey !== 'string' ||
+          keys.has(item.actionKey)
+        )
+          return [];
+        keys.add(item.actionKey);
+        return [pickFields(item, TABLE_ACTION_FIELDS)];
+      });
+    } else delete next.actions;
+    if (
+      next.actionKey !== undefined ||
+      (next.actionPlacement !== 'inline' && next.actionPlacement !== 'below')
+    )
+      delete next.actionPlacement;
+    for (const field of ['text', 'secondaryText'] as const) {
+      const text = next[field];
+      if (typeof text === 'string')
+        next[field] = truncateTableText(text, MAX_TEXT_LENGTH);
+      const key = `${field}Segments` as const;
+      if (!(key in next)) continue;
+      const segments = next[key];
+      if (!Array.isArray(segments)) {
+        delete next[key];
+        continue;
+      }
+      const bounded: ValueTextSegment[] = [];
+      let remaining = MAX_TEXT_LENGTH;
+      for (const run of segments.slice(0, 64)) {
+        if (!isRecord(run) || typeof run.text !== 'string') continue;
+        const part = truncateTableText(run.text, remaining);
+        bounded.push(
+          run.style === 'subscript'
+            ? { text: part, style: 'subscript' }
+            : { text: part }
+        );
+        remaining -= part.length;
+        if (remaining === 0 || part.length < run.text.length) break;
+      }
+      if (bounded.some((run) => run.text.length > 0)) next[key] = bounded;
+      else delete next[key];
+      if (field === 'text' && next.text === undefined && bounded.length)
+        next.text = '';
+    }
+    return next;
+  });
+}
+
 function sanitizeMarketMetrics(value: unknown): unknown {
   if (!Array.isArray(value)) return value;
   return value.map((metric) => {
@@ -4054,6 +4675,48 @@ function sanitizeMarketMetrics(value: unknown): unknown {
     }
     return next;
   });
+}
+
+/** Keeps the valid, uniquely keyed entries; a menu without one is dropped. */
+function sanitizeContextMenu(value: unknown): unknown {
+  if (!isRecord(value) || !Array.isArray(value.actions)) return undefined;
+  const actionKeys = new Set<string>();
+  const actions: Record<string, unknown>[] = [];
+  for (const action of value.actions) {
+    if (actions.length === MAX_CONTEXT_MENU_ACTIONS) break;
+    if (!isRecord(action)) continue;
+    const { actionKey, title } = action;
+    if (
+      typeof actionKey !== 'string' ||
+      !actionKey.trim() ||
+      actionKey.length > MAX_KEY_LENGTH ||
+      actionKeys.has(actionKey) ||
+      typeof title !== 'string' ||
+      !title.trim() ||
+      title.length > MAX_TEXT_LENGTH
+    )
+      continue;
+    actionKeys.add(actionKey);
+    const next: Record<string, unknown> = { actionKey, title };
+    for (const field of ['iosSystemImage', 'icon'] as const) {
+      const value = action[field];
+      if (
+        typeof value === 'string' &&
+        value.trim() &&
+        value.length <= MAX_KEY_LENGTH
+      )
+        next[field] = value;
+    }
+    for (const flag of ['destructive', 'disabled'] as const) {
+      if (typeof action[flag] === 'boolean') next[flag] = action[flag];
+    }
+    actions.push(next);
+  }
+  if (actions.length === 0) return undefined;
+  const menu: Record<string, unknown> = { actions };
+  if (typeof value.title === 'string' && value.title.length <= MAX_TEXT_LENGTH)
+    menu.title = value.title;
+  return menu;
 }
 
 function sanitizeRowForProduction(row: RowModel): RowModel {
@@ -4082,10 +4745,11 @@ function sanitizeRowForProduction(row: RowModel): RowModel {
         sanitizeRowForProduction(child as RowModel)
       );
     else {
-      const normalized =
-        row.type === 'market' && field === 'metrics'
-          ? sanitizeMarketMetrics(value)
-          : sanitizeDecoration(value, field);
+      let normalized: unknown;
+      if (row.type === 'market' && field === 'metrics')
+        normalized = sanitizeMarketMetrics(value);
+      else if (field === 'contextMenu') normalized = sanitizeContextMenu(value);
+      else normalized = sanitizeDecoration(value, field);
       if (normalized === undefined) delete next[field];
       else next[field] = normalized;
     }
@@ -4112,6 +4776,7 @@ function normalizeEmptyImages(value: unknown, field = ''): unknown {
   }
   const object = value as Record<string, unknown>;
   if (
+    field !== 'tableColumns' &&
     typeof object.uri === 'string' &&
     !object.uri.trim() &&
     'width' in object &&
@@ -4130,6 +4795,11 @@ function normalizeEmptyImages(value: unknown, field = ''): unknown {
       ].includes(key);
     if (
       item === undefined ||
+      (key === 'accessibilityLabel' &&
+        (object.type === 'dataRow' || object.type === 'market') &&
+        Array.isArray(object.tableColumns) &&
+        typeof item === 'string' &&
+        !item.trim()) ||
       (item === null &&
         optional &&
         !(object.type === 'market' && key === 'metrics')) ||
@@ -4163,6 +4833,67 @@ function normalizeEmptyImages(value: unknown, field = ''): unknown {
   if (field === 'overlays' && object.image !== undefined && !next.image)
     return undefined;
   return changed ? next : value;
+}
+
+function isBoundedStyleNumber(value: unknown, max: number): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= max
+  );
+}
+
+// The theme keeps the decoration color rules: a `*Background` must be hex,
+// and the other colors keep their format, so Web themes can use CSS colors
+// such as `white`. Only `separator` is set aside, because those rules read
+// that name as a row's boolean flag; in the theme it is a color.
+function sanitizeThemeForProduction(
+  theme: NativeListTheme
+): NativeListTheme | undefined {
+  if (!isRecord(theme)) return undefined;
+  const { separator, ...colors } = theme;
+  const next = {
+    ...(sanitizeDecoration(colors, 'theme') as Record<string, unknown>),
+  };
+  if (typeof separator === 'string') next.separator = separator;
+  return next as NativeListTheme;
+}
+
+function sanitizeListStyleForProduction(
+  listStyle: NativeListListStyle
+): NativeListListStyle | undefined {
+  if (!isRecord(listStyle)) return undefined;
+  const next: {
+    groupCornerRadius?: number;
+    groupBorderWidth?: number;
+    groupBorderColor?: string;
+    separator?: { inset?: number; color?: string };
+  } = {};
+  if (
+    isBoundedStyleNumber(listStyle.groupCornerRadius, GROUP_CORNER_RADIUS_MAX)
+  )
+    next.groupCornerRadius = listStyle.groupCornerRadius;
+  if (isBoundedStyleNumber(listStyle.groupBorderWidth, GROUP_BORDER_WIDTH_MAX))
+    next.groupBorderWidth = listStyle.groupBorderWidth;
+  if (
+    typeof listStyle.groupBorderColor === 'string' &&
+    HEX_COLOR_PATTERN.test(listStyle.groupBorderColor)
+  )
+    next.groupBorderColor = listStyle.groupBorderColor;
+  const separator = listStyle.separator;
+  if (isRecord(separator)) {
+    const style: { inset?: number; color?: string } = {};
+    if (isBoundedStyleNumber(separator.inset, SEPARATOR_INSET_MAX))
+      style.inset = separator.inset;
+    if (
+      typeof separator.color === 'string' &&
+      HEX_COLOR_PATTERN.test(separator.color)
+    )
+      style.color = separator.color;
+    next.separator = style;
+  }
+  return next;
 }
 
 function normalizeSnapshotForProduction(
@@ -4203,16 +4934,9 @@ function normalizeSnapshotForProduction(
         }
       : {}),
   };
-  if (snapshot.theme)
-    next.theme = sanitizeDecoration(
-      snapshot.theme,
-      'theme'
-    ) as NativeListSnapshot['theme'];
+  if (snapshot.theme) next.theme = sanitizeThemeForProduction(snapshot.theme);
   if (snapshot.listStyle)
-    next.listStyle = sanitizeDecoration(
-      snapshot.listStyle,
-      'style'
-    ) as NativeListSnapshot['listStyle'];
+    next.listStyle = sanitizeListStyleForProduction(snapshot.listStyle);
   if (snapshot.selection && Array.isArray(snapshot.selection.selectedKeys)) {
     const selectable = new Set(
       rows
@@ -4388,6 +5112,9 @@ function assertPatchChanges(patch: PatchValues, index: number): void {
   if ('accessibilityLabel' in patch.changes) {
     assertText(patch.changes.accessibilityLabel, `${path}.accessibilityLabel`);
   }
+  if ('contextMenu' in patch.changes) {
+    assertContextMenu(patch.changes.contextMenu, `${path}.contextMenu`);
+  }
   // OneKey patch: partial updates may refer to an existing height but still require a valid policy.
   if (
     'heightRounding' in patch.changes &&
@@ -4445,6 +5172,8 @@ function assertPatchChanges(patch: PatchValues, index: number): void {
           );
       });
       assertIdentityExtras(patch.changes, path);
+      // A null clear never reaches here; a replacement follows the row rules.
+      assertIdentityTitleRuns(patch.changes, path);
       assertText(patch.changes.subtitle, `${path}.subtitle`);
       assertText(patch.changes.tertiary, `${path}.tertiary`);
       if (
@@ -4693,6 +5422,11 @@ function normalizePatch(patch: RowPatch, index: number): RowPatch | undefined {
         fail(`${path}.changes.${field}`, 'unsupported patch field');
       continue;
     }
+    if (field === 'tableColumns' && !Array.isArray(value))
+      fail(
+        path + '.changes.tableColumns',
+        'expected an array; use a snapshot to change table geometry'
+      );
     if (value === null) {
       if (patch.type === 'market' && field === 'metrics')
         fail(
@@ -4734,8 +5468,22 @@ function normalizePatch(patch: RowPatch, index: number): RowPatch | undefined {
       : patch.type === 'market' && field === 'metrics'
       ? sanitizeMarketMetrics(normalized)
       : sanitizeDecoration(normalized, field);
+    if (
+      (patch.type === 'dataRow' || patch.type === 'market') &&
+      field === 'tableColumns'
+    ) {
+      assertTableColumns(
+        canonical as readonly NativeListTableColumn[],
+        patch.type,
+        path + '.tableColumns'
+      );
+    }
     if (canonical !== undefined) changes[field] = canonical;
-    else if (field === 'titleImage') changes[field] = null;
+    // A rejected title decoration clears the old one instead of leaving it drawn.
+    else if (
+      ['titleImage', 'titleSegments', 'titleLeadingIcon'].includes(field)
+    )
+      changes[field] = null;
   }
   if (
     patch.type === 'market' &&
@@ -4890,6 +5638,21 @@ function sameOptionalPresence(left: unknown, right: unknown): boolean {
   return (left === undefined) === (right === undefined);
 }
 
+function sameTableGeometry(
+  a: readonly NativeListTableColumn[] | undefined,
+  b: readonly NativeListTableColumn[]
+) {
+  return (
+    a?.length === b.length &&
+    b.every(
+      (column, i) =>
+        column.key === a[i].key &&
+        column.width === a[i].width &&
+        (column.alignment ?? 'start') === (a[i].alignment ?? 'start')
+    )
+  );
+}
+
 /** Plan value-only patches; callers own valid immutable snapshots and commit state. */
 export function planNativeListPatches(
   previous: NativeListSnapshot,
@@ -4912,7 +5675,41 @@ export function planNativeListPatches(
     if (oldRow.key !== row.key || oldRow.type !== row.type) return undefined;
     if (oldRow === row) continue;
 
-    if (oldRow.type === 'identity' && row.type === 'identity') {
+    if (
+      (oldRow.type === 'dataRow' || oldRow.type === 'market') &&
+      (row.type === 'dataRow' || row.type === 'market') &&
+      row.tableColumns
+    ) {
+      if (!sameTableGeometry(oldRow.tableColumns, row.tableColumns))
+        return undefined;
+      if (sameJsonValue(oldRow, row)) continue;
+      const values = {
+        tableColumns: row.tableColumns,
+        revision: row.revision,
+        accessibilityLabel: row.accessibilityLabel,
+      };
+      if (
+        !sameOptionalPresence(oldRow.revision, row.revision) ||
+        !sameOptionalPresence(oldRow.accessibilityLabel, row.accessibilityLabel)
+      )
+        return undefined;
+      if (sameJsonValue({ ...oldRow, ...values }, row)) {
+        patches.push({ type: row.type, key: row.key, changes: values });
+      } else if (row.type === 'dataRow' && oldRow.type === 'dataRow') {
+        const changes = { ...values, columns: row.columns };
+        if (!sameJsonValue({ ...oldRow, ...changes }, row)) return undefined;
+        patches.push({ type: row.type, key: row.key, changes });
+      } else if (row.type === 'market' && oldRow.type === 'market') {
+        const changes = {
+          ...values,
+          price: row.price,
+          priceSegments: row.priceSegments,
+          change: row.change,
+        };
+        if (!sameJsonValue({ ...oldRow, ...changes }, row)) return undefined;
+        patches.push({ type: row.type, key: row.key, changes });
+      }
+    } else if (oldRow.type === 'identity' && row.type === 'identity') {
       const {
         subtitle: oldSubtitle,
         subtitleSegments: oldSubtitleSegments,
@@ -4978,6 +5775,25 @@ function mergeAndValidateSingleRow(
   if (previous.type !== patch.type)
     fail(`patches[${index}].type`, 'does not match row type');
   const changes = { ...patch.changes } as Record<string, unknown>;
+  if (
+    (previous.type === 'market' || previous.type === 'dataRow') &&
+    changes.tableColumns &&
+    !sameTableGeometry(
+      previous.tableColumns,
+      changes.tableColumns as readonly NativeListTableColumn[]
+    )
+  )
+    fail(
+      `patches[${index}].changes.tableColumns`,
+      'use a snapshot to change table geometry'
+    );
+  if (
+    (previous.type === 'market' || previous.type === 'dataRow') &&
+    previous.tableColumns &&
+    typeof changes.accessibilityLabel === 'string' &&
+    !changes.accessibilityLabel.trim()
+  )
+    changes.accessibilityLabel = null;
   if (previous.type === 'market') {
     if (
       typeof changes.price === 'string' &&
@@ -4986,6 +5802,7 @@ function mergeAndValidateSingleRow(
     )
       changes.priceSegments = null;
     if (
+      !previous.tableColumns &&
       (previous.webTable !== undefined || 'webTable' in changes) &&
       ['price', 'priceSegments', 'change'].some((field) => field in changes) &&
       changes.webTable === undefined

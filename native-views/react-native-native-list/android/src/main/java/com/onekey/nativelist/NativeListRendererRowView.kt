@@ -3,6 +3,7 @@ package com.margelo.nitro.nativelist
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.PointF
 import android.graphics.drawable.GradientDrawable
 import android.view.MotionEvent
 import android.view.View
@@ -28,6 +29,12 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
   )
 
+  protected open fun bindContentUpdate(
+    previous: NativeListItem,
+    item: NativeListItem,
+    theme: JSONObject?,
+  ): Boolean = false
+
   protected open fun bindSelectionContent(
     item: NativeListItem,
     checkboxState: (NativeListItem, NativeSelectionTarget?, String) -> String,
@@ -45,12 +52,28 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
 
   protected open fun consumesRowClick() = false
 
+  /** Whether the renderer has its own long press, for a row that presents no context menu. */
+  protected open fun handlesLongClick(item: NativeListItem) = false
+
+  protected open fun onLongClickAction(): Boolean = false
+
+  /** The long press opened this row's context menu and no longer belongs to the row. */
+  protected open fun onContextMenuShown() {}
+
+  /** Keeps the pressed fill while this row's native context menu is open. */
+  internal fun setContextMenuOpen(open: Boolean) {
+    if (contextMenuOpen == open) return
+    contextMenuOpen = open
+    appearance()
+  }
+
   protected fun setTouchPressed(value: Boolean) {
     touchPressed = value
   }
 
   protected fun retainBoundItem(item: NativeListItem): Boolean {
-    if (current?.key != item.key) return false
+    if (renderedItem?.key != item.key) return false
+    renderedItem = item
     current = item
     tag = item
     return true
@@ -106,6 +129,8 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
   protected open val pressedColorName = "rowPressedBackground"
   protected open val pressedColorFallback = "#00000017"
   private var current: NativeListItem? = null
+  // Selection can advance current before RecyclerView binds the new content.
+  private var renderedItem: NativeListItem? = null
   protected val boundItem: NativeListItem?
     get() = current
   private var theme: JSONObject? = null
@@ -134,6 +159,11 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
   private var inputSignature = ""
   private var explicitHeight: Int? = null
   private var touchPressed = false
+  // The touch a long press would start from; keyboard and accessibility long presses have none.
+  private var touchActive = false
+  private var touchX = 0f
+  private var touchY = 0f
+  private var contextMenuOpen = false
   private var reorderActive = false
   private val separator = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -147,7 +177,24 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
 
   protected fun stylePx(value: Double) = (value * resources.displayMetrics.density).roundToInt()
 
-  private fun color(value: String, fallback: Int = Color.TRANSPARENT) =
+  /** `listStyle.groupBorderWidth` outline segment for a `groupId` card member, or null. */
+  private fun groupBorderDrawable(position: String, radius: Float, theme: JSONObject?) =
+    listStyle
+      ?.optDouble("groupBorderWidth", 0.0)
+      ?.takeIf { it > 0 && position in setOf("first", "middle", "last", "single") }
+      ?.let { width ->
+        val separator = theme?.optString("separator", "#0000001F") ?: "#0000001F"
+        NativeListGroupBorderDrawable(
+          position = position,
+          // Keep a hairline (one physical pixel) visible instead of rounding it to 0.
+          strokeWidth = maxOf(1f, (width * resources.displayMetrics.density).toFloat()),
+          radius = radius,
+          strokeColor =
+            color(listStyle?.optString("groupBorderColor").orEmpty().ifEmpty { separator }),
+        )
+      }
+
+  protected fun color(value: String, fallback: Int = Color.TRANSPARENT) =
     runCatching { parseNativeListColor(value) }.getOrDefault(fallback)
 
   init {
@@ -158,8 +205,16 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
         ?.takeIf { it.isRowPressEnabled }
         ?.let { onRowPress?.invoke(it, NativeListActionOrigin(this, this, bindingEpoch, "row")) }
     }
+    // The platform long click owns the native menu: system timeout, touch slop, haptic
+    // feedback and the accessibility long-press action.
+    setOnLongClickListener { showNativeContextMenu() || onLongClickAction() }
+    isLongClickable = false
     setOnTouchListener { _, event ->
       val wasPressed = touchPressed
+      touchActive = event.actionMasked == MotionEvent.ACTION_DOWN ||
+        event.actionMasked == MotionEvent.ACTION_MOVE
+      touchX = event.x
+      touchY = event.y
       when (event.actionMasked) {
         MotionEvent.ACTION_DOWN -> touchPressed = current?.isRowPressEnabled == true
         // Legacy: leaving the row clears the pressed highlight before release.
@@ -176,6 +231,29 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     }
   }
 
+  private fun showNativeContextMenu(): Boolean {
+    val item = current ?: return false
+    if (!isEnabled || reorderActive || nativeListContextMenuActions(item).isEmpty()) return false
+    val showMenu = onContextMenu ?: return false
+    // Without a touch point the menu centers on the row.
+    val pointX = if (touchActive) touchX else width / 2f
+    val pointY = if (touchActive) touchY else height / 2f
+    val window = IntArray(2).also(::getLocationInWindow)
+    val screen = IntArray(2).also(::getLocationOnScreen)
+    val origin = NativeListActionOrigin(
+      this,
+      this,
+      bindingEpoch,
+      "row",
+      windowPointPixels = PointF(window[0] + pointX, window[1] + pointY),
+    )
+    if (!showMenu(item, origin, screen[0] + pointX)) return false
+    onContextMenuShown()
+    // The rest of this gesture must not scroll the list out from under the menu.
+    parent?.requestDisallowInterceptTouchEvent(true)
+    return true
+  }
+
   override fun bind(
     item: NativeListItem,
     theme: JSONObject?,
@@ -189,7 +267,8 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     val iconUpdate = NativeListIconUpdate(this)
     try {
 
-    val update = update(current, item)
+    val previous = renderedItem
+    val update = update(previous, item)
     val signature =
       nativeListCanonical(
         JSONObject()
@@ -201,16 +280,23 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
           .put("listStyle", listStyle)
       )
     sourceScale = usesSourceScale(item, useSourceScale)
-    if (update != NativeListRendererUpdate.UNCHANGED || signature != inputSignature) {
-      if (current != null) onBindingInvalidated?.invoke(this, bindingEpoch)
+    val signatureChanged = signature != inputSignature
+    val updatedContentInPlace = update == NativeListRendererUpdate.CONTENT &&
+      !signatureChanged && previous != null && bindContentUpdate(previous, item, theme)
+    if (!updatedContentInPlace &&
+      (update != NativeListRendererUpdate.UNCHANGED || signatureChanged)
+    ) {
+      if (previous != null) onBindingInvalidated?.invoke(this, bindingEpoch)
       bindingEpoch++
       if (update == NativeListRendererUpdate.REPLACE) {
         recycleContent()
         touchPressed = false
+        contextMenuOpen = false
       }
       bindContent(item, theme, layout, checkboxState)
       inputSignature = signature
     }
+    renderedItem = item
     current = item
     tag = item
     this.theme = theme
@@ -245,6 +331,8 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     isEnabled = !item.json.optBoolean("disabled")
     isClickable = item.isWholeRowInteractive
     isFocusable = isClickable
+    isLongClickable = handlesLongClick(item) ||
+      (onContextMenu != null && nativeListContextMenuActions(item).isNotEmpty())
     if (!isEnabled) touchPressed = false
     bindSelectionContent(item, checkboxState)
     appearance()
@@ -295,7 +383,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
 
   protected open fun appearance() {
     val item = current ?: return
-    val pressed = touchPressed || reorderActive
+    val pressed = touchPressed || reorderActive || contextMenuOpen
     pressContent(pressed)
     val container = item.json.optJSONObject("style")?.optJSONObject("container") ?: JSONObject()
     val showSelected =
@@ -355,7 +443,7 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
             color(container.optString("borderColor"), defaultBorderColor(theme)),
           )
         }
-      else null
+      else groupBorderDrawable(item.json.optString("groupPosition"), radius, theme)
     alpha =
       container.optDouble("opacity", item.json.optDouble("opacity", 1.0)).toFloat() *
         if (isEnabled) 1f else 0.5f
@@ -409,9 +497,11 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     if (current != null) onBindingInvalidated?.invoke(this, bindingEpoch)
     bindingEpoch++
     current = null
+    renderedItem = null
     tag = null
     inputSignature = ""
     touchPressed = false
+    contextMenuOpen = false
     reorderActive = false
     recycleContent()
   }
@@ -420,4 +510,76 @@ internal abstract class NativeListRendererRowView(protected val reactContext: Th
     recycle()
     disposeContent()
   }
+}
+
+/**
+ * One card member's outline: both sides, plus the top on `first`/`single` and the bottom
+ * on `last`/`single`. The stroke is inset by half its width so the row's outline clip
+ * never cuts it.
+ */
+internal class NativeListGroupBorderDrawable(
+  private val position: String,
+  private val strokeWidth: Float,
+  private val radius: Float,
+  strokeColor: Int,
+) : android.graphics.drawable.Drawable() {
+  private val paint =
+    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      color = strokeColor
+      this.strokeWidth = this@NativeListGroupBorderDrawable.strokeWidth
+    }
+  private val path = android.graphics.Path()
+
+  override fun draw(canvas: Canvas) {
+    val b = bounds
+    val h = strokeWidth / 2
+    val left = b.left + h
+    val right = b.right - h
+    val top = b.top + h
+    val bottom = b.bottom - h
+    val r = maxOf(0f, minOf(radius - h, (right - left) / 2, (bottom - top) / 2))
+    path.reset()
+    when (position) {
+      "single" ->
+        path.addRoundRect(
+          android.graphics.RectF(left, top, right, bottom), r, r,
+          android.graphics.Path.Direction.CW,
+        )
+      "first" -> {
+        path.moveTo(left, b.bottom.toFloat())
+        path.lineTo(left, top + r)
+        path.arcTo(android.graphics.RectF(left, top, left + 2 * r, top + 2 * r), 180f, 90f)
+        path.lineTo(right - r, top)
+        path.arcTo(android.graphics.RectF(right - 2 * r, top, right, top + 2 * r), 270f, 90f)
+        path.lineTo(right, b.bottom.toFloat())
+      }
+      "last" -> {
+        path.moveTo(left, b.top.toFloat())
+        path.lineTo(left, bottom - r)
+        path.arcTo(android.graphics.RectF(left, bottom - 2 * r, left + 2 * r, bottom), 180f, -90f)
+        path.lineTo(right - r, bottom)
+        path.arcTo(android.graphics.RectF(right - 2 * r, bottom - 2 * r, right, bottom), 90f, -90f)
+        path.lineTo(right, b.top.toFloat())
+      }
+      else -> {
+        path.moveTo(left, b.top.toFloat())
+        path.lineTo(left, b.bottom.toFloat())
+        path.moveTo(right, b.top.toFloat())
+        path.lineTo(right, b.bottom.toFloat())
+      }
+    }
+    canvas.drawPath(path, paint)
+  }
+
+  override fun setAlpha(alpha: Int) {
+    paint.alpha = alpha
+  }
+
+  override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+    paint.colorFilter = colorFilter
+  }
+
+  @Deprecated("Deprecated in Java")
+  override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
 }

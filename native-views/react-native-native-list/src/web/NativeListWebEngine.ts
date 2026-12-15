@@ -40,6 +40,7 @@ import type {
   SelectionTarget,
   TextTone,
   TrailingAccessory,
+  ValueTextSegment,
   VisibleRangeChangedEvent,
 } from '../models';
 import type {
@@ -278,6 +279,7 @@ type PendingScroll =
       kind: 'index';
       index: number;
       scroll: NormalizedPositionScroll;
+      behavior: ScrollBehavior;
     }>
   | Readonly<{ kind: 'offset'; offset: number; animated: boolean }>
   | Readonly<{ kind: 'end'; animated: boolean }>;
@@ -305,6 +307,8 @@ type PointerReorderState = {
   }>;
   previewOffsetX?: number;
   previewOffsetY?: number;
+  handoff?: { index: number; scrollOffset: number; itemCenter: number };
+  restoringKeyboardOrder?: boolean;
   longPressTimer?: number;
   activatedAt?: number;
   active: boolean;
@@ -335,7 +339,12 @@ export function isWebRowReorderable(
   if (row.type === 'rail' && row.draggable) return true;
   if (row.type === 'identity' && row.draggable) return true;
   if (row.type === 'walletGroup' && row.draggable) return true;
-  if (row.type === 'market' && row.webTable?.draggable) return true;
+  if (
+    row.type === 'market' &&
+    rowRendererKey(row) === 'marketTable' &&
+    row.webTable?.draggable
+  )
+    return true;
   return (
     (row.type === 'identity' || row.type === 'action') &&
     Boolean(row.trailing?.some((accessory) => accessory.kind === 'drag'))
@@ -830,7 +839,7 @@ export function webMarketImageBindDeltaForPatches(
 
 // OneKey patch: selector names must shrink before the sidebar clips their contents.
 export const WEB_LIST_CSS = `
-.ok-native-list-table-secondary{display:block;min-width:0;overflow:clip}.ok-native-list-table-secondary-track{display:flex;flex-direction:column;transition:transform 100ms ease}.ok-native-list-market-table:focus-within .ok-native-list-table-secondary[data-has-hover="true"]>.ok-native-list-table-secondary-track{transform:translateY(calc(-1 * var(--nl-table-secondary-height)))}@media(hover:hover){.ok-native-list-market-table:hover .ok-native-list-table-secondary[data-has-hover="true"]>.ok-native-list-table-secondary-track{transform:translateY(calc(-1 * var(--nl-table-secondary-height)))}}.ok-native-list-market-table button:focus-visible{outline:2px solid var(--nl-accent);outline-offset:1px}.ok-native-list-market-table button:hover{opacity:.75}.ok-native-list-market-table button:active{opacity:.5}
+.ok-native-list-table-secondary{display:block;min-width:0;overflow:clip}.ok-native-list-table-secondary-track{display:flex;flex-direction:column;transition:transform 100ms ease}.ok-native-list-item:focus-visible .ok-native-list-identity-hover-subtitle>.ok-native-list-table-secondary-track,.ok-native-list-market-table:focus-within .ok-native-list-table-secondary[data-has-hover="true"]>.ok-native-list-table-secondary-track{transform:translateY(calc(-1 * var(--nl-table-secondary-height)))}@media(hover:hover){.ok-native-list-item:hover .ok-native-list-identity-hover-subtitle>.ok-native-list-table-secondary-track,.ok-native-list-market-table:hover .ok-native-list-table-secondary[data-has-hover="true"]>.ok-native-list-table-secondary-track{transform:translateY(calc(-1 * var(--nl-table-secondary-height)))}}.ok-native-list-market-table button:focus-visible{outline:2px solid var(--nl-accent);outline-offset:1px}.ok-native-list-market-table button:hover{opacity:.75}.ok-native-list-market-table button:active{opacity:.5}
 
 [data-native-list-selector="walletSidebar"] .ok-native-list-title{max-width:100%;min-width:0}
 .ok-native-list-root{--nl-bg:#f7f7f7;--nl-row:#fff;--nl-selected:#eaf2ff;--nl-pressed:#e8e8e8;--nl-hover:#e8e8e8;--nl-subdued:#f9f9f9;--nl-strong:#0000000f;--nl-primary:#111;--nl-secondary:#6b7280;--nl-disabled:#8d8d8d;--nl-icon:#111;--nl-icon-subdued:#8d8d8d;--nl-separator:#e5e7eb;--nl-accent:#2f6bff;--nl-positive:#15803d;--nl-negative:#dc2626;--nl-critical:#feecec;--nl-inverse:#202020;--nl-inverse-text:#fcfcfc;--nl-info:#0d74ce;position:absolute;inset:0;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--nl-bg);color:var(--nl-primary);font-synthesis:none;font-family:var(--nl-font-regular)}
@@ -853,6 +862,7 @@ export const WEB_LIST_CSS = `
 .ok-native-list-wallet-member[data-native-list-selected="true"]>.ok-native-list-wallet-row{background:var(--nl-selected)}
 .ok-native-list-wallet-member:not([data-native-list-selected="true"]):hover>.ok-native-list-wallet-row{background:var(--nl-strong)}
 .ok-native-list-wallet-member:not([data-native-list-selected="true"]):active>.ok-native-list-wallet-row{background:var(--nl-pressed)}
+.ok-native-list-item[data-native-list-reorderable="true"]:focus-visible>:is(.ok-native-list-row,.ok-native-list-wallet-group),
 .ok-native-list-item[data-native-list-row-press-enabled="true"]:focus-visible>.ok-native-list-row{outline:2px solid var(--nl-accent);outline-offset:-2px}
 .ok-native-list-item[data-native-list-reorderable="true"]>.ok-native-list-row{cursor:grab}
 :where(.ok-native-list-root[data-native-list-reorder-activation="handle"]) .ok-native-list-item[data-native-list-reorderable="true"]>.ok-native-list-row{cursor:default}
@@ -874,19 +884,29 @@ export const WEB_LIST_CSS = `
 .ok-native-list-item[data-group-position="first"]>.ok-native-list-row{border-radius:var(--nl-group-radius,12px) var(--nl-group-radius,12px) 0 0}
 .ok-native-list-item[data-group-position="last"]>.ok-native-list-row{border-radius:0 0 var(--nl-group-radius,12px) var(--nl-group-radius,12px)}
 .ok-native-list-item[data-group-position="single"]>.ok-native-list-row{border-radius:var(--nl-group-radius,12px)}
+/* Reset activation on each list root so nested lists in slots use their own settings. */
+.ok-native-list-root{--nl-group-radius:12px;--nl-group-border-width:0px;--nl-group-border-color:var(--nl-separator);--nl-group-border-content:none;--nl-group-border-row-focus-width:2px}
+.ok-native-list-root[data-group-border-enabled="true"]{--nl-group-border-content:"";--nl-group-border-row-focus-width:0px}
+.ok-native-list-item[data-group-border="true"]::before{content:var(--nl-group-border-content);position:absolute;inset:0;z-index:1;box-sizing:border-box;pointer-events:none;border:var(--nl-group-border-width,0) solid var(--nl-group-border-color,var(--nl-separator))}
+.ok-native-list-item[data-group-border="true"][data-group-position="first"]::before{border-bottom-width:0;border-radius:var(--nl-group-radius,12px) var(--nl-group-radius,12px) 0 0}
+.ok-native-list-item[data-group-border="true"][data-group-position="middle"]::before{border-top-width:0;border-bottom-width:0}
+.ok-native-list-item[data-group-border="true"][data-group-position="last"]::before{border-top-width:0;border-radius:0 0 var(--nl-group-radius,12px) var(--nl-group-radius,12px)}
+.ok-native-list-item[data-group-border="true"][data-group-position="single"]::before{border-radius:var(--nl-group-radius,12px)}
+.ok-native-list-item[data-group-border="true"]:is([data-native-list-reorderable="true"],[data-native-list-row-press-enabled="true"]):focus-visible>:is(.ok-native-list-row,.ok-native-list-wallet-group){outline-width:var(--nl-group-border-row-focus-width)}
+.ok-native-list-item[data-group-border="true"]:is([data-native-list-reorderable="true"],[data-native-list-row-press-enabled="true"]):focus-visible::before{outline:2px solid var(--nl-accent);outline-offset:-2px}
 .ok-native-list-standard{padding:8px 12px}.ok-native-list-network-row{padding:0 12px}.ok-native-list-wallet-row{padding:4px 8px;flex-direction:column;justify-content:center;gap:4px}.ok-native-list-account-row{padding:4px 12px;gap:8px}
 .ok-native-list-trailing-button{appearance:none;box-sizing:border-box;flex:0 0 auto;padding:4px 10px;border:1px solid transparent;border-radius:9999px;background:var(--nl-button-bg,var(--nl-strong));color:var(--nl-button-text,var(--nl-primary));font:500 14px/20px var(--nl-font-medium);white-space:nowrap;cursor:default}.ok-native-list-trailing-button:hover:not(:disabled){background:var(--nl-button-hover,var(--nl-strong))}.ok-native-list-trailing-button:active:not(:disabled){background:var(--nl-button-pressed,var(--nl-pressed))}.ok-native-list-trailing-button:focus-visible{outline:2px solid var(--nl-button-focus,var(--nl-accent))}.ok-native-list-trailing-button:disabled{opacity:.4;cursor:default}
 .ok-native-list-icon-button.ok-native-list-tertiary-icon{box-sizing:border-box;flex:0 0 38px;width:38px;height:38px;margin:-7px;padding:6px;border:1px solid transparent;border-radius:9999px;color:var(--nl-icon-subdued);background:transparent}.ok-native-list-icon-button.ok-native-list-tertiary-icon:hover:not(:disabled){background:var(--nl-hover)}.ok-native-list-icon-button.ok-native-list-tertiary-icon:active:not(:disabled){background:var(--nl-pressed)}.ok-native-list-icon-button.ok-native-list-tertiary-icon:disabled{opacity:.4;cursor:default}
 .ok-native-list-action-glyph{display:inline-flex;width:24px;height:24px;align-items:center;justify-content:center}
 .ok-native-list-icon-button.ok-native-list-tertiary-icon:focus-visible:not(:disabled){outline:2px solid var(--nl-accent)}
-.ok-native-list-identity-title-icon{flex:0 0 20px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--nl-icon);font-size:20px}.ok-native-list-identity-title-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ok-native-list-identity-title-icon{flex:0 0 20px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--nl-icon);font-size:20px}.ok-native-list-identity-title-leading-icon{flex:0 0 16px;width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;color:var(--nl-icon-subdued);font-size:16px}.ok-native-list-identity-title-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ok-native-list-account-row .ok-native-list-visual,.ok-native-list-account-action-row .ok-native-list-visual{width:32px;height:32px;flex-basis:32px}.ok-native-list-account-row .ok-native-list-visual>img,.ok-native-list-account-row .ok-native-list-visual-main,.ok-native-list-account-action-row .ok-native-list-visual>img,.ok-native-list-account-action-row .ok-native-list-visual-main{width:32px;height:32px}.ok-native-list-account-row .ok-native-list-visual>.ok-native-list-visual-corner{width:20px;height:20px;padding:2px}.ok-native-list-account-action-row .ok-native-list-visual{border-radius:8px!important}.ok-native-list-wallet-row .ok-native-list-title{color:var(--nl-secondary);font-size:12px;line-height:16px;font-weight:400;font-family:var(--nl-font-regular)}.ok-native-list-item[data-native-list-selected="true"]>.ok-native-list-wallet-row .ok-native-list-title{color:var(--nl-primary)}.ok-native-list-account-row .ok-native-list-title{font-size:16px;line-height:20px;font-weight:400;font-family:var(--nl-font-regular)}.ok-native-list-account-row .ok-native-list-secondary{font-size:14px;line-height:20px;font-weight:400;font-family:var(--nl-font-regular)}
 .ok-native-list-flex{display:flex;flex:1;min-width:0;flex-direction:column;justify-content:center}.ok-native-list-title{font-size:15px;line-height:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:var(--nl-font-semibold)}.ok-native-list-secondary{font-size:13px;line-height:18px;color:var(--nl-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ok-native-list-tertiary{color:var(--nl-secondary)}.ok-native-list-info{color:var(--nl-info)}
 .ok-native-list-identity-row .ok-native-list-title,.ok-native-list-identity-row .ok-native-list-amounts>span:first-child{font-size:16px;line-height:20px}.ok-native-list-identity-row .ok-native-list-secondary{font-size:14px;line-height:20px}
 .ok-native-list-value{font-size:14px;line-height:20px;font-weight:500;white-space:nowrap;font-family:var(--nl-font-medium)}.ok-native-list-time{font-size:11px;line-height:16px;color:var(--nl-secondary);align-self:flex-start}.ok-native-list-amounts{display:flex;flex-direction:column;align-items:flex-end;min-width:0}.ok-native-list-actions{display:flex;gap:16px;margin-top:6px}
 .ok-native-list-action-button{appearance:none;border:0;background:transparent;padding:2px;color:var(--nl-accent);cursor:pointer;font:600 12px/16px var(--nl-font-semibold)}.ok-native-list-action-button[data-tone="danger"]{color:var(--nl-negative)}.ok-native-list-action-button:disabled{opacity:.5;cursor:default}
 .ok-native-list-visual{position:relative;flex:0 0 40px;width:40px;height:40px;border-radius:20px;overflow:visible;background:var(--nl-strong)}.ok-native-list-visual>img,.ok-native-list-visual-main{display:block;width:40px;height:40px;border-radius:inherit;object-fit:cover}.ok-native-list-visual-fallback{display:flex;width:100%;height:100%;align-items:center;justify-content:center;border-radius:inherit;color:var(--nl-primary);font-size:15px;font-weight:600;overflow:hidden;font-family:var(--nl-font-semibold)}.ok-native-list-image-skeleton{position:absolute;inset:0;border-radius:inherit;pointer-events:none;animation:ok-native-list-skeleton-light 1.5s linear infinite alternate}.ok-native-list-image-skeleton[data-dark="true"]{animation-name:ok-native-list-skeleton-dark}@keyframes ok-native-list-skeleton-light{0%{background-color:#fafafa}100%{background-color:#cdcdcd}}@keyframes ok-native-list-skeleton-dark{0%{background-color:#111111}100%{background-color:#333333}}@media(prefers-reduced-motion:reduce){.ok-native-list-image-skeleton{animation:none;background-color:var(--nl-strong)}}.ok-native-list-visual>.ok-native-list-visual-corner{position:absolute;right:-4px;bottom:-4px;width:18px;height:18px;padding:2px;border-radius:50%;background:var(--nl-row);object-fit:cover}.ok-native-list-stacked{display:flex;align-items:center;width:48px;flex-basis:48px}.ok-native-list-stacked img{width:28px;height:28px;border:2px solid var(--nl-row);border-radius:50%;object-fit:cover;margin-left:-10px}.ok-native-list-stacked img:first-child{margin-left:0}
-.ok-native-list-accessories{display:flex;align-items:center;gap:10px;min-width:0}.ok-native-list-accessory{font-size:14px;color:var(--nl-primary);white-space:nowrap}.ok-native-list-accessory-secondary{color:var(--nl-secondary)}.ok-native-list-icon-button{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border:0;background:transparent;color:var(--nl-icon);font-size:20px;line-height:1;font-weight:500;cursor:pointer;font-family:var(--nl-font-medium)}.ok-native-list-checkbox{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:20px;height:20px;border:2px solid color-mix(in srgb,var(--nl-primary) 19%,transparent);border-radius:5px;background:var(--nl-row);cursor:pointer}.ok-native-list-checkbox[data-state="checked"],.ok-native-list-checkbox[data-state="indeterminate"]{border-color:transparent;background:var(--nl-primary)}.ok-native-list-checkbox[data-state="checked"]::after{content:"";width:6px;height:10px;margin-top:-2px;border-right:2px solid var(--nl-row);border-bottom:2px solid var(--nl-row);transform:rotate(45deg)}.ok-native-list-checkbox[data-state="indeterminate"]::after{content:"";width:8px;height:2px;border-radius:1px;background:var(--nl-row)}.ok-native-list-spinner{width:16px;height:16px;border:2px solid var(--nl-separator);border-top-color:var(--nl-primary);border-radius:50%;animation:ok-native-list-spin .8s linear infinite}@keyframes ok-native-list-spin{to{transform:rotate(360deg)}}
+.ok-native-list-accessories{display:flex;align-items:center;gap:10px;min-width:0}.ok-native-list-accessory{font-size:14px;color:var(--nl-primary);white-space:nowrap}.ok-native-list-accessory-secondary{color:var(--nl-secondary)}.ok-native-list-accessory-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:4px;background:var(--nl-strong);color:var(--nl-secondary);font:500 12px/16px var(--nl-font-medium)}.ok-native-list-icon-button{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border:0;background:transparent;color:var(--nl-icon);font-size:20px;line-height:1;font-weight:500;cursor:pointer;font-family:var(--nl-font-medium)}.ok-native-list-checkbox{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:20px;height:20px;border:2px solid color-mix(in srgb,var(--nl-primary) 19%,transparent);border-radius:5px;background:var(--nl-row);cursor:pointer}.ok-native-list-checkbox[data-state="checked"],.ok-native-list-checkbox[data-state="indeterminate"]{border-color:transparent;background:var(--nl-primary)}.ok-native-list-checkbox[data-state="checked"]::after{content:"";width:6px;height:10px;margin-top:-2px;border-right:2px solid var(--nl-row);border-bottom:2px solid var(--nl-row);transform:rotate(45deg)}.ok-native-list-checkbox[data-state="indeterminate"]::after{content:"";width:8px;height:2px;border-radius:1px;background:var(--nl-row)}.ok-native-list-spinner{width:16px;height:16px;border:2px solid var(--nl-separator);border-top-color:var(--nl-primary);border-radius:50%;animation:ok-native-list-spin .8s linear infinite}@keyframes ok-native-list-spin{to{transform:rotate(360deg)}}
 .ok-native-list-icon-button.ok-native-list-decorative-refresh{min-width:16px;width:16px;height:16px}
 .ok-native-list-badge{display:inline-flex;align-items:center;max-width:100%;height:18px;padding:0 5px;border-radius:5px;background:color-mix(in srgb,var(--nl-accent) 12%,transparent);color:var(--nl-accent);font-size:11px;line-height:18px;white-space:nowrap}.ok-native-list-badge[data-tone="danger"]{background:var(--nl-critical);color:var(--nl-negative)}.ok-native-list-badge[data-tone="success"]{background:var(--nl-success-background,color-mix(in srgb,var(--nl-positive) 12%,transparent));color:var(--nl-positive)}.ok-native-list-section>.ok-native-list-badge[data-tone="success"]{box-sizing:border-box;height:20px;padding:2px 8px;border-radius:4px;font:500 12px/16px var(--nl-font-medium);font-variant-numeric:inherit}.ok-native-list-badges{display:inline-flex;gap:4px;margin-left:6px;vertical-align:middle}
 .ok-native-list-identity-row .ok-native-list-badge[data-tone="neutral"]{height:20px;box-sizing:border-box;padding:2px 8px;border-radius:4px;background:var(--nl-strong);color:var(--nl-secondary);font-size:12px;line-height:16px;font-weight:500;font-family:var(--nl-font-medium)}
@@ -1119,13 +1139,22 @@ function webImageNow(image: HTMLImageElement): number {
   return image.ownerDocument.defaultView?.performance.now() ?? Date.now();
 }
 
-function revealWebImage(element: HTMLElement, startedAt: number) {
+// OneKey patch: the source an image showed synchronously from the memory cache.
+// Its queued load event must not fade that source in again; a later source
+// (retry or fallback) still fades.
+const webImageSourcesRevealedOnSetup = new WeakMap<HTMLImageElement, string>();
+
+function revealWebImage(
+  element: HTMLElement,
+  startedAt: number,
+  image: HTMLImageElement
+) {
   element.getAnimations?.().forEach((animation) => animation.cancel());
   element.style.opacity = '1';
   const view = element.ownerDocument.defaultView;
   if (
-    webImageNow(element as HTMLImageElement) - startedAt <
-      WEB_IMAGE_FADE_DELAY_MS ||
+    webImageSourcesRevealedOnSetup.get(image) === image.src ||
+    webImageNow(image) - startedAt < WEB_IMAGE_FADE_DELAY_MS ||
     view?.matchMedia?.('(prefers-reduced-motion: reduce)').matches ||
     typeof element.animate !== 'function'
   )
@@ -1161,9 +1190,16 @@ function createImage(
   image.decoding = 'async';
   image.style.objectFit =
     source.contentFit === 'fill' ? 'fill' : source.contentFit ?? 'cover';
+  // OneKey patch: a memory-cache hit is complete as soon as src is set. Its
+  // load event is still queued behind the current task, and a busy main thread
+  // (a modal mounting a list) kept cached logos invisible for hundreds of ms.
+  if (image.complete && image.naturalWidth > 0) {
+    image.style.opacity = '1';
+    webImageSourcesRevealedOnSetup.set(image, image.src);
+  }
   image.addEventListener('load', () => {
     if (image.dataset.nativeListSelectorPaint !== 'true')
-      revealWebImage(image, startedAt);
+      revealWebImage(image, startedAt, image);
   });
   image.addEventListener('error', () => {
     image.style.opacity = '0';
@@ -1201,7 +1237,8 @@ function paintSelectorImageBackground(
       'url(' + JSON.stringify(image.currentSrc || image.src) + ')';
     revealWebImage(
       paint,
-      Number(image.dataset.nativeListImageStartedAt) || webImageNow(image)
+      Number(image.dataset.nativeListImageStartedAt) || webImageNow(image),
+      image
     );
   };
   image.addEventListener('load', update);
@@ -1420,6 +1457,16 @@ function createVisual(
         !fallbackIcon
       )
         fallback.style.color = visual.fallbackTextColor;
+      // A sized letter fallback, centred on the letter's cap height rather than its line box.
+      if (
+        'fallbackTextSize' in visual &&
+        visual.fallbackTextSize &&
+        !fallbackIcon
+      ) {
+        fallback.style.fontSize = String(visual.fallbackTextSize) + 'px';
+        fallback.style.lineHeight = '1';
+        fallback.style.setProperty('text-box', 'trim-both cap alphabetic');
+      }
       if (fallbackIcon) {
         applySelectorIcon(fallback, fallbackIcon.name);
         if (fallbackIcon.tintColor)
@@ -1434,10 +1481,15 @@ function createVisual(
           }
         }
       }
+      // A letter fallback may carry its own background, so lists
+      // that mix it with icon fallbacks keep the theme background for icons.
       if (fallbackIcon?.backgroundColor)
         frame.style.background = fallbackBackground;
       else
         fallback.style.backgroundColor =
+          (!fallbackIcon &&
+            'fallbackTextBackgroundColor' in visual &&
+            visual.fallbackTextBackgroundColor) ||
           'var(--nl-image-fallback-background, transparent)';
       frame.prepend(fallback);
     };
@@ -1740,6 +1792,8 @@ function createAccessory(
     setData(element, 'testid', accessory.testID);
     setData(element, 'nativeListAction', accessory.actionKey);
     markActionAnchorSource(element, 'trailingAccessory', slot);
+    if (accessory.hoverActionKey)
+      setData(element, 'nativeListHoverAction', accessory.hoverActionKey);
     if (accessory.textColor)
       element.style.setProperty('--nl-button-text', accessory.textColor);
     if (accessory.backgroundColor)
@@ -1819,6 +1873,13 @@ function createAccessory(
     setData(element, 'nativeListAction', actionKey);
   }
   switch (accessory.kind) {
+    case 'badge':
+      element.textContent = accessory.text;
+      element.classList.add('ok-native-list-accessory-badge');
+      if (accessory.textColor) element.style.color = accessory.textColor;
+      if (accessory.backgroundColor)
+        element.style.background = accessory.backgroundColor;
+      break;
     case 'value':
       element.textContent = accessory.text;
       applyValueSegments(element, accessory.textSegments);
@@ -1956,11 +2017,44 @@ export type NativeListWebScrollOptions = Readonly<{
   contentBounds?: HTMLElement;
   stickyInset?: number;
   ownsRefresh?: boolean;
+  ownsScrollViewport?: boolean;
 }>;
 
 export class NativeListWebEngine {
   private readonly externalScrollHost: HTMLElement | undefined;
   private readonly ownsRefresh: boolean;
+  private readonly ownsScrollViewport: boolean;
+  private userScrollEnabled = true;
+  private viewportOverflowBeforeLock = { x: '', y: '' };
+  private indexPointerId: number | undefined;
+
+  setUserScrollEnabled(enabled: boolean) {
+    if (!this.ownsScrollViewport || enabled === this.userScrollEnabled) return;
+    this.userScrollEnabled = enabled;
+    const viewport = this.externalScrollHost ?? this.viewport;
+    viewport.toggleAttribute('data-native-list-scroll-locked', !enabled);
+    if (enabled) {
+      viewport.style.overflowX = this.viewportOverflowBeforeLock.x;
+      viewport.style.overflowY = this.viewportOverflowBeforeLock.y;
+    } else {
+      this.viewportOverflowBeforeLock = {
+        x: viewport.style.overflowX,
+        y: viewport.style.overflowY,
+      };
+      viewport.style.overflowX = 'hidden';
+      viewport.style.overflowY = 'hidden';
+      const pointerId = this.indexPointerId;
+      this.indexPointerId = undefined;
+      if (pointerId !== undefined && this.indexRail.hasPointerCapture?.(pointerId)) {
+        this.indexRail.releasePointerCapture(pointerId);
+      }
+      this.pullStartY = undefined;
+      this.pullDistance = 0;
+      this.refreshIndicator.style.removeProperty('transform');
+      this.updateRefreshIndicator();
+    }
+  }
+
   private readonly pullTarget: HTMLElement;
   private readonly contentBounds: HTMLElement | undefined;
   private externalStickyInset: number;
@@ -2004,6 +2098,7 @@ export class NativeListWebEngine {
     metricCard: [],
     market: [],
     marketTable: [],
+    boundedTable: [],
     identity: [],
     sectionHeader: [],
   };
@@ -2071,6 +2166,7 @@ export class NativeListWebEngine {
   private structuralFinish: number | undefined;
   private structuralRevision = 0;
   private structuralAnimations: Animation[] = [];
+  private structuralCleanup = new Set<() => void>();
   private structuralScrollInterrupted = false;
   private structuralRenderedHeight: number | undefined;
   private structuralTargetHeight: number | undefined;
@@ -2153,6 +2249,8 @@ export class NativeListWebEngine {
         'webScrollHost must be an ancestor HTMLElement in the same document'
       );
     this.ownsRefresh = scrollOptions.ownsRefresh === true;
+    this.ownsScrollViewport =
+      scrollOptions.ownsScrollViewport ?? !scrollOptions.scrollHost;
     if (
       scrollOptions.scrollHost &&
       snapshot.layout.orientation === 'horizontal'
@@ -2479,6 +2577,8 @@ export class NativeListWebEngine {
     const nextCapabilities = validated.capabilities;
     if (
       this.pointerReorder?.active ||
+      this.pointerReorder?.restoringKeyboardOrder ||
+      this.keyboardReorder ||
       capabilities?.reorderable !== nextCapabilities?.reorderable ||
       (capabilities?.reorderActivation ?? 'row') !==
         (nextCapabilities?.reorderActivation ?? 'row')
@@ -2548,6 +2648,10 @@ export class NativeListWebEngine {
     this.structuralFinish = undefined;
     this.structuralAnimations.forEach((animation) => animation.cancel());
     this.structuralAnimations = [];
+    // WAAPI cancellation events are asynchronous. A new snapshot can reuse
+    // these rows before those events arrive.
+    this.structuralCleanup.forEach((cleanup) => cleanup());
+    this.structuralCleanup.clear();
     if (this.structuralTail) {
       disposeWebImageRetries(this.structuralTail.layer);
       this.structuralTail.layer.remove();
@@ -2589,12 +2693,75 @@ export class NativeListWebEngine {
       (event as PointerEvent).pointerType !== 'touch'
     )
       return;
+    if (
+      event.type === 'wheel' &&
+      this.keyboardReorder &&
+      this.wheelReachesScrollOwner(event as WheelEvent)
+    ) {
+      this.cancelKeyboardReorder(false);
+    }
     this.structuralScrollInterrupted = true;
     if (this.structuralPrefixTransition) {
       this.cancelStructuralAnimation();
       this.recomputeLayout();
     }
   };
+
+  private wheelReachesScrollOwner(event: WheelEvent) {
+    if (event.defaultPrevented || event.ctrlKey) return false;
+    const view = this.document.defaultView;
+    if (!view) return true;
+    const horizontal =
+      event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    const delta = horizontal ? event.deltaX || event.deltaY : event.deltaY;
+    for (const target of event.composedPath()) {
+      if (target === event.currentTarget) break;
+      if (!(target instanceof view.HTMLElement)) continue;
+      const offset = horizontal ? target.scrollLeft : target.scrollTop;
+      const scrollRange = horizontal
+        ? target.scrollWidth - target.clientWidth
+        : target.scrollHeight - target.clientHeight;
+      if (scrollRange <= 0) continue;
+      const style = view.getComputedStyle(target);
+      const negativeOffset = this.hasNegativeScrollOffsets(style, horizontal);
+      const minOffset = negativeOffset ? -scrollRange : 0;
+      const maxOffset = negativeOffset ? 0 : scrollRange;
+      const overflow =
+        (horizontal ? style.overflowX : style.overflowY) || style.overflow;
+      if (overflow !== 'auto' && overflow !== 'scroll') continue;
+      const overscroll = horizontal
+        ? style.overscrollBehaviorX
+        : style.overscrollBehaviorY;
+      if (
+        overscroll === 'contain' ||
+        overscroll === 'none' ||
+        (delta < 0 ? offset > minOffset : offset < maxOffset)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private hasNegativeScrollOffsets(
+    style: CSSStyleDeclaration,
+    horizontal: boolean
+  ): boolean {
+    const { writingMode, direction, display, flexDirection, flexWrap } = style;
+    const horizontalWritingMode =
+      !writingMode || writingMode === 'horizontal-tb';
+    const inlineAxis = horizontal === horizontalWritingMode;
+    const negative = inlineAxis
+      ? (direction === 'rtl') !== (writingMode === 'sideways-lr')
+      : horizontal && writingMode.endsWith('-rl');
+    const isFlexMainAxis = inlineAxis !== flexDirection.startsWith('column');
+    const reversedFlex =
+      (display === 'flex' || display === 'inline-flex') &&
+      (isFlexMainAxis
+        ? flexDirection.endsWith('-reverse')
+        : flexWrap === 'wrap-reverse');
+    return negative !== reversedFlex;
+  }
 
   private updateStructuralTailWindow() {
     const tail = this.structuralTail;
@@ -2738,7 +2905,78 @@ export class NativeListWebEngine {
       };
       this.applyStructuralFooterVisual(0);
     }
+    const oldBottomRadius = new Map<string, number>();
+    const leaving = new Map<string, HTMLElement>();
+    const redrawn = new Map<string, HTMLElement>();
+    // Table striping depends on position. Only linear rows can move intact.
+    if (!prefixTailChange && next.layout.kind !== 'table') {
+      this.mounted.forEach((element, index) => {
+        const row = this.rows[index];
+        if (row) oldBottomRadius.set(row.key, rowBottomRadius(element));
+      });
+      const nextIndexes = new Map(
+        nextRows.map((row, index) => [row.key, index] as const)
+      );
+      const followed = new Map<number, HTMLElement>();
+      this.mounted.forEach((element, index) => {
+        const row = this.rows[index];
+        const nextIndex = row ? nextIndexes.get(row.key) : undefined;
+        const nextRow =
+          nextIndex === undefined ? undefined : nextRows[nextIndex];
+        const changed =
+          nextRow !== undefined &&
+          element.dataset.renderSignature !== webRowRenderSignature(nextRow);
+        if (row && (!nextRow || changed)) {
+          this.invalidateActionAnchorForElement(element);
+          element.removeAttribute('data-native-list-row-key');
+          element.setAttribute('aria-hidden', 'true');
+          element.setAttribute('inert', '');
+          element.style.pointerEvents = 'none';
+          if (!nextRow) {
+            leaving.set(row.key, element);
+            return;
+          }
+          const body = element.firstElementChild as HTMLElement | null;
+          if (body) body.style.visibility = 'hidden';
+          element
+            .querySelectorAll<HTMLElement | SVGElement>(
+              // The logos of a hover subtitle go with their line.
+              '[data-native-list-action], img:not(.ok-native-list-identity-hover-subtitle *), svg'
+            )
+            .forEach((kept) => {
+              kept.style.visibility = 'visible';
+            });
+          element.style.zIndex = '1';
+          redrawn.set(row.key, element);
+          return;
+        }
+        if (nextIndex === undefined) {
+          disposeWebImageRetries(element);
+          element.remove();
+          return;
+        }
+        setData(element, 'nativeListRowIndex', nextIndex);
+        followed.set(nextIndex, element);
+      });
+      this.mounted.clear();
+      followed.forEach((element, index) => this.mounted.set(index, element));
+    }
     this.setSnapshot(next);
+    if (!prefixTailChange && next.layout.kind !== 'table') {
+      // Transforms change paint order only. Insert new rows before retained
+      // siblings so keyboard traversal matches the snapshot without remounting.
+      let cursor = this.content.firstElementChild;
+      for (const [, element] of [...this.mounted].sort(([a], [b]) => a - b)) {
+        while (cursor && !cursor.hasAttribute('data-native-list-row-key')) {
+          cursor = cursor.nextElementSibling;
+        }
+        if (element === cursor) {
+          cursor = cursor.nextElementSibling;
+        } else {
+          this.content.insertBefore(element, cursor);
+        }
+      }
+    }
     const newHeight = this.layout.contentHeight;
     this.structuralTargetHeight = newHeight;
     const stablePrefixGeometry =
@@ -2858,16 +3096,174 @@ export class NativeListWebEngine {
         return;
       const offset = previousTop - element.getBoundingClientRect().top;
       if (Math.abs(offset) < 0.5) return;
+      // Add translation to the placement transform so the moving rows
+      // and the clipped edge stay on the same timeline in Chromium.
       this.structuralAnimations.push(
         element.animate(
-          [
-            { transform: `translateY(${offset}px)` },
-            { transform: 'translateY(0)' },
-          ],
-          { duration, easing }
+          [{ translate: `0px ${offset}px` }, { translate: '0px 0px' }],
+          { duration, easing, composite: 'add' }
         )
       );
     });
+    // Reveal middle insertions at the moving edge of the group. A scroll
+    // changes that edge's screen position, so use a fade in that case.
+    if (!prefixTailChange && next.layout.kind !== 'table') {
+      const retire = (animation: Animation, cleanup: () => void) => {
+        this.structuralCleanup.add(cleanup);
+        const finish = () => {
+          if (this.structuralCleanup.delete(cleanup)) cleanup();
+        };
+        animation.onfinish = finish;
+        animation.oncancel = finish;
+      };
+      const inPlace = Math.abs(targetOffset - oldOffset) < 0.5;
+      const oldKeys = new Set(oldRows.map((row) => row.key));
+      const drawn = new Map<string, HTMLElement>();
+      this.mounted.forEach((element, index) => {
+        const row = this.rows[index];
+        if (row) drawn.set(row.key, element);
+      });
+      const fade = (element: HTMLElement, shown: boolean) =>
+        element.animate(
+          [{ opacity: shown ? 0 : 1 }, { opacity: shown ? 1 : 0 }],
+          {
+            duration,
+            easing,
+            fill: shown ? 'none' : 'forwards',
+          }
+        );
+      const moveEdge = (
+        run: StructuralRun,
+        opening: boolean,
+        parts: Map<string, HTMLElement>
+      ) => {
+        const last = parts.get(run.items[run.items.length - 1]?.key ?? '');
+        const above = run.beforeKey ? drawn.get(run.beforeKey) : undefined;
+        const was = run.beforeKey
+          ? oldBottomRadius.get(run.beforeKey)
+          : undefined;
+        const now = above ? rowBottomRadius(above) : undefined;
+        const radius = last
+          ? rowBottomRadius(last)
+          : Math.max(was ?? 0, now ?? 0);
+        const clip = (
+          element: HTMLElement,
+          rowTop: number,
+          rowHeight: number
+        ) =>
+          element.animate(
+            structuralEdgeKeyframes(
+              rowTop,
+              rowHeight,
+              run.length,
+              radius,
+              opening
+            ),
+            {
+              duration,
+              easing,
+              fill: opening ? 'none' : 'forwards',
+              // Chromium 152 draws a moving inset() clip wrong where it runs
+              // the animation off the main thread: a row that waits shows its
+              // top half. It runs an added animation on the main thread, and
+              // with no clip under it an added clip draws as a replaced one.
+              composite: 'add',
+            }
+          );
+        // The row above joins or leaves the run's card. Near it the edge
+        // draws the card's corner, over a corner of the row's own held as
+        // small as it is before or after.
+        if (
+          inPlace &&
+          above &&
+          was !== undefined &&
+          now !== undefined &&
+          was !== now
+        ) {
+          const height = above.getBoundingClientRect().height;
+          const held = clip(above, -height, height);
+          this.structuralAnimations.push(held);
+          const body = above.firstElementChild as HTMLElement | null;
+          if (body && was < now) {
+            const corner = {
+              borderBottomLeftRadius: `${was}px`,
+              borderBottomRightRadius: `${was}px`,
+            };
+            this.structuralAnimations.push(
+              body.animate([corner, corner], { duration, easing })
+            );
+          }
+        }
+        run.items.forEach((item) => {
+          const element = parts.get(item.key);
+          if (!element) return;
+          const animation = inPlace
+            ? clip(element, item.y - run.top, item.height)
+            : fade(element, opening);
+          if (!opening) retire(animation, () => discard(element));
+          this.structuralAnimations.push(animation);
+        });
+      };
+      const discard = (element: HTMLElement) => {
+        disposeWebImageRetries(element);
+        element.remove();
+      };
+      if (typeof this.content.animate !== 'function') {
+        leaving.forEach(discard);
+        redrawn.forEach(discard);
+      } else {
+        // Keep the old icons visible until their replacements have painted.
+        redrawn.forEach((element, key) => {
+          const again = drawn.get(key);
+          const view = this.document.defaultView;
+          // A row that also moved is drawn again somewhere else.
+          if (
+            !again ||
+            !view ||
+            again.style.transform !== element.style.transform
+          ) {
+            discard(element);
+            return;
+          }
+          const shown = { opacity: element.style.opacity || '1' };
+          const hold = element.animate([shown, shown], { duration: 300 });
+          // The new icons wait unseen. One is drawn a frame before it can be
+          // found drawn, and would be seen over the old one.
+          const icons = Array.from(again.querySelectorAll<SVGElement>('svg'));
+          icons.forEach((icon) => {
+            icon.style.visibility = 'hidden';
+          });
+          const swap = () => {
+            icons.forEach((icon) => {
+              icon.style.visibility = '';
+            });
+            discard(element);
+          };
+          retire(hold, swap);
+          this.structuralAnimations.push(hold);
+          const isDrawn = () =>
+            Array.from(again.querySelectorAll('img')).every(
+              (image) => image.complete
+            ) &&
+            Array.from(again.querySelectorAll('svg > use')).every(
+              (use) => use.getBoundingClientRect().width > 0
+            );
+          const check = (settled: boolean) => {
+            if (!element.isConnected) return;
+            if (settled) hold.cancel();
+            else view.requestAnimationFrame(() => check(isDrawn()));
+          };
+          check(false);
+        });
+        leaving.forEach((element) => this.content.prepend(element));
+        structuralRuns(this.layout.items, (key) => !oldKeys.has(key)).forEach(
+          (run) => moveEdge(run, true, drawn)
+        );
+        structuralRuns(oldItems, (key) => !nextKeys.has(key)).forEach((run) =>
+          moveEdge(run, false, leaving)
+        );
+      }
+    }
     const startedAt =
       this.document.defaultView?.performance.now() ?? Date.now();
     const revision = this.structuralRevision;
@@ -2959,7 +3355,7 @@ export class NativeListWebEngine {
           (next.capabilities?.reorderActivation !== 'handle' ||
             hasWebReorderHandle(source));
       if (!canContinue) {
-        if (pointer) this.cancelPointerReorder(false);
+        this.cancelPointerReorder(false);
         if (keyboard) {
           this.keyboardReorder = undefined;
           this.updateReorderVisualState();
@@ -2979,24 +3375,28 @@ export class NativeListWebEngine {
       else if (selected === false || selected === null)
         selection.delete(patch.key);
     });
-    const tableValuesOnly = patches.every((patch) => {
-      const index = this.rows.findIndex((row) => row.key === patch.key);
-      const before = this.rows[index],
-        after = next.rows[index];
-      return (
-        patch.type === 'market' &&
-        before?.type === 'market' &&
-        after?.type === 'market' &&
-        Object.keys(patch.changes).every(
-          (key) => MARKET_QUOTE_PATCH_FIELDS.has(key) || key === 'webTable'
-        ) &&
-        canPatchMarketTableValues(before, after)
-      );
-    });
-    if (
-      !restoredReorder &&
-      (webMarketImageBindDeltaForPatches(patches) === 0 || tableValuesOnly)
-    ) {
+    const quoteValuesOnly =
+      patches.length > 0 &&
+      patches.every((patch) => {
+        if (patch.type !== 'market') return false;
+        const index = this.rows.findIndex((row) => row.key === patch.key);
+        const before = this.rows[index];
+        const after = next.rows[index];
+        if (
+          before?.type !== 'market' ||
+          after?.type !== 'market' ||
+          after.tableColumns
+        )
+          return false;
+        return (
+          isWebMarketQuotePatch(patch) ||
+          (Object.keys(patch.changes).every(
+            (key) => MARKET_QUOTE_PATCH_FIELDS.has(key) || key === 'webTable'
+          ) &&
+            canPatchMarketTableValues(before, after))
+        );
+      });
+    if (!restoredReorder && quoteValuesOnly) {
       this.snapshot = next;
       this.rows = effectiveRows(next);
       this.selectedKeys = selection;
@@ -3035,19 +3435,23 @@ export class NativeListWebEngine {
     this.renderFooter();
   }
 
-  scrollToIndex(index: number, scroll: NormalizedPositionScroll) {
+  scrollToIndex(
+    index: number,
+    scroll: NormalizedPositionScroll,
+    behavior: ScrollBehavior = scroll.animated ? 'smooth' : 'auto'
+  ) {
     if (index < 0 || index >= this.rows.length) {
       this.emitScrollFailure(index, 'index-out-of-range');
       return;
     }
     this.notifyScrollCommandAccepted();
     if (!this.canScroll()) {
-      this.pendingScroll = { kind: 'index', index, scroll };
+      this.pendingScroll = { kind: 'index', index, scroll, behavior };
       return;
     }
     const item = this.layout.items[index];
     if (!item) {
-      this.pendingScroll = { kind: 'index', index, scroll };
+      this.pendingScroll = { kind: 'index', index, scroll, behavior };
       return;
     }
     const viewportLength = this.viewportLength();
@@ -3063,7 +3467,7 @@ export class NativeListWebEngine {
       viewPosition: scroll.viewPosition,
       viewOffset: scroll.viewOffset,
     });
-    this.scrollToAbsoluteOffset(offset, scroll.animated);
+    this.scrollToAbsoluteOffset(offset, behavior);
   }
 
   scrollToKey(key: string, scroll: NormalizedPositionScroll) {
@@ -3080,8 +3484,11 @@ export class NativeListWebEngine {
     }
     if (this.externalScrollHost) {
       const geometry = this.externalGeometry();
-      this.writeExternalOffset(geometry.containerOrigin + offset, animated);
-    } else this.scrollToAbsoluteOffset(offset, animated);
+      this.writeExternalOffset(
+        geometry.containerOrigin + offset,
+        animated ? 'smooth' : 'auto'
+      );
+    } else this.scrollToAbsoluteOffset(offset, animated ? 'smooth' : 'auto');
   }
 
   scrollToEnd(animated: boolean) {
@@ -3094,12 +3501,12 @@ export class NativeListWebEngine {
       const geometry = this.externalGeometry();
       this.writeExternalOffset(
         geometry.end - this.externalScrollHost.clientHeight,
-        animated
+        animated ? 'smooth' : 'auto'
       );
     } else
       this.scrollToAbsoluteOffset(
         Math.max(0, this.contentLength() - this.viewportLength()),
-        animated
+        animated ? 'smooth' : 'auto'
       );
   }
 
@@ -3158,6 +3565,7 @@ export class NativeListWebEngine {
 
   destroy() {
     if (this.destroyed) return;
+    this.setUserScrollEnabled(true);
     this.cancelStructuralAnimation();
     this.pressedHelpElement = undefined;
     this.invalidateActionAnchor('destroy');
@@ -3361,6 +3769,7 @@ export class NativeListWebEngine {
     const listStyle = this.snapshot.listStyle;
     const inset = listStyle?.separator?.inset;
     setData(this.root, 'separatorInset', inset !== undefined && inset > 0);
+    setData(this.root, 'groupBorderEnabled', (listStyle?.groupBorderWidth ?? 0) > 0);
     const chrome: Readonly<Record<string, string | undefined>> = {
       '--nl-separator-inset':
         inset === undefined ? undefined : String(inset) + 'px',
@@ -3369,6 +3778,11 @@ export class NativeListWebEngine {
         listStyle?.groupCornerRadius === undefined
           ? undefined
           : String(listStyle.groupCornerRadius) + 'px',
+      '--nl-group-border-width':
+        listStyle?.groupBorderWidth === undefined
+          ? undefined
+          : String(listStyle.groupBorderWidth) + 'px',
+      '--nl-group-border-color': listStyle?.groupBorderColor,
     };
     Object.entries(chrome).forEach(([name, value]) => {
       if (value === undefined) this.root.style.removeProperty(name);
@@ -3422,7 +3836,7 @@ export class NativeListWebEngine {
     this.root.style.height = value;
   }
 
-  private recomputeLayout = () => {
+  private recomputeLayout = (revealIndex?: number) => {
     if (this.destroyed) return;
     if (
       this.structuralPrefixTransition &&
@@ -3526,7 +3940,21 @@ export class NativeListWebEngine {
       this.viewport.scrollLeft = 0;
       this.viewport.scrollTop = 0;
     }
-    this.renderWindow();
+    if (revealIndex !== undefined) {
+      // Mount against the destination offset, even on hosts with smooth scrolling.
+      this.pendingScroll = undefined;
+      this.scrollToIndex(
+        revealIndex,
+        {
+          animated: false,
+          alignment: 'nearest',
+          viewPosition: 0,
+          viewOffset: 0,
+        },
+        'instant'
+      );
+    }
+    this.renderWindow(revealIndex);
     this.performPendingScroll();
   };
 
@@ -3589,7 +4017,7 @@ export class NativeListWebEngine {
     });
   }
 
-  private renderWindow() {
+  private renderWindow(revealIndex?: number) {
     this.updateAvatarWindow();
     const viewportLength = this.viewportLength();
     const visible =
@@ -3602,6 +4030,11 @@ export class NativeListWebEngine {
             this.virtualizationEnabled,
             viewportLength * OVERSCAN_VIEWPORTS
           );
+    const keyboardSource = this.keyboardReorder?.sourceKey;
+    if (keyboardSource && !visible.some(({ key }) => key === keyboardSource)) {
+      this.cancelKeyboardReorder(false);
+      return;
+    }
     const desired = new Set(visible.map((item) => item.index));
     this.mounted.forEach((element, index) => {
       const nextRow = this.rows[index];
@@ -3638,7 +4071,6 @@ export class NativeListWebEngine {
         this.content.appendChild(element);
       }
       this.positionElement(element, layoutItem);
-      setData(element, 'nativeListReorderable', this.isReorderable(row));
       const signature = webRowRenderSignature(row);
       if (
         element.dataset.nativeListRowKey !== row.key ||
@@ -3646,6 +4078,8 @@ export class NativeListWebEngine {
       ) {
         this.renderElement(element, layoutItem.index, row);
         element.dataset.renderSignature = signature;
+      } else {
+        this.updateRowReorderability(element, layoutItem.index, row);
       }
     });
     let measuredHeightChanged = false;
@@ -3672,7 +4106,7 @@ export class NativeListWebEngine {
       }
     });
     if (measuredHeightChanged) {
-      this.recomputeLayout();
+      this.recomputeLayout(revealIndex);
       return;
     }
     this.updateVisibleSelection();
@@ -3685,6 +4119,29 @@ export class NativeListWebEngine {
       'translate3d(' + String(item.x) + 'px,' + String(item.y) + 'px,0)';
     element.style.width = String(item.width) + 'px';
     element.style.height = String(item.height) + 'px';
+  }
+
+  private updateRowReorderability(
+    element: HTMLElement,
+    index: number,
+    row: RowModel
+  ) {
+    const reorderable =
+      this.snapshot.rows[index] === row && this.isReorderable(row);
+    setData(element, 'nativeListReorderable', reorderable);
+    if (isRowPressEnabled(row) || this.canStartKeyboardReorder(element)) {
+      if (element.tabIndex !== 0) element.tabIndex = 0;
+    } else {
+      element.removeAttribute('tabindex');
+    }
+  }
+
+  private canStartKeyboardReorder(element: HTMLElement) {
+    return (
+      element.dataset.nativeListReorderable === 'true' &&
+      (this.snapshot.capabilities?.reorderActivation !== 'handle' ||
+        element.querySelector('[data-native-list-reorder-handle]') !== null)
+    );
   }
 
   private renderElement(
@@ -3721,7 +4178,6 @@ export class NativeListWebEngine {
       (row.style?.container?.opacity ?? row.opacity ?? 1) *
         (row.disabled ? 0.5 : 1)
     );
-    setData(element, 'nativeListReorderable', this.isReorderable(row));
     setData(
       element,
       'nativeListDragging',
@@ -3729,6 +4185,12 @@ export class NativeListWebEngine {
     );
     setData(element, 'separator', row.separator);
     setData(element, 'groupPosition', row.groupPosition);
+    setData(
+      element,
+      'groupBorder',
+      row.groupPosition !== undefined &&
+        row.style?.container?.borderWidth === undefined
+    );
     setData(
       element,
       'tableAlternate',
@@ -3741,11 +4203,6 @@ export class NativeListWebEngine {
       'aria-label',
       row.accessibilityLabel ?? this.rowLabel(row)
     );
-    if (isRowPressEnabled(row)) {
-      element.tabIndex = 0;
-    } else {
-      element.removeAttribute('tabindex');
-    }
     element.draggable = false;
     const context = {
       document: this.document,
@@ -3779,6 +4236,7 @@ export class NativeListWebEngine {
     // Template and presentation defaults must precede caller overrides.
     applyRowStyle(body, row);
     if (body.parentElement !== element) element.replaceChildren(body);
+    this.updateRowReorderability(element, overlay ? -1 : index, row);
     if (
       row.type === 'market' &&
       row.diagnostics?.imageBindActionKey &&
@@ -4363,7 +4821,7 @@ export class NativeListWebEngine {
     this.recomputeLayout();
   };
 
-  private writeExternalOffset(rawOffset: number, animated: boolean) {
+  private writeExternalOffset(rawOffset: number, behavior: ScrollBehavior) {
     this.externalGeometryCache = undefined;
     const host = this.externalScrollHost!;
     const scrollTo: (options: ScrollToOptions) => void =
@@ -4374,17 +4832,17 @@ export class NativeListWebEngine {
         0,
         Math.min(host.scrollHeight - host.clientHeight, rawOffset)
       ),
-      behavior: animated ? 'smooth' : 'auto',
+      behavior,
     });
     this.scheduleFrame();
   }
 
-  private scrollToAbsoluteOffset(offset: number, animated: boolean) {
+  private scrollToAbsoluteOffset(offset: number, behavior: ScrollBehavior) {
     if (this.externalScrollHost) {
       const geometry = this.externalGeometry();
       this.writeExternalOffset(
         geometry.origin + offset - this.externalStickyInset,
-        animated
+        behavior
       );
       return;
     }
@@ -4400,8 +4858,8 @@ export class NativeListWebEngine {
         );
     this.viewport.scrollTo(
       this.layout.horizontal
-        ? { left: rawOffset, top: 0, behavior: animated ? 'smooth' : 'auto' }
-        : { left: 0, top: rawOffset, behavior: animated ? 'smooth' : 'auto' }
+        ? { left: rawOffset, top: 0, behavior }
+        : { left: 0, top: rawOffset, behavior }
     );
     this.scheduleFrame();
   }
@@ -4411,7 +4869,7 @@ export class NativeListWebEngine {
     if (!pending || !this.canScroll()) return;
     this.pendingScroll = undefined;
     if (pending.kind === 'index')
-      this.scrollToIndex(pending.index, pending.scroll);
+      this.scrollToIndex(pending.index, pending.scroll, pending.behavior);
     else if (pending.kind === 'offset')
       this.scrollToOffset(pending.offset, pending.animated);
     else this.scrollToEnd(pending.animated);
@@ -4429,6 +4887,23 @@ export class NativeListWebEngine {
   }
 
   private rowLabel(row: RowModel): string {
+    if ((row.type === 'dataRow' || row.type === 'market') && row.tableColumns) {
+      const spokenLine = (
+        text: string | undefined,
+        segments: readonly ValueTextSegment[] | undefined
+      ) =>
+        !segments?.length ||
+        segments.some((run) => run.style === 'subscript' && run.text.length > 0)
+          ? text
+          : segments.map((run) => run.text).join('');
+      return row.tableColumns
+        .flatMap((cell) => [
+          spokenLine(cell.text, cell.textSegments),
+          spokenLine(cell.secondaryText, cell.secondaryTextSegments),
+        ])
+        .filter(Boolean)
+        .join(', ');
+    }
     if (row.type === 'walletGroup') return row.parent.title;
     if ('title' in row) return row.title;
     if ('message' in row && row.message) return row.message;
@@ -4637,6 +5112,7 @@ export class NativeListWebEngine {
     const row = this.rowAtElement(element);
     if (
       row?.type !== 'market' ||
+      rowRendererKey(row) !== 'marketTable' ||
       !row.webTable?.contextMenuActionKey ||
       !element ||
       !isRowPressEnabled(row)
@@ -4708,7 +5184,7 @@ export class NativeListWebEngine {
     this.marketPointer = {
       pointerId: event.pointerId,
       pointerType: event.pointerType,
-      compact: row.type === 'identity' || !row.webTable,
+      compact: rowRendererKey(row) !== 'marketTable',
       rowKey: row.key,
       startX: event.clientX,
       startY: event.clientY,
@@ -4722,7 +5198,9 @@ export class NativeListWebEngine {
     if (state.compact && state.pointerType === 'touch') return;
     const row = this.rows.find((item) => item.key === state.rowKey);
     const threshold =
-      row?.type === 'market' && !row.webTable ? 3 : MARKET_MOVE_CANCEL_PX;
+      row?.type === 'market' && rowRendererKey(row) !== 'marketTable'
+        ? 3
+        : MARKET_MOVE_CANCEL_PX;
     if (
       Math.abs(event.clientX - state.startX) > threshold ||
       Math.abs(event.clientY - state.startY) > threshold
@@ -5035,29 +5513,8 @@ export class NativeListWebEngine {
   };
 
   private handleKeyDown = (event: KeyboardEvent) => {
-    if (
-      (event.key === 'Enter' || event.key === ' ') &&
-      event.target instanceof HTMLElement &&
-      event.target.matches('[role="button"][data-native-list-hover-action]')
-    ) {
-      event.preventDefault();
-      if (
-        this.actionAnchor?.actionElement !== event.target ||
-        !this.actionAnchor.open
-      )
-        this.emitHoverAction(event.target);
-      return;
-    }
-    // OneKey patch: non-button title help supports keyboard activation.
-    if (
-      (event.key === 'Enter' || event.key === ' ') &&
-      event.target instanceof HTMLElement &&
-      event.target.matches('[role="button"][data-native-list-action]')
-    ) {
-      event.preventDefault();
-      event.target.click();
-      return;
-    }
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
     if (event.key === 'Escape') {
       if (this.pointerReorder?.active) {
         event.preventDefault();
@@ -5069,6 +5526,46 @@ export class NativeListWebEngine {
         this.cancelKeyboardReorder();
         return;
       }
+    }
+    const rowElement = target.closest<HTMLElement>(
+      '[data-native-list-row-key]'
+    );
+    if (
+      this.keyboardReorder &&
+      (event.key === 'Tab' ||
+        target.dataset.nativeListRowKey !== this.keyboardReorder.sourceKey)
+    ) {
+      const bindingEpoch = rowElement?.dataset.nativeListBindingEpoch;
+      this.cancelKeyboardReorder(false);
+      if (event.key === 'Tab') return;
+      if (
+        !this.root.contains(target) ||
+        rowElement?.dataset.nativeListBindingEpoch !== bindingEpoch
+      ) {
+        event.preventDefault();
+        return;
+      }
+    }
+    if (
+      (event.key === 'Enter' || event.key === ' ') &&
+      target.matches('[role="button"][data-native-list-hover-action]')
+    ) {
+      event.preventDefault();
+      if (
+        this.actionAnchor?.actionElement !== target ||
+        !this.actionAnchor.open
+      )
+        this.emitHoverAction(target);
+      return;
+    }
+    // OneKey patch: non-button title help supports keyboard activation.
+    if (
+      (event.key === 'Enter' || event.key === ' ') &&
+      target.matches('[role="button"][data-native-list-action]')
+    ) {
+      event.preventDefault();
+      target.click();
+      return;
     }
     if (
       this.keyboardReorder &&
@@ -5087,30 +5584,21 @@ export class NativeListWebEngine {
       return;
     }
     if (event.key !== 'Enter' && event.key !== ' ') return;
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
     if (target.matches('button')) return;
-    const row = this.rowAtElement(target.closest('[data-native-list-row-key]'));
+    const row = this.rowAtElement(rowElement);
     if (!row) return;
     event.preventDefault();
-    const hasHandle = target
-      .closest('[data-native-list-row-key]')
-      ?.querySelector('[data-native-list-reorder-handle]');
     if (
       event.key === ' ' &&
-      this.isReorderable(row) &&
-      (this.keyboardReorder ||
-        this.snapshot.capabilities?.reorderActivation !== 'handle' ||
-        hasHandle)
+      target === rowElement &&
+      !this.pointerReorder?.active &&
+      this.canStartKeyboardReorder(target)
     ) {
       if (this.keyboardReorder) this.finishKeyboardReorder();
       else this.startKeyboardReorder(row);
       return;
     }
-    this.handleRowPress(
-      row,
-      target.closest<HTMLElement>('[data-native-list-row-key]') ?? undefined
-    );
+    this.handleRowPress(row, rowElement ?? undefined);
   };
 
   private startKeyboardReorder(row: RowModel) {
@@ -5137,17 +5625,13 @@ export class NativeListWebEngine {
       from.sectionKey !== to.sectionKey
     )
       return;
+    this.cancelPendingPointerReorder();
     const rows = moveWebReorderRow(this.snapshot.rows, fromIndex, toIndex);
-    this.remapMountedRows(rows);
-    this.setSnapshot({ ...this.snapshot, rows }, this.selectedKeys);
-    this.updateReorderVisualState();
-    this.scrollToIndex(toIndex, {
-      animated: false,
-      alignment: 'nearest',
-      viewPosition: 0,
-      viewOffset: 0,
-    });
-    this.focusMountedRow(state.sourceKey);
+    this.setReorderRows(rows, toIndex);
+    if (this.keyboardReorder === state) {
+      this.updateReorderVisualState();
+      this.focusMountedRow(state.sourceKey);
+    }
   }
 
   private finishKeyboardReorder() {
@@ -5163,17 +5647,25 @@ export class NativeListWebEngine {
     if (reorderEvent) this.callbacks.onReorder?.(reorderEvent);
   }
 
-  private cancelKeyboardReorder() {
+  private cancelKeyboardReorder(restoreFocus = true, revealIndex?: number) {
     const state = this.keyboardReorder;
     if (!state) return;
     this.keyboardReorder = undefined;
-    this.remapMountedRows(state.originalRows);
-    this.setSnapshot(
-      { ...this.snapshot, rows: cancelWebReorderRows(state.originalRows) },
-      this.selectedKeys
-    );
+    this.cancelPendingPointerReorder();
+    const rows = cancelWebReorderRows(state.originalRows);
+    this.setReorderRows(rows, revealIndex);
     this.updateReorderVisualState();
-    this.focusMountedRow(state.sourceKey);
+    if (restoreFocus && this.snapshot.rows === rows)
+      this.focusMountedRow(state.sourceKey);
+  }
+
+  private setReorderRows(rows: readonly RowModel[], revealIndex?: number) {
+    this.cancelMarketPointer();
+    this.pressedHelpElement = undefined;
+    this.remapMountedRows(rows);
+    this.snapshot = { ...this.snapshot, rows };
+    this.rows = rows;
+    this.recomputeLayout(revealIndex);
   }
 
   private focusMountedRow(key: string) {
@@ -5237,6 +5729,7 @@ export class NativeListWebEngine {
   }
 
   private selectIndexPosition(position: number) {
+    if (!this.userScrollEnabled) return;
     const activeKey = this.sectionIndexEntries.find(
       (entry) => entry.position === position
     )?.key;
@@ -5277,17 +5770,21 @@ export class NativeListWebEngine {
   }
 
   private handleIndexPointer = (event: PointerEvent) => {
+    if (!this.userScrollEnabled) return;
     if (event.type === 'pointermove' && event.buttons === 0) return;
     const entry = this.sectionIndexEntryAtEvent(event);
     if (!entry) return;
     event.preventDefault();
     if (event.type === 'pointerdown') {
+      this.indexPointerId = event.pointerId;
       this.indexRail.setPointerCapture?.(event.pointerId);
     }
     this.selectIndexPosition(entry.position);
   };
 
   private handleIndexPointerEnd = (event: PointerEvent) => {
+    if (this.indexPointerId === event.pointerId) this.indexPointerId = undefined;
+    if (!this.userScrollEnabled) return;
     if (event.type === 'pointerup') {
       const entry = this.sectionIndexEntryAtEvent(event);
       if (entry) this.selectIndexPosition(entry.position);
@@ -5313,6 +5810,7 @@ export class NativeListWebEngine {
 
   private handlePullStart = (event: PointerEvent) => {
     if (
+      !this.userScrollEnabled ||
       this.pointerReorder?.pointerId === event.pointerId ||
       !this.snapshot.capabilities?.pullToRefresh ||
       (!!this.externalScrollHost && !this.ownsRefresh) ||
@@ -5360,7 +5858,6 @@ export class NativeListWebEngine {
   private handleReorderPointerDown = (event: PointerEvent) => {
     if (
       this.pointerReorder ||
-      this.keyboardReorder ||
       event.isPrimary === false ||
       (event.pointerType === 'mouse' && event.button !== 0)
     ) {
@@ -5448,34 +5945,65 @@ export class NativeListWebEngine {
     );
   }
 
-  private activatePointerReorder(state: PointerReorderState) {
-    if (this.pointerReorder !== state) return;
-    const rowIndex = this.snapshot.rows.findIndex(
+  private pointerReorderSourceIndex(state: PointerReorderState): number {
+    const index = this.snapshot.rows.findIndex(
       (row) => row.key === state.sourceKey
     );
-    const source = this.mounted.get(rowIndex);
+    const element = this.mounted.get(index);
     if (
-      !source ||
+      !element ||
       !this.canStartPointerReorder(state, this.snapshot) ||
-      (state.handle && !source.contains(state.handle))
+      (state.handle && !element.contains(state.handle))
     ) {
+      return -1;
+    }
+    return index;
+  }
+
+  private activatePointerReorder(state: PointerReorderState) {
+    if (this.pointerReorder !== state) return;
+    let sourceIndex = this.pointerReorderSourceIndex(state);
+    const keyboard = this.keyboardReorder;
+    const restoredIndex = keyboard
+      ? keyboard.originalRows.findIndex((row) => row.key === state.sourceKey)
+      : sourceIndex;
+    if (sourceIndex < 0 || restoredIndex < 0) {
       this.cancelPointerReorder(false);
       return;
     }
     this.clearReorderLongPress(state);
-    state.currentIndex = rowIndex;
-    state.originalRows = this.snapshot.rows;
-    state.workingRows = [...this.snapshot.rows];
-    state.active = true;
     this.reorderClickPointers.set(state.pointerId, {
       suppress: true,
       pressTarget: this.reorderClickPointers.get(state.pointerId)?.pressTarget,
     });
     this.cancelMarketPointer();
+    if (keyboard) {
+      // Capture the pressed row at its visible position before restoring order.
+      state.currentIndex = sourceIndex;
+      state.workingRows = [...this.snapshot.rows];
+      state.restoringKeyboardOrder = true;
+      this.showReorderPreview(state);
+      if (this.pointerReorder !== state) return;
+      this.cancelKeyboardReorder(false, restoredIndex);
+      if (this.pointerReorder !== state) return;
+      sourceIndex = this.pointerReorderSourceIndex(state);
+      if (sourceIndex < 0) {
+        this.cancelPointerReorder(false);
+        return;
+      }
+      state.restoringKeyboardOrder = false;
+    }
+    state.currentIndex = sourceIndex;
+    state.originalRows = this.snapshot.rows;
+    state.workingRows = [...this.snapshot.rows];
+    state.active = true;
     state.activatedAt = Date.now();
     state.viewportRect = this.reorderViewportRect();
     this.captureReorderPointer(state);
-    this.showReorderPreview(state);
+    if (!keyboard) {
+      this.showReorderPreview(state);
+      if (this.pointerReorder !== state) return;
+    }
     if (
       state.workingRows[state.currentIndex]?.type === 'walletGroup' &&
       this.reorderCompactKey !== state.sourceKey
@@ -5484,7 +6012,21 @@ export class NativeListWebEngine {
       this.mounted.forEach((element) =>
         setData(element, 'nativeListAnimateReorder', true)
       );
-      this.recomputeLayout();
+      this.recomputeLayout(keyboard ? sourceIndex : undefined);
+      if (this.pointerReorder !== state) return;
+    }
+    if (keyboard) {
+      const item = this.layout.items[sourceIndex];
+      if (item) {
+        state.handoff = {
+          index: sourceIndex,
+          scrollOffset: this.currentOffset(),
+          itemCenter:
+            (itemStart(item, this.layout.horizontal) +
+              itemEnd(item, this.layout.horizontal)) /
+            2,
+        };
+      }
     }
     this.updateReorderVisualState();
     this.scheduleReorderAutoScroll();
@@ -5571,7 +6113,7 @@ export class NativeListWebEngine {
 
   private setCurrentOffset(offset: number) {
     if (this.externalScrollHost) {
-      this.scrollToAbsoluteOffset(offset, false);
+      this.scrollToAbsoluteOffset(offset, 'auto');
       return;
     }
     const maximum = Math.max(0, this.contentLength() - this.viewportLength());
@@ -5588,6 +6130,7 @@ export class NativeListWebEngine {
 
   private showReorderPreview(state: PointerReorderState) {
     this.hideReorderPreview();
+    if (this.pointerReorder !== state) return;
     const source = [...this.mounted.values()].find(
       (element) => element.dataset.nativeListRowKey === state.sourceKey
     );
@@ -5791,7 +6334,7 @@ export class NativeListWebEngine {
     this.reorderMoveFrame = undefined;
   }
 
-  private reorderIndexAtPointer(
+  private reorderPointerCoordinate(
     state: PointerReorderState,
     clientX: number,
     clientY: number
@@ -5800,7 +6343,27 @@ export class NativeListWebEngine {
     const local = this.layout.horizontal
       ? Math.max(0, Math.min(Math.max(0, rect.width - 1), clientX - rect.left))
       : Math.max(0, Math.min(Math.max(0, rect.height - 1), clientY - rect.top));
-    const coordinate = this.currentOffset() + local;
+    return this.currentOffset() + local;
+  }
+
+  private reorderIndexAtPointer(
+    state: PointerReorderState,
+    clientX: number,
+    clientY: number
+  ): number {
+    const handoff = state.handoff;
+    let coordinate: number;
+    if (handoff) {
+      const pointerDelta = this.layout.horizontal
+        ? clientX - state.startX
+        : clientY - state.startY;
+      const displacement =
+        pointerDelta + (this.currentOffset() - handoff.scrollOffset);
+      if (displacement === 0) return handoff.index;
+      coordinate = handoff.itemCenter + displacement;
+    } else {
+      coordinate = this.reorderPointerCoordinate(state, clientX, clientY);
+    }
     const centerAt = (index: number) => {
       const item = this.layout.items[index];
       return item
@@ -5835,6 +6398,7 @@ export class NativeListWebEngine {
     const to = state.workingRows[toIndex];
     if (
       !from ||
+      from.key !== state.sourceKey ||
       !to ||
       fromIndex === toIndex ||
       !this.isReorderable(from) ||
@@ -5890,6 +6454,8 @@ export class NativeListWebEngine {
     if (!state?.active) return 0;
     const rect = state.viewportRect ?? this.reorderViewportRect();
     const point = this.layout.horizontal ? state.clientX : state.clientY;
+    const pressPoint = this.layout.horizontal ? state.startX : state.startY;
+    if (state.handoff && point === pressPoint) return 0;
     const start = this.layout.horizontal ? rect.left : rect.top;
     const end = this.layout.horizontal ? rect.right : rect.bottom;
     return webReorderAutoScrollVelocity(
@@ -5941,6 +6507,7 @@ export class NativeListWebEngine {
 
   private completePointerReorder(state: PointerReorderState) {
     this.flushReorderMove(state);
+    if (this.pointerReorder !== state) return;
     const finalRows = this.snapshot.rows;
     const reorderEvent = webReorderEventForRows(
       state.originalRows,
@@ -5971,21 +6538,23 @@ export class NativeListWebEngine {
     this.reorderAutoScrollFrame = undefined;
   }
 
+  private cancelPendingPointerReorder() {
+    const pointer = this.pointerReorder;
+    if (pointer && !pointer.active && !pointer.restoringKeyboardOrder)
+      this.cancelPointerReorder(false);
+  }
+
   private cancelPointerReorder(restore: boolean) {
     const state = this.pointerReorder;
     if (!state) return;
     this.clearReorderLongPress(state);
-    this.releaseReorderPointer(state);
     this.pointerReorder = undefined;
+    if (!state.active && !state.restoringKeyboardOrder) return;
+    this.releaseReorderPointer(state);
     this.stopReorderMove();
     this.stopReorderAutoScroll();
-    if (state.active && restore) {
-      this.remapMountedRows(state.originalRows);
-      this.setSnapshot(
-        { ...this.snapshot, rows: cancelWebReorderRows(state.originalRows) },
-        this.selectedKeys
-      );
-    }
+    if (state.active && restore)
+      this.setReorderRows(cancelWebReorderRows(state.originalRows));
     if (state.active && restore) this.animateReorderPreviewToCurrent(state);
     else this.hideReorderPreview();
     this.updateReorderVisualState();
@@ -6009,9 +6578,10 @@ export class NativeListWebEngine {
   }
 
   private updateReorderVisualState() {
-    const sourceKey = this.pointerReorder?.active
+    const pointerSourceKey = this.pointerReorder?.active
       ? this.pointerReorder.sourceKey
-      : this.keyboardReorder?.sourceKey ?? this.reorderSettlingKey;
+      : this.reorderSettlingKey;
+    const sourceKey = this.keyboardReorder?.sourceKey ?? pointerSourceKey;
     setData(this.root, 'nativeListDragging', Boolean(sourceKey));
     if (this.reorderMovementTimer !== undefined) {
       this.document.defaultView?.clearTimeout(this.reorderMovementTimer);
@@ -6034,7 +6604,11 @@ export class NativeListWebEngine {
         'nativeListReorderExpanding',
         element.dataset.nativeListRowKey === this.reorderExpandingKey
       );
-      setData(element, 'nativeListDragging', dragging);
+      setData(
+        element,
+        'nativeListDragging',
+        element.dataset.nativeListRowKey === pointerSourceKey
+      );
       if (dragging) element.setAttribute('aria-grabbed', 'true');
       else element.removeAttribute('aria-grabbed');
     });
@@ -6043,4 +6617,92 @@ export class NativeListWebEngine {
 
 export function applyRowStyle(body: HTMLElement, row: RowModel): void {
   applyRowContainerStyle(body, row);
+}
+
+// A run of rows added to or taken out of the middle of the list,
+// in one layout: where it starts, how long it is, and the row before it.
+type StructuralRun = {
+  top: number;
+  length: number;
+  beforeKey?: string;
+  items: WebLayoutItem[];
+};
+
+function structuralRuns(
+  items: readonly WebLayoutItem[],
+  changed: (key: string) => boolean
+): StructuralRun[] {
+  const runs: StructuralRun[] = [];
+  let run: StructuralRun | undefined;
+  items.forEach((item, position) => {
+    if (!changed(item.key)) {
+      run = undefined;
+      return;
+    }
+    if (!run) {
+      run = {
+        top: item.y,
+        length: 0,
+        beforeKey: items[position - 1]?.key,
+        items: [],
+      };
+      runs.push(run);
+    }
+    run.items.push(item);
+    run.length = item.y + item.height - run.top;
+  });
+  return runs.filter((each) => each.length > 0);
+}
+
+function rowBottomRadius(element: HTMLElement): number {
+  const body = element.firstElementChild;
+  const view = element.ownerDocument.defaultView;
+  if (!body || !view) return 0;
+  return (
+    Number.parseFloat(view.getComputedStyle(body).borderBottomLeftRadius) || 0
+  );
+}
+
+// Keyframes that draw a row down to its run's moving edge, and
+// no further. The edge goes from the run's top to its end as the run opens,
+// and back as it closes, and has the corners the run ends with. `rowTop` is
+// the row's place below the run's top; the row above the run has one above.
+function structuralEdgeKeyframes(
+  rowTop: number,
+  rowHeight: number,
+  length: number,
+  radius: number,
+  opening: boolean
+): Keyframe[] {
+  const clip = (edge: number) => {
+    const bottom = Math.max(
+      -radius,
+      Math.min(rowHeight, rowTop + rowHeight - edge)
+    );
+    const top = -(Math.max(0, rowTop) + radius);
+    return `inset(${top}px 0px ${bottom}px 0px round 0px 0px ${radius}px ${radius}px)`;
+  };
+  // The row changes only while the edge and its corner pass it.
+  const from = Math.max(0, Math.min(1, rowTop / length));
+  const to = Math.max(
+    from,
+    Math.min(1, (rowTop + rowHeight + radius) / length)
+  );
+  const frame = (offset: number, edge: number) => ({
+    offset,
+    clipPath: clip(edge),
+  });
+  return opening
+    ? [
+        frame(0, 0),
+        frame(from, from * length),
+        frame(to, to * length),
+        frame(1, length),
+      ]
+    : [
+        frame(0, length),
+        frame(1 - to, to * length),
+        frame(1 - from, from * length),
+        frame(1, 0),
+      ];
 }

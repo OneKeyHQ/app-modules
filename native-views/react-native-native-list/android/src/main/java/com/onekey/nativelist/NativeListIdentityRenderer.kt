@@ -31,6 +31,8 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
   private val titleLine = PackedTitleLineLayout(context)
   private val title = NativeListTextView(context)
   private val titleIcon = OneKeyIconView(context)
+  private val titleLeadingIcon = OneKeyIconView(context)
+  private val titleSegments = NativeListTitleSegmentsView(context)
   private var titleImage: NativeListImageSlot? = null
   private val subtitle = NativeListTextView(context)
   private val tertiary = NativeListTextView(context)
@@ -45,6 +47,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
   private var currentTheme: JSONObject? = null
   private var longPressPoint: PointF? = null
   private var longPressPointEpoch = -1L
+  private var contentEpoch = -1L
   private val paintDefaults = mutableMapOf<TextView, Int>()
 
   override fun onRowTouch(event: MotionEvent) {
@@ -109,8 +112,13 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     mainColumn.gravity = Gravity.CENTER_VERTICAL
     titleLine.orientation = HORIZONTAL
     titleLine.gravity = Gravity.CENTER_VERTICAL
+    titleLine.addView(titleLeadingIcon, LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) })
     titleLine.addView(title, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+    titleLine.addView(titleSegments, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
     titleLine.addView(titleIcon, LayoutParams(dp(20), dp(20)).apply { marginStart = dp(4) })
+    titleLine.titleChild = title
+    titleLeadingIcon.visibility = GONE
+    titleSegments.visibility = GONE
     titleLine.addView(badgeLine)
     trailingColumn.onAction = { key, view, slot, target ->
       emitAction(key, view, "trailingAccessory", slot, target, trailingColumn.anchorInset(view))
@@ -157,6 +165,48 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
   private fun JSONArray?.hasAccessory(kind: String) =
     this != null && (0 until length()).any { optJSONObject(it)?.optString("kind") == kind }
 
+  override fun bindContentUpdate(
+    previous: NativeListItem,
+    item: NativeListItem,
+    theme: JSONObject?,
+  ): Boolean {
+    val segments = item.json.optJSONArray("subtitleSegments") ?: return false
+    if (semanticSubtitleLabels.isEmpty() || semanticSubtitleLabels.size != segments.length() ||
+      !canUpdateIdentitySubtitle(previous, item)
+    ) return false
+
+    val style = item.json.optJSONObject("style")?.optJSONObject("subtitle")
+    semanticSubtitleLabels.forEachIndexed { index, label ->
+      bindIdentitySubtitleLabel(label, segments.getJSONObject(index), theme)
+      style?.let { applyStyledText(label, it) }
+      applySelectorTextTypography(label, style)
+      label.requestLayout()
+    }
+    return true
+  }
+
+  override fun handlesLongClick(item: NativeListItem) =
+    item.json.optString("longPressActionKey").isNotEmpty()
+
+  override fun onLongClickAction(): Boolean {
+    val item = currentItem ?: return false
+    val actionKey = item.json.optString("longPressActionKey")
+    val point = longPressPoint
+    if (actionKey.isEmpty() || !isEnabled || !item.isRowPressEnabled ||
+      bindingEpoch != contentEpoch || (longPressPointEpoch == contentEpoch && point == null)
+    ) return false
+    val windowPoint = point?.takeIf { longPressPointEpoch == contentEpoch }?.let {
+      val location = IntArray(2)
+      getLocationInWindow(location)
+      PointF(location[0] + it.x, location[1] + it.y)
+    }
+    onAction?.invoke(item, actionKey, null,
+      NativeListActionOrigin(this, this, bindingEpoch, "row", windowPointPixels = windowPoint))
+    longPressPoint = null
+    longPressPointEpoch = -1L
+    return true
+  }
+
   override fun bindContent(
     item: NativeListItem,
     theme: JSONObject?,
@@ -167,32 +217,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     longPressPoint = null
     longPressPointEpoch = -1L
     currentItem = item
-    val longPressActionKey = item.json.optString("longPressActionKey")
-    val boundEpoch = bindingEpoch
-    setOnLongClickListener(
-      if (longPressActionKey.isNotEmpty())
-        OnLongClickListener {
-          val point = longPressPoint
-          if (!isEnabled || !item.isRowPressEnabled || currentItem?.key != item.key ||
-            bindingEpoch != boundEpoch ||
-            (longPressPointEpoch == boundEpoch && point == null)) false
-          else {
-            val windowPoint = point?.takeIf { longPressPointEpoch == boundEpoch }?.let {
-              val location = IntArray(2)
-              getLocationInWindow(location)
-              PointF(location[0] + it.x, location[1] + it.y)
-            }
-            onAction?.invoke(item, longPressActionKey, null,
-              NativeListActionOrigin(this, this, bindingEpoch, "row",
-                windowPointPixels = windowPoint))
-            longPressPoint = null
-            longPressPointEpoch = -1L
-            true
-          }
-        }
-      else null
-    )
-    isLongClickable = longPressActionKey.isNotEmpty()
+    contentEpoch = bindingEpoch
     currentTheme = theme
     removeAllViews()
     mainColumn.removeAllViews()
@@ -223,6 +248,12 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     titleIcon.visibility = GONE
     titleIcon.contentDescription = null
     titleIcon.setOnClickListener(null)
+    titleLeadingIcon.visibility = GONE
+    titleLeadingIcon.contentDescription = null
+    titleSegments.visibility = GONE
+    titleSegments.clearRuns()
+    titleSegments.layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+    titleLine.titleChild = title
     for (view in listOf(title, subtitle, tertiary, badgeLine)) {
       view.text = ""
       view.visibility = GONE
@@ -343,6 +374,52 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     }
     // Legacy: overhanging selector icons/checkboxes must not be clipped by row padding.
     if (trailingColumn.parent === this && trailingColumn.requestsUnclippedHost) clipToPadding = false
+    if (titleSegments.visibility == VISIBLE)
+      bindTitleRuns(item, theme, style.optJSONObject("title"))
+  }
+
+  // Runs take the title's final text appearance and color unless they set
+  // their own tone or weight.
+  private fun bindTitleRuns(item: NativeListItem, theme: JSONObject?, titleStyle: JSONObject?) {
+    titleSegments.typeface = title.typeface
+    titleSegments.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, title.textSize)
+    titleSegments.includeFontPadding = title.includeFontPadding
+    titleSegments.letterSpacing = title.letterSpacing
+    titleSegments.opticalOffsetY = title.opticalOffsetY
+    titleSegments.maxLines = 1
+    titleSegments.ellipsize = TextUtils.TruncateAt.END
+    TextViewCompat.setLineHeight(titleSegments, title.lineHeight)
+    // An explicit line height is a span on the title's text, which
+    // `title.lineHeight` does not report.
+    titleSegments.explicitLineHeight =
+      titleStyle?.takeIf { it.has("lineHeight") }?.let { stylePx(it.optDouble("lineHeight")) }
+    if (titleSegments.explicitLineHeight != null) titleSegments.setLineSpacing(0f, 1f)
+    val baseColor = title.currentTextColor
+    titleSegments.setTextColor(baseColor)
+    val segments = item.json.optJSONArray("titleSegments") ?: return
+    val runs =
+      (0 until segments.length()).mapNotNull { index ->
+        val segment = segments.optJSONObject(index) ?: return@mapNotNull null
+        NativeListTitleSegmentsView.Run(
+          text = nativeListTitleRunText(segment.optString("text")),
+          typeface =
+            when (segment.optString("fontWeight")) {
+              "medium" -> fonts.medium(context)
+              "regular" -> fonts.regular(context)
+              else -> null
+            },
+          color =
+            when (segment.optString("tone")) {
+              "secondary" -> color(theme, "secondaryText", "#0000009B")
+              "primary" -> color(theme, "primaryText", "#000000DF")
+              else -> baseColor
+            },
+          shrink = segment.optBoolean("shrink", false),
+          maxWidthRatio =
+            if (segment.has("maxWidthRatio")) segment.optDouble("maxWidthRatio").toFloat() else null,
+        )
+      }
+    titleSegments.setRuns(runs, item.json.optString("title"))
   }
 
   private fun styleGap(column: LinearLayout, gap: Int) {
@@ -365,18 +442,19 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     )
       return
     fun visit(view: View) {
-      if (view is TextView) {
-        if (sourceScale) {
-          paintDefaults.putIfAbsent(view, view.paintFlags)
-          // Explicit style fontSize/lineHeight are kept as the caller set them.
-          applyNativeListSourceTypography(view, explicitStyle(view))
-        } else {
-          applyNativeListTextSpacing(view, explicitStyle(view))
-        }
-      }
+      if (view is TextView) applySelectorTextTypography(view, explicitStyle(view))
       if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
     }
     visit(this)
+  }
+
+  private fun applySelectorTextTypography(view: TextView, style: JSONObject?) {
+    if (sourceScale) {
+      paintDefaults.putIfAbsent(view, view.paintFlags)
+      applyNativeListSourceTypography(view, style)
+    } else {
+      applyNativeListTextSpacing(view, style)
+    }
   }
 
   private fun addLeading(visual: JSONObject?, sizeDp: Int, spacingDp: Int = 12) {
@@ -473,8 +551,8 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
   }
 
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-    val ratio = currentItem?.json?.optJSONObject("style")
-      ?.optDouble("leadingContentMaxWidthRatio", Double.NaN) ?: Double.NaN
+    val style = currentItem?.json?.optJSONObject("style")
+    val ratio = style?.optDouble("leadingContentMaxWidthRatio", Double.NaN) ?: Double.NaN
     titleLine.leadingTextMaxWidth =
       if (ratio.isFinite() && ratio > 0.0 && ratio <= 1.0 && leadingFrame.parent === this) {
         val inner = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight)
@@ -483,7 +561,8 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
         val imageWidth = titleImage?.view?.takeIf { it.visibility == VISIBLE }?.let {
           it.layoutParams.width + dp(4)
         } ?: 0
-        val icon = (if (titleIcon.visibility == VISIBLE) dp(24) else 0) + imageWidth
+        val icon = (if (titleIcon.visibility == VISIBLE) dp(24) else 0) + imageWidth +
+          (if (titleLeadingIcon.visibility == VISIBLE) dp(22) else 0)
         (inner * ratio).roundToInt()
           .minus(leading.width + leading.marginEnd + icon)
           .coerceAtLeast(0)
@@ -494,9 +573,10 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     if (titleSuffixLabels.isNotEmpty()) {
       val fixedWidth =
-        (1 until titleLine.childCount).sumOf { index ->
+        (0 until titleLine.childCount).sumOf { index ->
           val view = titleLine.getChildAt(index)
-          if (view.visibility == GONE || titleSuffixLabels.any { it === view }) 0
+          if (view.visibility == GONE || view === titleLine.titleChild ||
+            titleSuffixLabels.any { it === view }) 0
           else {
             val margins = view.layoutParams as MarginLayoutParams
             view.measuredWidth + margins.leftMargin + margins.rightMargin
@@ -532,6 +612,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     if (
       item.hasExplicitHeight &&
         item.json.optString("presentation") == "networkSelector" &&
+        nativeListExplicitTrailingDirection(style) == null &&
         trailingColumn.hasCheckbox &&
         trailingColumn.parent === this
     ) {
@@ -699,15 +780,16 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
         }
       val accessories = item.json.optJSONArray("trailing") ?: JSONArray()
       if (accessories.length() > 0) {
+        val trailingStyle = item.json.optJSONObject("style") ?: JSONObject()
         addView(trailingColumn, wrap().apply { topMargin = dp(4) })
         trailingColumn.bind(
           item,
           accessories,
           theme,
-          item.json.optJSONObject("style") ?: JSONObject(),
+          trailingStyle,
           sourceScale,
           checkboxState,
-          horizontal = true,
+          horizontal = nativeListExplicitTrailingDirection(trailingStyle) != "vertical",
         )
       }
       return
@@ -760,6 +842,38 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     titleLine.packsChildrenAtStart = true
     title.ellipsize = TextUtils.TruncateAt.END
     showText(title, item.json.optString("title"), item.json.optInt("titleLines", 1))
+    // Runs replace the drawn title except where `title` itself is highlighted;
+    // their content is bound once the title style is final.
+    if (nativeListShowsTitleRuns(
+        item.json.optString("presentation"),
+        item.json.optJSONArray("titleSegments")?.length() ?: 0,
+        item.json.optJSONArray("titleMatch")?.length() ?: 0,
+      )
+    ) {
+      title.visibility = GONE
+      titleSegments.visibility = VISIBLE
+      titleLine.titleChild = titleSegments
+    }
+    val leadingIcon = item.json.optJSONObject("titleLeadingIcon")
+      ?.takeIf { nativeListAllowsTitleDecorations(item.json.optString("presentation")) }
+    leadingIcon?.let { icon ->
+      titleLeadingIcon.iconName = icon.optString("name")
+      titleLeadingIcon.glyphSizeDp = 16
+      titleLeadingIcon.useSourceScale = sourceScale
+      // The slot was created before this row's scale was known; it follows the
+      // scale the glyph is drawn with.
+      titleLeadingIcon.layoutParams = LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) }
+      titleLeadingIcon.tintColor = safeColor(
+        icon.optString("tintColor").takeIf(String::isNotEmpty),
+        color(theme, "iconSubdued", "#00000072"),
+      )
+      titleLeadingIcon.contentDescription =
+        icon.optString("accessibilityLabel").takeIf(String::isNotEmpty)
+      titleLeadingIcon.importantForAccessibility =
+        if (titleLeadingIcon.contentDescription == null) View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        else View.IMPORTANT_FOR_ACCESSIBILITY_YES
+      titleLeadingIcon.visibility = VISIBLE
+    }
     item.json.optJSONArray("titleSuffixes")?.let { suffixes ->
       for (index in 0 until suffixes.length()) {
         val suffix = suffixes.optJSONObject(index) ?: continue
@@ -834,27 +948,11 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
           }
           val label =
             NativeListTextView(context).apply {
-              text = segment.optString("text")
-              typeface = fonts.regular(context)
-              textSize = sp(14f)
               includeFontPadding = false
               maxLines = 1
               ellipsize = TextUtils.TruncateAt.END
-              val toneKey =
-                when (segment.optString("tone")) {
-                  "primary" -> "primaryText"
-                  "disabled" -> "disabledText"
-                  "caution" -> "caution"
-                  "positive" -> "positive"
-                  "negative" -> "negative"
-                  else -> "secondaryText"
-                }
-              setTextColor(
-                color(theme, toneKey, if (toneKey == "caution") "#AB6400" else "#0000009B")
-              )
             }
-          TextViewCompat.setLineHeight(label, dp(20))
-          applyValueSegments(label, segment.optJSONArray("textSegments"), 14, 20, false)
+          bindIdentitySubtitleLabel(label, segment, theme)
           semanticSubtitleLabels.add(label)
           line.addView(label, LayoutParams(LayoutParams.WRAP_CONTENT, dp(20)))
         }
@@ -900,6 +998,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     }
     addView(trailingColumn, wrap())
     val accessories = item.json.optJSONArray("trailing") ?: JSONArray()
+    val trailingStyle = item.json.optJSONObject("style") ?: JSONObject()
     if (
       item.hasExplicitHeight &&
         item.json.optString("presentation") == "networkSelector" &&
@@ -912,7 +1011,7 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
       item,
       accessories,
       theme,
-      item.json.optJSONObject("style") ?: JSONObject(),
+      trailingStyle,
       sourceScale,
       checkboxState,
       horizontal =
@@ -924,7 +1023,8 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
               name = accessory.optString("name"),
               actionKey = accessory.optString("actionKey"),
             )
-          }
+          },
+          trailingDirection = nativeListExplicitTrailingDirection(trailingStyle).orEmpty(),
         ),
     )
     trailingColumn.endInset?.let { setPadding(paddingLeft, paddingTop, it, paddingBottom) }
@@ -934,6 +1034,23 @@ internal class NativeListIdentityRowView(context: ThemedReactContext, fonts: Nat
     if (first?.optString("kind") == "drag" || first?.optString("buttonStyle") == "tertiary") {
       (mainColumn.layoutParams as LayoutParams).marginEnd = dp(12)
     }
+  }
+
+  private fun bindIdentitySubtitleLabel(label: TextView, segment: JSONObject, theme: JSONObject?) {
+    label.text = segment.optString("text")
+    label.typeface = fonts.regular(context)
+    label.textSize = sp(14f)
+    TextViewCompat.setLineHeight(label, dp(20))
+    val toneKey = when (segment.optString("tone")) {
+      "primary" -> "primaryText"
+      "disabled" -> "disabledText"
+      "caution" -> "caution"
+      "positive" -> "positive"
+      "negative" -> "negative"
+      else -> "secondaryText"
+    }
+    label.setTextColor(color(theme, toneKey, if (toneKey == "caution") "#AB6400" else "#0000009B"))
+    applyValueSegments(label, segment.optJSONArray("textSegments"), 14, 20, false)
   }
 
   private fun applyValueSegments(

@@ -257,13 +257,13 @@ Each cell describes the same public contract on **Web + iOS + Android**.
 
 | Template | Semantic text roles | Local box/image properties |
 | --- | --- | --- |
-| `identity` | title, subtitle, tertiary, badge, value, valueSecondary | padding, leadingGap, lineGap, titleBadgeGap, trailingGap, image |
+| `identity` | title, subtitle, tertiary, badge, value, valueSecondary | padding, leadingGap, lineGap, titleBadgeGap, trailingGap, trailingDirection, image |
 | `walletGroup` | None; members own their identity styles | padding |
 | `rail` | title, badge, status | padding, leadingGap, titleBadgeGap, trailingGap, image |
 | `activity` | title, description, status, primaryAmount, secondaryAmount | padding, leadingGap, lineGap, titleBadgeGap, trailingGap, image |
 | `message` | title, body, time | padding, leadingGap, lineGap, image |
-| `dataRow` | columns, columnSecondary, index | padding, leadingGap, lineGap, titleBadgeGap, image |
-| `market` | title, subtitle, price, change | padding, leadingGap, lineGap, titleBadgeGap, trailingGap, image; Market-specific properties below |
+| `dataRow` | columns, columnSecondary, index | padding, columnGap (bounded table), leadingGap, lineGap, titleBadgeGap, image |
+| `market` | title, subtitle, price, change | padding, columnGap (bounded table), leadingGap, lineGap, titleBadgeGap, trailingGap, image; Market-specific properties below |
 | `mediaTile` | title, subtitle, badge | padding, leadingGap, lineGap, image |
 | `metricCard` | title, value, subtitle, trend | padding, leadingGap, lineGap, image |
 | `sectionHeader` | title, subtitle, value | padding, lineGap, trailingGap |
@@ -274,6 +274,10 @@ Each cell describes the same public contract on **Web + iOS + Android**.
 visual, gap and title content to a finite fraction in `(0, 1]` of the row's
 inner width. Omission retains the existing width behavior. This lets a
 same-row trailing text button keep its own space while long titles truncate.
+
+`identity.style.trailingDirection` selects a horizontal or vertical accessory
+stack. Omission preserves the platform's legacy layout. See
+[Identity trailing accessory direction](SPEC.md#identity-trailing-accessory-direction).
 
 Market additionally exposes `titleBadgeLayout: inline`, `contentTrailingGap`,
 `subtitleTrailingPadding`, `changeWidth`, `changeHeight`, `changeCornerRadius`, preserving
@@ -642,6 +646,7 @@ the list's general section mechanism.
 | Item spacing | yes (`layout.itemSpacing`) | flow layout spacing | `ItemSpacingDecoration` | layout gap |
 | Separator | **yes** — `listStyle.separator.{inset,color}` | 1/scale, inset 60/12 | 1px, inset dp(60)/dp(12) | `1px`, class rule, **no inset** |
 | Group card radius | **yes** — `listStyle.groupCornerRadius` | 20 / 12 | dp(12) | 12px |
+| Group card outline | **yes** — `listStyle.groupBorderWidth` / `groupBorderColor` | `CAShapeLayer` per member | `Drawable` foreground per member | `::before` per member |
 | Section index rail | partial (`capabilities.sectionIndex`) | static constants, label 10 | `SECTION_INDEX_*_DP`, raw density | `SECTION_INDEX_*` + CSS |
 | Section index preview | no | 48×48 r14, 22 semibold | preview w/h/margin constants | 48px r14, 22px |
 | Pull to refresh | partial (`capabilities.pullToRefresh`) | `UIRefreshControl` | `SwipeRefreshLayout` | custom pill, 12px |
@@ -672,8 +677,19 @@ is deliberately excluded rather than declared and half-implemented:
 
 Validated values: `separator.inset` is `0…64` logical units; `separator.color`
 must be `#RRGGBB` or `#RRGGBBAA`, the same format as every row style color;
-`groupCornerRadius` is `0…40` logical units. Any other `listStyle` or separator
-key is rejected.
+`groupCornerRadius` is `0…40` logical units; `groupBorderWidth` is `0…4` logical
+units and `groupBorderColor` is `#RRGGBB` or `#RRGGBBAA`. Any other `listStyle` or
+separator key is rejected.
+
+The group outline is drawn per card member so a card of several rows reads as one
+outlined card: both side edges on every member, the top edge on `first` and
+`single`, and the bottom edge on `last` and `single`, following the group radius.
+It is drawn above the member's content and never changes padding, height or hit
+targets. The stroke is inset by half its width; Android draws at least one physical
+pixel so a hairline (`StyleSheet.hairlineWidth`) stays visible. It defaults to the
+`separator` theme token, and a member's own `style.container.borderWidth` replaces
+it. Omitted or `0` draws nothing, so existing grouped lists are unchanged.
+On Web, the keyboard focus ring is drawn above the card outline.
 
 Every `listStyle` value is absent by default, and each platform keeps its own number
 as the fallback, so an untouched list renders exactly as before. On Web that required
@@ -1020,3 +1036,13 @@ width from available width, content padding and spacing; mediaTile styles do
 not choose the column count. This extends native parser limits from four to
 seven without changing existing 2/3/4 geometry. Runtime acceptance for 6/7
 columns, rotation, and text scaling remains required.
+
+In the optional bounded table presentation, column order, alignment and widths
+come from `tableColumns`. The row style supplies horizontal and vertical padding,
+columnGap (default 8, range 0–64), image size (default 24), leading gap (default 4), line gap (default 0) and
+container height. Without an explicit height, the base is 56 logical units,
+48 for `size: 'small'` and 68 for `size: 'large'`. On Android these are minimum
+heights. Production clamps finite column gaps to 0–64. Missing or nonnumeric gaps
+use the default, as do nonfinite values. Vertical alignment positions the image and text together
+inside the cell while its action target spans the available height. Primary/secondary text uses `columns/columnSecondary`
+on dataRow and `price/subtitle` on market. All widths include the leading image.

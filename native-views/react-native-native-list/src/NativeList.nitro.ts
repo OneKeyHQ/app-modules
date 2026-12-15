@@ -11,6 +11,7 @@ import type {
  */
 export interface NativeListNativeProps extends HybridViewProps {
   snapshotJson: string;
+  scrollEnabled: boolean;
   fontFamiliesJson: string;
   containerSlotHeightsJson: string;
   sidecarLayoutJson: string;
