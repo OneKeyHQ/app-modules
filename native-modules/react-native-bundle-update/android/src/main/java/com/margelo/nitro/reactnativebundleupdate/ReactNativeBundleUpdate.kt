@@ -80,6 +80,16 @@ private fun bundleUpdateError(error: Exception, step: String): BundleUpdateError
 // Public static store for CustomReactNativeHost access (called before JS starts)
 object BundleUpdateStoreAndroid {
     internal val activationLock = Any()
+    // Short lock protecting coherent publishing, reading, and stale-state cleanup
+    // of active bundle metadata (currentBundleVersion, nativeVersion, nativeBuildNumber).
+    // File hashing and GPG verification remain outside this lock.
+    private val activationStateLock = Any()
+
+    private data class ActiveBundleStateSnapshot(
+        val currentBundleVersion: String?,
+        val nativeVersion: String,
+        val nativeBuildNumber: String,
+    )
 
     internal fun isInstalled(context: Context, appVersion: String, bundleVersion: String): Boolean =
         getCurrentBundleVersion(context) == "$appVersion-$bundleVersion" ||
@@ -183,47 +193,118 @@ object BundleUpdateStoreAndroid {
         if (file.exists()) file.delete()
     }
 
-    fun getCurrentBundleVersion(context: Context): String? {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(CURRENT_BUNDLE_VERSION_KEY, null)
-    }
+    private fun readActiveBundleStateSnapshot(context: Context): ActiveBundleStateSnapshot =
+        synchronized(activationStateLock) {
+            val bundlePrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val versionPrefs = context.getSharedPreferences(NATIVE_VERSION_PREFS_NAME, Context.MODE_PRIVATE)
+            ActiveBundleStateSnapshot(
+                currentBundleVersion = bundlePrefs.getString(CURRENT_BUNDLE_VERSION_KEY, null),
+                nativeVersion = versionPrefs.getString("nativeVersion", "") ?: "",
+                nativeBuildNumber = versionPrefs.getString("nativeBuildNumber", "") ?: "",
+            )
+        }
 
-    fun setCurrentBundleVersionAndSignature(context: Context, version: String, signature: String?) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val currentVersion = prefs.getString(CURRENT_BUNDLE_VERSION_KEY, "")
-
-        // Write the signature file BEFORE flipping the current-version pointer,
-        // and commit the pref synchronously (commit() not apply()). This matches
-        // the atomic intent of the commit() pre-launch path and guarantees that
-        // a crash can never leave the version pointing at a bundle whose
-        // signature is missing — which would make a perfectly valid bundle fail
-        // verification and get discarded on next launch. Either the pointer flip
-        // hasn't happened (old bundle stays active, new bundle untouched on disk)
-        // or both signature + version are durably persisted together.
+    fun publishActivatedBundleState(
+        context: Context,
+        version: String,
+        signature: String?,
+        nativeVersion: String,
+        nativeBuildNumber: String,
+    ) {
         if (!signature.isNullOrEmpty()) {
             writeSignatureFile(context, version, signature)
         }
+        synchronized(activationStateLock) {
+            val versionPrefs = context.getSharedPreferences(NATIVE_VERSION_PREFS_NAME, Context.MODE_PRIVATE)
+            versionPrefs.edit()
+                .putString("nativeVersion", nativeVersion)
+                .putString("nativeBuildNumber", nativeBuildNumber)
+                .commit()
 
-        val editor = prefs.edit()
-        editor.putString(CURRENT_BUNDLE_VERSION_KEY, version)
-        // Remove old signature key from prefs (legacy cleanup)
-        if (!currentVersion.isNullOrEmpty()) {
-            editor.remove(currentVersion)
+            val bundlePrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val currentVersion = bundlePrefs.getString(CURRENT_BUNDLE_VERSION_KEY, "")
+            val editor = bundlePrefs.edit()
+            editor.putString(CURRENT_BUNDLE_VERSION_KEY, version)
+            if (!currentVersion.isNullOrEmpty()) {
+                editor.remove(currentVersion)
+            }
+            editor.commit()
+            invalidateValidatedBundleInfoCache()
         }
-        editor.commit()
+    }
+
+    private fun clearStaleActiveBundleStateIfMatching(
+        context: Context,
+        expectedBundleVersion: String,
+        expectedNativeVersion: String,
+        expectedBuildNumber: String,
+    ) {
+        synchronized(activationStateLock) {
+            val bundlePrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val versionPrefs = context.getSharedPreferences(NATIVE_VERSION_PREFS_NAME, Context.MODE_PRIVATE)
+            val storedBundleVersion = bundlePrefs.getString(CURRENT_BUNDLE_VERSION_KEY, null)
+            val storedNativeVersion = versionPrefs.getString("nativeVersion", "") ?: ""
+            val storedBuildNumber = versionPrefs.getString("nativeBuildNumber", "") ?: ""
+            if (storedBundleVersion != expectedBundleVersion ||
+                storedNativeVersion != expectedNativeVersion ||
+                storedBuildNumber != expectedBuildNumber
+            ) {
+                return
+            }
+            deleteSignatureFile(context, expectedBundleVersion)
+            bundlePrefs.edit().remove(CURRENT_BUNDLE_VERSION_KEY).remove(expectedBundleVersion).commit()
+            versionPrefs.edit().remove("nativeVersion").remove("nativeBuildNumber").commit()
+            invalidateValidatedBundleInfoCache()
+        }
+    }
+
+    fun clearActiveBundlePointer(context: Context): String? =
+        synchronized(activationStateLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val currentVersion = prefs.getString(CURRENT_BUNDLE_VERSION_KEY, null)
+            if (currentVersion != null) {
+                prefs.edit().remove(CURRENT_BUNDLE_VERSION_KEY).remove(currentVersion).commit()
+            }
+            invalidateValidatedBundleInfoCache()
+            currentVersion
+        }
+
+    fun getCurrentBundleVersion(context: Context): String? =
+        synchronized(activationStateLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getString(CURRENT_BUNDLE_VERSION_KEY, null)
+        }
+
+    fun setCurrentBundleVersionAndSignature(context: Context, version: String, signature: String?) {
+        if (!signature.isNullOrEmpty()) {
+            writeSignatureFile(context, version, signature)
+        }
+        synchronized(activationStateLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val currentVersion = prefs.getString(CURRENT_BUNDLE_VERSION_KEY, "")
+            val editor = prefs.edit()
+            editor.putString(CURRENT_BUNDLE_VERSION_KEY, version)
+            if (!currentVersion.isNullOrEmpty()) {
+                editor.remove(currentVersion)
+            }
+            editor.commit()
+            invalidateValidatedBundleInfoCache()
+        }
     }
 
     fun clearUpdateBundleData(context: Context) {
         if (!didProcessPreLaunchTask) {
             synchronized(activationLock) { didProcessPreLaunchTask = true }
         }
-        invalidateValidatedBundleInfoCache()
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().clear().commit()
-        // Clear all signature files
-        val ascDir = File(getAscDir(context))
-        if (ascDir.exists()) {
-            ascDir.listFiles()?.forEach { it.delete() }
+        synchronized(activationStateLock) {
+            invalidateValidatedBundleInfoCache()
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().clear().commit()
+            // Clear all signature files
+            val ascDir = File(getAscDir(context))
+            if (ascDir.exists()) {
+                ascDir.listFiles()?.forEach { it.delete() }
+            }
         }
     }
 
@@ -376,77 +457,68 @@ object BundleUpdateStoreAndroid {
 
             // 5. Verify bundle directory, canonical path confinement, and required files
             val folderName = "$appVersion-$bundleVersion"
-            val baseBundleDir = File(getBundleDir(context)).canonicalPath
-            val bundleDirPath = File(getBundleDir(context), folderName)
-            if (AndroidBundleFileSystem.isSymbolicLink(bundleDirPath) ||
-                !bundleDirPath.canonicalPath.startsWith(baseBundleDir + File.separator)
-            ) {
-                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: bundle path outside bundle directory: ${bundleDirPath.canonicalPath}")
-                failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Bundle path outside bundle directory")
-                return
-            }
-            val sigFile = File(getSignatureFilePath(context, folderName))
-            val baseAscDir = File(getAscDir(context)).canonicalPath
-            if (AndroidBundleFileSystem.isSymbolicLink(sigFile) ||
-                !sigFile.canonicalPath.startsWith(baseAscDir + File.separator)
-            ) {
-                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: signature path outside asc directory: ${sigFile.canonicalPath}")
-                failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Signature path outside asc directory")
-                return
-            }
-            if (!bundleDirPath.exists()) return
-            val entryFile = File(bundleDirPath, "main.jsbundle.hbc")
-            val metadataFile = File(bundleDirPath, "metadata.json")
-            if (!entryFile.exists() || !metadataFile.exists()) {
-                OneKeyLog.warn("BundleUpdate", "processPreLaunchPendingTask: bundle dir exists but required files missing: ${bundleDirPath.absolutePath}")
-                failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Required bundle files missing")
-                return
-            }
+            try {
+                val baseBundleDir = File(getBundleDir(context)).canonicalPath
+                val bundleDirPath = File(getBundleDir(context), folderName)
+                if (AndroidBundleFileSystem.isSymbolicLink(bundleDirPath) ||
+                    !bundleDirPath.canonicalPath.startsWith(baseBundleDir + File.separator)
+                ) {
+                    OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: bundle path outside bundle directory: ${bundleDirPath.canonicalPath}")
+                    failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Bundle path outside bundle directory")
+                    return
+                }
+                val sigFile = File(getSignatureFilePath(context, folderName))
+                val baseAscDir = File(getAscDir(context)).canonicalPath
+                if (AndroidBundleFileSystem.isSymbolicLink(sigFile) ||
+                    !sigFile.canonicalPath.startsWith(baseAscDir + File.separator)
+                ) {
+                    OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: signature path outside asc directory: ${sigFile.canonicalPath}")
+                    failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Signature path outside asc directory")
+                    return
+                }
+                if (!bundleDirPath.exists()) return
+                val entryFile = File(bundleDirPath, "main.jsbundle.hbc")
+                val metadataFile = File(bundleDirPath, "metadata.json")
+                if (!entryFile.exists() || !metadataFile.exists()) {
+                    OneKeyLog.warn("BundleUpdate", "processPreLaunchPendingTask: bundle dir exists but required files missing: ${bundleDirPath.absolutePath}")
+                    failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Required bundle files missing")
+                    return
+                }
 
-            val skipGPG = BuildConfig.ALLOW_SKIP_GPG_VERIFICATION && isDevSettingsEnabled(context) && isSkipGPGEnabled(context)
-            if (!skipGPG && !validateMetadataFileSha256(context, folderName, signature, appVersion, bundleVersion)) {
-                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: GPG signature verification failed for $folderName")
-                failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Bundle signature verification failed")
-                return
-            }
+                val skipGPG = BuildConfig.ALLOW_SKIP_GPG_VERIFICATION && isDevSettingsEnabled(context) && isSkipGPGEnabled(context)
+                if (!skipGPG && !validateMetadataFileSha256(context, folderName, signature, appVersion, bundleVersion)) {
+                    OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: GPG signature verification failed for $folderName")
+                    failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Bundle signature verification failed")
+                    return
+                }
 
-            val metadata = parseMetadataJson(readFileContent(metadataFile))
-            val verified = try {
-                validateAllFilesInDir(context, bundleDirPath.absolutePath, metadata, appVersion, bundleVersion)
+                val metadata = parseMetadataJson(readFileContent(metadataFile))
+                val verified = validateAllFilesInDir(context, bundleDirPath.absolutePath, metadata, appVersion, bundleVersion)
+                if (!verified) {
+                    OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: extracted file verification failed for $folderName")
+                    failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Extracted file verification failed")
+                    return
+                }
+                if (!validateBundlePairCompatibility(context, bundleDirPath.absolutePath, metadata)) {
+                    OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: bundle pair compatibility check failed for $folderName")
+                    failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Bundle pair compatibility check failed")
+                    return
+                }
             } catch (e: BundleFileSystemException) {
-                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: unable to inspect extracted files for $folderName: ${e.message}")
+                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: unable to inspect bundle paths or files for $folderName: ${e.message}")
                 failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Unable to inspect extracted bundle files")
                 return
             }
-            if (!verified) {
-                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: extracted file verification failed for $folderName")
-                failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Extracted file verification failed")
-                return
-            }
-            if (!validateBundlePairCompatibility(context, bundleDirPath.absolutePath, metadata)) {
-                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: bundle pair compatibility check failed for $folderName")
-                failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Bundle pair compatibility check failed")
-                return
-            }
 
-            // 6. Apply (same as installBundle) — write signature BEFORE flipping
-            //    currentBundleVersion, and use commit() for synchronous writes.
-            writeSignatureFile(context, folderName, signature)
-            val bundlePrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val versionPrefs = context.getSharedPreferences(NATIVE_VERSION_PREFS_NAME, Context.MODE_PRIVATE)
-            val currentVersion = bundlePrefs.getString(CURRENT_BUNDLE_VERSION_KEY, "")
-            bundlePrefs.edit()
-                .putString(CURRENT_BUNDLE_VERSION_KEY, folderName)
-                .apply {
-                    if (!currentVersion.isNullOrEmpty()) {
-                        remove(currentVersion) // legacy signature key cleanup
-                    }
-                }
-                .commit()
-            versionPrefs.edit()
-                .putString("nativeVersion", currentAppVersion)
-                .putString("nativeBuildNumber", getBuildNumber(context))
-                .commit()
+            // 6. Apply (same as installBundle) — write signature BEFORE atomically
+            //    publishing activation state with synchronous commits.
+            publishActivatedBundleState(
+                context = context,
+                version = folderName,
+                signature = signature,
+                nativeVersion = currentAppVersion,
+                nativeBuildNumber = getBuildNumber(context),
+            )
 
             // 7. Update MMKV task status → applied_waiting_verify
             // Do NOT set runningStartedAt — a falsy value lets JS skip the
@@ -867,7 +939,8 @@ object BundleUpdateStoreAndroid {
         processPreLaunchPendingTask(context)
         return try {
             val currentAppVersion = getAppVersion(context) ?: return null
-            val currentBundleVersion = getCurrentBundleVersion(context) ?: run {
+            val state = readActiveBundleStateSnapshot(context)
+            val currentBundleVersion = state.currentBundleVersion ?: run {
                 OneKeyLog.warn("BundleUpdate", "getJsBundlePath: no currentBundleVersion stored")
                 invalidateValidatedBundleInfoCache()
                 return null
@@ -890,7 +963,7 @@ object BundleUpdateStoreAndroid {
 
             OneKeyLog.info("BundleUpdate", "currentAppVersion: $currentAppVersion, currentBundleVersion: $currentBundleVersion")
 
-            val prevNativeVersion = getNativeVersion(context)
+            val prevNativeVersion = state.nativeVersion
             if (prevNativeVersion.isEmpty()) {
                 OneKeyLog.warn("BundleUpdate", "getJsBundlePath: prevNativeVersion is empty")
                 return null
@@ -898,17 +971,25 @@ object BundleUpdateStoreAndroid {
 
             if (currentAppVersion != prevNativeVersion) {
                 OneKeyLog.info("BundleUpdate", "currentAppVersion is not equal to prevNativeVersion $currentAppVersion $prevNativeVersion")
-                clearUpdateBundleData(context)
-                clearNativeVersionPrefs(context)
+                clearStaleActiveBundleStateIfMatching(
+                    context = context,
+                    expectedBundleVersion = currentBundleVersion,
+                    expectedNativeVersion = prevNativeVersion,
+                    expectedBuildNumber = state.nativeBuildNumber,
+                )
                 return null
             }
 
             val currentBuildNumber = getBuildNumber(context)
-            val prevBuildNumber = getNativeBuildNumber(context)
+            val prevBuildNumber = state.nativeBuildNumber
             if (currentBuildNumber.isNotEmpty() && prevBuildNumber.isNotEmpty() && currentBuildNumber != prevBuildNumber) {
                 OneKeyLog.info("BundleUpdate", "buildNumber changed from $prevBuildNumber to $currentBuildNumber, clearing bundle data")
-                clearUpdateBundleData(context)
-                clearNativeVersionPrefs(context)
+                clearStaleActiveBundleStateIfMatching(
+                    context = context,
+                    expectedBundleVersion = currentBundleVersion,
+                    expectedNativeVersion = prevNativeVersion,
+                    expectedBuildNumber = prevBuildNumber,
+                )
                 return null
             }
 
@@ -962,7 +1043,12 @@ object BundleUpdateStoreAndroid {
                 currentBundleVersion = currentBundleVersion,
                 metadata = metadata,
             )
-            cachedValidatedBundleInfo = info
+            synchronized(activationStateLock) {
+                val bundlePrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                if (bundlePrefs.getString(CURRENT_BUNDLE_VERSION_KEY, null) == currentBundleVersion) {
+                    cachedValidatedBundleInfo = info
+                }
+            }
             info
         } catch (e: Exception) {
             OneKeyLog.error("BundleUpdate", "Error getting bundle: ${e.message}")
@@ -2535,11 +2621,15 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             val currentFolderName = BundleUpdateStoreAndroid.getCurrentBundleVersion(context)
             val currentSignature = if (currentFolderName != null) BundleUpdateStoreAndroid.readSignatureFile(context, currentFolderName) else ""
 
-            BundleUpdateStoreAndroid.setCurrentBundleVersionAndSignature(context, folderName, signature)
             val nativeVersion = BundleUpdateStoreAndroid.getAppVersion(context) ?: ""
-            BundleUpdateStoreAndroid.setNativeVersion(context, nativeVersion)
             val buildNumber = BundleUpdateStoreAndroid.getBuildNumber(context)
-            BundleUpdateStoreAndroid.setNativeBuildNumber(context, buildNumber)
+            BundleUpdateStoreAndroid.publishActivatedBundleState(
+                context = context,
+                version = folderName,
+                signature = signature,
+                nativeVersion = nativeVersion,
+                nativeBuildNumber = buildNumber,
+            )
 
             // Manage fallback data
             try {
@@ -2793,10 +2883,8 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         return updatePromise("cleanup") {
             OneKeyLog.info("BundleUpdate", "resetToBuiltInBundle: clearing currentBundleVersion preference...")
             val context = getContext()
-            val prefs = context.getSharedPreferences("BundleUpdatePrefs", Context.MODE_PRIVATE)
-            val currentVersion = prefs.getString("currentBundleVersion", null)
+            val currentVersion = BundleUpdateStoreAndroid.clearActiveBundlePointer(context)
             if (currentVersion != null) {
-                prefs.edit().remove("currentBundleVersion").apply()
                 OneKeyLog.info("BundleUpdate", "resetToBuiltInBundle: removed currentBundleVersion=$currentVersion")
             } else {
                 OneKeyLog.info("BundleUpdate", "resetToBuiltInBundle: no currentBundleVersion set, already using built-in bundle")
@@ -2899,12 +2987,13 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 throw BundleUpdateError("INCOMPATIBLE", "install")
             }
 
-            BundleUpdateStoreAndroid.setCurrentBundleVersionAndSignature(context, bundleVersion, params.signature)
-            val currentNativeVersion = BundleUpdateStoreAndroid.getAppVersion(context) ?: ""
-            BundleUpdateStoreAndroid.setNativeVersion(context, currentNativeVersion)
-            val currentBuildNumber = BundleUpdateStoreAndroid.getBuildNumber(context)
-            BundleUpdateStoreAndroid.setNativeBuildNumber(context, currentBuildNumber)
-            BundleUpdateStoreAndroid.invalidateValidatedBundleInfoCache()
+            BundleUpdateStoreAndroid.publishActivatedBundleState(
+                context = context,
+                version = bundleVersion,
+                signature = params.signature,
+                nativeVersion = BundleUpdateStoreAndroid.getAppVersion(context) ?: "",
+                nativeBuildNumber = BundleUpdateStoreAndroid.getBuildNumber(context),
+            )
             OneKeyLog.info("BundleUpdate", "setCurrentUpdateBundleData: switched to $bundleVersion")
         }
     }

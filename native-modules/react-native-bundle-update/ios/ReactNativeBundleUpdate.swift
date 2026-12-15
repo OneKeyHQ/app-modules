@@ -11,6 +11,10 @@ import UIKit
 @objcMembers
 public class BundleUpdateStore: NSObject {
     fileprivate static let activationLock = NSLock()
+    // Short lock protecting only coherent publishing, reading, and stale-state
+    // cleanup of active bundle metadata (currentBundleVersion, nativeVersion,
+    // nativeBuildNumber). File hashing and GPG verification stay outside this lock.
+    private static let activationStateLock = NSLock()
     private static let bundlePrefsKey = "currentBundleVersion"
     private static let nativeVersionKey = "nativeVersion"
     private static let nativeBuildNumberKey = "nativeBuildNumber"
@@ -131,14 +135,97 @@ public class BundleUpdateStore: NSObject {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
     }
 
+    private struct ActiveBundleStateSnapshot {
+        let currentBundleVersion: String?
+        let nativeVersion: String?
+        let nativeBuildNumber: String?
+    }
+
+    private static func readActiveBundleStateSnapshot() -> ActiveBundleStateSnapshot {
+        activationStateLock.withLock {
+            let ud = UserDefaults.standard
+            return ActiveBundleStateSnapshot(
+                currentBundleVersion: ud.string(forKey: bundlePrefsKey),
+                nativeVersion: ud.string(forKey: nativeVersionKey),
+                nativeBuildNumber: ud.string(forKey: nativeBuildNumberKey)
+            )
+        }
+    }
+
+    fileprivate static func publishActivatedBundleState(
+        folderName: String,
+        signature: String?,
+        nativeVersion: String,
+        nativeBuildNumber: String
+    ) {
+        if let signature, !signature.isEmpty {
+            writeSignatureFile(folderName, signature: signature)
+        }
+        activationStateLock.withLock {
+            let ud = UserDefaults.standard
+            ud.set(nativeVersion, forKey: nativeVersionKey)
+            ud.set(nativeBuildNumber, forKey: nativeBuildNumberKey)
+            ud.set(folderName, forKey: bundlePrefsKey)
+            ud.synchronize()
+            invalidateValidatedBundleInfoCache()
+        }
+    }
+
+    private static func clearStaleActiveBundleStateIfMatching(
+        expectedBundleVersion: String,
+        expectedNativeVersion: String?,
+        expectedBuildNumber: String?
+    ) {
+        activationStateLock.withLock {
+            let ud = UserDefaults.standard
+            let storedBundleVersion = ud.string(forKey: bundlePrefsKey)
+            let storedNativeVersion = ud.string(forKey: nativeVersionKey)
+            let storedBuildNumber = ud.string(forKey: nativeBuildNumberKey)
+            guard storedBundleVersion == expectedBundleVersion,
+                  storedNativeVersion == expectedNativeVersion,
+                  storedBuildNumber == expectedBuildNumber else {
+                return
+            }
+            deleteSignatureFile(expectedBundleVersion)
+            ud.removeObject(forKey: bundlePrefsKey)
+            ud.removeObject(forKey: nativeVersionKey)
+            ud.removeObject(forKey: nativeBuildNumberKey)
+            ud.synchronize()
+            invalidateValidatedBundleInfoCache()
+        }
+    }
+
+    fileprivate static func clearActiveBundlePointer(clearNativePrefs: Bool) -> String? {
+        activationStateLock.withLock {
+            let ud = UserDefaults.standard
+            let previous = ud.string(forKey: bundlePrefsKey)
+            if let cbv = previous {
+                ud.removeObject(forKey: cbv)
+                ud.removeObject(forKey: bundlePrefsKey)
+            }
+            if clearNativePrefs {
+                ud.removeObject(forKey: nativeVersionKey)
+                ud.removeObject(forKey: nativeBuildNumberKey)
+            }
+            ud.synchronize()
+            invalidateValidatedBundleInfoCache()
+            return previous
+        }
+    }
+
     public static func currentBundleVersion() -> String? {
-        UserDefaults.standard.string(forKey: bundlePrefsKey)
+        activationStateLock.withLock {
+            UserDefaults.standard.string(forKey: bundlePrefsKey)
+        }
     }
 
     public static func setCurrentBundleVersion(_ version: String) {
         activationLock.withLock {
-            UserDefaults.standard.set(version, forKey: bundlePrefsKey)
-            UserDefaults.standard.synchronize()
+            activationStateLock.withLock {
+                UserDefaults.standard.set(version, forKey: bundlePrefsKey)
+                UserDefaults.standard.synchronize()
+                invalidateValidatedBundleInfoCache()
+            }
         }
     }
 
@@ -480,13 +567,13 @@ public class BundleUpdateStore: NSObject {
                 return
             }
 
-            // 6. Apply: write signature file BEFORE flipping currentBundleVersion
-            writeSignatureFile(folderName, signature: signature)
-            let ud = UserDefaults.standard
-            ud.set(folderName, forKey: bundlePrefsKey)
-            setNativeVersion(currentAppVersion)
-            setNativeBuildNumber(getCurrentNativeBuildNumber())
-            ud.synchronize()
+            // 6. Apply: write signature file BEFORE atomically publishing activation state
+            publishActivatedBundleState(
+                folderName: folderName,
+                signature: signature,
+                nativeVersion: currentAppVersion,
+                nativeBuildNumber: getCurrentNativeBuildNumber()
+            )
 
             // 7. Update MMKV task status → applied_waiting_verify
             // Do NOT set runningStartedAt — a falsy value lets JS skip the
@@ -763,7 +850,8 @@ public class BundleUpdateStore: NSObject {
         metadata: [String: Any]
     )? {
         processPreLaunchPendingTask()
-        guard let currentBundleVer = currentBundleVersion() else {
+        let state = readActiveBundleStateSnapshot()
+        guard let currentBundleVer = state.currentBundleVersion else {
             OneKeyLog.warn("BundleUpdate", "getJsBundlePath: no currentBundleVersion stored")
             invalidateValidatedBundleInfoCache()
             return nil
@@ -785,7 +873,7 @@ public class BundleUpdateStore: NSObject {
         cachedValidatedBundleInfoLock.unlock()
 
         let currentAppVersion = getCurrentNativeVersion()
-        guard let prevNativeVersion = getNativeVersion() else {
+        guard let prevNativeVersion = state.nativeVersion else {
             OneKeyLog.warn("BundleUpdate", "getJsBundlePath: prevNativeVersion is nil")
             return nil
         }
@@ -794,32 +882,31 @@ public class BundleUpdateStore: NSObject {
 
         if currentAppVersion != prevNativeVersion {
             OneKeyLog.info("BundleUpdate", "currentAppVersion is not equal to prevNativeVersion \(currentAppVersion) \(prevNativeVersion)")
-            let ud = UserDefaults.standard
-            if let cbv = ud.string(forKey: "currentBundleVersion") {
-                deleteSignatureFile(cbv)
-                ud.removeObject(forKey: "currentBundleVersion")
-            }
-            clearNativeVersionPrefs()
-            ud.synchronize()
+            clearStaleActiveBundleStateIfMatching(
+                expectedBundleVersion: currentBundleVer,
+                expectedNativeVersion: prevNativeVersion,
+                expectedBuildNumber: state.nativeBuildNumber
+            )
             return nil
         }
 
         let currentBuildNumber = getCurrentNativeBuildNumber()
-        let prevBuildNumber = getNativeBuildNumber()
+        let prevBuildNumber = state.nativeBuildNumber
         if !currentBuildNumber.isEmpty, let prev = prevBuildNumber, !prev.isEmpty, currentBuildNumber != prev {
             OneKeyLog.info("BundleUpdate", "buildNumber changed from \(prev) to \(currentBuildNumber), clearing bundle data")
-            let ud = UserDefaults.standard
-            if let cbv = ud.string(forKey: "currentBundleVersion") {
-                deleteSignatureFile(cbv)
-                ud.removeObject(forKey: "currentBundleVersion")
-            }
-            clearNativeVersionPrefs()
-            ud.synchronize()
+            clearStaleActiveBundleStateIfMatching(
+                expectedBundleVersion: currentBundleVer,
+                expectedNativeVersion: prevNativeVersion,
+                expectedBuildNumber: prevBuildNumber
+            )
             return nil
         }
 
-        guard let folderName = currentBundleDir(),
-              FileManager.default.fileExists(atPath: folderName) else {
+        // Derive the bundle directory from the snapshotted currentBundleVer so a
+        // concurrent activation cannot mix another version's files with this
+        // version's metadata.
+        let folderName = (bundleDir() as NSString).appendingPathComponent(currentBundleVer)
+        guard FileManager.default.fileExists(atPath: folderName) else {
             OneKeyLog.warn("BundleUpdate", "getJsBundlePath: currentBundleDir does not exist")
             return nil
         }
@@ -864,9 +951,13 @@ public class BundleUpdateStore: NSObject {
         }
 
         let result = (folderName, currentBundleVer, metadata)
-        cachedValidatedBundleInfoLock.lock()
-        cachedValidatedBundleInfo = result
-        cachedValidatedBundleInfoLock.unlock()
+        activationStateLock.withLock {
+            if UserDefaults.standard.string(forKey: bundlePrefsKey) == currentBundleVer {
+                cachedValidatedBundleInfoLock.lock()
+                cachedValidatedBundleInfo = result
+                cachedValidatedBundleInfoLock.unlock()
+            }
+        }
         return result
     }
 
@@ -967,20 +1058,13 @@ public class BundleUpdateStore: NSObject {
         if !didProcessPreLaunchTask {
             activationLock.withLock { markPreLaunchTaskProcessed() }
         }
-        invalidateValidatedBundleInfoCache()
+        _ = clearActiveBundlePointer(clearNativePrefs: false)
         let bDir = bundleDir()
         let fm = FileManager.default
         if fm.fileExists(atPath: bDir) {
             // This also deletes asc/ directory containing all signature files
             try? fm.removeItem(atPath: bDir)
         }
-        let ud = UserDefaults.standard
-        // Legacy cleanup: remove signature from UserDefaults if present
-        if let cbv = currentBundleVersion() {
-            ud.removeObject(forKey: cbv)
-        }
-        ud.removeObject(forKey: bundlePrefsKey)
-        ud.synchronize()
     }
 }
 
@@ -3066,16 +3150,15 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             }
 
             let currentFolderName = BundleUpdateStore.currentBundleVersion()
-            if !signature.isEmpty {
-                BundleUpdateStore.writeSignatureFile(folderName, signature: signature)
-            }
-            let ud = UserDefaults.standard
-            ud.set(folderName, forKey: "currentBundleVersion")
             let currentNativeVersion = BundleUpdateStore.getCurrentNativeVersion()
-            BundleUpdateStore.setNativeVersion(currentNativeVersion)
             let currentBuildNumber = BundleUpdateStore.getCurrentNativeBuildNumber()
-            BundleUpdateStore.setNativeBuildNumber(currentBuildNumber)
-            ud.synchronize()
+            BundleUpdateStore.publishActivatedBundleState(
+                folderName: folderName,
+                signature: signature,
+                nativeVersion: currentNativeVersion,
+                nativeBuildNumber: currentBuildNumber
+            )
+            let ud = UserDefaults.standard
 
             var previous: [String: String]?
             if let current = currentFolderName, current != folderName,
@@ -3332,15 +3415,11 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         BundleUpdateStore.invalidateValidatedBundleInfoCache()
         return updatePromise(step: .cleanup) {
             OneKeyLog.info("BundleUpdate", "resetToBuiltInBundle: clearing currentBundleVersion preference...")
-            let ud = UserDefaults.standard
-            if let cbv = ud.string(forKey: "currentBundleVersion") {
-                ud.removeObject(forKey: cbv)
-                ud.removeObject(forKey: "currentBundleVersion")
+            if let cbv = BundleUpdateStore.clearActiveBundlePointer(clearNativePrefs: false) {
                 OneKeyLog.info("BundleUpdate", "resetToBuiltInBundle: removed currentBundleVersion=\(cbv)")
             } else {
                 OneKeyLog.info("BundleUpdate", "resetToBuiltInBundle: no currentBundleVersion set, already using built-in bundle")
             }
-            ud.synchronize()
             OneKeyLog.info("BundleUpdate", "resetToBuiltInBundle: completed, app will use built-in bundle on next restart")
         }
     }
@@ -3350,14 +3429,9 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         return updatePromise(step: .cleanup) { [weak self] in
             guard let self else { throw BundleUpdateError(.unknown, .cleanup) }
             try await self.clearManagedFiles(includeInstalled: true, includeDownloads: false) {
-                let ud = UserDefaults.standard
-                if let cbv = ud.string(forKey: "currentBundleVersion") {
-                    ud.removeObject(forKey: cbv)
-                    ud.removeObject(forKey: "currentBundleVersion")
+                if let cbv = BundleUpdateStore.clearActiveBundlePointer(clearNativePrefs: true) {
                     OneKeyLog.info("BundleUpdate", "clearAllJSBundleData: removed currentBundleVersion=\(cbv)")
                 }
-                BundleUpdateStore.clearNativeVersionPrefs()
-                ud.synchronize()
             }
             OneKeyLog.info("BundleUpdate", "clearAllJSBundleData: completed successfully")
             return TestResult(success: true, message: "Successfully cleared all JS bundle data")
@@ -3441,17 +3515,12 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 throw BundleUpdateError(.incompatible, .install)
             }
 
-            if !params.signature.isEmpty {
-                BundleUpdateStore.writeSignatureFile(bundleVersion, signature: params.signature)
-            }
-            let ud = UserDefaults.standard
-            ud.set(bundleVersion, forKey: "currentBundleVersion")
-            let currentNativeVersion = BundleUpdateStore.getCurrentNativeVersion()
-            BundleUpdateStore.setNativeVersion(currentNativeVersion)
-            let currentBuildNumber = BundleUpdateStore.getCurrentNativeBuildNumber()
-            BundleUpdateStore.setNativeBuildNumber(currentBuildNumber)
-            ud.synchronize()
-            BundleUpdateStore.invalidateValidatedBundleInfoCache()
+            BundleUpdateStore.publishActivatedBundleState(
+                folderName: bundleVersion,
+                signature: params.signature,
+                nativeVersion: BundleUpdateStore.getCurrentNativeVersion(),
+                nativeBuildNumber: BundleUpdateStore.getCurrentNativeBuildNumber()
+            )
             OneKeyLog.info("BundleUpdate", "setCurrentUpdateBundleData: switched to \(bundleVersion)")
         }
     }
