@@ -9548,4 +9548,268 @@ describe('ListItem parity styles', () => {
       engine.destroy();
     }
   });
+
+  it('renders named icon badges with tintColor, iconSize, and unclipped shape on Market rows and tables', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const compactStock: RowModel = {
+      type: 'market',
+      key: 'stock-247',
+      variant: 'stock',
+      leading: { kind: 'token', image },
+      title: 'Vanguard Morningstar Value ETF',
+      subtitle: 'VTV',
+      price: '$175.42',
+      change: { text: '-2.51%', tone: 'negative' },
+      badges: [
+        {
+          key: 'always-open',
+          iconName: 'ChartTrendingUpOutline',
+          tintColor: '#218358',
+          iconSize: 16,
+          accessibilityLabel: '24/7',
+        },
+        {
+          key: 'verified',
+          iconName: 'verified',
+          tone: 'success',
+        },
+      ],
+    };
+    const tableStock: RowModel = {
+      type: 'market',
+      key: 'stock-table-247',
+      variant: 'stock',
+      leading: { kind: 'token', image },
+      title: 'Apple Inc.',
+      subtitle: 'AAPL',
+      price: '$200.00',
+      change: { text: '+1.20%', tone: 'positive' },
+      webTable: {
+        columns: [{ key: 'name', width: 240 }],
+        cells: [
+          {
+            key: 'name',
+            kind: 'asset',
+            leading: { kind: 'token', image },
+            title: { text: 'Apple Inc.' },
+            badges: [
+              {
+                key: 'always-open',
+                iconName: 'ChartTrendingUpOutline',
+                tintColor: '#218358',
+                iconSize: 16,
+                accessibilityLabel: '24/7',
+              },
+              {
+                key: 'verified',
+                iconName: 'verified',
+                textColor: '#218358',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const engine = new NativeListWebEngine(
+      host,
+      linear([compactStock, tableStock]),
+      {},
+      false
+    );
+    try {
+      const compactBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-247"] .ok-native-list-market-badge'
+      );
+      expect(compactBadges).toHaveLength(2);
+      const compactNamed = compactBadges[0]!;
+      expect(compactNamed.style.color).toBe('rgb(33, 131, 88)');
+      expect(compactNamed.style.borderRadius).toBe('0');
+      expect(compactNamed.style.background).toContain('transparent');
+      expect(compactNamed.style.width).toBe('16px');
+      expect(compactNamed.style.height).toBe('16px');
+      expect(compactNamed.getAttribute('aria-label')).toBe('24/7');
+      expect(compactNamed.getAttribute('role')).toBe('img');
+      const compactSvg = compactNamed.querySelector('svg');
+      expect(compactSvg?.getAttribute('width')).toBe('16');
+      expect(compactSvg?.getAttribute('height')).toBe('16');
+      expect(compactSvg?.querySelector('use')?.getAttribute('href')).toContain(
+        'ChartTrendingUpOutline'
+      );
+      const compactVerifiedSvg = compactBadges[1]!.querySelector('svg');
+      expect(
+        compactVerifiedSvg?.querySelector('use')?.getAttribute('href')
+      ).toContain('BadgeRecognizedSolid');
+
+      const tableBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-table-247"] .ok-native-list-market-badge'
+      );
+      expect(tableBadges).toHaveLength(2);
+      const tableNamed = tableBadges[0]!;
+      expect(tableNamed.style.color).toBe('rgb(33, 131, 88)');
+      expect(tableNamed.style.borderRadius).toBe('0');
+      expect(tableNamed.style.width).toBe('16px');
+      expect(tableNamed.style.height).toBe('16px');
+      expect(tableNamed.getAttribute('aria-label')).toBe('24/7');
+      expect(tableNamed.getAttribute('role')).toBe('img');
+      const tableSvg = tableNamed.querySelector('svg');
+      expect(tableSvg?.getAttribute('width')).toBe('16');
+      expect(tableSvg?.style.width).toBe('16px');
+      expect(tableSvg?.querySelector('use')?.getAttribute('href')).toContain(
+        'ChartTrendingUpOutline'
+      );
+      const tableVerifiedSvg = tableBadges[1]!.querySelector('svg');
+      expect(tableVerifiedSvg?.getAttribute('width')).toBe('14');
+      expect(
+        tableVerifiedSvg?.querySelector('use')?.getAttribute('href')
+      ).toContain('BadgeRecognizedSolid');
+
+      const mixedAndLargeCompact: RowModel = {
+        ...compactStock,
+        key: 'stock-mixed-247',
+        badges: [
+          {
+            key: 'mixed-grow',
+            text: '24/7',
+            iconName: 'ChartTrendingUpOutline',
+            iconSize: 24,
+            style: { height: 16, horizontalPadding: 6 },
+          },
+          {
+            key: 'mixed-tall',
+            text: 'LIVE',
+            iconName: 'ChartTrendingUpOutline',
+            iconSize: 24,
+            style: { height: 30, horizontalPadding: 6 },
+          },
+        ],
+      };
+      const mixedAndLargeTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-large-247',
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              badges: [
+                {
+                  key: 'mixed-table',
+                  text: '24/7',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 24,
+                  style: { height: 16, horizontalPadding: 6 },
+                },
+                {
+                  key: 'large-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 32,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      const clippedGuardTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-tall-with-secondary',
+        height: 48,
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              secondary: [{ text: 'AAPL' }],
+              badges: [
+                {
+                  key: 'tall-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 40,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(
+        linear([mixedAndLargeCompact, mixedAndLargeTable, clippedGuardTable])
+      );
+      const mixedCompactBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-mixed-247"] .ok-native-list-market-badge'
+      );
+      expect(mixedCompactBadges).toHaveLength(2);
+      expect(mixedCompactBadges[0]!.style.height).toBe('24px');
+      expect(mixedCompactBadges[0]!.style.paddingInline).toBe('6px');
+      expect(mixedCompactBadges[1]!.style.height).toBe('30px');
+
+      const largeTableBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-table-large-247"] .ok-native-list-market-badge'
+      );
+      expect(largeTableBadges).toHaveLength(2);
+      expect(largeTableBadges[0]!.style.height).toBe('24px');
+      expect(largeTableBadges[0]!.style.paddingInline).toBe('6px');
+      expect(largeTableBadges[1]!.style.width).toBe('32px');
+      expect(largeTableBadges[1]!.style.height).toBe('32px');
+      expect(largeTableBadges[1]!.parentElement?.style.height).toBe('32px');
+
+      const guardedTableBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-tall-with-secondary"] .ok-native-list-market-badge'
+      );
+      // 48px row height minus 16px secondary line minus 4px lineGap = 28px max title height.
+      expect(guardedTableBadge?.parentElement?.style.height).toBe('28px');
+
+      const containerHeightTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-container-height',
+        style: { container: { height: 88 } },
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              secondary: [{ text: 'AAPL' }],
+              badges: [
+                {
+                  key: 'tall-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 64,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(linear([containerHeightTable]));
+      const tallContainerBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-container-height"] .ok-native-list-market-badge'
+      );
+      // 88px container height minus 16px secondary minus 4px gap = 68px, so 64px fits unclipped.
+      expect(tallContainerBadge?.parentElement?.style.height).toBe('64px');
+
+      engine.applySnapshot(
+        linear([
+          {
+            ...containerHeightTable,
+            style: { container: { height: 48 } },
+          },
+        ])
+      );
+      const shortContainerBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-container-height"] .ok-native-list-market-badge'
+      );
+      expect(shortContainerBadge?.parentElement?.style.height).toBe('28px');
+    } finally {
+      engine.destroy();
+    }
+  });
 });

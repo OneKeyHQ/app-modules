@@ -3084,3 +3084,67 @@ Each Web list applies its own outline settings, including when nested in a slot.
 acceptance: the app-monorepo Settings → Signature record screen on Web (Chrome),
 the iOS Simulator and an Android emulator.
 
+## Market compact quote layout & named icon badges (OK-69211, OK-69007) — Implemented
+
+### Compact Market row compression priority (OK-69211)
+
+In compact `market` rows (no `metrics` / `tableColumns` / `webTable`), the
+trailing quote (`price` and `change`) MUST keep its full intrinsic / declared
+width while long `title` text truncates with a tail ellipsis in the remaining
+space, including when title `badges` are present.
+
+- **iOS (`NativeListMarketRenderer.swift`)**: `titleLabel` uses horizontal
+  compression resistance `.defaultLow` (never `.required`), while `price` sets
+  horizontal content hugging and compression resistance to `.required` and
+  `change` remains governed by its explicit declared width constraint
+  (`style.changeWidth ?? 80`) without conflicting intrinsic priorities. Short
+  titles retain their natural width with no layout change; long titles truncate
+  cleanly before badges, price, and change without compressing `price` to zero
+  or conflicting with `metrics` column constraints.
+- **Android (`NativeListMarketRenderer.kt`)**: `mainColumn` already receives
+  remaining width after `trailingColumn` via `weight = 1f`, so long titles
+  cannot squeeze `price`. On every `bindContent`, `title.maxWidth` and
+  `tertiary.maxWidth` are reset to `Int.MAX_VALUE` so a recycled row moving from
+  a badged row (`PackedTitleLineLayout` capping `maxWidth`) to a badge-less row
+  does not keep a stale narrower cap.
+
+### Market badge named icons (OK-69007)
+
+`MarketBadgeModel` (and `WebMarketTableCell` `asset.badges`) supports rendering
+arbitrary icon names from the host icon registry in addition to the legacy
+`'verified'` alias:
+
+- `iconName?: string`: non-blank icon name from the host icon catalog.
+  `'verified'` continues to map to the legacy verified glyph
+  (`BadgeVerifiedSolid` / `BadgeRecognizedSolid`). Cannot be combined with
+  `icon`.
+- `tintColor?: string`: optional `#RRGGBB` or `#RRGGBBAA` color applied to
+  `iconName` (precedence: `tintColor ?? textColor ?? toneColor`); when a badge
+  carries both text and `iconName`, `textColor` continues to color the text.
+- `iconSize?: number`: optional square icon edge in logical units within
+  `1...64`, scoped to `iconName` (ignored for remote `icon` badges). Defaults
+  preserve existing behavior: `'verified'` defaults to `16` on `MarketRow` (iOS,
+  Android, Web) and `14` on `WebMarketTableCell`; other named icons default to
+  `badge.style?.height ?? 16`. Mixed text-and-icon badges expand container
+  height to at least `iconSize` across Web, iOS, and Android, and Web table
+  asset title lines expand beyond `24px` when a badge exceeds `24px`.
+- Icon-only named badges (`iconName` without `text` and without an explicit
+  `backgroundColor`) render the icon in its native shape with no circular
+  clipping, `borderRadius = 0`, transparent background, and zero padding across
+  Web (`MarketRowRenderer`, `MarketTableRowRenderer`), iOS
+  (`NativeListMarketRenderer.swift`), and Android
+  (`NativeListMarketRenderer.kt`). Remote image `icon` badges keep their
+  existing circular presentation.
+- Development validation rejects blank/non-string `iconName`, malformed
+  `tintColor`, out-of-range `iconSize`, and `iconName` combined with `icon`.
+  Production sanitization preserves valid `tintColor` and `iconSize` on `badges`
+  (including `WebMarketTableCell` `asset.badges`), drops `icon` when combined
+  with `iconName`, and drops malformed values.
+- Acceptance: `validation.test.ts` (schema + sanitization), `NativeList.web.test.ts`
+  (Web `MarketRow` + `MarketTableRow` named icon badges), iOS XCTest
+  `NativeListMarketMetricsTests.swift` (long title + badge quote preservation
+  and named icon badge sizing/color/radius), and Android unit test for
+  `title.maxWidth` reset and named icon badge binding. Device verification on
+  iOS Simulator and Android emulator remains pending native rebuild.
+
+

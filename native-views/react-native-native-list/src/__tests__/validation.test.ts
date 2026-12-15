@@ -1588,7 +1588,7 @@ describe('NativeList model validation', () => {
     ).toThrow('loadingStyle');
   });
 
-  it('rejects arbitrary Market glyphs and out-of-range styles', () => {
+  it('rejects blank or malformed Market icon badges and out-of-range styles', () => {
     expect(() =>
       validateSnapshot(
         snapshot([
@@ -1608,11 +1608,143 @@ describe('NativeList model validation', () => {
         snapshot([
           {
             ...marketRow(),
-            badges: [{ key: 'bad', iconName: 'star' }],
+            badges: [{ key: 'bad', iconName: '   ' }],
           } as unknown as MarketRow,
         ])
       )
     ).toThrow('iconName');
+    expect(() =>
+      validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            badges: [
+              {
+                key: 'bad-tint',
+                iconName: 'Clock247Outline',
+                tintColor: 'green',
+              },
+            ],
+          } as unknown as MarketRow,
+        ])
+      )
+    ).toThrow('tintColor');
+    expect(() =>
+      validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            badges: [
+              { key: 'bad-size', iconName: 'Clock247Outline', iconSize: 0 },
+            ],
+          } as unknown as MarketRow,
+        ])
+      )
+    ).toThrow('iconSize');
+    expect(() =>
+      validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            badges: [
+              {
+                key: 'both',
+                iconName: 'Clock247Outline',
+                icon: {
+                  uri: 'https://example.com/issuer.png',
+                  width: 14,
+                  height: 14,
+                },
+              },
+            ],
+          } as unknown as MarketRow,
+        ])
+      )
+    ).toThrow('cannot be combined with iconName');
+    const namedBadgeRow: MarketRow = {
+      ...marketRow(),
+      badges: [
+        {
+          key: 'always-open',
+          iconName: 'Clock247Outline',
+          tintColor: '#218358',
+          iconSize: 16,
+          accessibilityLabel: '24/7',
+        },
+      ],
+    };
+    const namedTableRow: MarketRow = {
+      ...marketRow(),
+      key: 'market-aapl',
+      webTable: {
+        columns: [{ key: 'name', width: 240 }],
+        cells: [
+          {
+            key: 'name',
+            kind: 'asset',
+            leading: marketRow().leading,
+            title: { text: 'Apple Inc.' },
+            badges: [
+              {
+                key: 'always-open',
+                iconName: 'Clock247Outline',
+                tintColor: '#218358',
+                iconSize: 16,
+                accessibilityLabel: '24/7',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    expect(
+      validateSnapshot(snapshot([namedBadgeRow, namedTableRow])).rows
+    ).toEqual([namedBadgeRow, namedTableRow]);
+    const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+    const previousDev = environment.__DEV__;
+    environment.__DEV__ = false;
+    try {
+      const sanitized = validateSnapshot(
+        snapshot([
+          {
+            ...marketRow(),
+            badges: [
+              {
+                key: 'always-open',
+                iconName: 'Clock247Outline',
+                tintColor: '#218358',
+                iconSize: 16,
+              },
+              {
+                key: 'malformed-extras',
+                iconName: 'Clock247Outline',
+                icon: {
+                  uri: 'https://example.com/issuer.png',
+                  width: 14,
+                  height: 14,
+                },
+                tintColor: 'not-a-hex',
+                iconSize: 999,
+              },
+            ],
+          } as unknown as MarketRow,
+        ])
+      );
+      expect((sanitized.rows[0] as MarketRow).badges).toEqual([
+        {
+          key: 'always-open',
+          iconName: 'Clock247Outline',
+          tintColor: '#218358',
+          iconSize: 16,
+        },
+        {
+          key: 'malformed-extras',
+          iconName: 'Clock247Outline',
+        },
+      ]);
+    } finally {
+      environment.__DEV__ = previousDev;
+    }
     expect(() =>
       validateSnapshot(
         snapshot([{ ...marketRow(), style: { changeWidth: 240 } } as MarketRow])
