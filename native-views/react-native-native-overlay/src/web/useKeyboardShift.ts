@@ -44,8 +44,9 @@ function layoutExtent(
   if (!root) {
     return undefined;
   }
+  const view = root.ownerDocument.defaultView ?? window;
   const children = Array.from(root.children).filter(
-    (child): child is HTMLElement => child instanceof HTMLElement
+    (child): child is HTMLElement => child instanceof view.HTMLElement
   );
   if (children.length === 0) {
     return undefined;
@@ -79,14 +80,15 @@ export function useKeyboardShift({
   const shiftRef = useRef(0);
 
   useEffect(() => {
-    const viewport = globalThis.visualViewport;
     const layer = layerRef.current;
+    const view = layer?.ownerDocument.defaultView ?? window;
+    const viewport = view.visualViewport;
     if (!viewport || !layer || !enabled) {
       return;
     }
     const update = () => {
       const keyboardBottom = viewport.offsetTop + viewport.height;
-      const covered = globalThis.innerHeight - keyboardBottom;
+      const covered = view.innerHeight - keyboardBottom;
       const current = shiftRef.current;
       // Layout geometry (offsets ignore transforms), placed from the entry,
       // which never transforms: neither the lift (maybe mid-transition) nor

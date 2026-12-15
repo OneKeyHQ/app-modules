@@ -8,10 +8,6 @@ import type { Root } from 'react-dom/client';
 import { WEB_MOTION_PRESETS } from '../animation/motionPresets';
 import { resolveOverlayAnimation } from '../animation/resolveAnimation';
 import { animateTransition } from '../web/animateTransition';
-import {
-  focusOverlayEntry,
-  restoreOverlayEntryFocus,
-} from '../web/overlayLayers';
 import { OverlayPageHost } from '../OverlayPageHost.web';
 import { overlayStore } from '../OverlayStore';
 import { OverlayView } from '../OverlayView.web';
@@ -297,39 +293,142 @@ it('preserves Escape dismissal', async () => {
   expect(onRequestDismiss).toHaveBeenCalledWith('back');
 });
 
-it('hosts a global overlay and handles Escape only in its own document', async () => {
+function secondaryWindow() {
   const frame = document.createElement('iframe');
   document.body.append(frame);
   const hostDocument = frame.contentDocument!;
   const view = hostDocument.defaultView!;
   view.Element.prototype.animate = Element.prototype.animate;
   view.Element.prototype.getAnimations = Element.prototype.getAnimations;
+  const escape = () =>
+    hostDocument.dispatchEvent(
+      new view.KeyboardEvent('keydown', { key: 'Escape', cancelable: true })
+    );
+  return { frame, hostDocument, view, escape };
+}
+
+it('keeps focus, Tab wrapping and default Escape local to a secondary modal', async () => {
+  const { frame, hostDocument, escape } = secondaryWindow();
+  const opener = hostDocument.createElement('button');
+  hostDocument.body.append(opener);
+  opener.focus();
   const onRequestDismiss = jest.fn();
-  await render(
-    overlay({ hostDocument, onRequestDismiss, dismissOnBackPress: true })
-  );
-  expect(entry()).toBeNull();
+  await render(overlay({ hostDocument, onRequestDismiss }));
   const child = hostDocument.querySelector<HTMLElement>(
     '[data-testid="overlay"]'
   )!;
+  expect(entry()).toBeNull();
   expect(child.parentElement?.getAttribute('data-onekey-overlay-layer')).toBe(
     'modal'
   );
   expect(overlayStore.getBlockingTop()).toBeUndefined();
   expect(document.getElementById('root')?.inert).toBeFalsy();
-  const opener = hostDocument.createElement('button');
-  hostDocument.body.append(opener);
-  opener.focus();
-  focusOverlayEntry(child);
   expect(hostDocument.activeElement).toBe(child);
-  restoreOverlayEntryFocus(child);
-  expect(hostDocument.activeElement).toBe(opener);
+  const last = child.querySelector<HTMLElement>('[data-action="last"]')!;
+  last.focus();
+  expect(tab(last)).toBe(true);
+  expect(hostDocument.activeElement).toBe(
+    child.querySelector('[data-action="first"]')
+  );
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
   expect(onRequestDismiss).not.toHaveBeenCalled();
-  hostDocument.dispatchEvent(
-    new view.KeyboardEvent('keydown', { key: 'Escape' })
-  );
+  expect(escape()).toBe(false);
   expect(onRequestDismiss).toHaveBeenCalledWith('back');
+  await render(overlay({ hostDocument, visible: false }));
+  expect(hostDocument.activeElement).toBe(opener);
+  await render(null);
+  frame.remove();
+});
+
+it('releases local isolation on unmount without a close animation', async () => {
+  const { frame, hostDocument } = secondaryWindow();
+  const app = hostDocument.createElement('div');
+  app.id = 'root';
+  hostDocument.body.appendChild(app);
+  await render(overlay({ hostDocument }));
+  expect(app.inert).toBe(true);
+  await render(null);
+  expect(app.inert).toBe(false);
+  frame.remove();
+});
+
+it('isolates existing and newly opened secondary entries until the app unlocks', async () => {
+  const { frame, hostDocument, escape } = secondaryWindow();
+  const onRequestDismiss = jest.fn();
+  const modal = overlay({ hostDocument, onRequestDismiss });
+  const lock = overlay({
+    level: 'lock',
+    testID: 'lock',
+    dismissOnBackPress: false,
+  });
+  const secure = overlay({
+    level: 'secure',
+    hostDocument,
+    dismissOnBackPress: false,
+  });
+  const layer = (level: string) =>
+    hostDocument.querySelector<HTMLElement>(
+      `[data-onekey-overlay-layer="${level}"]`
+    )!;
+  await render(createElement(Fragment, null, modal));
+  await render(createElement(Fragment, null, modal, lock));
+  expect(layer('modal').hidden).toBe(true);
+  expect(layer('modal').inert).toBe(true);
+  escape();
+  expect(onRequestDismiss).not.toHaveBeenCalled();
+  await render(createElement(Fragment, null, modal, lock, secure));
+  expect(layer('secure').hidden).toBe(true);
+  expect(layer('secure').inert).toBe(true);
+  await render(createElement(Fragment, null, modal, null, secure));
+  expect(layer('secure').hidden).toBe(false);
+  expect(layer('secure').inert).toBe(false);
+  expect(layer('modal').hidden).toBe(false);
+  expect(layer('modal').inert).toBe(true);
+  expect(escape()).toBe(false);
+  expect(onRequestDismiss).not.toHaveBeenCalled();
+  await render(createElement(Fragment, null, modal));
+  expect(layer('modal').inert).toBe(false);
+  escape();
+  expect(onRequestDismiss).toHaveBeenCalledWith('back');
+  await render(null);
+  frame.remove();
+});
+
+it('keeps a downward drag inside scrolled sheet content in another window', async () => {
+  const { frame, hostDocument, view } = secondaryWindow();
+  const onRequestDismiss = jest.fn();
+  await render(
+    overlay(
+      { hostDocument, presentation: 'sheet', onRequestDismiss },
+      createElement(
+        'div',
+        { id: 'scroller' },
+        createElement('button', null, 'Drag')
+      )
+    )
+  );
+  const scroller = hostDocument.getElementById('scroller')!;
+  Object.defineProperty(scroller, 'scrollHeight', { value: 200 });
+  scroller.scrollTop = 20;
+  const capture = jest.fn();
+  view.Element.prototype.setPointerCapture = capture;
+  const drag = async () =>
+    act(async () => {
+      for (const type of ['pointerdown', 'pointermove', 'pointerup']) {
+        scroller.firstElementChild!.dispatchEvent(
+          new view.MouseEvent(type, {
+            bubbles: true,
+            clientY: type === 'pointerdown' ? 0 : 100,
+          })
+        );
+      }
+    });
+  await drag();
+  expect(capture).not.toHaveBeenCalled();
+  expect(onRequestDismiss).not.toHaveBeenCalled();
+  scroller.scrollTop = 0;
+  await drag();
+  expect(onRequestDismiss).toHaveBeenCalledWith('pan');
   await render(null);
   frame.remove();
 });

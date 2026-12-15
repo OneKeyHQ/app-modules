@@ -14,12 +14,12 @@ import { StyleSheet, View } from 'react-native';
 import { OverlayLevelProvider } from './OverlayLevelContext';
 import { OVERLAY_LEVEL_ORDER, isBlockingLevel } from './OverlayLevels';
 import { OVERLAY_OWNER_ATTRIBUTE } from './OverlayPageHost.web';
-import { overlayStore } from './OverlayStore';
 import { useOverlayController } from './useOverlayController';
 import { animateBackdrop, animateTransition } from './web/animateTransition';
 import {
   ENTRY_ATTRIBUTE,
   focusOverlayEntry,
+  getDocumentBlocker,
   getOverlayLayerRoot,
   getOverlayPageHost,
   registerOverlayDismissRequester,
@@ -162,7 +162,10 @@ function WebOverlayEntry({
       if (backdropRef.current) {
         backdropRef.current.style.opacity = '1';
       }
-      if (blocking && overlayStore.getBlockingTop()?.id === entryId) {
+      if (
+        blocking &&
+        getDocumentBlocker(entryElement.ownerDocument)?.id === entryId
+      ) {
         focusOverlayEntry(entryElement);
       }
     }
@@ -259,7 +262,7 @@ function WebOverlayEntry({
       !root ||
       !presented ||
       parked ||
-      overlayStore.getBlockingTop()?.id !== entryId
+      getDocumentBlocker(root.ownerDocument)?.id !== entryId
     ) {
       return;
     }
@@ -447,8 +450,6 @@ export function OverlayView(props: IOverlayViewProps) {
   } = props;
   const parkedId = useId();
   const hostDocument = props.scope === 'page' ? undefined : props.hostDocument;
-  // The app document must stay interactive behind a separate window.
-  const secondary = hostDocument && hostDocument !== document;
   const {
     entry,
     mounted,
@@ -460,7 +461,7 @@ export function OverlayView(props: IOverlayViewProps) {
     scope,
     hostKey,
     ownerKey,
-  } = useOverlayController(secondary ? { ...props, blocking: false } : props);
+  } = useOverlayController(props);
 
   // Closed with `keepContentMounted`: the same entry stays in the layer,
   // hidden and inert, so the content keeps its state and can be measured.

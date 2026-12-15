@@ -129,6 +129,8 @@ export function useOverlayController(
         statusBarStyle,
       },
       {
+        getHostDocument: () =>
+          scope === 'global' ? propsRef.current.hostDocument : undefined,
         onRemoved: (reason) => {
           setEntryId((current) => (current === id ? undefined : current));
           if (reason !== 'programmatic') {

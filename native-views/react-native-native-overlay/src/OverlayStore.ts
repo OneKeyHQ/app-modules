@@ -9,6 +9,8 @@ import type {
 } from './types';
 
 export interface IOverlayEntryHandlers {
+  /** Web only. Keep document references out of snapshots. */
+  getHostDocument?: () => Document | undefined;
   /** Called once when the entry leaves the store (finalized or dropped from the queue). */
   onRemoved?: (reason: IOverlayDismissReason) => void;
 }
@@ -293,7 +295,8 @@ export class OverlayStore {
   }
 
   /** Topmost visible blocking entry; everything rendered below it is inert. */
-  getBlockingTop(): IOverlayEntry | undefined {
+  getBlockingTop(owner?: Document): IOverlayEntry | undefined {
+    const primary = typeof document === 'undefined' ? undefined : document;
     const { entries } = this.snapshot;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
@@ -302,6 +305,8 @@ export class OverlayStore {
         entry.phase !== 'closing' &&
         !entry.suspended &&
         entry.blocking &&
+        (this.handlers.get(entry.id)?.getHostDocument?.() ?? primary) ===
+          (owner ?? primary) &&
         (entry.scope === 'global' || this.isPageHostInteractive(entry.hostKey))
       ) {
         return entry;

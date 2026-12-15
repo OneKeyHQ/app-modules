@@ -54,7 +54,7 @@ function setInert(element: HTMLElement | null | undefined, inert: boolean) {
 
 // Elements outside a page host made inert for a blocking page overlay.
 let pageInertElements = new Set<HTMLElement>();
-let topBlockingElement: HTMLElement | undefined;
+const topBlockingElements = new WeakMap<Document, HTMLElement>();
 
 interface IFocusRestoreTarget {
   element: HTMLElement | SVGElement;
@@ -113,7 +113,7 @@ export function restoreOverlayEntryFocus(entry: HTMLElement) {
   }
 
   // An exit can finish before the next blocker takes focus on the next frame.
-  const nextBlocker = topBlockingElement;
+  const nextBlocker = topBlockingElements.get(entry.ownerDocument);
   if (
     target &&
     nextBlocker?.isConnected &&
@@ -184,9 +184,42 @@ function inertEntriesBelow(container: ParentNode, top?: IOverlayEntry) {
     });
 }
 
-/** Everything rendered below the topmost blocking entry becomes inert. */
+function hasAppLock() {
+  return overlayStore
+    .getSnapshot()
+    .entries.some(
+      (entry) =>
+        entry.scope === 'global' && entry.level === 'lock' && !entry.suspended
+    );
+}
+
+export function getDocumentBlocker(owner: Document) {
+  const top = overlayStore.getBlockingTop(owner);
+  if (
+    owner !== document &&
+    top &&
+    OVERLAY_LEVEL_ORDER[top.level] < OVERLAY_LEVEL_ORDER.lock &&
+    hasAppLock()
+  ) {
+    return undefined;
+  }
+  return top;
+}
+
 export function syncOverlayInert() {
-  const top = overlayStore.getBlockingTop();
+  syncDocument(document, layerRoots);
+  // The requester registry holds only mounted portals. Never retain closed windows.
+  const owners = new Set<Document>();
+  for (const { owner } of dismissRequesters.values()) {
+    if (owner !== document) owners.add(owner);
+  }
+  owners.forEach((owner) => {
+    const roots = secondaryRoots.get(owner);
+    if (roots) syncDocument(owner, roots);
+  });
+}
+
+function syncPageHosts(top: IOverlayEntry | undefined) {
   const appRoot = document.getElementById(APP_ROOT_ID);
   let nextPageInert = new Set<HTMLElement>();
   const pageHost =
@@ -216,32 +249,47 @@ export function syncOverlayInert() {
     );
   }
 
-  for (const [level, root] of layerRoots) {
+  return pageHost;
+}
+
+function syncDocument(owner: Document, roots: LayerRoots) {
+  const top = getDocumentBlocker(owner);
+  const secondary = owner !== document;
+  const locked = secondary && hasAppLock();
+  const pageHost = secondary ? undefined : syncPageHosts(top);
+  if (secondary) setInert(owner.getElementById(APP_ROOT_ID), !!top || locked);
+  for (const [level, root] of roots) {
+    const covered =
+      locked && OVERLAY_LEVEL_ORDER[level] < OVERLAY_LEVEL_ORDER.lock;
+    if (secondary) root.hidden = covered;
     // Global layers render above every page overlay.
     const below =
       top?.scope === 'global' &&
       OVERLAY_LEVEL_ORDER[level] < OVERLAY_LEVEL_ORDER[top.level];
-    setInert(root, below);
+    setInert(root, covered || below);
     inertEntriesBelow(
       root,
       top?.scope === 'global' && level === top.level ? top : undefined
     );
   }
 
-  const topHost =
-    top?.scope === 'global' ? layerRoots.get(top.level) : pageHost;
+  const topHost = top?.scope === 'global' ? roots.get(top.level) : pageHost;
   const topElement =
     top &&
     topHost?.querySelector<HTMLElement>(
       `[${ENTRY_ATTRIBUTE}][data-stack-order="${top.seq}"]`
     );
   const blocker = topElement && !topElement.inert ? topElement : undefined;
-  if (blocker === topBlockingElement) return;
-  topBlockingElement = blocker;
-  if (!blocker || blocker.contains(document.activeElement)) return;
+  if (blocker === topBlockingElements.get(owner)) return;
+  if (!blocker) {
+    topBlockingElements.delete(owner);
+    return;
+  }
+  topBlockingElements.set(owner, blocker);
+  if (blocker.contains(owner.activeElement)) return;
   // Wait for the React commit before focusing a newly interactive dialog.
   requestAnimationFrame(() => {
-    if (topBlockingElement === blocker) focusOverlayEntry(blocker);
+    if (topBlockingElements.get(owner) === blocker) focusOverlayEntry(blocker);
   });
 }
 
@@ -250,11 +298,16 @@ function onKeyDown(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) {
     return;
   }
-  const resolution = overlayStore.resolveBack(
-    undefined,
-    (id) =>
-      (dismissRequesters.get(id)?.owner ?? document) === event.currentTarget
-  );
+  const locked = event.currentTarget !== document && hasAppLock();
+  const resolution = overlayStore.resolveBack(undefined, (id) => {
+    if ((dismissRequesters.get(id)?.owner ?? document) !== event.currentTarget)
+      return false;
+    if (!locked) return true;
+    const entry = overlayStore.getEntry(id);
+    return (
+      !!entry && OVERLAY_LEVEL_ORDER[entry.level] >= OVERLAY_LEVEL_ORDER.lock
+    );
+  });
   if (resolution.kind === 'pass') {
     return;
   }
@@ -294,7 +347,7 @@ export function getOverlayLayerRoot(
   if (!root?.isConnected) {
     root = createLayerRoot(level, owner, roots);
     roots.set(level, root);
-    if (owner === document) syncOverlayInert();
+    syncDocument(owner, roots);
   }
   return root;
 }
@@ -306,9 +359,21 @@ export function registerOverlayDismissRequester(
 ): () => void {
   const requester = { request, owner };
   dismissRequesters.set(id, requester);
+  const roots = secondaryRoots.get(owner);
+  if (roots) syncDocument(owner, roots);
   return () => {
     if (dismissRequesters.get(id) === requester) {
       dismissRequesters.delete(id);
+      if (!roots) return;
+      if (
+        [...dismissRequesters.values()].some((other) => other.owner === owner)
+      ) {
+        syncDocument(owner, roots);
+      } else {
+        // Layout cleanup runs before the controller removes its store entry.
+        topBlockingElements.delete(owner);
+        setInert(owner.getElementById(APP_ROOT_ID), false);
+      }
     }
   };
 }
