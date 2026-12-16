@@ -776,6 +776,28 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
   return _textVariant ? 10 : (_pillVariant ? 14 : 8);
 }
 
+// Smallest tab item width; a shorter label is centered in it. Defaults to the
+// 44pt touch target.
+- (CGFloat)itemMinWidth
+{
+  id value = _config[@"itemMinWidth"];
+  if ([value isKindOfClass:NSNumber.class] && std::isfinite([value doubleValue]) && [value doubleValue] >= 0) {
+    return [value doubleValue];
+  }
+  return 44;
+}
+
+// Moves each label from the vertical center of its item; positive is down.
+// The item frame, hit area and indicator keep their geometry.
+- (CGFloat)labelOffsetY
+{
+  id value = _config[@"labelOffsetY"];
+  if ([value isKindOfClass:NSNumber.class] && std::isfinite([value doubleValue])) {
+    return [value doubleValue];
+  }
+  return 0;
+}
+
 // The tab row and toolbar share a centered band no wider than contentMaxWidth;
 // the bar background still covers the full width.
 - (CGRect)contentRowFrame
@@ -796,6 +818,10 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
   CGFloat reserved = _toolbarReservedWidth;
   CGRect row = [self contentRowFrame];
   [self bringSubviewToFront:_toolbarButton];
+  CGFloat labelOffset = self.labelOffsetY;
+  for (UIButton *button in _buttons) {
+    button.titleEdgeInsets = UIEdgeInsetsMake(labelOffset, 0, -labelOffset, 0);
+  }
   _scrollView.frame = CGRectMake(CGRectGetMinX(row) + (_leftToRight ? 0 : reserved), 0,
     MAX(0, CGRectGetWidth(row) - reserved), CGRectGetHeight(self.bounds));
   CGFloat inset = _toolbarTrailingInset - (_toolbarSize - _toolbarContentWidth) / 2;
@@ -838,7 +864,7 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
       UIFont *activeFont = self.activeTabFont;
       textWidth = MAX(textWidth, ceil([title sizeWithAttributes:@{NSFontAttributeName: activeFont}].width));
     }
-    CGFloat buttonWidth = MAX(44, textWidth + 2 * self.itemPaddingHorizontal);
+    CGFloat buttonWidth = MAX(self.itemMinWidth, textWidth + 2 * self.itemPaddingHorizontal);
     [widths addObject:@(buttonWidth)];
     itemsWidth += buttonWidth;
   }

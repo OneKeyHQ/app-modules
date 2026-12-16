@@ -2002,6 +2002,13 @@ export class CollapsiblePagerView extends React.PureComponent<
     const pill = variant === "pill";
     const reserveTextFaces = config.controlled && variant === "text";
     const itemPadding = style?.itemPaddingHorizontal ?? (variant === "text" ? 10 : pill ? 14 : 8);
+    const itemMinWidth = style?.itemMinWidth !== undefined && Number.isFinite(style.itemMinWidth) && style.itemMinWidth >= 0
+      ? style.itemMinWidth
+      : 44;
+    // Asymmetric vertical padding moves the centered label without moving the item.
+    const labelOffsetY = style?.labelOffsetY !== undefined && Number.isFinite(style.labelOffsetY) ? style.labelOffsetY : 0;
+    const labelShiftDown = Math.max(0, 2 * labelOffsetY);
+    const labelShiftUp = Math.max(0, -2 * labelOffsetY);
     const cssColor = (value: ReactNative.ColorValue | undefined) => value === undefined ? "transparent" : String(value);
     for (const key of this.tabButtonRefs.keys()) {
       if (!config.items.some(item => item.key === key)) this.tabButtonRefs.delete(key);
@@ -2033,7 +2040,7 @@ export class CollapsiblePagerView extends React.PureComponent<
             key: item.key, role: "tab", type: "button", className: "ok-pager-tab", "aria-selected": selected,
             ref: this.tabButtonRef(item.key),
             "aria-label": item.accessibilityLabel ?? item.title, "data-testid": item.testID,
-            style: { padding: `6px ${itemPadding}px`, minWidth: 44, height: (style?.height ?? 44) - 2 * (style?.contentPaddingVertical ?? 0),
+            style: { padding: `${6 + labelShiftDown}px ${itemPadding}px ${6 + labelShiftUp}px`, minWidth: itemMinWidth, height: (style?.height ?? 44) - 2 * (style?.contentPaddingVertical ?? 0),
               fontSize: style?.fontSize ?? (variant === "text" ? 18 : 16),
               fontWeight: variant === "text" && fontSelected ? 600 : 500,
               fontFamily: reserveTextFaces ? style?.fontFamily : fontSelected ? style?.activeFontFamily ?? style?.fontFamily : style?.fontFamily,

@@ -88,6 +88,8 @@ private class CollapsiblePagerHorizontalItemsView(
   private var textVariant = false
   private var pillVariant = false
   private var itemPaddingHorizontalDp: Double? = null
+  private var itemMinWidthDp = 44.0
+  private var labelOffsetYDp = 0.0
   private var pillAnimationEnabled = true
   private var itemSpacingPx = dp(8.0)
   private var fontSize = if (showsProgressIndicator) 16.0 else 14.0
@@ -240,6 +242,29 @@ private class CollapsiblePagerHorizontalItemsView(
 
   private fun itemPaddingPx(): Int = dp(itemPaddingHorizontalDp ?: if (textVariant) 10.0 else if (pillVariant) 14.0 else 8.0)
 
+  // Smallest item width; a shorter label is centered in it. Defaults to the
+  // 44dp touch target.
+  fun setItemMinWidth(value: Double?) {
+    val next = value ?: 44.0
+    if (itemMinWidthDp == next) return
+    itemMinWidthDp = next
+    requestLayout()
+  }
+
+  // Moves each label from the vertical center of its item; positive is down.
+  // Asymmetric padding keeps the item frame, hit area and indicator in place.
+  fun setLabelOffsetY(value: Double?) {
+    val next = value ?: 0.0
+    if (labelOffsetYDp == next) return
+    labelOffsetYDp = next
+    applyTypeface()
+    requestLayout()
+  }
+
+  private fun labelPaddingTopPx(): Int = dp(max(0.0, 2 * labelOffsetYDp))
+
+  private fun labelPaddingBottomPx(): Int = dp(max(0.0, -2 * labelOffsetYDp))
+
   fun setActiveFontFamily(value: String?) { activeFontFamily = value; requestLayout() }
 
   fun setProgress(value: Float, source: Int? = null, destination: Int? = null, fraction: Float = 0f) {
@@ -276,7 +301,7 @@ private class CollapsiblePagerHorizontalItemsView(
     val fontOwner = visualFontOwnerIndex(buttons.indexOfFirst { it.isSelected })
     buttons.forEachIndexed { index, button ->
       button.typeface = if (textVariant && index == fontOwner) selectedTypeface() else typeface
-      button.setPadding(itemPaddingPx(), 0, itemPaddingPx(), 0)
+      button.setPadding(itemPaddingPx(), labelPaddingTopPx(), itemPaddingPx(), labelPaddingBottomPx())
       button.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize.toFloat())
     }
   }
@@ -354,7 +379,7 @@ private class CollapsiblePagerHorizontalItemsView(
       } else {
         dp(20.0)
       }
-      val buttonWidth = max(dp(44.0), textWidth + horizontalPadding)
+      val buttonWidth = max(dp(itemMinWidthDp), textWidth + horizontalPadding)
       val indicatorWidth = if (pillVariant) buttonWidth else textWidth
       val indicatorX = x + (buttonWidth - indicatorWidth) / 2
       itemFrames.add(intArrayOf(x, buttonWidth, indicatorX, indicatorWidth))
@@ -531,6 +556,8 @@ internal class CollapsiblePagerNativeTabBarView(context: Context) : FrameLayout(
     config = runCatching { JSONObject(value ?: "{}") }.getOrDefault(JSONObject())
     row.setActiveFontFamily(config.optString("activeFontFamily").takeIf(String::isNotEmpty))
     row.setItemPaddingHorizontal(config.optDouble("itemPaddingHorizontal", Double.NaN).takeIf { it.isFinite() && it >= 0 })
+    row.setItemMinWidth(config.optDouble("itemMinWidth", Double.NaN).takeIf { it.isFinite() && it >= 0 })
+    row.setLabelOffsetY(config.optDouble("labelOffsetY", Double.NaN).takeIf { it.isFinite() })
     row.setPillAnimationEnabled(config.optBoolean("indicatorAnimationEnabled", true))
     requestLayout()
     selectedKey = if (config.optBoolean("controlled")) config.optString("selectedKey") else items.getOrNull(lastNativeProgress.roundToInt())?.key ?: ""

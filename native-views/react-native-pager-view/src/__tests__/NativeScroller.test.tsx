@@ -157,6 +157,30 @@ describe("CollapsiblePagerView native tab reservation and press", () => {
     expect(host().nativeTabBarContentPaddingVertical).toBe(0);
   });
 
+  it("forwards the item minimum width and label offset in the native config", () => {
+    const configured = (style?: { itemMinWidth?: number; labelOffsetY?: number }) => (
+      <CollapsiblePagerView
+        header={<View />}
+        stickyHeader={<View />}
+        headerHeight={0}
+        stickyHeaderHeight={28}
+        testID="reservation-host"
+        nativeTabBar={{ items, style }}
+      >
+        <View key="overview" />
+        <View key="ethereum" />
+      </CollapsiblePagerView>
+    );
+    const config = () => JSON.parse(host().nativeTabBarConfig as string);
+    act(() => { renderer = create(configured({ itemMinWidth: 0, labelOffsetY: -4 })); });
+    expect(config().itemMinWidth).toBe(0);
+    expect(config().labelOffsetY).toBe(-4);
+    // Omitted options leave native on its defaults (44 and centered).
+    act(() => renderer.update(configured()));
+    expect(config()).not.toHaveProperty("itemMinWidth");
+    expect(config()).not.toHaveProperty("labelOffsetY");
+  });
+
   it("forwards finite partial-header deltas only while mounted", () => {
     jest.mocked(CollapsibleCommands.scrollHeaderBy).mockClear();
     jest.mocked(CollapsibleCommands.scrollHeaderToOffset).mockClear();

@@ -53,6 +53,17 @@ export type CollapsiblePagerNativeTabBarStyle = Readonly<{
   indicatorBottom?: number;
   /** Horizontal padding inside each item. Defaults: text 10, pill 14, others 8. */
   itemPaddingHorizontal?: number;
+  /**
+   * Smallest item width; a shorter label is centered in it. Defaults to 44,
+   * the touch target. Ignored by the segmented variant, whose items share the
+   * track equally.
+   */
+  itemMinWidth?: number;
+  /**
+   * Moves each label from the vertical center of its item, in logical points;
+   * positive is down. The item frame, hit area and indicator do not move.
+   */
+  labelOffsetY?: number;
   /** Pill variant: background of an unselected item under the pointer. */
   itemHoverBackgroundColor?: ReactNative.ColorValue;
   /** Pill variant: background of an unselected item while pressed. */
@@ -730,6 +741,8 @@ export class CollapsiblePagerView extends React.PureComponent<
           toolbar: nativeToolbar(nativeTabBar.toolbar),
           activeFontFamily: nativeTabBar.style?.activeFontFamily,
           itemPaddingHorizontal: nativeTabBar.style?.itemPaddingHorizontal,
+          itemMinWidth: nativeTabBar.style?.itemMinWidth,
+          labelOffsetY: nativeTabBar.style?.labelOffsetY,
           itemHoverBackgroundColor: nativeTabBar.style?.itemHoverBackgroundColor === undefined
             ? undefined
             : processColor(nativeTabBar.style.itemHoverBackgroundColor),
