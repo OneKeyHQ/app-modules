@@ -33,7 +33,7 @@ import {
   webWalletGroupReorderBadge,
 } from '../web/NativeListWebEngine';
 import { applyTextStyleToSlot } from '../web/templates/RowText';
-import { applyRowPatches, validateSnapshot } from '../validation';
+import { applyRowPatches, validateSnapshot } from '../transform';
 
 jest.mock('@onekeyfe/react-native-image/icon/dom', () =>
   jest.requireActual('../../../react-native-image/src/icon/dom')

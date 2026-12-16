@@ -1076,8 +1076,7 @@ presentation lookup after a valid patch, preserving any retiring rows.
 
 ### Snapshot and patch transformation (`src/transform.ts`)
 
-Status: implemented in source (`src/transform.ts`; `src/validation.ts` kept as a
-compatibility re-export barrel).
+Status: implemented in source (`src/transform.ts`).
 
 `transformSnapshot` (exported alongside its `validateSnapshot` alias) and
 `transformPatches` (`validatePatches` alias) run a single unified assembly and

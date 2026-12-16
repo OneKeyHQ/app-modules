@@ -17,8 +17,9 @@ import {
   serializeSnapshot,
   transformPatches,
   transformSnapshot,
+  validatePatches,
+  validateSnapshot,
 } from '../transform';
-import * as legacyValidation from '../validation';
 
 const baseIdentity = (
   key = 'btc',
@@ -529,7 +530,7 @@ describe('patches and patch planner', () => {
     }
   });
 
-  it('plans value-only patches and preserves backwards-compatible validation barrel', () => {
+  it('plans value-only patches and preserves backwards-compatible aliases', () => {
     const before = transformSnapshot(
       linear([baseIdentity('btc', { subtitle: '$90,000' })])
     );
@@ -551,8 +552,8 @@ describe('patches and patch planner', () => {
     expect(applyRowPatches(before, patches!).rows).toEqual(after.rows);
     expect(planNativeListPatches(before, { ...before })).toEqual([]);
 
-    expect(legacyValidation.validateSnapshot).toBe(transformSnapshot);
-    expect(legacyValidation.validatePatches).toBe(transformPatches);
+    expect(validateSnapshot).toBe(transformSnapshot);
+    expect(validatePatches).toBe(transformPatches);
     expect(serializeSnapshot(emptyNativeListSnapshot())).toBe(
       JSON.stringify(emptyNativeListSnapshot())
     );
