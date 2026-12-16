@@ -2,6 +2,38 @@
 import XCTest
 
 final class BundleVerificationRunTests: XCTestCase {
+    func testStagingNameBindsTheVersionPairAndFitsOnDisk() throws {
+        let longVersion = String(repeating: "1", count: 220)
+        let name = BundleVerificationRun.stagingName(appVersion: "6.8.0", bundleVersion: longVersion)
+        let secondRun = BundleVerificationRun.stagingName(appVersion: "6.8.0", bundleVersion: longVersion)
+        let digest = "f19ac1cb9947061ab429ef5649b3433da483da8c0a86d00cac8cb10c56d7b419"
+        XCTAssertNotNil(name.range(of: "^\(digest)-[0-9a-f]{32}$", options: .regularExpression))
+        XCTAssertNotNil(secondRun.range(of: "^\(digest)-[0-9a-f]{32}$", options: .regularExpression))
+        XCTAssertNotEqual(name, secondRun)
+        let prerelease = BundleVerificationRun.stagingName(appVersion: "6.8.0-beta", bundleVersion: "42")
+        let hyphenatedBundle = BundleVerificationRun.stagingName(appVersion: "6.8.0", bundleVersion: "beta-42")
+        XCTAssertNotEqual(prerelease.prefix(64), hyphenatedBundle.prefix(64))
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let firstPath = root.appendingPathComponent(name).path
+        let secondPath = root.appendingPathComponent(secondRun).path
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(atPath: firstPath, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: secondPath, withIntermediateDirectories: false)
+        try fm.createDirectory(at: root.appendingPathComponent("6.7.0-42-legacy"), withIntermediateDirectories: false)
+        BundleDiffReconstruction.retainStagingDirectory(firstPath)
+        BundleDiffReconstruction.retainStagingDirectory(secondPath)
+        defer {
+            BundleDiffReconstruction.releaseStagingDirectory(firstPath)
+            BundleDiffReconstruction.releaseStagingDirectory(secondPath)
+        }
+        BundleDiffReconstruction.sweepStagingDirectory(root.path)
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: root.path)), [name, secondRun])
+        BundleDiffReconstruction.releaseStagingDirectory(firstPath)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root.path), [secondRun])
+    }
+
     func testCancelledVerificationCannotPublish() async {
         let run = BundleVerificationRun()
         run.cancel()

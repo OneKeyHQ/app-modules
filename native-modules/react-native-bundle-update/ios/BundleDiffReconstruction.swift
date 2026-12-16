@@ -1,4 +1,5 @@
 import CoreFoundation
+import Darwin
 import Foundation
 
 enum BundleDiffReconstructionError: Error, Equatable {
@@ -62,6 +63,63 @@ enum BundleDiffReconstruction {
                 try? fm.removeItem(atPath: path)
             }
         }
+    }
+
+    static func pruneStaleDownloads(in root: String, currentAppVersion: String, protectedStems: Set<String>) {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let rootFD = open(root, flags)
+        guard rootFD >= 0 else { return }
+        let diffFD = openat(rootFD, diffDownloadDirName, flags)
+        let currentPrefix = "\(currentAppVersion)-"
+        pruneDownloadDirectory(rootFD, isDiff: false, currentPrefix: currentPrefix, protectedStems: protectedStems)
+        pruneDownloadDirectory(diffFD, isDiff: true, currentPrefix: currentPrefix, protectedStems: protectedStems)
+    }
+
+    private static func pruneDownloadDirectory(
+        _ fd: Int32, isDiff: Bool, currentPrefix: String, protectedStems: Set<String>
+    ) {
+        guard fd >= 0 else { return }
+        guard let directory = fdopendir(fd) else {
+            close(fd)
+            return
+        }
+        defer { closedir(directory) }
+
+        // Inspect and unlink relative to the opened directory even if its path is replaced.
+        while let entry = readdir(directory) {
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(bytes: $0.prefix(length), encoding: .utf8)
+            }
+            guard let name,
+                  let stem = managedDownloadStem(name, isDiff: isDiff),
+                  !stem.hasPrefix(currentPrefix),
+                  !protectedStems.contains(stem) else { continue }
+            var attributes = stat()
+            guard fstatat(fd, name, &attributes, AT_SYMLINK_NOFOLLOW) == 0,
+                  attributes.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { continue }
+            _ = unlinkat(fd, name, 0)
+        }
+    }
+
+    private static func managedDownloadStem(_ name: String, isDiff: Bool) -> String? {
+        let archiveExtension = isDiff ? diffZipExtension : ".zip"
+        let suffix = [".resume", ".partial", ".progress"].first { name.hasSuffix($0) }
+        let archive: Substring
+        if isDiff && name.hasSuffix(diffMetaExtension) {
+            archive = name.dropLast(".meta.json".count)
+        } else if let suffix {
+            archive = name.dropLast(suffix.count)
+        } else if let segment = name.range(of: #"\.seg(0|[1-9][0-9]*)\z"#, options: .regularExpression) {
+            archive = name[..<segment.lowerBound]
+        } else {
+            archive = name[...]
+        }
+        guard archive.hasSuffix(archiveExtension) else { return nil }
+        let stem = String(archive.dropLast(archiveExtension.count))
+        guard let prefix = stem.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+-"#, options: .regularExpression),
+              isSafeVersionComponent(String(stem[prefix.upperBound...])) else { return nil }
+        return stem
     }
 
     struct DiffArchiveDescriptor: Equatable {

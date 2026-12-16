@@ -15,6 +15,23 @@ fun main() {
 
     val tempRoot = Files.createTempDirectory("bundle-verification-path").toFile()
     try {
+        val longVersion = "1".repeat(220)
+        val stagingName = verificationStagingName("6.8.0", longVersion)
+        val otherRun = verificationStagingName("6.8.0", longVersion)
+        val expectedHash = "f19ac1cb9947061ab429ef5649b3433da483da8c0a86d00cac8cb10c56d7b419"
+        expect(stagingName.matches(Regex("$expectedHash-[0-9a-f]{32}")), true, "bounded staging name uses the shared identity digest")
+        expect(stagingName != otherRun, true, "runs for the same release have distinct names")
+        expect(matchesVerificationStagingIdentity(stagingName, "6.8.0", longVersion), true, "accept the matching staging identity")
+        expect(matchesVerificationStagingIdentity(stagingName, "6.8.0", "42"), false, "reject a different bundle version")
+        expect(matchesVerificationStagingIdentity(stagingName, "6.9.0", longVersion), false, "reject a different app version")
+        expect(matchesVerificationStagingIdentity("$expectedHash-not-a-run", "6.8.0", longVersion), false, "reject a malformed run ID")
+        val hyphenatedStaging = verificationStagingName("6.8.0-beta", "42")
+        expect(matchesVerificationStagingIdentity(hyphenatedStaging, "6.8.0", "beta-42"), false, "reject the same joined stem with a different identity")
+        val stagingRoot = File(tempRoot, ".diff-staging").apply { mkdir() }
+        val staged = File(stagingRoot, stagingName).apply { mkdir() }
+        expect(staged.isDirectory, true, "create bounded staging for an otherwise valid long release")
+        expect(resolveManagedBundlePath(tempRoot, staged, JvmBundleFileSystem) == staged.canonicalPath, true, "resolve the actual managed staging directory")
+
         val folderName = "6.7.0-27053504"
         val bundleDir = File(tempRoot, folderName)
         val segmentDir = File(bundleDir, "segments-background")

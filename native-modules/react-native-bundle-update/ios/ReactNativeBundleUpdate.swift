@@ -2747,8 +2747,8 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             }
             let stagingRootDir = (BundleUpdateStore.bundleDir() as NSString).appendingPathComponent(BundleDiffReconstruction.stagingRootDirName)
             BundleDiffReconstruction.sweepStagingDirectory(stagingRootDir)
-            let runId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-            let stagingDir = (stagingRootDir as NSString).appendingPathComponent("\(folderName)-\(runId)")
+            let stagingName = BundleVerificationRun.stagingName(appVersion: appVersion, bundleVersion: bundleVersion)
+            let stagingDir = (stagingRootDir as NSString).appendingPathComponent(stagingName)
             let resolvedStagingDir = (stagingDir as NSString).resolvingSymlinksInPath
             guard resolvedStagingDir.hasPrefix(baseBundleDir + "/") else {
                 OneKeyLog.error("BundleUpdate", "verifyBundleASC: staging outside bundle directory: \(resolvedStagingDir)")
@@ -3280,7 +3280,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
 
     /// Prunes every artifact whose appVersion != the running native binary
     /// version: stale onekey-bundle/* dirs, onekey-bundle-download/* stages
-    /// (.zip / .partial / .progress / .resume), orphan asc signatures, and
+    /// (archives, descriptors, and transfer files), orphan asc signatures, and
     /// lingering fallback entries. Hard-refuses to delete the current
     /// appVersion's artifacts and the active currentBundleVersion. Tolerates
     /// already-missing files. Returns the count of deleted version directories.
@@ -3336,42 +3336,23 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 }
             }
 
-            // 2. onekey-bundle-download/* stages (zip / partial / progress / resume) and .diff/* stages
-            let downloadDir = BundleUpdateStore.downloadBundleDir()
-            if let contents = try? fm.contentsOfDirectory(atPath: downloadDir) {
-                for name in contents {
-                    let fullPath = (downloadDir as NSString).appendingPathComponent(name)
-                    if name == BundleDiffReconstruction.diffDownloadDirName {
-                        if let diffEntries = try? fm.contentsOfDirectory(atPath: fullPath) {
-                            for diffName in diffEntries {
-                                var diffStem = diffName
-                                for suffix in [".meta.json", ".resume", ".progress", ".partial", ".diff.zip"] {
-                                    if diffStem.hasSuffix(suffix) {
-                                        diffStem = String(diffStem.dropLast(suffix.count))
-                                    }
-                                }
-                                if shouldKeep(stem: diffStem) { continue }
-                                let diffEntryPath = (fullPath as NSString).appendingPathComponent(diffName)
-                                try? fm.removeItem(atPath: diffEntryPath)
-                            }
-                        }
-                        continue
+            // Protect process-wide writers and verifiers until download pruning finishes.
+            BundleUpdateStore.activationLock.withLock {
+                let activeInstalled = BundleUpdateStore.currentBundleVersion()
+                self.process.queue.sync {
+                    guard !self.process.clearingDownloads else { return }
+                    var protectedStems = Set(self.process.activeVerifications.keys)
+                    if let activeDownload = self.process.activeDownload {
+                        protectedStems.insert(activeDownload.targetKey)
                     }
-                    // Strip the trailing extension chain to recover the
-                    // "{appV}-{bV}" stem (e.g. "6.3.0-123.zip.partial").
-                    var stem = name
-                    for suffix in [".resume", ".progress", ".partial", ".zip"] {
-                        if stem.hasSuffix(suffix) {
-                            stem = String(stem.dropLast(suffix.count))
-                        }
+                    if let activeInstalled {
+                        protectedStems.insert(activeInstalled)
                     }
-                    if shouldKeep(stem: stem) { continue }
-                    do {
-                        try fm.removeItem(atPath: fullPath)
-                        OneKeyLog.info("BundleUpdate", "pruneStaleAppVersionBundles: deleted stale download \(name)")
-                    } catch {
-                        OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete download \(name): \(error)")
-                    }
+                    BundleDiffReconstruction.pruneStaleDownloads(
+                        in: BundleUpdateStore.downloadBundleDir(),
+                        currentAppVersion: currentAppV,
+                        protectedStems: protectedStems
+                    )
                 }
             }
 

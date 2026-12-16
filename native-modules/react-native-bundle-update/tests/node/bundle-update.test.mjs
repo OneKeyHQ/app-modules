@@ -16,7 +16,7 @@ import fs, {
 import https from 'node:https';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { deflateRawSync } from 'node:zlib';
@@ -123,12 +123,17 @@ async function fixture(
     diffStatus = 200,
     logger,
     hostVersion = appVersion,
+    targetBundleVersion = bundleVersion,
   } = {}
 ) {
   const root = mkdtempSync(join(tmpdir(), 'bundle-update-node-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const builtInBuildDir = join(root, 'built-in', 'build');
-  const bundleDir = join(root, 'onekey-bundle', outputName);
+  const bundleDir = join(
+    root,
+    'onekey-bundle',
+    `${appVersion}-${targetBundleVersion}`
+  );
   const diffDir = join(root, 'onekey-bundle-download', DIFF_DOWNLOAD_DIR_NAME);
   const metadataPath = join(bundleDir, 'metadata.json');
 
@@ -145,7 +150,7 @@ async function fixture(
     appType: 'electron',
     appVersion,
     baseAppVersion: appVersion,
-    targetBundleVersion: bundleVersion,
+    targetBundleVersion,
     hashAlgorithm: 'sha512',
     targetMetadataSha256: hash('sha256', metadata),
     changedFiles: {
@@ -224,15 +229,19 @@ async function fixture(
 
   const params = {
     latestVersion: appVersion,
-    bundleVersion,
+    bundleVersion: targetBundleVersion,
     downloadUrl,
     sha256: hash('sha256', full),
     fileSize: full.length,
-    signature: await signDigest('metadata.json', metadata),
+    signature: await signDigest('metadata.json', metadata, targetBundleVersion),
     diffDownloadUrl,
     diffSha256: hash('sha256', diff).toUpperCase(),
     diffFileSize: diff.length,
-    diffSignature: await signDigest('diff-manifest.json', manifest),
+    diffSignature: await signDigest(
+      'diff-manifest.json',
+      manifest,
+      targetBundleVersion
+    ),
   };
 
   return {
@@ -240,6 +249,8 @@ async function fixture(
     bundleDir,
     diffDir,
     metadataPath,
+    full,
+    diff,
     metadata,
     asset,
     nestedMetadata,
@@ -337,6 +348,59 @@ test('reconstructs from built-in assets and verifies the persisted trust anchor 
     hasCode('INTEGRITY_FAILED', 'install')
   );
   assert.equal(f.getInstalled(), undefined);
+});
+
+test('long release names verify through diff and full staging and allow a promotion backup', async (t) => {
+  const targetBundleVersion = '1'.repeat(220);
+  const f = await fixture(t, { targetBundleVersion });
+  const client = f.makeClient();
+  const stagingRoot = join(dirname(f.bundleDir), DIFF_STAGING_DIR_NAME);
+  const abandoned = join(stagingRoot, '6.7.0-previous-staging');
+  mkdirSync(abandoned, { recursive: true });
+  const rename = t.mock.method(fs, 'renameSync');
+
+  // Start from managed archives so this test exercises ASC staging independently
+  // of the downloader's temporary filenames.
+  const name = `${appVersion}-${targetBundleVersion}`;
+  const diffPath = join(f.diffDir, `${name}.diff.zip`);
+  mkdirSync(f.diffDir, { recursive: true });
+  writeFileSync(diffPath, f.diff);
+  writeFileSync(
+    `${diffPath}.meta.json`,
+    JSON.stringify({ ...f.params, appVersion })
+  );
+  await client.verifyBundleASC(f.params);
+  assert.deepEqual(f.calls, []);
+  assert.equal(
+    readFileSync(join(f.bundleDir, 'build/assets/reused.txt'), 'utf8'),
+    f.asset
+  );
+  assert.equal(existsSync(abandoned), false);
+
+  writeFileSync(join(client.getDownloadDir(), `${name}.zip`), f.full);
+  await client.verifyBundleASC(f.params);
+  assert.deepEqual(f.calls, []);
+  assert.equal(readFileSync(f.metadataPath, 'utf8'), f.metadata);
+
+  const names = rename.mock.calls
+    .filter(
+      ({ arguments: [from, to] }) =>
+        dirname(from) === stagingRoot && to === f.bundleDir
+    )
+    .map(({ arguments: [from] }) => basename(from));
+  const digest = hash('sha256', `${appVersion}\0${targetBundleVersion}`);
+  assert.equal(names.length, 2);
+  assert.notEqual(names[0], names[1]);
+  for (const name of names) {
+    assert.match(name, new RegExp(`^${digest}-[0-9a-f]{32}$`));
+  }
+  assert.ok(
+    rename.mock.calls.some(
+      ({ arguments: [from, to] }) =>
+        from === f.bundleDir && to === join(stagingRoot, `${names[1]}.backup`)
+    )
+  );
+  assert.deepEqual(fs.readdirSync(stagingRoot), []);
 });
 
 test('persists a failed full fallback and resumes it after restart', async (t) => {
@@ -904,6 +968,65 @@ test('lists and prunes numeric releases without splitting hyphenated bundle vers
   for (const artifact of artifacts(stale))
     assert.equal(existsSync(artifact), false);
 });
+
+for (const hostVersion of ['', ' \t\n']) {
+  test(`stale pruning is a no-op with host version ${JSON.stringify(
+    hostVersion
+  )}`, async (t) => {
+    const f = await fixture(t, { hostVersion });
+    const client = f.makeClient();
+    const extractRoot = dirname(f.bundleDir);
+    const downloadRoot = join(f.root, 'onekey-bundle-download');
+    const active = {
+      appVersion: '6.7.0',
+      bundleVersion: 'active',
+      signature: 'active',
+    };
+    const fallback = {
+      appVersion: '6.7.0',
+      bundleVersion: 'previous',
+      signature: 'fallback',
+    };
+    f.store.setUpdateBundleData(active);
+    f.store.setFallbackUpdateBundleData([fallback]);
+    const getActive = t.mock.method(f.store, 'getUpdateBundleData');
+    const getFallbacks = t.mock.method(f.store, 'getFallbackUpdateBundleData');
+    const setFallbacks = t.mock.method(f.store, 'setFallbackUpdateBundleData');
+
+    assert.equal(await client.pruneStaleAppVersionBundles(), 0);
+    assert.equal(existsSync(extractRoot), false);
+    assert.equal(existsSync(downloadRoot), false);
+
+    const files = [
+      join(extractRoot, '6.7.0-active', 'metadata.json'),
+      join(extractRoot, '6.7.0-previous', 'metadata.json'),
+      join(extractRoot, DIFF_STAGING_DIR_NAME, 'abandoned', 'metadata.json'),
+      join(downloadRoot, '6.7.0-previous.zip'),
+      join(downloadRoot, '6.7.0-previous.zip.partial'),
+      join(f.diffDir, '6.7.0-previous.diff.zip'),
+      join(f.diffDir, '6.7.0-previous.diff.zip.meta.json'),
+    ];
+    for (const file of files) {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, 'fixture');
+    }
+    const before = fs.readdirSync(f.root, { recursive: true }).sort();
+
+    assert.equal(await client.pruneStaleAppVersionBundles(), 0);
+    assert.deepEqual(
+      fs.readdirSync(f.root, { recursive: true }).sort(),
+      before
+    );
+    for (const file of files) {
+      assert.equal(readFileSync(file, 'utf8'), 'fixture');
+    }
+    assert.equal(getActive.mock.callCount(), 0);
+    assert.equal(getFallbacks.mock.callCount(), 0);
+    assert.equal(setFallbacks.mock.callCount(), 0);
+    assert.deepEqual(f.getInstalled(), active);
+    assert.deepEqual(f.store.getFallbackUpdateBundleData(), [fallback]);
+  });
+}
 
 test('stored and sidecar pairs take precedence over legacy names', async (t) => {
   const hostVersion = 'host-current';

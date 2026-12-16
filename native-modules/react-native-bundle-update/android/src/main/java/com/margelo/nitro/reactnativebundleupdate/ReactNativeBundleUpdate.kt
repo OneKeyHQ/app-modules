@@ -777,7 +777,7 @@ object BundleUpdateStoreAndroid {
         val isValidStaging = allowStaging &&
             dir.parentFile != null &&
             isSameDirectory(dir.parentFile!!, stagingRootDir) &&
-            dir.name.startsWith("$appVersion-$bundleVersion-")
+            matchesVerificationStagingIdentity(dir.name, appVersion, bundleVersion)
         if (!isSameDirectory(dir, expectedDir) && !isValidStaging) {
             OneKeyLog.error(
                 "BundleUpdate",
@@ -2210,8 +2210,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 val destinationDir = File(bundleDir, folderName)
                 resolveManagedFile(bundleDir, destinationDir, "verifyASC")
                 val stagingRootDir = File(bundleDir, BundleDiffReconstruction.STAGING_ROOT_DIR_NAME)
-                val runId = java.util.UUID.randomUUID().toString().replace("-", "")
-                val stagingDir = File(stagingRootDir, "$folderName-$runId")
+                val stagingDir = File(stagingRootDir, verificationStagingName(appVersion, bundleVersion))
                 val stagingPath = resolveManagedFile(bundleDir, stagingDir, "verifyASC")
                 val skipGPG = BuildConfig.ALLOW_SKIP_GPG_VERIFICATION && isDevSettingsEnabled() && isSkipGPGEnabled()
 

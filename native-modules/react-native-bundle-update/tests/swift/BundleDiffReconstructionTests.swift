@@ -104,6 +104,84 @@ final class BundleDiffReconstructionTests: XCTestCase {
         }
     }
 
+    func testDownloadPruningDoesNotTraverseSymlinkedDirectories() throws {
+        try withTempDir { root in
+            let fm = FileManager.default
+            let external = root.appendingPathComponent("external")
+            let download = root.appendingPathComponent("downloads")
+            let diff = download.appendingPathComponent(".diff")
+            let contents = Data("keep external data".utf8)
+            try fm.createDirectory(at: external, withIntermediateDirectories: false)
+            let fullFile = external.appendingPathComponent("6.7.0-42.zip")
+            let diffFile = external.appendingPathComponent("6.7.0-42.diff.zip.meta.json")
+            try contents.write(to: fullFile)
+            try contents.write(to: diffFile)
+            try fm.createSymbolicLink(at: download, withDestinationURL: external)
+            BundleDiffReconstruction.pruneStaleDownloads(in: download.path, currentAppVersion: "6.8.0", protectedStems: [])
+            XCTAssertEqual(try Data(contentsOf: fullFile), contents)
+
+            try fm.removeItem(at: download)
+            try fm.createDirectory(at: download, withIntermediateDirectories: false)
+            try fm.createSymbolicLink(at: diff, withDestinationURL: external)
+            BundleDiffReconstruction.pruneStaleDownloads(in: download.path, currentAppVersion: "6.8.0", protectedStems: [])
+            XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: diff.path), external.path)
+            XCTAssertEqual(try Data(contentsOf: fullFile), contents)
+            XCTAssertEqual(try Data(contentsOf: diffFile), contents)
+        }
+    }
+
+    func testDownloadPruningOnlyUnlinksRecognizedStaleRegularFiles() throws {
+        try withTempDir { root in
+            let fm = FileManager.default
+            let diff = root.appendingPathComponent(".diff")
+            try fm.createDirectory(at: diff, withIntermediateDirectories: false)
+            let contents = Data("fixture".utf8)
+            let stale = [
+                "6.7.0-41-previous.zip", "6.7.0-41.zip.resume", "6.7.0-41.zip.progress",
+                "6.7.0-41.zip.partial", "6.7.0-41.zip.seg3", ".diff/6.7.0-beta-42.diff.zip",
+                ".diff/6.7.0-beta-42.diff.zip.meta.json", ".diff/6.7.0-beta-42.diff.zip.resume",
+                ".diff/6.7.0-beta-42.diff.zip.partial", ".diff/6.7.0-beta-42.diff.zip.seg2",
+            ]
+            let kept = [
+                "user-backup", "user-backup.zip", ".diff/user-backup.diff.zip.meta.json",
+                "6.7.0-41.zip.meta.json", ".diff/6.7.0-41.zip", ".diff/6.7.0-41.meta.json",
+                "6.7.0-41.zip.partial.resume", "6.7.0-41.zip.segX", "6.7.0-41.zip.seg2\n",
+                ".diff/6.7.0-41.diff.zip.meta.json.resume", "6.7.0-.zip", "6.7.0-.hidden.zip",
+                "6.8.0-beta-42-with-dash.zip", ".diff/6.8.0-beta-42-with-dash.diff.zip.meta.json",
+                "6.7.0-active-bundle.zip.resume", ".diff/6.7.0-active-bundle.diff.zip",
+                ".diff/6.7.0-live-verification.diff.zip.meta.json", "6.7.0-live-download.zip.seg2",
+            ]
+            for name in stale + kept {
+                try contents.write(to: root.appendingPathComponent(name))
+            }
+            for name in ["user-backup-dir", "6.7.0-directory.zip", ".diff/6.7.0-directory.diff.zip"] {
+                let dir = root.appendingPathComponent(name)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+                try contents.write(to: dir.appendingPathComponent("keep"))
+            }
+            let external = root.appendingPathComponent("user-backup")
+            let linked = root.appendingPathComponent("6.7.0-link.zip")
+            let dangling = diff.appendingPathComponent("6.7.0-dangling.diff.zip")
+            let missing = root.appendingPathComponent("absent")
+            try fm.createSymbolicLink(at: linked, withDestinationURL: external)
+            try fm.createSymbolicLink(at: dangling, withDestinationURL: missing)
+
+            BundleDiffReconstruction.pruneStaleDownloads(
+                in: root.path,
+                currentAppVersion: "6.8.0-beta",
+                protectedStems: ["6.7.0-active-bundle", "6.7.0-live-verification", "6.7.0-live-download"]
+            )
+            for name in stale {
+                XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(name).path), name)
+            }
+            for name in kept + ["user-backup-dir/keep", "6.7.0-directory.zip/keep", ".diff/6.7.0-directory.diff.zip/keep"] {
+                XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(name)), contents, name)
+            }
+            XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: linked.path), external.path)
+            XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dangling.path), missing.path)
+        }
+    }
+
     func testIsUsableDiffParamsValidation() {
         let validHash = String(repeating: "a", count: 64)
         XCTAssertTrue(BundleDiffReconstruction.isUsableDiffParams(

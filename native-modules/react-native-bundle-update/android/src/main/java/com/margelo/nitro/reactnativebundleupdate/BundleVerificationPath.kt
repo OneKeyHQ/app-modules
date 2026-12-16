@@ -3,6 +3,25 @@ package com.margelo.nitro.reactnativebundleupdate
 import com.margelo.nitro.reactnativebundlecrypto.BundleFileSystem
 import com.margelo.nitro.reactnativebundlecrypto.BundleFileType
 import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+
+private val verificationRunIdPattern = Regex("[0-9a-f]{32}")
+
+private fun verificationStagingPrefix(appVersion: String, bundleVersion: String): String {
+    val identity = "$appVersion\u0000$bundleVersion".toByteArray(Charsets.UTF_8)
+    val digest = MessageDigest.getInstance("SHA-256").digest(identity)
+    return digest.joinToString("") { "%02x".format(it) } + "-"
+}
+
+internal fun verificationStagingName(appVersion: String, bundleVersion: String): String {
+    return verificationStagingPrefix(appVersion, bundleVersion) + UUID.randomUUID().toString().replace("-", "")
+}
+
+internal fun matchesVerificationStagingIdentity(name: String, appVersion: String, bundleVersion: String): Boolean {
+    val prefix = verificationStagingPrefix(appVersion, bundleVersion)
+    return name.startsWith(prefix) && verificationRunIdPattern.matches(name.drop(prefix.length))
+}
 
 /**
  * True when both paths refer to the same existing directory once symlinks are

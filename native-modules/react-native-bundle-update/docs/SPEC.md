@@ -77,6 +77,8 @@ state for installation is committed, deletion of an evicted fallback
 directory is best effort. An explicit cache clear rejects with
 `STORAGE_ERROR` if an extracted directory cannot be deleted, before clearing
 the active bundle record.
+Stale-version pruning returns zero without reading store state or touching
+cache directories when the host app version is empty or whitespace-only.
 
 The Desktop range transfer implementation is provided by
 `@onekeyfe/react-native-range-downloader/node`. The bundle updater preserves its
@@ -114,8 +116,8 @@ diff ZIP in the dedicated `.diff` download subdirectory at
 `onekey-bundle-download/.diff/<latestVersion>-<bundleVersion>.diff.zip`,
 its sidecar descriptor at
 `onekey-bundle-download/.diff/<latestVersion>-<bundleVersion>.diff.zip.meta.json`,
-isolated per-run diff staging directories under
-`onekey-bundle/.diff-staging/<latestVersion>-<bundleVersion>-<runId>`, and the
+isolated per-run verification staging directories under
+`onekey-bundle/.diff-staging/<identityHash>-<runId>`, and the
 extracted bundle at `onekey-bundle/<latestVersion>-<bundleVersion>` under iOS
 Documents or Android `context.filesDir`. Version strings must pass each
 platform's safe-version validation before path construction (rejecting empty
@@ -222,8 +224,13 @@ lifecycle acceptance remain pending.
    - Next, it verifies the streaming SHA-256 of `.diff.zip` against `diffSha256`
      (including when `isInstalled` is true, so a corrupted managed diff archive
      never passes ASC verification).
-   - It extracts `.diff.zip` into a unique per-run directory
-     `onekey-bundle/.diff-staging/<latestVersion>-<bundleVersion>-<runId>`.
+   - Uninstalled full and diff archives use a unique per-run directory under
+     `onekey-bundle/.diff-staging/` on iOS, Android, and Desktop. The name is
+     the lowercase SHA-256 hex digest of the UTF-8 app and bundle versions
+     separated by a NUL byte, followed by a hyphen and a lowercase UUID
+     without hyphens. Android uses the same digest to check staging identity.
+     This bounds each name to 97 bytes, or 104 bytes with Desktop's
+     `.backup` suffix during promotion.
      Before verification and during stale-version pruning, the module makes a
      best-effort sweep of abandoned staging entries, including those for the
      running app version. It preserves staging directories owned by live runs
@@ -346,6 +353,16 @@ protects the temporary file and its versioned destination from stale-version
 pruning for the lifetime of the write. Pruning can reclaim abandoned temporary
 files, including the legacy versioned names, without following symbolic links.
 A failed rename leaves the prior record in place.
+On iOS, stale-version download pruning enumerates only real directories at
+the download root and its `.diff` child and unlinks only regular files.
+Managed artifacts are full ZIPs in the root and diff ZIPs and their
+descriptors in `.diff`. Recognized transfer artifacts append `.resume`,
+`.partial`, `.progress`, or `.seg<N>` to the corresponding archive name.
+Pruning retains the complete running app-version prefix, the active installed
+bundle, and release stems owned by live downloads or verifications. For other
+files, only a numeric `major.minor.patch` prefix followed by a safe, nonempty
+version suffix identifies a stale release. Pruning leaves symbolic links,
+directories, and unrecognized names in place.
 ZIP download and uncompressed payload limits remain 512 MiB, and the
 extraction entry limit remains 4,096. The updater and its Range Downloader
 peer are released together so the native byte-limit contract is present.

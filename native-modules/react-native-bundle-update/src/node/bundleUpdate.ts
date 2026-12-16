@@ -576,7 +576,7 @@ export class BundleUpdateNode {
     }
   }
 
-  private createDiffStagingDir(
+  private createVerificationStagingDir(
     appVersion: string,
     bundleVersion: string
   ): string {
@@ -597,11 +597,12 @@ export class BundleUpdateNode {
     if (!fs.existsSync(stagingRoot)) {
       fs.mkdirSync(stagingRoot, { recursive: true });
     }
+    const identityHash = crypto
+      .createHash('sha256')
+      .update(`${appVersion}\0${bundleVersion}`, 'utf8')
+      .digest('hex');
     const runId = crypto.randomUUID().replace(/-/g, '');
-    return resolveBundlePath(
-      stagingRoot,
-      `${appVersion}-${bundleVersion}-${runId}`
-    );
+    return resolveBundlePath(stagingRoot, `${identityHash}-${runId}`);
   }
 
   private cleanupDiffArtifacts(diffZipPath: string, keepDescriptor = false) {
@@ -1925,7 +1926,10 @@ export class BundleUpdateNode {
           });
         }
         const { extractDir } = resolveExtractionDirectory();
-        const stagingDir = this.createDiffStagingDir(appVersion, bundleVersion);
+        const stagingDir = this.createVerificationStagingDir(
+          appVersion,
+          bundleVersion
+        );
         try {
           const shouldPromote = await this.reconstructDiffBundle({
             appVersion,
@@ -2081,7 +2085,10 @@ export class BundleUpdateNode {
       return;
     }
 
-    const stagingDir = this.createDiffStagingDir(appVersion, bundleVersion);
+    const stagingDir = this.createVerificationStagingDir(
+      appVersion,
+      bundleVersion
+    );
     try {
       const zip = new AdmZip(downloadedFile);
       const entries = this.validateAndGetZipEntries(zip, stagingDir, step);
@@ -2395,6 +2402,7 @@ export class BundleUpdateNode {
    */
   async pruneStaleAppVersionBundles(): Promise<number> {
     const currentAppV = this.options.appVersion();
+    if (currentAppV.trim() === '') return 0;
     // The active install — its dir must survive even if it somehow shared an
     // appVersion mismatch (defense in depth; it will normally match currentAppV).
     const activeBundleData = this.options.store.getUpdateBundleData();
