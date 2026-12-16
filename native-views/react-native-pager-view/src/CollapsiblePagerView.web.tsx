@@ -7,6 +7,7 @@ import { I18nManager, Platform, processColor, StyleSheet, View } from "react-nat
 import type * as ReactNative from "react-native";
 
 import { WebCollapsiblePagerPage } from "./WebCollapsiblePagerPage";
+import { resolveTabItemMinWidth, resolveTabLabelPadding } from "./nativeTabBarItemLayout";
 import type { WebCollapsiblePagerPageBridge } from "./WebCollapsiblePagerPage";
 
 export type OnPageScrollEventData = Readonly<{
@@ -2002,13 +2003,9 @@ export class CollapsiblePagerView extends React.PureComponent<
     const pill = variant === "pill";
     const reserveTextFaces = config.controlled && variant === "text";
     const itemPadding = style?.itemPaddingHorizontal ?? (variant === "text" ? 10 : pill ? 14 : 8);
-    const itemMinWidth = style?.itemMinWidth !== undefined && Number.isFinite(style.itemMinWidth) && style.itemMinWidth >= 0
-      ? style.itemMinWidth
-      : 44;
+    const itemMinWidth = resolveTabItemMinWidth(variant, style?.itemMinWidth);
     // Asymmetric vertical padding moves the centered label without moving the item.
-    const labelOffsetY = style?.labelOffsetY !== undefined && Number.isFinite(style.labelOffsetY) ? style.labelOffsetY : 0;
-    const labelShiftDown = Math.max(0, 2 * labelOffsetY);
-    const labelShiftUp = Math.max(0, -2 * labelOffsetY);
+    const { top: labelShiftDown, bottom: labelShiftUp } = resolveTabLabelPadding(style?.labelOffsetY);
     const cssColor = (value: ReactNative.ColorValue | undefined) => value === undefined ? "transparent" : String(value);
     for (const key of this.tabButtonRefs.keys()) {
       if (!config.items.some(item => item.key === key)) this.tabButtonRefs.delete(key);
