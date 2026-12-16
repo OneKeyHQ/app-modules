@@ -838,7 +838,6 @@ public final class JCoreTcpEngine {
                 }
             }
             String deviceId = JCoreStorage.getDeviceId(context);
-            String countryCode = JCoreStorage.getCountryCode(context);
 
             JCoreStorage.Registration registration;
             synchronized (this) {
@@ -859,7 +858,7 @@ public final class JCoreTcpEngine {
                 password,
                 appKey,
                 deviceId,
-                countryCode,
+                JCoreCountryCode.forLogin(context, romPlatformMask),
                 romPlatformMask
             );
             JCoreWireCodec.DecodedFrame loginFrame = sendRequestOnSocket(owner,
@@ -897,7 +896,7 @@ public final class JCoreTcpEngine {
                     password,
                     appKey,
                     deviceId,
-                    countryCode,
+                    JCoreCountryCode.forLogin(context, romPlatformMask),
                     romPlatformMask
                 );
                 loginFrame = sendRequestOnSocket(owner,

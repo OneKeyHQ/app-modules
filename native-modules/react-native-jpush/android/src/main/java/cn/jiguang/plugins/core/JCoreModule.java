@@ -4,7 +4,6 @@ package cn.jiguang.plugins.core;
 import android.app.Activity;
 import android.app.Application;
 import android.os.Bundle;
-import android.text.TextUtils;
 import android.util.Log;
 
 import com.facebook.react.bridge.Arguments;
@@ -65,10 +64,7 @@ public class JCoreModule extends ReactContextBaseJavaModule {
             return;
         }
         String code = readableMap.getString("code");
-        if (TextUtils.isEmpty(code)) {
-        } else {
-            JCoreInterface.setCountryCode(reactContext,code);
-        }
+        if (code != null) JCoreInterface.setCountryCode(reactContext, code);
     }
 
     @ReactMethod

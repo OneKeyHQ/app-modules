@@ -84,7 +84,7 @@ public abstract class JThirdPlatFormInterface {
         throws ReflectiveOperationException {
         if (context == null) return null;
         if (fcmPlugin == null) {
-            // This optional source module is linked only by Google hosts.
+            // Hosts can omit the FCM adapter independently of their build flavor.
             fcmPlugin = (JThirdPlatFormInterface) Class.forName(
                 "com.onekey.jpush.fcm.FcmPushManager"
             ).getDeclaredConstructor().newInstance();
@@ -121,7 +121,7 @@ public abstract class JThirdPlatFormInterface {
                         }
                         plugin.getToken(context);
                     } catch (ClassNotFoundException absentPlugin) {
-                        // Non-Google hosts intentionally do not include the optional plugin.
+                        // JPush TCP remains available without the optional adapter.
                     } catch (Exception | LinkageError unavailablePlugin) {
                         JLogger.w("FCM registration unavailable");
                     }
