@@ -449,9 +449,7 @@ class ReactNativeJpush : HybridReactNativeJpushSpec() {
 
   override fun setCountryCode(code: String) {
     val ctx = getAppContext()
-    if (code.isNotEmpty()) {
-      JCoreInterface.setCountryCode(ctx, code)
-    }
+    JCoreInterface.setCountryCode(ctx, code)
   }
 
   override fun enableAutoWakeup(enable: Boolean) {

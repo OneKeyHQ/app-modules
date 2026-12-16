@@ -74,6 +74,11 @@ public class Intent {
         return extras;
     }
 
+    public Bundle getBundleExtra(String name) {
+        Object value = extras.get(name);
+        return value instanceof Bundle ? (Bundle) value : null;
+    }
+
     public boolean hasExtra(String name) {
         return extras.containsKey(name);
     }

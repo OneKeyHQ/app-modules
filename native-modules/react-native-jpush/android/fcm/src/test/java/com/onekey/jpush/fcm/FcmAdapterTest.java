@@ -443,7 +443,7 @@ public class FcmAdapterTest {
         payload.putString("gcm.n.e", "1");
         payload.putString("gcm.n.title", "private_title");
         payload.putString("gcm.n.body", "private_body");
-        service.onMessageReceived(new RemoteMessage(payload));
+        service.handleIntent(new Intent("com.google.android.c2dm.intent.RECEIVE").putExtras(payload));
         assertEquals(1, arrived.size());
         assertEquals("private_title", arrived.get(0).notificationTitle);
         assertEquals("private_body", arrived.get(0).notificationContent);
@@ -1192,25 +1192,117 @@ public class FcmAdapterTest {
         assertEquals("other.notification.delegate", notifications.getNotificationDelegate());
     }
 
+    private Intent backgroundTap(Intent receive) {
+        setProcessImportance(ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE);
+        service.handleIntent(receive);
+        List<Notification> posted = Shadows.shadowOf(notifications).getAllNotifications();
+        assertEquals(1, posted.size());
+        assertTrue(arrived.isEmpty());
+        assertTrue(opened.isEmpty());
+        assertNotNull(posted.get(0).contentIntent);
+        return Shadows.shadowOf(posted.get(0).contentIntent).getSavedIntent();
+    }
+
     @Test
+    @Config(sdk = {28, 34})
     public void automaticFirebaseTapLaunchesHostAndKeepsCompressedMetadata() {
-        ActivityInfo activity = new ActivityInfo();
-        activity.packageName = context.getPackageName();
-        activity.name = context.getPackageName() + ".MainActivity";
-        activity.applicationInfo = new ApplicationInfo(context.getApplicationInfo());
-        ResolveInfo resolve = new ResolveInfo();
-        resolve.activityInfo = activity;
-        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(context.getPackageName());
-        Shadows.shadowOf(context.getPackageManager()).addResolveInfoForIntent(launcher, resolve);
-        Intent tap = new Intent(JPushInterface.ACTION_NOTIFICATION_OPENED)
+        installHostLauncher();
+        Intent receive = firebaseReceiveIntent("transport_id", true)
             .putExtra("JMessageExtra", compress("{\"msg_id\":\"cold_tap\",\"n_extras\":{\"route\":\"synthetic_route\"}}"));
+        receive.putExtra("route", "original_route");
+        Intent tap = backgroundTap(receive);
+        assertEquals(JPushInterface.ACTION_NOTIFICATION_OPENED, tap.getAction());
+        assertEquals(context.getPackageName(), tap.getPackage());
         Robolectric.buildActivity(JNotifyActivity.class, tap).create();
         assertEquals(1, opened.size());
         assertEquals("cold_tap", opened.get(0).msgId);
         Intent launched = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity();
         assertNotNull(launched);
-        assertEquals(activity.name, launched.getComponent().getClassName());
+        assertEquals(context.getPackageName() + ".MainActivity", launched.getComponent().getClassName());
+        assertEquals(receive.getStringExtra("JMessageExtra"), launched.getStringExtra("JMessageExtra"));
+        assertEquals("original_route", launched.getStringExtra("route"));
+        assertFalse(launched.hasExtra("google.message_id"));
+        assertFalse(launched.hasExtra("gcm.n.title"));
+        assertNull(Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity());
         assertTrue(opened.get(0).notificationExtras.contains("synthetic_route"));
+    }
+
+    @Test
+    public void automaticTapWithJPushActionFillsMissingId() {
+        installHostLauncher();
+        Intent tap = backgroundTap(firebaseReceiveIntent("transport_id", true)
+            .putExtra("gcm.n.click_action", JPushInterface.ACTION_NOTIFICATION_OPENED)
+            .putExtra("JMessageExtra", "{\"n_extras\":{\"route\":\"synthetic_route\"}}"));
+        Robolectric.buildActivity(JNotifyActivity.class, tap).create();
+        assertEquals(1, opened.size());
+        assertEquals("transport_id", opened.get(0).msgId);
+        Intent launched = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity();
+        assertNotNull(launched);
+        assertFalse(launched.hasExtra("JMessageExtra"));
+        assertTrue(opened.get(0).notificationExtras.contains("synthetic_route"));
+    }
+
+    @Test
+    public void automaticTapPreservesFlatDataAndOnlyOpensOnce() {
+        installHostLauncher();
+        Intent receive = firebaseReceiveIntent("flat_id", true);
+        receive.removeExtra("JMessageExtra");
+        receive.putExtra("mode", "synthetic_mode").putExtra("payload", "synthetic_payload");
+        Intent tap = backgroundTap(receive);
+        assertEquals(JPushInterface.ACTION_NOTIFICATION_OPENED, tap.getAction());
+        service.handleIntent(new Intent(receive));
+        assertEquals(1, Shadows.shadowOf(notifications).getAllNotifications().size());
+        Robolectric.buildActivity(JNotifyActivity.class, tap).create();
+        assertEquals(1, opened.size());
+        assertEquals("flat_id", opened.get(0).msgId);
+        assertTrue(opened.get(0).notificationExtras.contains("synthetic_mode"));
+        assertTrue(opened.get(0).notificationExtras.contains("synthetic_payload"));
+        assertEquals("private_title", opened.get(0).notificationTitle);
+        assertEquals("private_body", opened.get(0).notificationContent);
+        Intent launched = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity();
+        assertNotNull(launched);
+        assertEquals("synthetic_mode", launched.getStringExtra("mode"));
+        assertEquals("synthetic_payload", launched.getStringExtra("payload"));
+        assertFalse(launched.hasExtra("JMessageExtra"));
+        assertLogsExclude("private_title", "private_body", "synthetic_mode", "synthetic_payload");
+    }
+
+    @Test
+    public void firebaseKeepsExplicitHostActionAndLink() {
+        Intent action = backgroundTap(firebaseReceiveIntent("explicit", true)
+            .putExtra("gcm.n.click_action", "host.OPEN"));
+        assertEquals("host.OPEN", action.getAction());
+        notifications.cancelAll();
+        Intent link = backgroundTap(firebaseReceiveIntent("link", true)
+            .putExtra("gcm.n.link_android", "https://example.com/route"));
+        assertEquals(Intent.ACTION_VIEW, link.getAction());
+        assertEquals("https://example.com/route", link.getDataString());
+    }
+
+    @Test
+    public void defaultLauncherKeepsNotificationOnlyAndInvalidMessages() {
+        installHostLauncher();
+        Intent notification = firebaseReceiveIntent("notification_only", true);
+        notification.removeExtra("JMessageExtra");
+        assertEquals(Intent.ACTION_MAIN, backgroundTap(notification).getAction());
+        notifications.cancelAll();
+        Intent invalid = firebaseReceiveIntent("invalid", true).putExtra("JMessageExtra", "invalid");
+        assertEquals(Intent.ACTION_MAIN, backgroundTap(invalid).getAction());
+        notifications.cancelAll();
+        Intent missingId = firebaseReceiveIntent("missing", true).putExtra("JMessageExtra", "{}");
+        missingId.removeExtra("google.message_id");
+        assertEquals(Intent.ACTION_MAIN, backgroundTap(missingId).getAction());
+    }
+
+    @Test
+    public void automaticTapAfterConsentWithdrawalCannotOpenHost() {
+        installHostLauncher();
+        Intent tap = backgroundTap(firebaseReceiveIntent("withdrawn_tap", true));
+        assertEquals(JPushInterface.ACTION_NOTIFICATION_OPENED, tap.getAction());
+        JCoreStorage.setCollectionAuth(context, false);
+        Robolectric.buildActivity(JNotifyActivity.class, tap).create();
+        assertTrue(opened.isEmpty());
+        assertNull(Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity());
     }
 
     private static Bundle metadata(String json) {
