@@ -31,6 +31,18 @@ static void RNCNativeScrollerHomeVisualLog(NSString *phase, UIScrollView *scroll
 @end
 @implementation RNCNativeVerticalScrollView
 - (BOOL)touchesShouldCancelInContentView:(UIView *)view { return YES; }
+
+// A collapsible pager hosts its shared header inside the focused page's
+// scroller, above the content (negative y, under the top inset). When a text
+// field in that header becomes first responder, UIKit asks this scroller to
+// reveal it, and an offset above -contentInset.top pushes the whole page down.
+// The header's own visibility is owned by the pager, so only content rects
+// are scrolled into view.
+- (void)scrollRectToVisible:(CGRect)rect animated:(BOOL)animated
+{
+  if (CGRectGetMinY(rect) < 0) return;
+  [super scrollRectToVisible:rect animated:animated];
+}
 @end
 
 template <typename Event>
