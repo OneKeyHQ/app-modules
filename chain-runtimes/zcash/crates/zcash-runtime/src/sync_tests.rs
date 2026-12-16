@@ -15,7 +15,7 @@ use orchard::{
     },
     tree::MerkleHashOrchard,
 };
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use zcash_client_backend::data_api::{Account, AccountBirthday, AccountPurpose};
 use zcash_client_backend::proto::compact_formats::{
@@ -173,6 +173,7 @@ impl ChainBuilder {
                     .map(|k| {
                         k.to_unified_full_viewing_key()
                             .encode(&Network::TestNetwork)
+                            .unwrap()
                     })
                     .collect(),
                 sapling,
@@ -252,7 +253,7 @@ impl ChainBuilder {
                     .to_bytes()
                     .to_vec(),
                 ephemeral_key: ephemeral_key.0.to_vec(),
-                ciphertext: ciphertext[..52].to_vec(),
+                ciphertext: ciphertext.0[..52].to_vec(),
             },
             note.nullifier(&self.fvks[key]),
         )
@@ -397,7 +398,7 @@ impl ChainBuilder {
         self.receive(I, 2, 33_000);
         self.filler_to(40);
         // Complete Sapling's second shard with two unowned, valid outputs.
-        let sk = sapling::zip32::ExtendedSpendingKey::master(&[0xf6; 32]);
+        let sk = sapling::zip32::ExtendedSpendingKey::master(&[0xf6; 32]).unwrap();
         let outputs = (0..2)
             .map(|_| {
                 let note = sapling::Note::from_parts(
@@ -416,7 +417,7 @@ impl ChainBuilder {
                     ephemeral_key: sapling::note_encryption::SaplingDomain::epk_bytes(enc.epk())
                         .0
                         .to_vec(),
-                    ciphertext: enc.encrypt_note_plaintext()[..52].to_vec(),
+                    ciphertext: enc.encrypt_note_plaintext().0[..52].to_vec(),
                 }
             })
             .collect();

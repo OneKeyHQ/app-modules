@@ -1,0 +1,19 @@
+{
+  "cxxNamespace": ["reactnativeprivacychain"],
+  "ios": {
+    "iosModuleName": "ReactNativePrivacyChain"
+  },
+  "android": {
+    "androidNamespace": ["reactnativeprivacychain"],
+    "androidCxxLibName": "reactnativeprivacychain"
+  },
+  "autolinking": {
+    "ReactNativePrivacyChain": {
+      "all": {
+        "language": "c++",
+        "implementationClassName": "HybridPrivacyChain"
+      }
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}

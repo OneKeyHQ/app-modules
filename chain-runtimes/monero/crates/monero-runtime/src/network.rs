@@ -278,32 +278,70 @@ impl HttpTransport for FetchTransport {
     }
 }
 
-/// Native transport for local tests and diagnostics.
+/// Optional OS/user proxy URL injected by the native host.
+#[cfg(not(target_arch = "wasm32"))]
+static PROXY_URL: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+#[cfg(not(target_arch = "wasm32"))]
+static PROXY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_proxy_url(url: Option<String>) {
+    let normalized = url.filter(|u| !u.trim().is_empty());
+    if let Ok(mut guard) = PROXY_URL.write() {
+        if *guard != normalized {
+            *guard = normalized;
+            PROXY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_native_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_millis(u64::from(DEFAULT_TIMEOUT_MS)))
+        .pool_idle_timeout(std::time::Duration::from_secs(60));
+    let configured_proxy = PROXY_URL.read().ok().and_then(|g| g.clone());
+    if std::env::var_os("XMR_NATIVE_NO_PROXY").is_some() {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_url) = configured_proxy {
+        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder.build().unwrap_or_default()
+}
+
+/// Native transport for mobile, desktop, tests and diagnostics.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub struct NativeTransport {
     base_url: String,
-    client: reqwest::Client,
+    client: std::sync::Arc<std::sync::RwLock<(u64, reqwest::Client)>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl NativeTransport {
     pub fn new(base_url: &str) -> Self {
+        let gen = PROXY_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
-            client: {
-                let builder = reqwest::Client::builder().timeout(std::time::Duration::from_millis(
-                    u64::from(DEFAULT_TIMEOUT_MS),
-                ));
-                // reqwest uses the macOS system proxy by default; this rules it out.
-                let builder = if std::env::var_os("XMR_NATIVE_NO_PROXY").is_some() {
-                    builder.no_proxy()
-                } else {
-                    builder
-                };
-                builder.build().unwrap_or_default()
-            },
+            client: std::sync::Arc::new(std::sync::RwLock::new((gen, build_native_client()))),
         }
+    }
+
+    fn current_client(&self) -> reqwest::Client {
+        let target_gen = PROXY_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        if let Ok(guard) = self.client.read() {
+            if guard.0 == target_gen {
+                return guard.1.clone();
+            }
+        }
+        let rebuilt = build_native_client();
+        if let Ok(mut guard) = self.client.write() {
+            *guard = (target_gen, rebuilt.clone());
+        }
+        rebuilt
     }
 }
 
@@ -318,7 +356,7 @@ impl HttpTransport for NativeTransport {
     {
         let url = format!("{}/{}", self.base_url, route.trim_start_matches('/'));
         let content_type = content_type_for(route);
-        let client = self.client.clone();
+        let client = self.current_client();
         async move {
             let response = client
                 .post(&url)

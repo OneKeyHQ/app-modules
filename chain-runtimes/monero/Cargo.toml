@@ -21,9 +21,8 @@ monero-epee = { version = "0.2", default-features = false }
 # rusqlite without "bundled" (no libc sysroot on wasm32); sqlite-wasm-rs provides the symbols.
 rusqlite = { version = "0.37", default-features = false }
 sqlite-wasm-rs = "0.5"
-# OPFS sync-access VFS, patched with the Zcash runtime's patch (see
-# scripts/vendor-deps.sh): metadata I/O failures surface instead of passing.
-sqlite-wasm-vfs = { version = "0.2", path = "vendor/sqlite-wasm-vfs-0.2.0" }
+# Patched with the Zcash runtime's OPFS metadata I/O fix via [patch.crates-io] below.
+sqlite-wasm-vfs = "0.2"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,10 +38,12 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 js-sys = "0.3"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Request", "RequestInit", "Response", "Headers"] }
-# Native-only (diagnostics and integration tests), not shipped. Keep default
-# features: without them connections fail at the transport layer.
-reqwest = "0.12"
+# Native-only transport; uses rustls so iOS/Android/Desktop cross-compile without OpenSSL.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "charset", "gzip"] }
 futures-lite = "2"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # reqwest needs a Tokio reactor, so native integration tests need a runtime.
 tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+[patch.crates-io]
+sqlite-wasm-vfs = { path = "vendor/sqlite-wasm-vfs-0.2.0" }

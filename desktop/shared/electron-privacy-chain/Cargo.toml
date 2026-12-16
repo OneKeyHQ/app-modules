@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "electron-privacy-chain"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "=3.14.2", default-features = false, features = ["napi8", "dyn-symbols", "tokio_rt"] }
+napi-derive = "=3.6.12"
+privacy-chain-native-core = { path = "../../../chain-runtimes/native-ffi/crates/privacy-chain-native-core" }
+serde_json = "1.0"
+
+[build-dependencies]
+napi-build = "=2.6.0"
+
+# Native Desktop only needs the zcash_client_sqlite OneKey patch; pure-WASM patches stay in wasm workspaces.
+[patch.crates-io]
+zcash_client_sqlite = { path = "../../../chain-runtimes/zcash/vendor/zcash_client_sqlite-0.23.0" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+panic = "unwind"
+
+[profile.release.build-override]
+strip = "none"

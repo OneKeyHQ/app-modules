@@ -1,0 +1,10 @@
+# Android 15+ requires 16 KB ELF page alignment on arm64-v8a / x86_64 shared libraries.
+[target.aarch64-linux-android]
+rustflags = [
+  '-C', 'link-arg=-Wl,-z,max-page-size=16384',
+]
+
+[target.x86_64-linux-android]
+rustflags = [
+  '-C', 'link-arg=-Wl,-z,max-page-size=16384',
+]

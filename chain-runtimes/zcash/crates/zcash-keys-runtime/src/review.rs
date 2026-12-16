@@ -175,7 +175,7 @@ pub fn verify(pczt_bytes: &[u8], request: &ReviewRequest) -> Result<()> {
                     orchard::note_encryption::OrchardDomain::epk_bytes(encryptor.epk()).0,
                 )
             };
-            if ciphertext != output.encrypted_note().enc_ciphertext
+            if ciphertext.0 != output.encrypted_note().enc_ciphertext.0
                 || epk != output.encrypted_note().epk_bytes
             {
                 return Err(custom("outputCiphertext"));
@@ -241,9 +241,12 @@ mod tests {
         let other = test_keys::signing_keys(&[8; 32], 0).ufvk().unwrap();
         let other = UnifiedFullViewingKey::decode(&Network::MainNetwork, &other).unwrap();
         let receiver = other.orchard().unwrap().address_at(0u32, Scope::External);
-        let to_address =
-            keys::unified_address_with("main", &other.encode(&Network::MainNetwork), "orchard")
-                .unwrap();
+        let to_address = keys::unified_address_with(
+            "main",
+            &other.encode(&Network::MainNetwork).unwrap(),
+            "orchard",
+        )
+        .unwrap();
         let rho = orchard::note::Rho::from_bytes(&[1; 32]).unwrap();
         let rseed = (0u8..=255)
             .find_map(|byte| orchard::note::RandomSeed::from_bytes([byte; 32], &rho).into_option())
@@ -326,7 +329,7 @@ mod tests {
         }
         let built = builder
             .build_for_pczt(
-                rand::rngs::OsRng,
+                rand::rng(),
                 &FeeRule::non_standard(Zatoshis::const_from_u64(20_000)),
             )
             .unwrap();
@@ -552,10 +555,10 @@ mod tests {
                 );
                 let mut signer = Signer::new(unsigned).unwrap();
                 for index in 0..orchard_actions {
-                    let _ = signer.sign_orchard(index, &ask);
+                    let _ = signer.sign_orchard(rand::rng(), index, &ask);
                 }
                 for index in 0..ironwood_actions {
-                    let _ = signer.sign_ironwood(index, &ask);
+                    let _ = signer.sign_ironwood(rand::rng(), index, &ask);
                 }
                 assert_eq!(
                     verified_signatures(&bytes, &signer.finish()),
@@ -580,7 +583,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let ciphertext = ciphertext.unwrap();
+        let ciphertext = ciphertext.unwrap().0;
         let position = bytes
             .windows(ciphertext.len())
             .position(|part| part == ciphertext)

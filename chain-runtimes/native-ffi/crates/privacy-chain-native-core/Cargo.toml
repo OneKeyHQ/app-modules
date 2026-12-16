@@ -1,0 +1,30 @@
+[package]
+name = "privacy-chain-native-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Unified platform-agnostic native runtime core for OneKey Zcash and Monero"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+onekey-monero-runtime = { path = "../../../monero/crates/monero-runtime" }
+onekey-zcash-runtime = { path = "../../../zcash/crates/zcash-runtime", features = ["native-multicore"] }
+onekey-zcash-keys = { path = "../../../zcash/crates/zcash-keys-runtime" }
+onekey-zcash-send-policy = { path = "../../../zcash/crates/zcash-send-policy", features = ["process-global-switch"] }
+
+# Feature unification: build a single bundled SQLite 3 amalgamation shared by Monero and Zcash.
+rusqlite = { version = "0.37", features = ["bundled", "time", "array", "uuid", "hooks"] }
+zcash_protocol = "0.11"
+pczt = { version = "0.10.0", default-features = false }
+
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", default-features = false }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+libc = "0.2"

@@ -20,7 +20,7 @@ use zcash_client_backend::data_api::{
 };
 use zcash_client_backend::decrypt_transaction;
 use zcash_client_backend::proto::service;
-use zcash_client_backend::scanning::{scan_block, Nullifiers, ScanningKeys};
+use zcash_client_backend::scanning::{scan_block, ScanningKeyOps, ScanningKeys, SpendIdentifiers};
 use zcash_client_sqlite::AccountUuid;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::merkle_tree::HashSer;
@@ -578,7 +578,11 @@ async fn enhance_transactions(
         .get_unified_full_viewing_keys()
         .map_err(|error| db_err("enhancementKeys", error))?
         .into_iter()
-        .filter(|(_, key)| active.contains(key.encode(&params).as_str()))
+        .filter(|(_, key)| {
+            key.encode(&params)
+                .map(|encoded| active.contains(encoded.as_str()))
+                .unwrap_or(false)
+        })
         .collect::<HashMap<_, _>>();
     if keys.is_empty() {
         return Ok(0);
@@ -716,7 +720,8 @@ fn scan_blocks_inline<IvkTag>(
 where
     IvkTag: Copy + Hash + Eq + Send + 'static,
 {
-    let mut nullifiers = Nullifiers::unspent(db).map_err(|e| db_err("unspentNullifiers", e))?;
+    let mut spend_ids =
+        SpendIdentifiers::unspent(db).map_err(|e| db_err("unspentSpendIdentifiers", e))?;
 
     let mut prior = if from_height > BlockHeight::from(0) {
         db.block_metadata(from_height - 1)
@@ -725,12 +730,57 @@ where
         None
     };
 
+    let active_account_ids: HashSet<_> = scanning_keys
+        .orchard()
+        .values()
+        .map(|key| *key.account_id())
+        .chain(
+            scanning_keys
+                .ironwood()
+                .values()
+                .map(|key| *key.account_id()),
+        )
+        .chain(
+            scanning_keys
+                .sapling()
+                .values()
+                .map(|key| *key.account_id()),
+        )
+        .collect();
+    let transparent_receivers = db
+        .get_transparent_receiver_accounts()
+        .map_err(|e| db_err("transparentReceiverAccounts", e))?;
+
     let mut scanned_blocks = Vec::new();
     cache
         .with_blocks::<_, <Db as WalletRead>::Error>(Some(from_height), Some(limit), |block| {
-            let scanned = scan_block(params, block, scanning_keys, &nullifiers, prior.as_ref())
-                .map_err(ChainError::Scan)?;
-            nullifiers.update_with(&scanned);
+            let scanned = scan_block(
+                params,
+                block,
+                scanning_keys,
+                &spend_ids,
+                prior.as_ref(),
+                |address| {
+                    Ok::<_, <Db as WalletRead>::Error>(
+                        transparent_receivers
+                            .get(address)
+                            .copied()
+                            .filter(|(account_id, _)| active_account_ids.contains(account_id)),
+                    )
+                },
+            )
+            .map_err(|e| match e {
+                zcash_client_backend::scanning::ScanBlockError::Scan(e) => ChainError::Scan(e),
+                zcash_client_backend::scanning::ScanBlockError::AddressLookup(e) => {
+                    ChainError::Wallet(e)
+                }
+                other => ChainError::Wallet(
+                    zcash_client_sqlite::error::SqliteClientError::CorruptedData(format!(
+                        "{other:?}"
+                    )),
+                ),
+            })?;
+            spend_ids.update_with(&scanned);
             prior = Some(scanned.to_block_metadata());
             scanned_blocks.push(scanned);
             Ok(())
@@ -776,15 +826,18 @@ where
         .iter()
         .map(|encoded| {
             UnifiedFullViewingKey::decode(params, encoded)
-                .map(|ufvk| ufvk.encode(params))
-                .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))
+                .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))?
+                .encode(params)
+                .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(format!("{e:?}")))
         })
         .collect::<Result<HashSet<_>>>()?;
 
     let mut selected = Vec::with_capacity(requested.len());
     let mut matched = HashSet::with_capacity(requested.len());
     for (account_id, ufvk) in wallet_ufvks {
-        let canonical = ufvk.encode(params);
+        let canonical = ufvk
+            .encode(params)
+            .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(format!("{e:?}")))?;
         if requested.contains(&canonical) && matched.insert(canonical) {
             selected.push((account_id, orchard_only_ufvk(params, &ufvk)?));
         }
@@ -807,15 +860,19 @@ fn orchard_only_ufvk(
     params: &zcash_protocol::consensus::Network,
     ufvk: &UnifiedFullViewingKey,
 ) -> Result<UnifiedFullViewingKey> {
-    let encoded = ufvk.encode(params);
-    let (network, container) =
+    use zcash_address::unified::{Revision, Uitem};
+    let encoded = ufvk
+        .encode(params)
+        .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(format!("{e:?}")))?;
+    let (network, _, container) =
         Ufvk::decode(&encoded).map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))?;
     let orchard = container
         .items()
         .into_iter()
         .filter(|item| matches!(item, Fvk::Orchard(_)))
+        .map(Uitem::Data)
         .collect::<Vec<_>>();
-    let container = Ufvk::try_from_items(orchard)
+    let container = Ufvk::try_from_items(Revision::R0, orchard)
         .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))?;
     UnifiedFullViewingKey::decode(params, &container.encode(&network))
         .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))
@@ -1247,7 +1304,7 @@ mod tests {
             selected_ufvks_for(
                 &network,
                 HashMap::from([(10, active.clone()), (20, inactive)]),
-                &[active.encode(&network)],
+                &[active.encode(&network).unwrap()],
             )
             .expect("active UFVK is present in the wallet database"),
         );
@@ -1269,7 +1326,7 @@ mod tests {
     fn duplicate_active_ufvk_is_deduplicated() {
         let network = Network::TestNetwork;
         let ufvk = test_ufvk(&network, 3);
-        let encoded = ufvk.encode(&network);
+        let encoded = ufvk.encode(&network).unwrap();
         let keys = ScanningKeys::from_account_ufvks(
             selected_ufvks_for(
                 &network,
@@ -1300,7 +1357,7 @@ mod tests {
         assert!(ufvk.sapling().is_some());
         assert!(ufvk.orchard().is_some());
 
-        let encoded = ufvk.encode(&network);
+        let encoded = ufvk.encode(&network).unwrap();
         let selected =
             select_active_scanning_ufvks(&network, HashMap::from([(10, ufvk)]), &[encoded])
                 .expect("active UFVK is present in the wallet database");
@@ -1322,7 +1379,7 @@ mod tests {
             selected_ufvks_for(
                 &network,
                 HashMap::from([(10, active.clone()), (20, paused.clone())]),
-                &[active.encode(&network)],
+                &[active.encode(&network).unwrap()],
             )
             .expect("the active identity can advance the shared queue alone"),
         );
@@ -1362,7 +1419,7 @@ mod tests {
             selected_ufvks_for(
                 &network,
                 HashMap::from([(10, active), (20, paused.clone())]),
-                &[paused.encode(&network)],
+                &[paused.encode(&network).unwrap()],
             )
             .expect("the resumed identity is explicitly selected"),
         );

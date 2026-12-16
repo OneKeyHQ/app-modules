@@ -121,13 +121,13 @@ pub fn sign_pczt_with_account_keys(
     signed_any |= transparent_signed > 0;
 
     for index in 0..orchard_count {
-        match signer.sign_orchard(index, &ask) {
+        match signer.sign_orchard(rand::rng(), index, &ask) {
             Ok(()) => signed_any = true,
             Err(e) => last_err = Some(format!("orchard[{index}]: {e:?}")),
         }
     }
     for index in 0..ironwood_count {
-        match signer.sign_ironwood(index, &ask) {
+        match signer.sign_ironwood(rand::rng(), index, &ask) {
             Ok(()) => signed_any = true,
             Err(e) => last_err = Some(format!("ironwood[{index}]: {e:?}")),
         }

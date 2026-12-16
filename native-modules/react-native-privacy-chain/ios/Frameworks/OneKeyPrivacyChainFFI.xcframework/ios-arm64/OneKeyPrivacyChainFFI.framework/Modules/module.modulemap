@@ -1,0 +1,5 @@
+framework module OneKeyPrivacyChainFFI {
+  umbrella header "privacy_chain_ffi.h"
+  export *
+  module * { export * }
+}

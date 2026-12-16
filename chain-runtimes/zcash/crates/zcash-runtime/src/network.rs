@@ -27,7 +27,7 @@ pub fn set_request_handler(handler: Option<js_sys::Function>) {
 pub type Transport = tonic_web_wasm_client::Client;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub type Transport = tonic::transport::Channel;
+pub type Transport = crate::native_grpc_web::GrpcWebClient;
 
 pub type LightClient = CompactTxStreamerClient<Transport>;
 
@@ -104,28 +104,38 @@ pub fn connect(base_url: &str) -> Result<LightClient> {
     ))
 }
 
-/// Native connect. Unlike wasm this actually opens the connection, hence async.
+/// Configures an optional OS/user proxy URL for native gRPC-Web requests.
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn connect_native(base_url: &str) -> Result<LightClient> {
+pub fn set_proxy_url(url: Option<String>) {
+    crate::native_grpc_web::set_proxy_url(url);
+}
+
+/// Native gRPC-Web connect (synchronous, mirrors wasm32).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn connect(base_url: &str) -> Result<LightClient> {
     if base_url.is_empty() {
         return Err(RuntimeError::with(
             ErrorCode::LightwalletdNotConfigured,
             json!({ "reason": "emptyUrl" }),
         ));
     }
-    // https endpoints need explicit TLS; tonic 0.14 does not enable root certs by default.
-    let mut endpoint = tonic::transport::Channel::from_shared(base_url.to_owned())
-        .map_err(|e| net_err("parseEndpoint", e))?;
-    if base_url.starts_with("https://") {
-        endpoint = endpoint
-            .tls_config(tonic::transport::ClientTlsConfig::new().with_webpki_roots())
-            .map_err(|e| net_err("tlsConfig", e))?;
+    let is_local_http = base_url.starts_with("http://127.0.0.1")
+        || base_url.starts_with("http://localhost");
+    if !base_url.starts_with("https://") && !is_local_http {
+        return Err(RuntimeError::with(
+            ErrorCode::LightwalletdNotConfigured,
+            json!({ "reason": "httpsRequired" }),
+        ));
     }
-    let channel = endpoint
-        .connect()
-        .await
-        .map_err(|e| net_err("connect", e))?;
-    Ok(CompactTxStreamerClient::new(channel))
+    Ok(CompactTxStreamerClient::new(
+        crate::native_grpc_web::GrpcWebClient::new(base_url.trim_end_matches('/').to_owned()),
+    ))
+}
+
+/// Kept for compatibility with existing native integration tests.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn connect_native(base_url: &str) -> Result<LightClient> {
+    connect(base_url)
 }
 
 pub async fn chain_tip(client: &mut LightClient) -> Result<u32> {

@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Share the ZIP-2009 fee switch process-wide via an atomic so multi-threaded
+# native runtimes (dedicated chain actor + Rayon compute pool + caller thread)
+# always observe host overrides consistently.
+process-global-switch = []
+
 [dependencies]
 zcash_primitives.workspace = true
 zcash_protocol.workspace = true

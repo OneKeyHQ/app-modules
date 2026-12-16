@@ -153,8 +153,23 @@ pub fn with_read_conn<T>(f: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> 
 /// stays larger until the next one, so it never fails the caller.
 pub fn reclaim_storage(max_pages: u32) {
     if let Some(name) = DB_NAME.with(|c| c.borrow().clone()) {
-        let _ = crate::storage::open_connection(&name)
-            .and_then(|conn| crate::storage::reclaim_free_pages(&conn, max_pages));
+        let _ = crate::storage::open_connection(&name).and_then(|conn| {
+            let res = crate::storage::reclaim_free_pages(&conn, max_pages);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::storage::checkpoint_truncate(&conn);
+            res
+        });
+    }
+}
+
+/// Runs a WAL truncate checkpoint on the currently open native database so
+/// deleted sensitive rows are purged from both `.db` and `-wal`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn checkpoint_open_db() {
+    if let Some(name) = DB_NAME.with(|c| c.borrow().clone()) {
+        if let Ok(conn) = crate::storage::open_connection(&name) {
+            crate::storage::checkpoint_truncate(&conn);
+        }
     }
 }
 
@@ -242,4 +257,16 @@ pub fn close() -> Result<()> {
     bump_generation();
     bump_client_generation();
     Ok(())
+}
+
+/// Unconditionally clears thread-local session state after cancelling in-flight native actor tasks.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn force_reset() {
+    BUSY.with(|b| b.set(false));
+    DB.with(|c| *c.borrow_mut() = None);
+    CLIENT.with(|c| *c.borrow_mut() = None);
+    DB_NAME.with(|c| *c.borrow_mut() = None);
+    CLIENT_CHAIN.with(|c| *c.borrow_mut() = None);
+    bump_generation();
+    bump_client_generation();
 }

@@ -1,0 +1,11 @@
+.DS_Store
+build/
+.cxx
+.gradle
+local.properties
+node_modules/
+lib/
+ios/generated
+android/generated
+nitrogen/
+.turbo/

@@ -83,18 +83,19 @@ pub async fn import_ufvk(
 }
 
 fn missing_checkpoint_height(error: &SqliteClientError) -> Option<u32> {
-    let SqliteClientError::CorruptedData(message) = error else {
-        return None;
-    };
-    [
-        "the Sapling note commitment tree retains checkpoints both above and below height ",
-        "the Orchard note commitment tree retains checkpoints both above and below height ",
-        "the Ironwood note commitment tree retains checkpoints both above and below height ",
-    ]
-    .iter()
-    .find_map(|prefix| message.strip_prefix(prefix))
-    .and_then(|rest| rest.split_once(',').map(|(height, _)| height))
-    .and_then(|height| height.parse().ok())
+    match error {
+        SqliteClientError::DivergedCheckpoints { height, .. } => Some(u32::from(*height)),
+        SqliteClientError::CorruptedData(message) => [
+            "the Sapling note commitment tree retains checkpoints both above and below height ",
+            "the Orchard note commitment tree retains checkpoints both above and below height ",
+            "the Ironwood note commitment tree retains checkpoints both above and below height ",
+        ]
+        .iter()
+        .find_map(|prefix| message.strip_prefix(prefix))
+        .and_then(|rest| rest.split_once(',').map(|(height, _)| height))
+        .and_then(|height| height.parse().ok()),
+        _ => None,
+    }
 }
 
 pub(crate) fn import_with_checkpoint(
@@ -505,9 +506,13 @@ pub fn account_by_ufvk(db: &Db, ufvk_str: &str) -> Result<String> {
     let params = *db.params();
     let target = UnifiedFullViewingKey::decode(&params, ufvk_str)
         .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))?
-        .encode(&params);
+        .encode(&params)
+        .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(format!("{e:?}")))?;
     find_account(db, |acct| {
-        acct.ufvk().map(|k| k.encode(&params)).as_deref() == Some(target.as_str())
+        acct.ufvk()
+            .and_then(|k| k.encode(&params).ok())
+            .as_deref()
+            == Some(target.as_str())
     })
 }
 

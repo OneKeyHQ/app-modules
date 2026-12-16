@@ -9,10 +9,15 @@ description = "OneKey Zcash Runtime: a thin wasm binding over librustzcash"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Parallel Halo2/Orchard proving via rayon; enabled on native mobile/desktop, never on wasm32.
+native-multicore = ["zcash_primitives/multicore"]
+
 [dependencies]
 onekey-zcash-send-policy.workspace = true
-incrementalmerkletree = "0.8.2"
-shardtree = "=0.7.1"
+incrementalmerkletree = "0.9"
+shardtree = "0.8"
 blake2b_simd.workspace = true
 zcash_client_backend.workspace = true
 zcash_client_sqlite.workspace = true
@@ -22,12 +27,12 @@ zcash_primitives.workspace = true
 transparent.workspace = true
 zcash_address.workspace = true
 zip321.workspace = true
-zip32 = "0.2"
+zip32 = "0.3"
 pczt.workspace = true
 # circuit: Orchard and Ironwood proving. This is the main WASM size cost.
 orchard = { workspace = true, features = ["circuit"] }
 # Trial-decrypts PCZT outputs to tell real change from randomized fabricated outputs.
-zcash_note_encryption = "0.4"
+zcash_note_encryption = "0.5"
 
 rusqlite.workspace = true
 serde.workspace = true
@@ -46,16 +51,22 @@ futures-util.workspace = true
 sapling.workspace = true
 uuid.workspace = true
 
-# Native only: tonic transport, to reproduce browser issues under a debugger.
+# Native only: streaming gRPC-Web transport over reqwest (rustls + HTTP/2 + OS proxy).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tonic = { workspace = true, features = ["transport", "tls-ring", "tls-webpki-roots"] }
 tokio = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "stream", "charset", "gzip"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+tower-service = "0.3"
+base64 = "0.22"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio.workspace = true
 # Only for building a signed PCZT fixture in the combine_pczt tests; must track
 # the version `transparent`/`pczt` use or the key types will not unify.
-secp256k1 = { version = "0.29", features = ["alloc"], default-features = false }
+secp256k1 = { version = "0.33", features = ["alloc"], default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 sqlite-wasm-rs.workspace = true

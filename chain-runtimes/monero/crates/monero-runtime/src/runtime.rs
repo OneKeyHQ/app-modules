@@ -158,6 +158,27 @@ pub fn close() -> Result<()> {
     Ok(())
 }
 
+/// Unconditionally clears thread-local session state after cancelling in-flight native actor tasks.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn force_reset() {
+    BUSY.with(|b| b.set(false));
+    DB.with(|c| *c.borrow_mut() = None);
+    DB_NAME.with(|c| *c.borrow_mut() = None);
+    bump_generation();
+    clear_daemon();
+}
+
+/// Runs a WAL truncate checkpoint on the currently open native database so
+/// deleted sensitive rows are purged from both `.db` and `-wal`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn checkpoint_open_db() {
+    DB.with(|c| {
+        if let Some(db) = c.borrow().as_ref() {
+            crate::storage::checkpoint_truncate(db.conn());
+        }
+    });
+}
+
 /// Borrows the database for a synchronous operation.
 pub fn with_db<T>(f: impl FnOnce(&mut Db) -> Result<T>) -> Result<T> {
     let _guard = BusyGuard::acquire("walletOperation")?;

@@ -1,6 +1,9 @@
 //! Shared transaction policy for the wallet runtime, stateless signer and host UI.
 
+#[cfg(not(feature = "process-global-switch"))]
 use std::cell::Cell;
+#[cfg(feature = "process-global-switch")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zcash_primitives::transaction::fees::zip317::{self, FeeRule};
 use zcash_protocol::{
@@ -66,20 +69,50 @@ impl Default for Zip2009Switch {
     }
 }
 
+#[cfg(not(feature = "process-global-switch"))]
 thread_local! {
-    // Runtime-wide, like the node URL, so every fee use, vendored ones included,
-    // agrees.
+    // Runtime-wide in single-threaded WASM (and thread-isolated for parallel unit tests),
+    // so every fee use, vendored ones included, agrees.
     static ZIP2009: Cell<Zip2009Switch> =
         const { Cell::new(Zip2009Switch::At(ZIP2009_MAINNET_HEIGHT)) };
 }
 
+#[cfg(feature = "process-global-switch")]
+const ZIP2009_DISABLED_SENTINEL: u64 = u64::MAX;
+
+#[cfg(feature = "process-global-switch")]
+static ZIP2009_GLOBAL: AtomicU64 = AtomicU64::new(ZIP2009_MAINNET_HEIGHT as u64);
+
 /// Sets the switch every later fee in this runtime uses.
 pub fn set_zip2009_switch(switch: Zip2009Switch) {
-    ZIP2009.with(|cell| cell.set(switch));
+    #[cfg(feature = "process-global-switch")]
+    {
+        let encoded = match switch {
+            Zip2009Switch::At(height) => u64::from(height),
+            Zip2009Switch::Disabled => ZIP2009_DISABLED_SENTINEL,
+        };
+        ZIP2009_GLOBAL.store(encoded, Ordering::SeqCst);
+    }
+    #[cfg(not(feature = "process-global-switch"))]
+    {
+        ZIP2009.with(|cell| cell.set(switch));
+    }
 }
 
 pub fn zip2009_switch() -> Zip2009Switch {
-    ZIP2009.with(Cell::get)
+    #[cfg(feature = "process-global-switch")]
+    {
+        let raw = ZIP2009_GLOBAL.load(Ordering::SeqCst);
+        if raw == ZIP2009_DISABLED_SENTINEL {
+            Zip2009Switch::Disabled
+        } else {
+            Zip2009Switch::At(u32::try_from(raw).unwrap_or(u32::MAX))
+        }
+    }
+    #[cfg(not(feature = "process-global-switch"))]
+    {
+        ZIP2009.with(Cell::get)
+    }
 }
 
 /// Test networks always price at the ZIP 2009 fee.

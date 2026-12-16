@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/privacy-chain-native-core",
+  "crates/privacy-chain-c-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.89"
+
+# Native targets only need the zcash_client_sqlite OneKey patch (fee policy & paused scan floor);
+# pure-WASM patches (sqlite-wasm-vfs, tonic-web-wasm-client) stay isolated in the wasm workspaces.
+[patch.crates-io]
+zcash_client_sqlite = { path = "../zcash/vendor/zcash_client_sqlite-0.23.0" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

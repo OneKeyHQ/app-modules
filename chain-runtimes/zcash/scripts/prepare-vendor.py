@@ -71,14 +71,19 @@ def prepare(offline, root=None):
         if hashlib.sha256(archive.read_bytes()).hexdigest() != entry["sha256"]:
             raise RuntimeError(f"Cached archive checksum mismatch: {identity}")
 
+        patch_files = entry.get("patches")
+        if patch_files is None:
+            patch_files = [entry["patch"]]
+
         with tempfile.TemporaryDirectory(prefix="prepare-", dir=vendor) as temporary:
             extract_crate(archive, temporary, identity)
             source = Path(temporary) / identity
-            subprocess.run(
-                ["patch", "--batch", "--forward", "-F", "0", "-p1", "-i", str(root / "patches" / entry["patch"])],
-                cwd=source,
-                check=True,
-            )
+            for patch_file in patch_files:
+                subprocess.run(
+                    ["patch", "--batch", "--forward", "-F", "0", "-p1", "-i", str(root / "patches" / patch_file)],
+                    cwd=source,
+                    check=True,
+                )
             destination = vendor / identity
             if destination.exists():
                 if file_hashes(source) != file_hashes(destination):

@@ -1,0 +1,16 @@
+[package]
+name = "privacy-chain-c-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "C-ABI FFI surface for OneKey mobile (iOS XCFramework / Android .so) Nitro bridge"
+
+[lib]
+name = "onekey_privacy_chain_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+privacy-chain-native-core = { path = "../privacy-chain-native-core" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }

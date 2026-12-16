@@ -49,6 +49,19 @@ class VendorTests(unittest.TestCase):
         vendor.prepare(offline=True)
         self.assertEqual((self.root / "vendor/fixture-1.0.0/src/lib.rs").read_text(), "after\n")
 
+    def test_applies_ordered_multi_patch_list(self):
+        (self.root / "patches/second.patch").write_text(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-after\n+final\n"
+        )
+        (self.root / "patches/manifest.json").write_text(json.dumps([{
+            "name": "fixture",
+            "version": "1.0.0",
+            "patches": ["change.patch", "second.patch"],
+            "sha256": hashlib.sha256(self.archive.read_bytes()).hexdigest(),
+        }]))
+        vendor.prepare(offline=True)
+        self.assertEqual((self.root / "vendor/fixture-1.0.0/src/lib.rs").read_text(), "final\n")
+
     def test_refuses_drift_without_overwriting_existing_sources(self):
         vendor.prepare(offline=True)
         source = self.root / "vendor/fixture-1.0.0/src/lib.rs"

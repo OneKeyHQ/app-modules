@@ -1,0 +1,44 @@
+{
+  "name": "@onekeyfe/electron-privacy-chain",
+  "version": "44.0.2-alpha.1",
+  "private": true,
+  "description": "Native Rust privacy chain runtime (Zcash + Monero) for Electron via napi-rs with cross-platform prebuilds",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "prebuilds/**"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.cjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OneKeyHQ/app-modules.git",
+    "directory": "desktop/shared/electron-privacy-chain"
+  },
+  "bugs": {
+    "url": "https://github.com/OneKeyHQ/app-modules/issues"
+  },
+  "homepage": "https://github.com/OneKeyHQ/app-modules/tree/main/desktop/shared/electron-privacy-chain",
+  "keywords": [
+    "electron",
+    "napi-rs",
+    "zcash",
+    "monero",
+    "privacy-chain"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.17.0"
+  }
+}

@@ -1,0 +1,8 @@
+_onekey_pc_configure
+_onekey_pc_invoke_async
+_onekey_pc_invoke_sync
+_onekey_pc_cancel_all
+_onekey_pc_reset_runtime
+_onekey_pc_set_power_policy
+_onekey_pc_memory_warning
+_onekey_pc_free_result

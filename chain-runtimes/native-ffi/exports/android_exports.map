@@ -1,0 +1,13 @@
+{
+  global:
+    onekey_pc_configure;
+    onekey_pc_invoke_async;
+    onekey_pc_invoke_sync;
+    onekey_pc_cancel_all;
+    onekey_pc_reset_runtime;
+    onekey_pc_set_power_policy;
+    onekey_pc_memory_warning;
+    onekey_pc_free_result;
+  local:
+    *;
+};
