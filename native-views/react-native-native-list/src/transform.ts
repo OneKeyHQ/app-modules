@@ -1201,6 +1201,17 @@ function mergeRowPatch(
     ) {
       changes.priceSegments = null;
     }
+    if (
+      !previous.tableColumns &&
+      previous.webTable !== undefined &&
+      changes.webTable === undefined &&
+      ['price', 'priceSegments', 'change'].some((field) => field in changes)
+    ) {
+      fail(
+        `patches[${index}].changes.webTable`,
+        'table quote changes require visible table cells'
+      );
+    }
   }
 
   if (previous.type === 'identity' || previous.type === 'market') {

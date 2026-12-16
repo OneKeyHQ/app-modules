@@ -1131,8 +1131,11 @@ snapshot-owned ownership fields (`key`, `type`, `sectionKey`, `groupId`,
 images and empty segment arrays normalize to `null` in patches. Updating
 `market.price` without `priceSegments` clears stale `priceSegments`; updating
 `subtitle` or `subtitleSegments` clears the other representation unless both
-are supplied; replacing or clearing `activity.description` clears an unstated
-`descriptionActionStart`; changing `tableColumns` geometry requires a full
+are supplied; replacing or clearing `activity.description` without restating
+`descriptionActionStart` clears it; patching scalar `market` quote fields
+(`price`, `priceSegments`, `change`) on a row with `webTable` (and no
+`tableColumns`) must also update or explicitly clear `webTable` so visible
+cells stay consistent; changing `tableColumns` geometry requires a full
 snapshot.
 
 Patch batches coalesce repeated updates per `key` in order and isolate invalid

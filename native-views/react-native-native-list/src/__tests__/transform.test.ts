@@ -530,6 +530,62 @@ describe('patches and patch planner', () => {
     }
   });
 
+  it('requires webTable updates or explicit removal when patching scalar market quotes', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const market: MarketRow = {
+        type: 'market',
+        key: 'btc',
+        variant: 'token',
+        title: 'BTC',
+        price: '$90,000',
+        change: { text: '+1%', tone: 'positive' },
+        leading: { kind: 'token', fallbackText: 'B' },
+        webTable: {
+          columns: [{ key: 'price', width: 100 }],
+          cells: [
+            { key: 'price', kind: 'text', primary: [{ text: '$90,000' }] },
+          ],
+        },
+      };
+      const initial = ownNativeSnapshot(transformSnapshot(linear([market])));
+
+      const rejected = applyOwnedNativePatches(initial, [
+        { type: 'market', key: 'btc', changes: { price: '$91,000' } },
+      ]);
+      expect(rejected.patches).toHaveLength(0);
+      expect((rejected.snapshot.rows[0] as MarketRow).price).toBe('$90,000');
+
+      const updatedTable = {
+        columns: [{ key: 'price', width: 100 }],
+        cells: [{ key: 'price', kind: 'text', primary: [{ text: '$91,000' }] }],
+      } as const;
+      const accepted = applyOwnedNativePatches(initial, [
+        {
+          type: 'market',
+          key: 'btc',
+          changes: { price: '$91,000', webTable: updatedTable },
+        },
+      ]);
+      expect(accepted.patches).toHaveLength(1);
+      expect((accepted.snapshot.rows[0] as MarketRow).webTable).toEqual(
+        updatedTable
+      );
+
+      const cleared = applyOwnedNativePatches(initial, [
+        {
+          type: 'market',
+          key: 'btc',
+          changes: { price: '$92,000', webTable: null },
+        },
+      ]);
+      expect(cleared.patches).toHaveLength(1);
+      expect((cleared.snapshot.rows[0] as MarketRow).webTable).toBeUndefined();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('plans value-only patches and preserves backwards-compatible aliases', () => {
     const before = transformSnapshot(
       linear([baseIdentity('btc', { subtitle: '$90,000' })])
