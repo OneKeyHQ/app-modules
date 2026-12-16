@@ -136,6 +136,61 @@ class CollapsiblePagerTabReservationTest : InstrumentationTestCase() {
     }
   }
 
+  fun testUnderlineTabsHonorItemMinWidthAndLabelOffset() {
+    val context = instrumentation.targetContext
+    val activity = instrumentation.startActivitySync(
+      Intent(context, CollapsiblePagerHitTestActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+    ) as CollapsiblePagerHitTestActivity
+    val density = context.resources.displayMetrics.density
+    fun dp(value: Int) = (value * density).roundToInt()
+    try {
+      instrumentation.runOnMainSync {
+        val tab = CollapsiblePagerNativeTabBarView(context)
+        activity.setContentView(tab)
+        fun layout() {
+          tab.measure(View.MeasureSpec.makeMeasureSpec(dp(320), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(28), View.MeasureSpec.EXACTLY))
+          tab.layout(0, 0, dp(320), dp(28))
+        }
+        tab.updateItemsJSON("""[{"key":"chart","title":"Chart"},{"key":"info","title":"Info"}]""")
+        tab.updateStyle(28.0, "underline", 20.0, 0.0, 24.0, 12.0, null, 2.0, 0.0)
+        tab.updateColors(Color.TRANSPARENT, Color.BLACK, Color.GRAY, Color.BLACK)
+        val row = tab.getChildAt(0) as HorizontalScrollView
+        val content = row.getChildAt(0) as ViewGroup
+        fun buttons() = (0 until content.childCount).map(content::getChildAt).filterIsInstance<TextView>()
+
+        // Defaults: short labels sit in 44dp items and stay vertically centered.
+        tab.updateConfigJSON("""{"itemPaddingHorizontal":0}""")
+        layout()
+        assertEquals(2, buttons().size)
+        assertTrue(kotlin.math.abs(buttons()[1].width - dp(44)) <= 1)
+        assertEquals(0, buttons()[1].paddingTop)
+        assertEquals(0, buttons()[1].paddingBottom)
+
+        // A zero minimum sizes each item to its label; the offset lifts only
+        // the label through asymmetric padding.
+        tab.updateConfigJSON("""{"itemPaddingHorizontal":0,"itemMinWidth":0,"labelOffsetY":-4}""")
+        layout()
+        val info = buttons()[1]
+        val infoWidth = kotlin.math.ceil(info.paint.measureText("Info").toDouble()).toInt()
+        assertTrue(infoWidth < dp(44))
+        assertTrue("info width ${info.width} vs $infoWidth", kotlin.math.abs(info.width - infoWidth) <= 1)
+        assertEquals(dp(28), info.height)
+        assertEquals(0, info.paddingTop)
+        assertEquals(dp(8), info.paddingBottom)
+
+        // Invalid values fall back to the defaults.
+        tab.updateConfigJSON("""{"itemPaddingHorizontal":0,"itemMinWidth":-1}""")
+        layout()
+        assertTrue(kotlin.math.abs(buttons()[1].width - dp(44)) <= 1)
+        assertEquals(0, buttons()[1].paddingBottom)
+      }
+    } finally {
+      instrumentation.runOnMainSync { activity.finish() }
+    }
+  }
+
   fun testTabViewportToolbarHitAndResetInBothDirections() {
     val context = instrumentation.targetContext
     assertTrue(context.applicationInfo.flags and ApplicationInfo.FLAG_SUPPORTS_RTL != 0)
