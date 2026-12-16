@@ -376,6 +376,17 @@ RN 0.86's TextInput registry, while native owns drag-to-dismiss. The RN-private
 registry dependency and keyboard behavior need validation on RN upgrades.
 Arbitrary custom refresh components are not supported.
 
+On iOS the scroller ignores `scrollRectToVisible:animated:` for rects above
+its content (negative y). That is where a collapsible pager attaches its shared
+header, and the header's visibility belongs to the pager
+(`scrollHeaderBy`/`scrollHeaderToOffset`). Before this rule, focusing a text
+input in the shared header let UIKit reveal it by setting an offset past
+`-contentInset.top`, which pushed the header and page down by about a keyboard
+height. Content rects (y >= 0) still scroll into view as before. Acceptance:
+`RNCNativeScrollerTests` `testSharedHeaderRectsDoNotScrollPastTheTopInset`, and
+on the iOS simulator the Perps Pro amount input keeps the page offset when it
+takes focus.
+
 Native views, gestures, insets and refresh controllers belong to the UI thread.
 React content layout remains Fabric-owned. Layout-size updates may cross the
 bridge when dimensions change; native scrolling and header coordination MUST NOT
