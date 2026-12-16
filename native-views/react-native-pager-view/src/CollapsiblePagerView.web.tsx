@@ -8,6 +8,7 @@ import { I18nManager, Platform, processColor, StyleSheet, View } from "react-nat
 import type * as ReactNative from "react-native";
 
 import { getPagerScrollContent, WebCollapsiblePagerPage } from "./WebCollapsiblePagerPage";
+import { resolveTabItemMinWidth, resolveTabLabelPadding } from "./nativeTabBarItemLayout";
 import type { WebCollapsiblePagerPageBridge } from "./WebCollapsiblePagerPage";
 
 export type OnPageScrollEventData = Readonly<{
@@ -152,6 +153,14 @@ const timelineStyle = (element: HTMLElement) =>
     scrollTimelineAxis: string;
   };
 
+// Layout height without ancestor transforms. A modal that is still scaling in
+// reports a scaled rect, and the header slot kept that height.
+function untransformedHeight(element: HTMLElement) {
+  const rect = element.getBoundingClientRect();
+  const scale = element.offsetWidth > 0 ? rect.width / element.offsetWidth : 1;
+  return Math.max(0, scale > 0 ? rect.height / scale : rect.height);
+}
+
 function scrollElementTo(element: HTMLElement, options: ScrollToOptions) {
   // RN Web decorates ScrollView nodes with a React Native scrollTo signature.
   const scrollTo: (options: ScrollToOptions) => void =
@@ -224,6 +233,7 @@ export class CollapsiblePagerView extends React.PureComponent<
     x: number;
     y: number;
     lastY: number;
+    vertical: boolean;
   } | null = null;
   private touchStartX: number | null = null;
   private touchStartY: number | null = null;
@@ -331,6 +341,7 @@ export class CollapsiblePagerView extends React.PureComponent<
         this.forceUpdate();
       }
     }
+    this.measureChrome();
     this.scheduleScrollConfiguration();
     this.syncFallbackHeader();
     this.notifyMountedPagesChanged();
@@ -499,10 +510,10 @@ export class CollapsiblePagerView extends React.PureComponent<
     const header = this.headerContent;
     const sticky = this.stickyContent;
     const nextHeader = header?.isConnected
-      ? Math.max(0, header.getBoundingClientRect().height)
+      ? untransformedHeight(header)
       : 0;
     const nextSticky = sticky?.isConnected
-      ? Math.max(0, sticky.getBoundingClientRect().height)
+      ? untransformedHeight(sticky)
       : 0;
     const headerChanged =
       this.measuredHeaderHeight !== nextHeader ||
@@ -1275,6 +1286,7 @@ export class CollapsiblePagerView extends React.PureComponent<
             x: touch.clientX,
             y: touch.clientY,
             lastY: touch.clientY,
+            vertical: false,
           }
         : null;
   };
@@ -1293,14 +1305,24 @@ export class CollapsiblePagerView extends React.PureComponent<
     }
     const delta = pending.lastY - touch.clientY;
     pending.lastY = touch.clientY;
+    const sticky = this.usesStickyScrollChrome;
     if (
-      Math.abs(touch.clientY - pending.y) < 8 ||
-      Math.abs(touch.clientX - pending.x) >= Math.abs(touch.clientY - pending.y)
+      !pending.vertical &&
+      (Math.abs(touch.clientY - pending.y) < 8 ||
+        Math.abs(touch.clientX - pending.x) >= Math.abs(touch.clientY - pending.y))
     )
       return;
-    const sticky = this.usesStickyScrollChrome;
-    if (this.nestedScrollConsumes(pending.target, delta, sticky ? pending.owner : this.root)) return;
+    pending.vertical = sticky;
+    if (
+      this.nestedScrollConsumes(pending.target, delta, sticky ? pending.owner : this.root)
+    )
+      return;
     if (sticky) {
+      const owner = pending.owner;
+      const maxTop = Math.max(0, owner.scrollHeight - owner.clientHeight);
+      const top = Math.min(Math.max(0, owner.scrollTop), maxTop);
+      const canScroll = delta < 0 ? top > 0 : delta > 0 && top < maxTop;
+      if (!canScroll || owner.hasAttribute("data-native-list-scroll-locked")) return;
       this.overlayTouch = null;
       this.takeOverVerticalScroll();
     } else {
@@ -1425,8 +1447,7 @@ export class CollapsiblePagerView extends React.PureComponent<
       this.bodyAlignment = null;
   }
 
-  private configureActiveScrollElement = () => {
-    this.configureFrame = null;
+  private configureActiveScrollElement() {
     if (this.props.externalScrollHost !== undefined) {
       this.restoreConfiguredScrollElement();
       this.scrollChromeHost?.remove();
@@ -1537,7 +1558,7 @@ export class CollapsiblePagerView extends React.PureComponent<
     this.syncFallbackHeader();
     this.pageBridges.get(this.pages().map(pageKey)[this.state.selectedPage])?.requestMeasure();
     this.restoreScrollPosition();
-  };
+  }
 
   private syncFallbackHeader = () => {
     if (this.usesStickyScrollChrome || this.cssTimelineSupported || this.props.externalScrollHost !== undefined) return;
@@ -1551,29 +1572,29 @@ export class CollapsiblePagerView extends React.PureComponent<
     if (this.stickySlot) this.stickySlot.style.transform = transform;
   };
 
+  private activePageNeedsInsets() {
+    if (this.props.externalScrollHost !== undefined) return false;
+    const element = this.pageScrollElement(this.state.selectedPage);
+    if (!element?.isConnected) return false;
+    if (this.configuredScrollElement?.element !== element) return true;
+    const style = timelineStyle(element);
+    return (
+      style.getPropertyValue(PAGER_HEADER_INSET) !== `${this.headerHeight}px` ||
+      style.getPropertyValue(PAGER_STICKY_INSET) !== `${this.stickyHeaderHeight}px`
+    );
+  }
+
   private scheduleScrollConfiguration() {
     if (this.disposed) return;
-    const owner = this.usesStickyScrollChrome
-      ? this.pageScrollElement(this.state.selectedPage)
-      : undefined;
-    // Attach and size shared chrome before the new owner paints.
-    if (owner && (
-      this.configuredScrollElement?.element !== owner ||
-      owner.style.getPropertyValue(PAGER_HEADER_INSET) !== `${this.headerHeight}px` ||
-      owner.style.getPropertyValue(PAGER_STICKY_INSET) !== `${this.stickyHeaderHeight}px`
-    )) {
-      if (this.configureFrame !== null) cancelAnimationFrame(this.configureFrame);
+    const canSchedule = typeof requestAnimationFrame === "function";
+    if (!canSchedule || this.activePageNeedsInsets())
       this.configureActiveScrollElement();
-      return;
-    }
-    if (this.configureFrame !== null) return;
-    if (typeof requestAnimationFrame === "function") {
-      this.configureFrame = requestAnimationFrame(
-        this.configureActiveScrollElement
-      );
-    } else {
+    if (!canSchedule || this.configureFrame !== null) return;
+    // A nested NativeList can install its viewport after the layout commit.
+    this.configureFrame = requestAnimationFrame(() => {
+      this.configureFrame = null;
       this.configureActiveScrollElement();
-    }
+    });
   }
 
   private takeOverVerticalScroll = () => {
@@ -1632,7 +1653,7 @@ export class CollapsiblePagerView extends React.PureComponent<
     const C = Math.min(Math.max(0, this.sharedHeaderOffset), D);
     const expectedQ = C + (C === D ? this.pageOffsets.get(key) ?? 0 : 0);
     this.bodyAlignment = { element: scrollElement, key };
-    scrollElement.scrollTop = expectedQ;
+    if (scrollElement.scrollTop !== expectedQ) scrollElement.scrollTop = expectedQ;
     this.syncFallbackHeader();
   }
 
@@ -1676,22 +1697,18 @@ export class CollapsiblePagerView extends React.PureComponent<
         this.scheduleScrollConfiguration();
         const restore = () => {
           if (
+            this.props.externalScrollHost !== undefined ||
             this.selectionRestoreToken !== selectionToken ||
             this.state.selectedPage !== position ||
             this.pages().map(pageKey)[position] !== expectedKey ||
-            !this.pageScrollElement(position)?.isConnected
+            !this.pageScrollElement(position)?.isConnected ||
+            this.routeTarget?.key === expectedKey
           )
             return;
-          this.configureActiveScrollElement();
-          if (
-            this.selectionRestoreToken !== selectionToken ||
-            this.routeTarget?.key === expectedKey
-          ) {
-            return;
-          }
           this.restorePageOffset(position);
         };
-        if (this.usesStickyScrollChrome) restore();
+        // Restore before paint and retry once after layout settles.
+        restore();
         if (typeof requestAnimationFrame === "function") {
           requestAnimationFrame(restore);
         } else {
@@ -2074,6 +2091,9 @@ export class CollapsiblePagerView extends React.PureComponent<
     const pill = variant === "pill";
     const reserveTextFaces = config.controlled && variant === "text";
     const itemPadding = style?.itemPaddingHorizontal ?? (variant === "text" ? 10 : pill ? 14 : 8);
+    const itemMinWidth = resolveTabItemMinWidth(variant, style?.itemMinWidth);
+    // Asymmetric vertical padding moves the centered label without moving the item.
+    const { top: labelShiftDown, bottom: labelShiftUp } = resolveTabLabelPadding(style?.labelOffsetY);
     const cssColor = (value: ReactNative.ColorValue | undefined) => value === undefined ? "transparent" : String(value);
     for (const key of this.tabButtonRefs.keys()) {
       if (!config.items.some(item => item.key === key)) this.tabButtonRefs.delete(key);
@@ -2105,7 +2125,7 @@ export class CollapsiblePagerView extends React.PureComponent<
             key: item.key, role: "tab", type: "button", className: "ok-pager-tab", "aria-selected": selected,
             ref: this.tabButtonRef(item.key),
             "aria-label": item.accessibilityLabel ?? item.title, "data-testid": item.testID,
-            style: { padding: `6px ${itemPadding}px`, minWidth: 44, height: (style?.height ?? 44) - 2 * (style?.contentPaddingVertical ?? 0),
+            style: { padding: `${6 + labelShiftDown}px ${itemPadding}px ${6 + labelShiftUp}px`, minWidth: itemMinWidth, height: (style?.height ?? 44) - 2 * (style?.contentPaddingVertical ?? 0),
               fontSize: style?.fontSize ?? (variant === "text" ? 18 : 16),
               fontWeight: variant === "text" && fontSelected ? 600 : 500,
               fontFamily: reserveTextFaces ? style?.fontFamily : fontSelected ? style?.activeFontFamily ?? style?.fontFamily : style?.fontFamily,

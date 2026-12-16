@@ -1,9 +1,9 @@
 import type { ActivityRow, NativeListSnapshot } from '../models';
 import {
   applyOwnedNativePatches,
-  validatePatches,
-  validateSnapshot,
-} from '../validation';
+  transformPatches,
+  transformSnapshot,
+} from '../transform';
 
 const row: ActivityRow = {
   type: 'activity',
@@ -20,12 +20,12 @@ const snapshot = (value: ActivityRow): NativeListSnapshot => ({
 
 test('legacy amounts remain valid and rich lines preserve explicit segments', () => {
   expect(() =>
-    validateSnapshot(
+    transformSnapshot(
       snapshot({ ...row, primaryAmount: '+1 ETH', secondaryAmount: '$2' })
     )
   ).not.toThrow();
   expect(() =>
-    validateSnapshot(
+    transformSnapshot(
       snapshot({
         ...row,
         presentation: 'table',
@@ -48,84 +48,11 @@ test('legacy amounts remain valid and rich lines preserve explicit segments', ()
   ).not.toThrow();
 });
 
-test('rich amount limit is 32 without silent truncation', () => {
-  const amounts = Array.from({ length: 32 }, (_, index) => ({
-    key: String(index),
-    text: '1 token',
-  }));
-  expect(() => validateSnapshot(snapshot({ ...row, amounts }))).not.toThrow();
-  expect(() =>
-    validateSnapshot(
-      snapshot({
-        ...row,
-        amounts: [...amounts, { key: 'overflow', text: '1 token' }],
-      })
-    )
-  ).toThrow(/32/);
-});
-
-test('duplicate amount identity is rejected for snapshot and patch', () => {
-  const amounts = [
-    { key: 'same', text: '1' },
-    { key: 'same', text: '2' },
-  ];
-  expect(() => validateSnapshot(snapshot({ ...row, amounts }))).toThrow(
-    /duplicate amount/
-  );
-  expect(() =>
-    validatePatches([{ type: 'activity', key: row.key, changes: { amounts } }])
-  ).toThrow(/duplicate amount/);
-});
-
-test('activity badges have bounded unique identities', () => {
-  const badges = Array.from({ length: 4 }, (_, index) => ({
-    key: String(index),
-    text: 'Status',
-  }));
-  expect(() => validateSnapshot(snapshot({ ...row, badges }))).not.toThrow();
-  expect(() =>
-    validateSnapshot(
-      snapshot({ ...row, badges: [...badges, { key: 'extra', text: 'Extra' }] })
-    )
-  ).toThrow(/badges/);
-  expect(() =>
-    validateSnapshot(snapshot({ ...row, badges: [badges[0]!, badges[0]!] }))
-  ).toThrow(/duplicate badge/);
-});
-
-test('rich data fields are not style keys; activity accepts titleBadgeGap', () => {
-  for (const key of [
-    'amounts',
-    'badges',
-    'presentation',
-    'fee',
-    'descriptionActionKey',
-  ]) {
-    expect(() =>
-      validateSnapshot(
-        snapshot({
-          ...row,
-          style: { [key]: { fontSize: 12 } },
-        } as unknown as ActivityRow)
-      )
-    ).toThrow(/is not a style key/);
-  }
-  expect(() =>
-    validateSnapshot(snapshot({ ...row, style: { titleBadgeGap: 6 } }))
-  ).not.toThrow();
-  expect(() =>
-    validateSnapshot({
-      ...snapshot(row),
-      rows: [
-        {
-          type: 'sectionHeader',
-          key: 'header',
-          title: 'Today',
-          style: { titleLoading: { fontSize: 12 } },
-        } as unknown as ActivityRow,
-      ],
-    })
-  ).toThrow(/is not a style key/);
+test('activity accepts style.titleBadgeGap and preserves rich fields', () => {
+  const accepted = transformSnapshot(
+    snapshot({ ...row, style: { titleBadgeGap: 6 } })
+  ).rows[0] as ActivityRow;
+  expect(accepted.style).toEqual({ titleBadgeGap: 6 });
 });
 
 describe('descriptionActionStart', () => {
@@ -143,13 +70,13 @@ describe('descriptionActionStart', () => {
   test('accepts an offset anywhere in the description, both ends included', () => {
     for (const descriptionActionStart of [0, 8, labelled.description!.length])
       expect(() =>
-        validateSnapshot(snapshot({ ...labelled, descriptionActionStart }))
+        transformSnapshot(snapshot({ ...labelled, descriptionActionStart }))
       ).not.toThrow();
     // UTF-16 code units, as `String.prototype.length` counts them.
     const prefix = '🕘 08:48 • ';
     expect(prefix.length).toBe(11);
     expect(() =>
-      validateSnapshot(
+      transformSnapshot(
         snapshot({
           ...labelled,
           description: `${prefix}Router`,
@@ -157,27 +84,6 @@ describe('descriptionActionStart', () => {
         })
       )
     ).not.toThrow();
-  });
-
-  test('rejects an offset that is not an integer inside the description', () => {
-    for (const descriptionActionStart of [
-      -1,
-      1.5,
-      '8',
-      labelled.description!.length + 1,
-    ])
-      expect(() =>
-        validateSnapshot(
-          snapshot({ ...labelled, descriptionActionStart } as ActivityRow)
-        )
-      ).toThrow(/descriptionActionStart/);
-    // Without a description there is nothing to offset into.
-    expect(() =>
-      validateSnapshot(snapshot({ ...row, descriptionActionStart: 1 }))
-    ).toThrow(/descriptionActionStart/);
-    expect(() =>
-      validatePatches(patch({ descriptionActionStart: -1 }))
-    ).toThrow(/descriptionActionStart/);
   });
 
   test('a patch that replaces the description resets an offset it does not restate', () => {
@@ -228,35 +134,42 @@ describe('descriptionActionStart', () => {
     expect(cleared.snapshot.rows[0]).not.toHaveProperty(
       'descriptionActionStart'
     );
-
-    // The merged row is checked: this offset is past the current description.
-    expect(() =>
-      applyOwnedNativePatches(initial, patch({ descriptionActionStart: 40 }))
-    ).toThrow(/descriptionActionStart/);
   });
 
-  test('production ignores a malformed offset instead of forwarding it', () => {
-    const environment = globalThis as typeof globalThis & { __DEV__: boolean };
-    const original = environment.__DEV__;
-    environment.__DEV__ = false;
-    try {
-      for (const descriptionActionStart of [-1, 1.5, '8']) {
-        const [accepted] = validateSnapshot(
-          snapshot({ ...labelled, descriptionActionStart } as ActivityRow)
-        ).rows;
-        expect(accepted).toMatchObject({ description: labelled.description });
-        expect(accepted).not.toHaveProperty('descriptionActionStart');
+  test.each([true, false])(
+    'drops malformed offsets consistently in development=%s',
+    (development) => {
+      const environment = globalThis as typeof globalThis & {
+        __DEV__: boolean;
+      };
+      const original = environment.__DEV__;
+      environment.__DEV__ = development;
+      try {
+        for (const descriptionActionStart of [-1, 1.5, '8']) {
+          const [accepted] = transformSnapshot(
+            snapshot({ ...labelled, descriptionActionStart } as ActivityRow)
+          ).rows;
+          expect(accepted).toMatchObject({ description: labelled.description });
+          expect(accepted).not.toHaveProperty('descriptionActionStart');
+        }
+        // Without a description there is nothing to offset into.
+        expect(
+          transformSnapshot(snapshot({ ...row, descriptionActionStart: 1 }))
+            .rows[0]
+        ).not.toHaveProperty('descriptionActionStart');
+        expect(
+          transformSnapshot(
+            snapshot({ ...labelled, descriptionActionStart: 8 })
+          ).rows[0]
+        ).toMatchObject({ descriptionActionStart: 8 });
+        expect(
+          transformPatches(
+            patch({ title: 'Swap', descriptionActionStart: -1 })
+          )[0]?.changes
+        ).toEqual({ title: 'Swap' });
+      } finally {
+        environment.__DEV__ = original;
       }
-      expect(
-        validateSnapshot(snapshot({ ...labelled, descriptionActionStart: 8 }))
-          .rows[0]
-      ).toMatchObject({ descriptionActionStart: 8 });
-      expect(
-        validatePatches(patch({ title: 'Swap', descriptionActionStart: -1 }))[0]
-          ?.changes
-      ).toEqual({ title: 'Swap' });
-    } finally {
-      environment.__DEV__ = original;
     }
-  });
+  );
 });

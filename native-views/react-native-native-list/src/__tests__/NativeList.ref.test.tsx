@@ -5,7 +5,7 @@ import type { NativeListRef } from '../NativeList.types';
 import type { NativeListSnapshot, RowPatch } from '../models';
 import { configureNativeListFonts } from '../fonts';
 import { ScrollEdgeEffect } from '../ScrollEdgeEffect';
-import { applyRowPatches } from '../validation';
+import { applyRowPatches } from '../transform';
 
 const mockNativeMethods = {
   applySnapshot: jest.fn(),

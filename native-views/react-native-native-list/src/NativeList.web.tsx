@@ -25,8 +25,8 @@ import {
   applyRowPatches,
   containNativeListInput,
   emptyNativeListSnapshot,
-  validateSnapshot,
-} from './validation';
+  transformSnapshot,
+} from './transform';
 import {
   NativeListWebEngine,
   type NativeListWebCallbacks,
@@ -143,7 +143,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
     let freshlyValidatedSnapshot: NativeListSnapshot | undefined;
     const preparedSnapshot = useMemo(() => {
       const prepared = containNativeListInput(() =>
-        validateSnapshot(inputSnapshot)
+        transformSnapshot(inputSnapshot)
       );
       // eslint-disable-next-line react-hooks/exhaustive-deps -- The value is intentionally render-local.
       freshlyValidatedSnapshot = prepared;
@@ -175,7 +175,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
           : next;
       const validated = validatedInThisRender
         ? normalized
-        : validateSnapshot(normalized);
+        : transformSnapshot(normalized);
       // Preserve an already normalized fallback's identity across rerenders.
       return emptySlot && validated.layout.contentPaddingBottom !== 0
         ? {

@@ -192,8 +192,14 @@ function createMarketRow(
         image.style.height = '100%';
         if (borderColor) {
           image.style.borderRadius = '0';
+          // The image fills the content box inside the 1px border, so it is
+          // clipped to that box with the concentric inner radius. An outset
+          // clip cannot reach past the image's own box and left circular
+          // logos with four flat sides.
           image.style.clipPath =
-            'inset(-1px round ' + String(layoutStyle.imageCornerRadius) + 'px)';
+            'inset(0 round ' +
+            String(Math.max(0, layoutStyle.imageCornerRadius - 1)) +
+            'px)';
         }
         image.style.objectFit =
           style?.image?.contentFit === 'center'
@@ -255,9 +261,8 @@ function createMarketRow(
       markActionAnchorSource(element, 'marketBadge', slot);
     }
     setData(element, 'tone', badge.tone);
-    element.style.color =
-      badge.textColor ??
-      (badge.tone === 'success'
+    const toneColor =
+      badge.tone === 'success'
         ? 'var(--nl-positive)'
         : badge.tone === 'danger'
         ? 'var(--nl-negative)'
@@ -265,12 +270,19 @@ function createMarketRow(
         ? 'var(--nl-info)'
         : badge.tone === 'warning'
         ? 'var(--nl-primary)'
-        : '');
+        : '';
+    const trimmedIconName = badge.iconName?.trim();
+    const isIconOnly = Boolean((badge.icon || trimmedIconName) && !badge.text);
+    element.style.color = isIconOnly
+      ? badge.tintColor ?? badge.textColor ?? toneColor
+      : badge.textColor ?? toneColor;
     element.style.background =
-      badge.backgroundColor ??
-      ((badge.icon || badge.iconName) && !badge.text ? 'transparent' : '');
-    if ((badge.icon || badge.iconName) && !badge.text) {
+      badge.backgroundColor ?? (isIconOnly ? 'transparent' : '');
+    if (isIconOnly) {
       element.style.padding = '0';
+      if (trimmedIconName && !badge.backgroundColor) {
+        element.style.borderRadius = '0';
+      }
     }
     if (badge.style) {
       applyTextStyleToSlot(element, badge.style);
@@ -279,8 +291,12 @@ function createMarketRow(
       if (badge.style.horizontalPadding !== undefined && badge.text)
         element.style.paddingInline = `${badge.style.horizontalPadding}px`;
     }
-    if (badge.accessibilityLabel)
+    if (badge.accessibilityLabel) {
       element.setAttribute('aria-label', badge.accessibilityLabel);
+      if (!badge.actionKey && isIconOnly) {
+        element.setAttribute('role', 'img');
+      }
+    }
     if (badge.icon) {
       const icon = primitives.thumbnail(badge.icon);
       if (icon) {
@@ -289,13 +305,40 @@ function createMarketRow(
         element.prepend(icon);
       }
     }
-    if (badge.iconName === 'verified') {
+    if (trimmedIconName) {
+      const isVerified = trimmedIconName === 'verified';
+      const resolvedName = isVerified ? 'BadgeVerifiedSolid' : trimmedIconName;
+      const iconSize =
+        badge.iconSize ?? (isVerified ? 16 : badge.style?.height ?? 16);
       const icon = createElement(
         document,
         'span',
         'ok-native-list-market-badge-icon'
       );
-      primitives.icon(icon, 'BadgeVerifiedSolid');
+      if (badge.tintColor) {
+        icon.style.color = badge.tintColor;
+      }
+      primitives.icon(icon, resolvedName);
+      const svg = icon.querySelector<SVGSVGElement>('svg');
+      if (svg && (!isVerified || badge.iconSize !== undefined)) {
+        svg.setAttribute('width', String(iconSize));
+        svg.setAttribute('height', String(iconSize));
+        svg.style.width = `${iconSize}px`;
+        svg.style.height = `${iconSize}px`;
+        svg.style.flex = `0 0 ${iconSize}px`;
+      }
+      if (isIconOnly) {
+        if (!isVerified || badge.iconSize !== undefined) {
+          const boxHeight = Math.max(badge.style?.height ?? iconSize, iconSize);
+          element.style.width = `${iconSize}px`;
+          element.style.height = `${boxHeight}px`;
+        }
+      } else {
+        const currentHeight = badge.style?.height ?? 18;
+        if (iconSize > currentHeight) {
+          element.style.height = `${iconSize}px`;
+        }
+      }
       element.prepend(icon);
     }
     titleLine.appendChild(element);

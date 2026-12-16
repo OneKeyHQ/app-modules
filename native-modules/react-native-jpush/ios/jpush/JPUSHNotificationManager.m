@@ -38,14 +38,13 @@
 
 - (void)registerTypes:(NSUInteger)types categories:(NSSet *)categories {
     UNUserNotificationCenter *center = [self safeNotificationCenter];
-    if (center == nil) {
-        return;
-    }
-    if (types != 0 || center.delegate == nil) {
-        center.delegate = self;
-    }
-    if (categories.count > 0) {
-        [center setNotificationCategories:categories];
+    if (center != nil) {
+        if (types != 0 || center.delegate == nil) {
+            center.delegate = self;
+        }
+        if (categories.count > 0) {
+            [center setNotificationCategories:categories];
+        }
     }
 
     UNAuthorizationOptions options = UNAuthorizationOptionNone;
@@ -74,6 +73,33 @@
     }
 
     if (options == UNAuthorizationOptionNone) {
+#if __has_include(<UIKit/UIKit.h>)
+        // Match legacy JPush SDK behavior for entity.types = 0: register with
+        // APNs immediately without prompting for alert permissions. Invoke
+        // synchronously when already on main so a subsequent Travel Mode
+        // unregisterForRemoteNotifications() call in didFinishLaunching wins.
+        if ([NSBundle mainBundle].bundleIdentifier.length > 0) {
+            if ([NSThread isMainThread]) {
+                [[UIApplication sharedApplication] registerForRemoteNotifications];
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[UIApplication sharedApplication] registerForRemoteNotifications];
+                });
+            }
+        }
+#endif
+        __weak typeof(self) weakSelf = self;
+        [self getAuthorizationStatus:^(JPAuthorizationStatus status) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if ([strongSelf.registerDelegate respondsToSelector:@selector(jpushNotificationAuthorization:withInfo:)]) {
+                [strongSelf.registerDelegate jpushNotificationAuthorization:status
+                                                                   withInfo:@{@"type": @(types)}];
+            }
+        }];
+        return;
+    }
+
+    if (center == nil) {
         return;
     }
 

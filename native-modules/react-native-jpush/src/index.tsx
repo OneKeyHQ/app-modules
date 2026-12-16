@@ -291,6 +291,20 @@ export class JCore {
     getLegacyJCoreModule()?.setAuth?.(Boolean(auth));
   }
 
+  static supportsCountryCodeReset(): boolean {
+    if (Platform.OS !== 'android') {
+      return false;
+    }
+    try {
+      return (
+        getLegacyJCoreModule()?.getConstants?.()?.supportsCountryCodeReset ===
+        true
+      );
+    } catch {
+      return false;
+    }
+  }
+
   static setCountryCode(params: { code: string }): void {
     if (!params || typeof params.code !== 'string') {
       return;

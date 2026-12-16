@@ -212,6 +212,10 @@ export type IdentityRowStyle = TemplateBoxStyle<'identity'> &
   Readonly<{
     leadingContentMaxWidthRatio?: number;
     trailingDirection?: 'horizontal' | 'vertical';
+    /** Web-only inset before the row's first slot, for a row nested under another. */
+    leadingInset?: number;
+    /** Web-only size of the row's leading action glyph, for one smaller than a list icon. */
+    leadingActionSize?: number;
     title?: NativeListTextStyle;
     subtitle?: NativeListTextStyle;
     tertiary?: NativeListTextStyle;
@@ -320,8 +324,12 @@ export type SystemRowStyle = TemplateBoxStyle<'system'> &
 export type MarketBadgeModel = Readonly<{
   key: string;
   text?: string;
-  /** Finite native glyph set; currently only the community verified mark. */
-  iconName?: 'verified';
+  /** Icon name from the host icon registry, or the legacy `'verified'` alias. */
+  iconName?: string;
+  /** Optional tint color (#RRGGBB or #RRGGBBAA) for `iconName`; falls back to `textColor`, then `tone`. */
+  tintColor?: string;
+  /** Optional square icon size in logical units (1...64) for `iconName`. */
+  iconSize?: number;
   icon?: ImageSource;
   tone?: 'neutral' | 'info' | 'success' | 'warning' | 'danger';
   textColor?: string;
@@ -386,6 +394,10 @@ type VisualWithImage = Readonly<{
   image?: ImageSource;
   fallbackText?: string;
   fallbackTextColor?: string;
+  /** font size of a letter fallback (e.g. a token symbol's first letter). */
+  fallbackTextSize?: number;
+  /** Web-only background behind a letter fallback; defaults to theme.imageFallbackBackground. */
+  fallbackTextBackgroundColor?: string;
   backgroundColor?: string;
   shape?: 'circle' | 'rounded' | 'square';
   cornerIcon?: Readonly<{
@@ -449,6 +461,8 @@ export type TrailingAccessory =
       label: string;
       actionKey: string;
       disabled?: boolean;
+      /** Web-only help anchor; the consumer owns tooltip content. */
+      hoverActionKey?: string;
       testID?: string;
       accessibilityLabel?: string;
       textColor?: string;
@@ -492,7 +506,14 @@ export type TrailingAccessory =
       accessibilityLabel?: string;
     }>
   | Readonly<{ kind: 'spinner' }>
-  | Readonly<{ kind: 'progress'; value: number }>;
+  | Readonly<{ kind: 'progress'; value: number }>
+  /** Display-only 12/16 medium chip with 2/8 padding and radius 4; colors default to strongBackground / secondaryText. */
+  | Readonly<{
+      kind: 'badge';
+      text: string;
+      textColor?: string;
+      backgroundColor?: string;
+    }>;
 
 export type FooterAction = Readonly<{
   key: string;
@@ -621,6 +642,11 @@ export type IdentityRow = ContentRowBase &
       hoverActionKey?: string;
     }>;
     subtitle?: string;
+    /** Web-only. Takes the place of `subtitle` while the row is under the pointer; its images follow the text as one overlapping group. */
+    hoverSubtitle?: Readonly<{
+      text: string;
+      images?: readonly ImageSource[];
+    }>;
     tertiary?: string;
     tertiaryTone?: 'secondary' | 'info';
     titleLines?: 1 | 2;
@@ -841,6 +867,8 @@ export type WebMarketTableCell = Readonly<{ key: string }> &
           | 'key'
           | 'text'
           | 'iconName'
+          | 'tintColor'
+          | 'iconSize'
           | 'icon'
           | 'textColor'
           | 'backgroundColor'
@@ -1139,6 +1167,15 @@ export type NativeListListStyle = Readonly<{
    * rail or media tiles.
    */
   groupCornerRadius?: number;
+  /**
+   * Outline drawn around each `groupId` card, `0…4` logical units: side edges
+   * on every member, the top edge on `first`/`single` and the bottom edge on
+   * `last`/`single`. Omitted or `0` draws no outline. A row's own
+   * `style.container.borderWidth` takes precedence.
+   */
+  groupBorderWidth?: number;
+  /** Group outline color, `#RRGGBB` or `#RRGGBBAA`; defaults to the `separator` theme token. */
+  groupBorderColor?: string;
 }>;
 
 export type NativeListSnapshot = Readonly<{

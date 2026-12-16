@@ -22,9 +22,11 @@ export {
   planNativeListPatches,
   serializePatches,
   serializeSnapshot,
+  transformPatches,
+  transformSnapshot,
   validatePatches,
   validateSnapshot,
-} from './validation';
+} from './transform';
 export {
   checkboxStateForKeys,
   checkboxStateForSection,

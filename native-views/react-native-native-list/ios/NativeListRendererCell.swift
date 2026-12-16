@@ -46,6 +46,9 @@ class NativeListRendererCell: NativeListRowHost {
   }
   private let separator = UIView()
   private let fullWidthBackground = CALayer()
+  /// `listStyle.groupBorderWidth` outline segment for this card member.
+  private let groupBorderLayer = CAShapeLayer()
+  private var groupBorder: (position: String, width: CGFloat, radius: CGFloat)?
   private var contentPosition: NSLayoutConstraint?
   private var rootConstraints: [NSLayoutConstraint] = []
   private var item: NativeListItem?
@@ -243,6 +246,30 @@ class NativeListRendererCell: NativeListRowHost {
       UIColor(
         nativeListHex: container.string("borderColor"), fallback: defaultBorderColor(theme)
       ).cgColor
+    let groupBorderWidth = CGFloat(listStyle?.double("groupBorderWidth", default: 0) ?? 0)
+    if groupBorderWidth > 0, ["first", "middle", "last", "single"].contains(position),
+      container["borderWidth"] == nil
+    {
+      let separatorColor = theme?.string("separator", default: "#E0E0E0") ?? "#E0E0E0"
+      groupBorderLayer.fillColor = UIColor.clear.cgColor
+      groupBorderLayer.strokeColor =
+        UIColor(
+          nativeListHex: listStyle?.string("groupBorderColor", default: separatorColor)
+            ?? separatorColor,
+          fallback: .lightGray
+        ).cgColor
+      groupBorderLayer.lineWidth = groupBorderWidth
+      // Above the template's opaque subviews, like Web's pseudo-element.
+      groupBorderLayer.zPosition = 1000
+      if groupBorderLayer.superlayer !== contentView.layer {
+        contentView.layer.addSublayer(groupBorderLayer)
+      }
+      groupBorder = (position, groupBorderWidth, restingCornerRadius)
+      setNeedsLayout()
+    } else {
+      groupBorder = nil
+      groupBorderLayer.removeFromSuperlayer()
+    }
     if item.data.bool("backgroundFullWidth"),
       let fill = rowFill as? String
     {
@@ -260,6 +287,15 @@ class NativeListRendererCell: NativeListRowHost {
   }
   override func layoutSubviews() {
     super.layoutSubviews()
+    if let groupBorder {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      groupBorderLayer.frame = contentView.bounds
+      groupBorderLayer.path = Self.groupBorderPath(
+        contentView.bounds, position: groupBorder.position, width: groupBorder.width,
+        radius: groupBorder.radius)
+      CATransaction.commit()
+    }
     fullWidthBackground.frame = CGRect(
       x: -frame.minX, y: 0, width: superview?.bounds.width ?? bounds.width, height: bounds.height)
     let inset = CGFloat(
@@ -281,7 +317,55 @@ class NativeListRendererCell: NativeListRowHost {
     boundInputs = nil
     recycleContent()
     fullWidthBackground.removeFromSuperlayer()
+    groupBorder = nil
+    groupBorderLayer.removeFromSuperlayer()
     isHighlighted = false
+  }
+
+  /// One card member's outline: both sides, plus the top on `first`/`single` and the
+  /// bottom on `last`/`single`. The stroke is inset by half its width so the cell's
+  /// rounded mask never clips it.
+  private static func groupBorderPath(
+    _ bounds: CGRect, position: String, width: CGFloat, radius: CGFloat
+  ) -> CGPath {
+    let inset = bounds.insetBy(dx: width / 2, dy: width / 2)
+    let r = max(0, min(radius - width / 2, min(inset.width, inset.height) / 2))
+    if position == "single" { return UIBezierPath(roundedRect: inset, cornerRadius: r).cgPath }
+    let path = UIBezierPath()
+    let minX = inset.minX
+    let maxX = inset.maxX
+    switch position {
+    case "first":
+      let top = inset.minY
+      path.move(to: CGPoint(x: minX, y: bounds.maxY))
+      path.addLine(to: CGPoint(x: minX, y: top + r))
+      path.addArc(
+        withCenter: CGPoint(x: minX + r, y: top + r), radius: r, startAngle: .pi,
+        endAngle: 1.5 * .pi, clockwise: true)
+      path.addLine(to: CGPoint(x: maxX - r, y: top))
+      path.addArc(
+        withCenter: CGPoint(x: maxX - r, y: top + r), radius: r, startAngle: 1.5 * .pi,
+        endAngle: 2 * .pi, clockwise: true)
+      path.addLine(to: CGPoint(x: maxX, y: bounds.maxY))
+    case "last":
+      let bottom = inset.maxY
+      path.move(to: CGPoint(x: minX, y: bounds.minY))
+      path.addLine(to: CGPoint(x: minX, y: bottom - r))
+      path.addArc(
+        withCenter: CGPoint(x: minX + r, y: bottom - r), radius: r, startAngle: .pi,
+        endAngle: 0.5 * .pi, clockwise: false)
+      path.addLine(to: CGPoint(x: maxX - r, y: bottom))
+      path.addArc(
+        withCenter: CGPoint(x: maxX - r, y: bottom - r), radius: r, startAngle: 0.5 * .pi,
+        endAngle: 0, clockwise: false)
+      path.addLine(to: CGPoint(x: maxX, y: bounds.minY))
+    default:
+      path.move(to: CGPoint(x: minX, y: bounds.minY))
+      path.addLine(to: CGPoint(x: minX, y: bounds.maxY))
+      path.move(to: CGPoint(x: maxX, y: bounds.minY))
+      path.addLine(to: CGPoint(x: maxX, y: bounds.maxY))
+    }
+    return path.cgPath
   }
 }
 

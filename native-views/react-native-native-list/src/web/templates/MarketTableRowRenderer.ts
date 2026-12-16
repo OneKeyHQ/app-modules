@@ -73,6 +73,9 @@ function semanticCellShape(cell: WebMarketTableCell): unknown {
     secondary: cell.secondary?.map((value) => value.style),
   };
 }
+function effectiveTableRowHeight(row: MarketRow): number {
+  return row.style?.container?.height ?? row.height ?? 72;
+}
 export function canPatchMarketTableValues(
   previous: MarketRow,
   next: MarketRow
@@ -87,6 +90,7 @@ export function canPatchMarketTableValues(
     a.contextMenuActionKey === b.contextMenuActionKey &&
     previous.height === next.height &&
     previous.style === next.style &&
+    effectiveTableRowHeight(previous) === effectiveTableRowHeight(next) &&
     columnsSignature(a.columns) === columnsSignature(b.columns) &&
     a.cells.length === b.cells.length &&
     a.cells.every(
@@ -270,9 +274,10 @@ function updateCell(
   view: CellViews,
   cell: WebMarketTableCell,
   primitives: RowPrimitives,
-  index: number
+  index: number,
+  rowHeight: number
 ) {
-  const signature = JSON.stringify(cell);
+  const signature = `${rowHeight}:${JSON.stringify(cell)}`;
   if (view.signature === signature) return;
   const element = view.element,
     document = element.ownerDocument;
@@ -358,7 +363,9 @@ function updateCell(
         }
       }
     }
-    const assetShape = JSON.stringify(semanticCellShape(cell));
+    const assetShape = `${rowHeight}:${JSON.stringify(
+      semanticCellShape(cell)
+    )}`;
     if (view.title && view.assetShape === assetShape) {
       const primary = textPart(document, cell.title, false);
       view.title.firstElementChild?.replaceWith(primary);
@@ -400,6 +407,7 @@ function updateCell(
     const title = line(document, [cell.title], false);
     view.title = title;
     title.style.gap = '4px';
+    let maxBadgeHeight = 0;
     cell.badges?.forEach((badge, slot) => {
       const node = createElement(
         document,
@@ -407,14 +415,24 @@ function updateCell(
         'ok-native-list-market-badge',
         badge.text
       );
-      if (badge.actionKey)
+      const trimmedIconName = badge.iconName?.trim();
+      if (badge.actionKey) {
         action(
           node,
           badge.actionKey,
           badge.accessibilityLabel ?? badge.text ?? '',
           slot
         );
-      node.style.color = badge.textColor ?? '';
+      } else if (badge.accessibilityLabel) {
+        node.setAttribute('aria-label', badge.accessibilityLabel);
+        if (!badge.text && (badge.icon || trimmedIconName)) {
+          node.setAttribute('role', 'img');
+        }
+      }
+      node.style.color =
+        !badge.text && trimmedIconName
+          ? badge.tintColor ?? badge.textColor ?? ''
+          : badge.textColor ?? '';
       node.style.backgroundColor = badge.backgroundColor ?? '';
       if (badge.style)
         Object.assign(node.style, {
@@ -435,6 +453,7 @@ function updateCell(
         ]
       );
       if (badge.actionKey) node.dataset.nativeListHoverAction = 'true';
+      let badgeHeight = badge.style ? badge.style.height ?? 16 : 18;
       if (badge.icon) {
         const visual = primitives.visual({
           kind: 'image',
@@ -442,6 +461,7 @@ function updateCell(
           shape: 'circle',
         });
         if (visual) {
+          badgeHeight = badge.icon.height;
           Object.assign(node.style, {
             height: `${badge.icon.height}px`,
             padding: '0',
@@ -461,13 +481,36 @@ function updateCell(
           view.badgeVisuals!.push(visual);
         }
       }
-      if (badge.iconName === 'verified') {
-        Object.assign(node.style, {
-          height: '16px',
-          padding: '0',
-          background: 'transparent',
-          borderRadius: '0',
-        });
+      if (trimmedIconName) {
+        const isVerified = trimmedIconName === 'verified';
+        const resolvedName = isVerified
+          ? 'BadgeRecognizedSolid'
+          : trimmedIconName;
+        const iconSize =
+          badge.iconSize ?? (isVerified ? 14 : badge.style?.height ?? 16);
+        const isIconOnly = !badge.text;
+        const useLegacyVerifiedBox = isVerified && badge.iconSize === undefined;
+        if (isIconOnly) {
+          const boxHeight = useLegacyVerifiedBox
+            ? 16
+            : Math.max(badge.style?.height ?? iconSize, iconSize);
+          badgeHeight = boxHeight;
+          Object.assign(node.style, {
+            ...(useLegacyVerifiedBox ? {} : { width: `${iconSize}px` }),
+            height: `${boxHeight}px`,
+            padding: '0',
+            background: badge.backgroundColor ?? 'transparent',
+            ...(badge.backgroundColor ? {} : { borderRadius: '0' }),
+          });
+          node.textContent = '';
+        } else {
+          const currentHeight = badge.style ? badge.style.height ?? 16 : 18;
+          const resolvedHeight = Math.max(currentHeight, iconSize);
+          badgeHeight = resolvedHeight;
+          if (resolvedHeight > currentHeight) {
+            node.style.height = `${resolvedHeight}px`;
+          }
+        }
         applyTextWeight(
           node,
           { regular: 400, medium: 500, semibold: 600, bold: 700 }[
@@ -475,18 +518,42 @@ function updateCell(
           ]
         );
         if (badge.actionKey) node.dataset.nativeListHoverAction = 'true';
-        node.textContent = '';
-        const svg = icon(document, 'BadgeRecognizedSolid', 14);
-        node.appendChild(svg);
+        const svg = icon(document, resolvedName, iconSize);
+        if (badge.tintColor) {
+          svg.style.color = badge.tintColor;
+        }
+        if (!useLegacyVerifiedBox) {
+          svg.style.width = `${iconSize}px`;
+          svg.style.height = `${iconSize}px`;
+          svg.style.flex = `0 0 ${iconSize}px`;
+        }
+        if (isIconOnly) {
+          node.appendChild(svg);
+        } else {
+          node.prepend(svg);
+        }
       }
+      maxBadgeHeight = Math.max(maxBadgeHeight, badgeHeight);
       title.appendChild(node);
     });
-    text.appendChild(title);
-    if (cell.secondary?.length || cell.hoverSecondary?.length) {
-      const height =
-        cell.secondary?.[0]?.style?.lineHeight ??
+    const hasSecondary = Boolean(
+      cell.secondary?.length || cell.hoverSecondary?.length
+    );
+    const secondaryHeight = hasSecondary
+      ? cell.secondary?.[0]?.style?.lineHeight ??
         cell.hoverSecondary?.[0]?.style?.lineHeight ??
-        16;
+        16
+      : 0;
+    const maxTitleHeight = Math.max(
+      24,
+      rowHeight - (hasSecondary ? secondaryHeight + (cell.lineGap ?? 4) : 0)
+    );
+    if (maxBadgeHeight > 24) {
+      title.style.height = `${Math.min(maxBadgeHeight, maxTitleHeight)}px`;
+    }
+    text.appendChild(title);
+    if (hasSecondary) {
+      const height = secondaryHeight;
       const clip = createElement(
         document,
         'span',
@@ -724,7 +791,7 @@ function bind(body: HTMLElement, row: MarketRow, primitives: RowPrimitives) {
       overflow: 'hidden',
       height: '100%',
     });
-    updateCell(view, cell, primitives, index);
+    updateCell(view, cell, primitives, index, effectiveTableRowHeight(row));
     body.appendChild(element);
   });
 }
@@ -748,7 +815,14 @@ export function updateMarketTableValues(element: HTMLElement, row: MarketRow) {
   if (!body || !state) return;
   row.webTable!.cells.forEach((cell, index) => {
     const view = state.cells.get(cell.key);
-    if (view) updateCell(view, cell, state.primitives, index);
+    if (view)
+      updateCell(
+        view,
+        cell,
+        state.primitives,
+        index,
+        effectiveTableRowHeight(row)
+      );
   });
   element.setAttribute(
     'aria-label',

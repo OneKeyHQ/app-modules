@@ -48,6 +48,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 public class ActionHelper {
+    public static final String EXTRA_FCM_LAUNCH_DATA = "cn.jpush.android.FCM_LAUNCH_DATA";
     public static final String ACTION_RECEIVER_MESSAGE = "cn.jpush.android.intent.RECEIVER_MESSAGE";
     public static final String ACTION_RECEIVE_MESSAGE = "cn.jpush.android.intent.RECEIVE_MESSAGE";
 
@@ -270,10 +271,20 @@ public class ActionHelper {
                 android.content.pm.PackageManager manager = context.getPackageManager();
                 Intent launcher = manager != null ? manager.getLaunchIntentForPackage(appPkg) : null;
                 if (launcher != null && launcher.getComponent() != null
-                    && appPkg.equals(launcher.getComponent().getPackageName()) && isContentAllowed(context)
-                    && contentGeneration == JCoreStorage.getContentGeneration()) {
+                    && appPkg.equals(launcher.getComponent().getPackageName())) {
+                    if (fcmClick) {
+                        Bundle data = intent.getBundleExtra(EXTRA_FCM_LAUNCH_DATA);
+                        if (data != null) {
+                            for (String key : data.keySet()) {
+                                String value = data.getString(key);
+                                if (value != null) launcher.putExtra(key, value);
+                            }
+                        }
+                    }
                     launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                    context.startActivity(launcher);
+                    if (isContentAllowed(context) && contentGeneration == JCoreStorage.getContentGeneration()) {
+                        context.startActivity(launcher);
+                    }
                 }
             }
         } catch (Throwable ignored) {

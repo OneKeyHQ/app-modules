@@ -183,6 +183,101 @@ function prepareOwner(element: HTMLElement, extent: () => number) {
   return content;
 }
 
+it('sets the owner insets and restores the shared header before the next frame', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  await act(async () => root.render(
+    <CollapsiblePagerView ref={pager} header={<div />} stickyHeader={<div />}
+      headerHeight={80} stickyHeaderHeight={32} pageRetentionDistance={2}>
+      {makePage('A')}
+      {makePage('B')}
+    </CollapsiblePagerView>,
+  ));
+  const first = owner();
+  expect(first.style.getPropertyValue('--ok-collapsible-pager-header-inset')).toBe('80px');
+  expect(first.style.getPropertyValue('--ok-collapsible-pager-sticky-inset')).toBe('32px');
+  first.scrollTop = 50;
+  await act(async () => pager.current!.setPageWithoutAnimation(1));
+  const second = container.querySelector<HTMLElement>('[data-collapsible-pager-scroll-key="B"]')!;
+  expect(second.getAttribute('data-collapsible-pager-active')).toBe('true');
+  expect(second.scrollTop).toBe(50);
+  await flushFrames();
+  expect(second.scrollTop).toBe(50);
+});
+
+it.each([false, true])('measures unscaled chrome before the first frame (sticky=%s)', async (sticky) => {
+  function ScaledChrome({ height }: { height: number }) {
+    const content = React.useRef<HTMLDivElement>(null);
+    React.useLayoutEffect(() => {
+      const slot = content.current!.parentElement!;
+      Object.defineProperty(slot, 'offsetWidth', { value: 800 });
+      slot.getBoundingClientRect = () => new window.DOMRect(0, 0, 400, height / 2);
+    }, [height]);
+    return <div ref={content} />;
+  }
+
+  await act(async () => root.render(
+    <CollapsiblePagerView stickyHeaderInScroll={sticky}
+      header={<ScaledChrome height={80} />} stickyHeader={<ScaledChrome height={32} />}>
+      {makePage()}
+    </CollapsiblePagerView>,
+  ));
+  expect(owner().style.getPropertyValue('--ok-collapsible-pager-header-inset')).toBe('80px');
+  expect(owner().style.getPropertyValue('--ok-collapsible-pager-sticky-inset')).toBe('32px');
+});
+
+it.each([false, true])('configures a list owner installed after layout (sticky=%s)', async (sticky) => {
+  function LateList() {
+    const host = React.useRef<HTMLDivElement>(null);
+    React.useEffect(() => {
+      const parent = host.current!;
+      const viewport = document.createElement('div');
+      viewport.className = 'ok-native-list-viewport';
+      queueMicrotask(() => {
+        if (parent.isConnected) parent.appendChild(viewport);
+      });
+      return () => viewport.remove();
+    }, []);
+    return <div ref={host} />;
+  }
+
+  await act(async () => root.render(
+    <CollapsiblePagerView stickyHeaderInScroll={sticky} header={<div />} stickyHeader={<div />}
+      headerHeight={80} stickyHeaderHeight={32}>
+      <LateList key="A" />
+    </CollapsiblePagerView>,
+  ));
+  const viewport = container.querySelector<HTMLElement>('.ok-native-list-viewport')!;
+  const provisional = container.querySelector('[data-collapsible-pager-active]');
+  expect(provisional?.contains(viewport)).toBe(true);
+  expect(provisional).not.toBe(viewport);
+  await flushFrames();
+  expect(provisional?.hasAttribute('data-collapsible-pager-active')).toBe(false);
+  expect(viewport.getAttribute('data-collapsible-pager-active')).toBe('true');
+  expect(viewport.style.getPropertyValue('--ok-collapsible-pager-header-inset')).toBe('80px');
+  expect(viewport.style.getPropertyValue('--ok-collapsible-pager-sticky-inset')).toBe('32px');
+  if (sticky) expect(viewport.firstElementChild?.hasAttribute('data-collapsible-pager-scroll-chrome')).toBe(true);
+});
+
+it('cancels the next-frame selection restore after new vertical input', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  await act(async () => root.render(
+    <CollapsiblePagerView ref={pager} header={<div />} stickyHeader={<div />}
+      headerHeight={80} stickyHeaderHeight={32} pageRetentionDistance={1}>
+      {['A', 'B'].map(makePage)}
+    </CollapsiblePagerView>,
+  ));
+  owner().scrollTop = 50;
+  await act(async () => pager.current!.setPageWithoutAnimation(1));
+  const second = container.querySelector<HTMLElement>('[data-collapsible-pager-scroll-key="B"]')!;
+  expect(second.scrollTop).toBe(50);
+  await act(async () => {
+    second.dispatchEvent(new window.WheelEvent('wheel', { deltaY: 15, bubbles: true }));
+    second.scrollTop = 65;
+  });
+  await flushFrames();
+  expect(second.scrollTop).toBe(65);
+});
+
 it('publishes actual owner geometry and restores a pending route top after content grows', async () => {
   const pager = React.createRef<CollapsiblePagerView>();
   await act(async () => root.render(
@@ -1402,6 +1497,77 @@ test('moves the same sticky header with the active owner and restores each tab o
   await act(async () => root.render(null));
   expect(chrome.isConnected).toBe(false);
   expect(secondContent.style.paddingTop).toBe('');
+});
+
+test.each([
+  { gesture: 'top overscroll', scrollEnabled: false, startTop: 0, moveY: 160, restoredTop: 420 },
+  { gesture: 'top overscroll with paging enabled', scrollEnabled: true, startTop: 0, moveY: 160, restoredTop: 420 },
+  { gesture: 'bottom overscroll', scrollEnabled: false, startTop: 30, moveY: 120, restoredTop: 420 },
+  { gesture: 'nested scrolling', scrollEnabled: false, startTop: 0, moveY: 120, restoredTop: 420 },
+  { gesture: 'reversal into scroll range', scrollEnabled: false, startTop: 0, moveY: 160, restoredTop: 120 },
+])('preserves sticky body memory until the owner can scroll during $gesture', async ({
+  gesture, scrollEnabled, startTop, moveY, restoredTop,
+}) => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  await act(async () => root.render(
+    <CollapsiblePagerView ref={pager} stickyHeaderInScroll scrollEnabled={scrollEnabled}
+      header={<div>Balance</div>} headerHeight={120} stickyHeaderHeight={40}
+      stickyHeader={<div data-testid="touch-target" style={{ overflowY: 'auto' }}>Tabs</div>}>
+      {['A', 'B'].map(makePage)}
+    </CollapsiblePagerView>,
+  ));
+  const first = owner();
+  const second = container.querySelector<HTMLElement>('[data-collapsible-pager-scroll-key="B"]')!;
+  let extent = 1200;
+  prepareOwner(first, () => extent);
+  prepareOwner(second, () => 1200);
+  const target = container.querySelector<HTMLElement>('[data-testid="touch-target"]')!;
+  if (gesture === 'nested scrolling') {
+    Object.defineProperties(target, { clientHeight: { value: 40 }, scrollHeight: { value: 100 } });
+  }
+  const pageScroll = (element: HTMLElement, top: number) => {
+    element.dispatchEvent(new window.WheelEvent('wheel', { deltaY: top - element.scrollTop, bubbles: true }));
+    element.scrollTop = top;
+  };
+  await act(async () => {
+    pageScroll(first, 420);
+    pager.current!.setPageWithoutAnimation(1);
+  });
+  await act(async () => {
+    pageScroll(second, startTop);
+    if (gesture === 'bottom overscroll') extent = 430;
+    pager.current!.setPageWithoutAnimation(0);
+  });
+  expect(first.scrollTop).toBe(startTop);
+
+  const touch = (type: string, y: number) => {
+    const point = { clientX: 20, pageX: 20, clientY: y, pageY: y } as Touch;
+    const event = new window.TouchEvent(type, {
+      bubbles: true, cancelable: true, touches: type === 'touchend' ? [] : [point], changedTouches: [point],
+    });
+    target.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+  };
+  await act(async () => {
+    touch('touchstart', 140);
+    touch('touchmove', moveY);
+    touch('touchmove', moveY);
+    expect(first.scrollTop).toBe(startTop);
+    if (gesture === 'reversal into scroll range') {
+      touch('touchmove', 142);
+      first.scrollTop = 18;
+    }
+    touch('touchend', 142);
+    first.dispatchEvent(new window.Event('scrollend'));
+    pager.current!.setPageWithoutAnimation(1);
+  });
+  extent = 1200;
+  await act(async () => {
+    pageScroll(second, 120);
+    pager.current!.setPageWithoutAnimation(0);
+  });
+  await flushFrames();
+  expect(first.scrollTop).toBe(restoredTop);
 });
 
 test('keeps the implicit owner and its insets when chrome contains its own scrollers', async () => {

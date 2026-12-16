@@ -3122,6 +3122,7 @@ __metadata:
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
+    yaml: "npm:^2.2.1"
   peerDependencies:
     react: "*"
     react-native: "*"
@@ -3867,6 +3868,7 @@ __metadata:
     eslint: "npm:^9.35.0"
     eslint-config-prettier: "npm:^10.1.8"
     eslint-plugin-prettier: "npm:^5.5.4"
+    fake-indexeddb: "npm:6.2.4"
     jest: "npm:^29.7.0"
     jsdom: "npm:26.1.0"
     nitrogen: "npm:0.37.0"
@@ -4033,6 +4035,7 @@ __metadata:
   dependencies:
     "@types/react": "npm:^19.3.0"
     "@types/react-dom": "npm:19.3.0"
+    jest: "npm:^29.7.0"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
@@ -8711,6 +8714,13 @@ __metadata:
   version: 1.0.8
   resolution: "exsolve@npm:1.0.8"
   checksum: 10/e7e8eac048af9f6856628a46df15529ab37428bdb5f7bc5b7824614383223de1aff60ebe85f44d9c8d4ee218d98c71df1a3e2d336f7d022a4dccd97a0651ec5b
+  languageName: node
+  linkType: hard
+
+"fake-indexeddb@npm:6.2.4":
+  version: 6.2.4
+  resolution: "fake-indexeddb@npm:6.2.4"
+  checksum: 10/5160c3f4209c0c785aa30e4efdd6d49496dadd9bffbc2bc7d65f68aa94fbcdd0611c7bc0fcf82a64e514d38e8708b336ccf358dc784672787630653a7417c8a7
   languageName: node
   linkType: hard
 

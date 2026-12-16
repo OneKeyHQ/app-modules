@@ -273,7 +273,7 @@ public final class JCoreTcpEngine {
                 byte[] body = JCoreWireCodec.buildHeartbeatPayload(JCoreStorage.isPushStopped(context));
                 JCoreWireCodec.DecodedFrame ack = sendRequestWithRidOnSocket(owner, socket,
                     JCoreWireCodec.CMD_HEARTBEAT, JCoreWireCodec.VER_HEARTBEAT, JCoreStorage.nextRid(),
-                    sid, uid, body, defaultRequestTimeoutMs, -1L, null);
+                    sid, uid, body, defaultRequestTimeoutMs, -1L, null, null);
                 if (ack != null) return;
                 synchronized (this) {
                     if (!owns(owner, context) || activeSocket != socket || !loggedIn) return;
@@ -838,7 +838,6 @@ public final class JCoreTcpEngine {
                 }
             }
             String deviceId = JCoreStorage.getDeviceId(context);
-            String countryCode = JCoreStorage.getCountryCode(context);
 
             JCoreStorage.Registration registration;
             synchronized (this) {
@@ -853,23 +852,7 @@ public final class JCoreTcpEngine {
                 return false;
             }
             long uid = registration.uid;
-            String password = registration.password;
-            byte romPlatformMask = getRomPlatformMask(context);
-            byte[] loginBody = JCoreWireCodec.buildLoginPayload(
-                password,
-                appKey,
-                deviceId,
-                countryCode,
-                romPlatformMask
-            );
-            JCoreWireCodec.DecodedFrame loginFrame = sendRequestOnSocket(owner,
-                JCoreWireCodec.CMD_LOGIN,
-                JCoreWireCodec.VER_LOGIN,
-                0,
-                uid,
-                loginBody,
-                defaultRequestTimeoutMs
-            );
+            JCoreWireCodec.DecodedFrame loginFrame = sendLogin(context, owner, registration, appKey, deviceId);
             if (loginFrame == null) {
                 closeOwnedSocket(owner);
                 return false;
@@ -891,23 +874,7 @@ public final class JCoreTcpEngine {
                     return false;
                 }
                 uid = registration.uid;
-                password = registration.password;
-                romPlatformMask = getRomPlatformMask(context);
-                loginBody = JCoreWireCodec.buildLoginPayload(
-                    password,
-                    appKey,
-                    deviceId,
-                    countryCode,
-                    romPlatformMask
-                );
-                loginFrame = sendRequestOnSocket(owner,
-                    JCoreWireCodec.CMD_LOGIN,
-                    JCoreWireCodec.VER_LOGIN,
-                    0,
-                    uid,
-                    loginBody,
-                    defaultRequestTimeoutMs
-                );
+                loginFrame = sendLogin(context, owner, registration, appKey, deviceId);
                 if (loginFrame == null) {
                     closeOwnedSocket(owner);
                     return false;
@@ -982,6 +949,19 @@ public final class JCoreTcpEngine {
             closeOwnedSocket(owner);
             return false;
         }
+    }
+
+    private JCoreWireCodec.DecodedFrame sendLogin(Context context, Attempt owner,
+        JCoreStorage.Registration registration, String appKey, String deviceId) {
+        byte mask = getRomPlatformMask(context);
+        long generation = JCoreStorage.getContentGeneration();
+        String country = JCoreCountryCode.forLogin(context, mask);
+        byte[] body = JCoreWireCodec.buildLoginPayload(registration.password, appKey, deviceId, country, mask);
+        byte[] withoutCountry = country.isEmpty() ? null
+            : JCoreWireCodec.buildLoginPayload(registration.password, appKey, deviceId, "", mask);
+        return sendRequestWithRidOnSocket(owner, owner.socket, JCoreWireCodec.CMD_LOGIN, JCoreWireCodec.VER_LOGIN,
+            JCoreStorage.nextRid(), 0, registration.uid, body, defaultRequestTimeoutMs,
+            withoutCountry == null ? -1L : generation, null, withoutCountry);
     }
 
     private byte getRomPlatformMask(Context context) {
@@ -1169,7 +1149,7 @@ public final class JCoreTcpEngine {
                 || !JCoreStorage.isCollectionAuth(context)) break;
             long rid = attempt == 0 ? req.rid : JCoreStorage.nextRid();
             JCoreWireCodec.DecodedFrame response = sendRequestWithRidOnSocket(owner, socket, req.command, req.version, rid,
-                sid, uid, req.body, req.timeoutMs, req.policyGeneration, req.resumeClaim);
+                sid, uid, req.body, req.timeoutMs, req.policyGeneration, req.resumeClaim, null);
             if (response != null && owns(owner, context) && req.configuration.equals(owner.configuration)
                 && req.policyGeneration == JCoreStorage.getContentGeneration()) {
                 int code = response.statusCode;
@@ -1328,15 +1308,15 @@ public final class JCoreTcpEngine {
     private JCoreWireCodec.DecodedFrame sendRequestOnSocket(Attempt owner, int command, int version, int sid, long uid, byte[] body, long timeoutMs) {
         return sendRequestWithRidOnSocket(owner, owner != null ? owner.socket : null,
             command, version, JCoreStorage.nextRid(), sid, uid, body, timeoutMs,
-            isBusinessCommand(command) ? JCoreStorage.getContentGeneration() : -1L, null);
+            isBusinessCommand(command) ? JCoreStorage.getContentGeneration() : -1L, null, null);
     }
 
     private JCoreWireCodec.DecodedFrame sendRequestWithRidOnSocket(Attempt owner, Socket socket, int command, int version, long rid,
-        int sid, long uid, byte[] body, long timeoutMs, long policyGeneration, PushResumeClaim resumeClaim) {
+        int sid, long uid, byte[] body, long timeoutMs, long policyGeneration, PushResumeClaim resumeClaim, byte[] loginWithoutCountry) {
         if (!owns(owner, null) || socket == null || activeSocket != socket) return null;
         ResponseSlot slot = new ResponseSlot(owner, socket, command);
         pendingRequests.put(rid, slot);
-        if (!sendFrameOwned(owner, slot.socket, command, version, rid, sid, uid, body, policyGeneration, resumeClaim)) {
+        if (!sendFrameOwned(owner, slot.socket, command, version, rid, sid, uid, body, policyGeneration, resumeClaim, loginWithoutCountry)) {
             pendingRequests.remove(rid, slot);
             return null;
         }
@@ -1354,11 +1334,11 @@ public final class JCoreTcpEngine {
 
     private boolean sendFrameOwned(Attempt owner, Socket socket, int command, int version, long rid,
         int sid, long uid, byte[] body, long policyGeneration) {
-        return sendFrameOwned(owner, socket, command, version, rid, sid, uid, body, policyGeneration, null);
+        return sendFrameOwned(owner, socket, command, version, rid, sid, uid, body, policyGeneration, null, null);
     }
 
     private boolean sendFrameOwned(Attempt owner, Socket socket, int command, int version, long rid,
-        int sid, long uid, byte[] body, long policyGeneration, PushResumeClaim resumeClaim) {
+        int sid, long uid, byte[] body, long policyGeneration, PushResumeClaim resumeClaim, byte[] loginWithoutCountry) {
         byte[] packet = JCoreWireCodec.encodeFrame(command, version, rid, sid, uid, body);
         synchronized (owner.writerLock) {
             if (resumeClaim != null && !JCoreStorage.isPushResumeClaimCurrent(null, resumeClaim)) return false;
@@ -1368,10 +1348,18 @@ public final class JCoreTcpEngine {
                     && policyGeneration == STOP_CONTROL_POLICY && owner.stopScheduled;
                 if (activeAttempt != owner || activeSocket != socket || owner.output == null || packet.length == 0
                     || (!stopControl && (!owns(owner, null)
-                        || (policyGeneration >= 0L && policyGeneration != JCoreStorage.getContentGeneration())))
+                        || (loginWithoutCountry == null && policyGeneration >= 0L
+                            && policyGeneration != JCoreStorage.getContentGeneration())))
                     || (isBusinessCommand(command) && (!JCoreStorage.isCollectionAuth(null)
                         || JCoreStorage.isPushStopped(null)))) return false;
                 output = owner.output;
+            }
+            // Control traffic survives revocation. Never reuse a country across a policy change,
+            // even when permission has already been restored while waiting for the writer.
+            if (loginWithoutCountry != null && (!JCoreStorage.isCollectionAuth(null)
+                || policyGeneration != JCoreStorage.getContentGeneration())) {
+                packet = JCoreWireCodec.encodeFrame(command, version, rid, sid, uid, loginWithoutCountry);
+                if (packet.length == 0) return false;
             }
             try { output.write(packet); output.flush(); return true; }
             catch (Exception ignored) { return false; }

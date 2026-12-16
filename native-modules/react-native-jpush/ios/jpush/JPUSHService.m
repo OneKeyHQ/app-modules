@@ -40,17 +40,7 @@ static NSString *JPushHexFromData(NSData *data) {
     advertisingIdentifier:nil];
 }
 
-+ (void)setupWithOption:(NSDictionary *)launchingOption
-                 appKey:(NSString *)appKey
-                channel:(NSString *)channel
-       apsForProduction:(BOOL)isProduction
-  advertisingIdentifier:(NSString *)advertisingId {
-    JCOREConfiguration *config = [JCOREConfiguration shared];
-    [config configureWithAppKey:appKey ?: @""
-                        channel:channel
-                   isProduction:isProduction
-          advertisingIdentifier:advertisingId];
-
++ (void)ensureSharedBridgeObservers {
     Class rctModuleClass = NSClassFromString(@"RCTJPushModule");
     SEL ensureSelector = NSSelectorFromString(@"ensureSharedNativeObservers");
     if (rctModuleClass != Nil && [rctModuleClass respondsToSelector:ensureSelector]) {
@@ -59,6 +49,21 @@ static NSString *JPushHexFromData(NSData *data) {
         [rctModuleClass performSelector:ensureSelector];
 #pragma clang diagnostic pop
     }
+}
+
++ (void)setupWithOption:(NSDictionary *)launchingOption
+                 appKey:(NSString *)appKey
+                channel:(NSString *)channel
+       apsForProduction:(BOOL)isProduction
+  advertisingIdentifier:(NSString *)advertisingId {
+    [JCOREWireProtocol refreshCachedApplicationState];
+    JCOREConfiguration *config = [JCOREConfiguration shared];
+    [config configureWithAppKey:appKey ?: @""
+                        channel:channel
+                   isProduction:isProduction
+          advertisingIdentifier:advertisingId];
+
+    [self ensureSharedBridgeObservers];
 
     NSDictionary *remoteNotification = nil;
 #if __has_include(<UIKit/UIKit.h>)
@@ -89,6 +94,13 @@ static NSString *JPushHexFromData(NSData *data) {
 
 + (void)registerForRemoteNotificationConfig:(JPUSHRegisterEntity *)config
                                    delegate:(id<JPUSHRegisterDelegate>)delegate {
+    // Seed cached UIApplicationState and install bridge NSNotificationCenter
+    // observers at didFinishLaunching so early host-AppDelegate notifications
+    // (which post J_APNS_NOTIFICATION_ARRIVED_EVENT / OPENED_EVENT alongside
+    // receipt-only +handleRemoteNotification:) are queued before JS
+    // setupWithConfig runs.
+    [JCOREWireProtocol refreshCachedApplicationState];
+    [self ensureSharedBridgeObservers];
     [[JPUSHNotificationManager shared] registerWithConfig:config delegate:delegate];
 }
 

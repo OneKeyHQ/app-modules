@@ -57,7 +57,7 @@ final class NativeListMarketCell: NativeListRendererCell {
     titleRowStack.alignment = .center
     titleRowStack.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
     titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     titleRowStack.addArrangedSubview(titleLabel)
     for (index, button) in marketBadgeButtons.enumerated() {
       button.tag = index
@@ -77,7 +77,13 @@ final class NativeListMarketCell: NativeListRendererCell {
     }
     trailingStack.setContentHuggingPriority(.required, for: .horizontal)
     trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-    accessoryButtons.forEach(trailingStack.addArrangedSubview)
+    for (index, button) in accessoryButtons.enumerated() {
+      if index == 0 {
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+      }
+      trailingStack.addArrangedSubview(button)
+    }
     for index in metricStacks.indices {
       metricStacks[index].addArrangedSubview(metricPrimaryLabels[index])
       metricStacks[index].addArrangedSubview(metricSecondaryLabels[index])
@@ -131,12 +137,14 @@ final class NativeListMarketCell: NativeListRendererCell {
       label.setContentHuggingPriority(.defaultLow, for: .horizontal)
       label.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
     }
-    titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     [titleRowStack, subtitleLabel, tertiaryLabel].forEach(mainStack.addArrangedSubview)
     leadingActionKey = nil
     leadingActionButton.setImage(nil, for: .normal)
     for (index, button) in marketBadgeButtons.enumerated() {
       resetButton(button)
+      button.layer.cornerRadius = 4
+      button.clipsToBounds = true
       button.isHidden = true
       marketBadgeImages[index].isHidden = true
       if index >= item.data.dictionaries("badges").count
@@ -574,9 +582,11 @@ final class NativeListMarketCell: NativeListRendererCell {
         badgeStyle == nil
         ? nativeListFont(ofSize: badgeFontSize, weight: badgeFontWeight, fonts: fonts)
         : nativeListTabularFont(ofSize: badgeFontSize, weight: badgeFontWeight, fonts: fonts)
-      let hasBuiltInIcon = badge.string("iconName") == "verified"
+      let rawIconName = badge.string("iconName").trimmingCharacters(in: .whitespacesAndNewlines)
+      let hasNamedIcon = !rawIconName.isEmpty
+      let resolvedIconName = rawIconName == "verified" ? "BadgeVerifiedSolid" : rawIconName
       let hasRemoteIcon = badge.dictionary("icon") != nil
-      let hasIcon = hasBuiltInIcon || hasRemoteIcon
+      let hasIcon = hasNamedIcon || hasRemoteIcon
       let text = badge.string("text")
       let toneColor: UIColor
       switch badge.string("tone") {
@@ -586,8 +596,14 @@ final class NativeListMarketCell: NativeListRendererCell {
       case "warning": toneColor = nativeListColor(theme, "primaryText", "#202020")
       default: toneColor = nativeListColor(theme, "secondaryText", "#646464")
       }
-      let foreground = UIColor(
-        nativeListHex: badge.string("textColor", default: ""),
+      let tintHex = badge.string("tintColor", default: "")
+      let textHex = badge.string("textColor", default: "")
+      let textForeground = UIColor(
+        nativeListHex: textHex,
+        fallback: toneColor
+      )
+      let iconForeground = UIColor(
+        nativeListHex: tintHex.isEmpty ? textHex : tintHex,
         fallback: toneColor
       )
       button.isHidden = false
@@ -595,26 +611,47 @@ final class NativeListMarketCell: NativeListRendererCell {
       button.isUserInteractionEnabled = !badge.string("actionKey").isEmpty
       button.accessibilityTraits = button.isUserInteractionEnabled ? .button : .staticText
       button.setTitle(text, for: .normal)
-      button.setTitleColor(foreground, for: .normal)
+      button.setTitleColor(textForeground, for: .normal)
       button.titleLabel?.font = badgeFont
       if let lineHeight = badgeStyle?["lineHeight"] as? Double {
         setButtonLine(
-          button, text: text, font: badgeFont, color: foreground, lineHeight: CGFloat(lineHeight))
+          button, text: text, font: badgeFont, color: textForeground, lineHeight: CGFloat(lineHeight))
         // The explicit text-only line box must not cover an adjacent icon.
         if hasIcon { button.marketLineHeight = nil }
       }
       if let badgeStyle {
         NativeListTextStyles.applyStyledButton(button, textLayoutStyle(badgeStyle), fonts: fonts)
       }
-      button.tintColor = foreground
+      button.tintColor = iconForeground
+      let backgroundHex = badge.string("backgroundColor", default: "")
       button.backgroundColor = UIColor(
-        nativeListHex: badge.string("backgroundColor", default: ""),
+        nativeListHex: backgroundHex,
         fallback: hasIcon && text.isEmpty
           ? .clear
           : nativeListColor(theme, "strongBackground", "#0000000F")
       )
       let iconOnly = hasIcon && text.isEmpty
-      let iconSize: CGFloat = hasBuiltInIcon ? 16 : 14
+      let defaultIconSize: Double =
+        hasNamedIcon
+        ? (rawIconName == "verified" ? 16 : (badgeStyle?.double("height", default: 16) ?? 16))
+        : 14
+      let explicitIconSize: Double? =
+        hasNamedIcon
+        ? {
+          guard let number = badge["iconSize"] as? NSNumber,
+            CFGetTypeID(number) != CFBooleanGetTypeID()
+          else {
+            return nil
+          }
+          let value = number.doubleValue
+          return value.isFinite && (1...64).contains(value) ? value : nil
+        }()
+        : nil
+      let iconSize = CGFloat(explicitIconSize ?? defaultIconSize)
+      let isNamedIconOnly = iconOnly && hasNamedIcon
+      let isUnstyledNamedIconOnly = isNamedIconOnly && backgroundHex.isEmpty
+      button.layer.cornerRadius = isUnstyledNamedIconOnly ? 0 : 4
+      button.clipsToBounds = !isUnstyledNamedIconOnly
       // OneKey patch: preserve the native defaults unless the caller supplies padding.
       let padding = CGFloat(badgeStyle?.double("horizontalPadding", default: 5) ?? 5)
       let hasCustomPadding = badgeStyle?["horizontalPadding"] != nil
@@ -627,13 +664,20 @@ final class NativeListMarketCell: NativeListRendererCell {
       button.imageEdgeInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: text.isEmpty ? 0 : 3)
       button.titleEdgeInsets = .zero
       button.imageView?.contentMode = .scaleAspectFit
-      if hasBuiltInIcon {
-        button.bindIcon("BadgeVerifiedSolid", size: CGSize(width: iconSize, height: iconSize))
+      if hasNamedIcon {
+        button.bindIcon(resolvedIconName, size: CGSize(width: iconSize, height: iconSize))
       }
       // OneKey patch: match source badge metrics at physical-pixel precision.
       // let height = button.heightAnchor.constraint(equalToConstant: 18)
+      let defaultBadgeHeight: Double = isNamedIconOnly ? Double(iconSize) : 18
       let height = button.heightAnchor.constraint(
-        equalToConstant: CGFloat(badgeStyle?.double("height", default: 18) ?? 18))
+        equalToConstant: CGFloat(
+          max(
+            badgeStyle?.double("height", default: defaultBadgeHeight) ?? defaultBadgeHeight,
+            hasNamedIcon ? Double(iconSize) : 0
+          )
+        )
+      )
       let textWidth = button.attributedTitle(for: .normal)?.size().width
         ?? (text as NSString).size(withAttributes: [.font: badgeFont]).width
       let scale = max(1, traitCollection.displayScale)

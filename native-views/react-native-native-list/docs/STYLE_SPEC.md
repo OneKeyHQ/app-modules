@@ -646,6 +646,7 @@ the list's general section mechanism.
 | Item spacing | yes (`layout.itemSpacing`) | flow layout spacing | `ItemSpacingDecoration` | layout gap |
 | Separator | **yes** — `listStyle.separator.{inset,color}` | 1/scale, inset 60/12 | 1px, inset dp(60)/dp(12) | `1px`, class rule, **no inset** |
 | Group card radius | **yes** — `listStyle.groupCornerRadius` | 20 / 12 | dp(12) | 12px |
+| Group card outline | **yes** — `listStyle.groupBorderWidth` / `groupBorderColor` | `CAShapeLayer` per member | `Drawable` foreground per member | `::before` per member |
 | Section index rail | partial (`capabilities.sectionIndex`) | static constants, label 10 | `SECTION_INDEX_*_DP`, raw density | `SECTION_INDEX_*` + CSS |
 | Section index preview | no | 48×48 r14, 22 semibold | preview w/h/margin constants | 48px r14, 22px |
 | Pull to refresh | partial (`capabilities.pullToRefresh`) | `UIRefreshControl` | `SwipeRefreshLayout` | custom pill, 12px |
@@ -676,8 +677,19 @@ is deliberately excluded rather than declared and half-implemented:
 
 Validated values: `separator.inset` is `0…64` logical units; `separator.color`
 must be `#RRGGBB` or `#RRGGBBAA`, the same format as every row style color;
-`groupCornerRadius` is `0…40` logical units. Any other `listStyle` or separator
-key is rejected.
+`groupCornerRadius` is `0…40` logical units; `groupBorderWidth` is `0…4` logical
+units and `groupBorderColor` is `#RRGGBB` or `#RRGGBBAA`. Any other `listStyle` or
+separator key is rejected.
+
+The group outline is drawn per card member so a card of several rows reads as one
+outlined card: both side edges on every member, the top edge on `first` and
+`single`, and the bottom edge on `last` and `single`, following the group radius.
+It is drawn above the member's content and never changes padding, height or hit
+targets. The stroke is inset by half its width; Android draws at least one physical
+pixel so a hairline (`StyleSheet.hairlineWidth`) stays visible. It defaults to the
+`separator` theme token, and a member's own `style.container.borderWidth` replaces
+it. Omitted or `0` draws nothing, so existing grouped lists are unchanged.
+On Web, the keyboard focus ring is drawn above the card outline.
 
 Every `listStyle` value is absent by default, and each platform keeps its own number
 as the fallback, so an untouched list renders exactly as before. On Web that required

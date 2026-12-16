@@ -28,6 +28,7 @@ using namespace facebook::react;
 @end
 
 @interface UIView (NativeTabReservationTesting)
+- (void)updateConfigJSON:(NSString *)json;
 - (void)updateItemsJSON:(NSString *)itemsJSON;
 - (void)updateStyleWithHeight:(CGFloat)height
                       variant:(NSString *)variant
@@ -258,6 +259,58 @@ using namespace facebook::react;
   XCTAssertTrue(scroll.scrollEnabled);
   XCTAssertTrue(track.hidden);
   XCTAssertEqualWithAccuracy(CGRectGetHeight(thumb.frame), 2, 0.01);
+}
+
+- (void)testUnderlineTabsHonorItemMinWidthAndLabelOffset
+{
+  UIView *tabBar = [self.pager valueForKey:@"nativeTabBarView"];
+  [tabBar updateItemsJSON:@"[{\"key\":\"chart\",\"title\":\"Chart\"},"
+    @"{\"key\":\"info\",\"title\":\"Info\"}]"];
+  [tabBar updateStyleWithHeight:28 variant:@"underline"
+    contentPaddingHorizontal:20 contentPaddingVertical:0 itemSpacing:24
+    fontSize:12 fontFamily:nil backgroundColor:UIColor.clearColor
+    activeTextColor:UIColor.blackColor inactiveTextColor:UIColor.grayColor
+    indicatorColor:UIColor.blackColor indicatorHeight:2 indicatorBottom:0];
+  tabBar.frame = CGRectMake(0, 0, 320, 28);
+  UIScrollView *scroll = (UIScrollView *)tabBar.subviews.firstObject;
+  NSArray<UIButton *> *(^tabButtons)(void) = ^NSArray<UIButton *> *{
+    return [scroll.subviews filteredArrayUsingPredicate:
+      [NSPredicate predicateWithBlock:^BOOL(UIView *view, NSDictionary *bindings) {
+        return [view isKindOfClass:UIButton.class];
+      }]];
+  };
+
+  // Defaults: short labels sit in 44pt items and stay vertically centered.
+  [tabBar updateConfigJSON:@"{\"itemPaddingHorizontal\":0}"];
+  [tabBar layoutIfNeeded];
+  NSArray<UIButton *> *buttons = tabButtons();
+  XCTAssertEqual(buttons.count, 2);
+  XCTAssertEqualWithAccuracy(CGRectGetWidth(buttons[1].frame), 44, 0.01);
+  XCTAssertEqualWithAccuracy(buttons[1].titleEdgeInsets.top, 0, 0.01);
+
+  // A zero minimum sizes each item to its label, so labels keep the
+  // configured spacing; the offset lifts only the label.
+  [tabBar updateConfigJSON:@"{\"itemPaddingHorizontal\":0,\"itemMinWidth\":0,\"labelOffsetY\":-4}"];
+  [tabBar layoutIfNeeded];
+  buttons = tabButtons();
+  UIFont *font = buttons[1].titleLabel.font;
+  CGFloat chartWidth = ceil([@"Chart" sizeWithAttributes:@{NSFontAttributeName: font}].width);
+  CGFloat infoWidth = ceil([@"Info" sizeWithAttributes:@{NSFontAttributeName: font}].width);
+  XCTAssertLessThan(infoWidth, 44);
+  XCTAssertEqualWithAccuracy(CGRectGetMinX(buttons[0].frame), 20, 0.01);
+  XCTAssertEqualWithAccuracy(CGRectGetWidth(buttons[0].frame), chartWidth, 0.01);
+  XCTAssertEqualWithAccuracy(CGRectGetWidth(buttons[1].frame), infoWidth, 0.01);
+  XCTAssertEqualWithAccuracy(CGRectGetMinX(buttons[1].frame), 20 + chartWidth + 24, 0.01);
+  XCTAssertEqualWithAccuracy(CGRectGetHeight(buttons[1].frame), 28, 0.01);
+  XCTAssertEqualWithAccuracy(buttons[1].titleEdgeInsets.top, -4, 0.01);
+  XCTAssertEqualWithAccuracy(buttons[1].titleEdgeInsets.bottom, 4, 0.01);
+
+  // Invalid values fall back to the defaults.
+  [tabBar updateConfigJSON:@"{\"itemPaddingHorizontal\":0,\"itemMinWidth\":-1}"];
+  [tabBar layoutIfNeeded];
+  buttons = tabButtons();
+  XCTAssertEqualWithAccuracy(CGRectGetWidth(buttons[1].frame), 44, 0.01);
+  XCTAssertEqualWithAccuracy(buttons[1].titleEdgeInsets.top, 0, 0.01);
 }
 
 - (void)testPinnedChildOutsideHeaderHostStillReceivesViewportTouches

@@ -33,7 +33,7 @@ import {
   webWalletGroupReorderBadge,
 } from '../web/NativeListWebEngine';
 import { applyTextStyleToSlot } from '../web/templates/RowText';
-import { applyRowPatches, validateSnapshot } from '../validation';
+import { applyRowPatches, validateSnapshot } from '../transform';
 
 jest.mock('@onekeyfe/react-native-image/icon/dom', () =>
   jest.requireActual('../../../react-native-image/src/icon/dom')
@@ -1216,6 +1216,29 @@ describe('web row style', () => {
       visual.querySelector<HTMLElement>('.ok-native-list-visual-corner')!.style
         .objectFit
     ).not.toBe('none');
+  });
+
+  it('clips a bordered Market image to the inset box with the inner radius', () => {
+    const body = render({
+      type: 'market',
+      key: 'market-bordered-image',
+      variant: 'token',
+      title: 'Market',
+      leading: { kind: 'token', image, borderColor: '#1f1f1f' },
+      price: '$1',
+      change: { text: '+1%', tone: 'positive' },
+      style: {
+        image: { width: 32, height: 32, shape: 'circle', cornerRadius: 16 },
+      },
+    });
+    const visual = body.querySelector<HTMLElement>('.ok-native-list-visual')!;
+    expect(visual.style.borderWidth).toBe('1px');
+    expect(visual.style.boxSizing).toBe('border-box');
+    const bitmap = visual.querySelector<HTMLElement>(
+      '.ok-native-list-visual-main'
+    )!;
+    // The bitmap ends at the inset box, so an outset clip leaves flat sides.
+    expect(bitmap.style.clipPath).toBe('inset(0 round 15px)');
   });
 
   it('keeps the compact Web quote when native Market metrics are present', () => {
@@ -3605,7 +3628,7 @@ describe('complex renderer lifecycle', () => {
           key: 'stock',
           changes: {
             titleImage: {
-              image: { uri: 'ftp://invalid', width: 14, height: 14 },
+              image: { uri: '', width: 14, height: 14 },
             },
           },
         },
@@ -7160,6 +7183,42 @@ describe.each([375, 1920])('ordered image fallback gaps at %ipx', (width) => {
       bitmap: host.querySelector<HTMLImageElement>('img')!,
     };
   };
+  it('retries hover logos independently from the title image and releases them on rebind', () => {
+    const item: IdentityRow = {
+      ...row([]),
+      subtitle: 'Balance',
+      titleImage: { image: { ...image, width: 16, height: 16 } },
+      hoverSubtitle: {
+        text: 'Tokens',
+        images: [{ ...image, uri: primary, fallbackUris: [fallback, primary] }],
+      },
+    };
+    const { window, host, engine } = mount(item);
+    try {
+      const title = host.querySelector(
+        '.ok-native-list-identity-title-image img'
+      );
+      const logo = host.querySelector<HTMLImageElement>(
+        '.ok-native-list-identity-hover-subtitle img'
+      )!;
+      expect(title).toBeTruthy();
+      logo.dispatchEvent(new window.Event('error'));
+      expect(logo.src).toBe(fallback);
+      expect(logo.style.width).toBe('16px');
+      engine.applySnapshot(
+        snapshot({ kind: 'sectioned' }, [{ ...item, hoverSubtitle: undefined }])
+      );
+      expect(
+        host.querySelector('.ok-native-list-identity-title-image img')
+      ).toBe(title);
+      expect(logo.isConnected).toBe(false);
+      host.appendChild(logo);
+      logo.dispatchEvent(new window.Event('error'));
+      expect(logo.src).toBe(fallback);
+    } finally {
+      engine.destroy();
+    }
+  });
   it('skips empty, whitespace and unsafe entries and preserves duplicate usable continuations', () => {
     const { window, host, engine, bitmap } = mount(
       row(['', '  ', 'data:text/html,ignored', fallback, fallback])
@@ -7771,7 +7830,8 @@ test('commits valid production rows and renders null-cleared overlays in one pat
         type: 'identity',
         key: 'bad',
         changes: {
-          trailing: [{ kind: 'button', label: 'Send', actionKey: '' }],
+          title: null as unknown as string,
+          trailing: [{ kind: 'button', label: 'Send', actionKey: 'send' }],
         },
       },
     ]);
@@ -8419,61 +8479,52 @@ describe('NativeList web handle reorder and host icons', () => {
       );
       const onReorder = jest.fn();
       engine.updateCallbacks({ onReorder });
-      const original = Object.getOwnPropertyDescriptor(
-        globalThis,
-        'HTMLElement'
-      );
-      Object.defineProperty(globalThis, 'HTMLElement', {
-        configurable: true,
-        value: document.defaultView!.HTMLElement,
-      });
       try {
-        const viewport = host.querySelector<HTMLElement>(
-          '.ok-native-list-viewport'
-        )!;
-        viewport.scrollTo = jest.fn();
-        const source = host.querySelector<HTMLElement>(
-          '[data-native-list-row-key="a"]'
-        )!;
-        const destination = host.querySelector<HTMLElement>(
-          '[data-native-list-row-key="b"]'
-        )!;
-        const keyDown = (key: string) =>
-          document.activeElement!.dispatchEvent(
-            new document.defaultView!.KeyboardEvent('keydown', {
-              key,
-              bubbles: true,
-              cancelable: true,
-            })
-          );
+        withElement(document, () => {
+          const viewport = host.querySelector<HTMLElement>(
+            '.ok-native-list-viewport'
+          )!;
+          viewport.scrollTo = jest.fn();
+          const source = host.querySelector<HTMLElement>(
+            '[data-native-list-row-key="a"]'
+          )!;
+          const destination = host.querySelector<HTMLElement>(
+            '[data-native-list-row-key="b"]'
+          )!;
+          const keyDown = (key: string) =>
+            document.activeElement!.dispatchEvent(
+              new document.defaultView!.KeyboardEvent('keydown', {
+                key,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
 
-        source.focus();
-        expect(document.activeElement).toBe(source);
-        keyDown(' ');
-        keyDown('ArrowDown');
-        expect(source.dataset.nativeListRowIndex).toBe('1');
+          source.focus();
+          expect(document.activeElement).toBe(source);
+          keyDown(' ');
+          keyDown('ArrowDown');
+          expect(source.dataset.nativeListRowIndex).toBe('1');
 
-        if (interruption === 'wheel') {
-          source.dispatchEvent(
-            new document.defaultView!.WheelEvent('wheel', { bubbles: true })
-          );
-        } else if (interruption === 'Tab') {
-          expect(keyDown('Tab')).toBe(true);
-        }
-        if (interruption !== 'another row receives a key') {
+          if (interruption === 'wheel') {
+            source.dispatchEvent(
+              new document.defaultView!.WheelEvent('wheel', { bubbles: true })
+            );
+          } else if (interruption === 'Tab') {
+            expect(keyDown('Tab')).toBe(true);
+          }
+          if (interruption !== 'another row receives a key') {
+            expect(source.dataset.nativeListRowIndex).toBe('0');
+          }
+
+          destination.focus();
+          keyDown(' ');
+          expect(onReorder).not.toHaveBeenCalled();
           expect(source.dataset.nativeListRowIndex).toBe('0');
-        }
-
-        destination.focus();
-        keyDown(' ');
-        expect(onReorder).not.toHaveBeenCalled();
-        expect(source.dataset.nativeListRowIndex).toBe('0');
-        expect(destination.getAttribute('aria-grabbed')).toBe('true');
-        expect(document.activeElement).toBe(destination);
+          expect(destination.getAttribute('aria-grabbed')).toBe('true');
+          expect(document.activeElement).toBe(destination);
+        });
       } finally {
-        if (original)
-          Object.defineProperty(globalThis, 'HTMLElement', original);
-        else Reflect.deleteProperty(globalThis, 'HTMLElement');
         engine.destroy();
       }
     }
@@ -8961,55 +9012,50 @@ describe('NativeList web handle reorder and host icons', () => {
     ]);
     const onReorder = jest.fn();
     engine.updateCallbacks({ onReorder });
-    const original = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
-    Object.defineProperty(globalThis, 'HTMLElement', {
-      configurable: true,
-      value: document.defaultView!.HTMLElement,
-    });
     try {
-      const row = host.querySelector<HTMLElement>(
-        '[data-native-list-row-key="a"]'
-      )!;
-      row.focus();
-      const keyDown = (key: string) =>
-        document.activeElement!.dispatchEvent(
-          Object.assign(
-            new document.defaultView!.Event('keydown', {
-              bubbles: true,
-              cancelable: true,
-            }),
-            { key }
-          )
-        );
-      keyDown(' ');
-      expect(dragging()).toBe(true);
+      withElement(document, () => {
+        const row = host.querySelector<HTMLElement>(
+          '[data-native-list-row-key="a"]'
+        )!;
+        row.focus();
+        const keyDown = (key: string) =>
+          document.activeElement!.dispatchEvent(
+            Object.assign(
+              new document.defaultView!.Event('keydown', {
+                bubbles: true,
+                cancelable: true,
+              }),
+              { key }
+            )
+          );
+        keyDown(' ');
+        expect(dragging()).toBe(true);
 
-      keyDown('ArrowDown');
-      expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
-        'a',
-        'b',
-        'c',
-      ]);
-      engine.applySnapshot({
-        ...engine.currentSnapshot(),
-        capabilities: { reorderable: true, reorderActivation: 'handle' },
+        keyDown('ArrowDown');
+        expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
+          'a',
+          'b',
+          'c',
+        ]);
+        engine.applySnapshot({
+          ...engine.currentSnapshot(),
+          capabilities: { reorderable: true, reorderActivation: 'handle' },
+        });
+        expect(dragging()).toBe(false);
+        expect(
+          document.activeElement?.getAttribute('data-native-list-row-key')
+        ).toBe('a');
+        keyDown('ArrowDown');
+        keyDown(' ');
+        expect(dragging()).toBe(false);
+        expect(onReorder).not.toHaveBeenCalled();
+        expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
+          'a',
+          'b',
+          'c',
+        ]);
       });
-      expect(dragging()).toBe(false);
-      expect(
-        document.activeElement?.getAttribute('data-native-list-row-key')
-      ).toBe('a');
-      keyDown('ArrowDown');
-      keyDown(' ');
-      expect(dragging()).toBe(false);
-      expect(onReorder).not.toHaveBeenCalled();
-      expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
-        'a',
-        'b',
-        'c',
-      ]);
     } finally {
-      if (original) Object.defineProperty(globalThis, 'HTMLElement', original);
-      else Reflect.deleteProperty(globalThis, 'HTMLElement');
       engine.destroy();
     }
   });
@@ -9121,6 +9167,72 @@ describe('NativeList web handle reorder and host icons', () => {
   });
 });
 
+describe('grouped row outlines', () => {
+  it('updates retained rows from list style and lets history rows inherit group corners', () => {
+    const { document } = new (require('jsdom').JSDOM)(
+      '<!doctype html><body></body>'
+    ).window;
+    const host: HTMLElement = document.createElement('div');
+    document.body.append(host);
+    const history: ActivityRow = {
+      type: 'activity',
+      key: 'history',
+      leading: { kind: 'icon', name: 'Document2Outline' },
+      title: 'History',
+      presentation: 'stacked',
+      groupId: 'card',
+      groupPosition: 'first',
+    };
+    const initial = validateSnapshot({
+      ...snapshot({ kind: 'linear' }, [
+        history,
+        {
+          ...history,
+          key: 'override',
+          groupPosition: 'last',
+          style: { container: { borderWidth: 0, cornerRadius: 4 } },
+        },
+        {
+          ...history,
+          key: 'ungrouped',
+          groupId: undefined,
+          groupPosition: undefined,
+        },
+      ]),
+      capabilities: {},
+    });
+    const engine = new NativeListWebEngine(host, initial, {}, false);
+    const item = (key: string) =>
+      host.querySelector<HTMLElement>(`[data-native-list-row-key="${key}"]`)!;
+    const body = (node: HTMLElement) =>
+      node.querySelector<HTMLElement>('.ok-native-list-history')!;
+    try {
+      const mounted = item('history');
+      const mountedBody = body(mounted);
+      const root = host.querySelector<HTMLElement>('.ok-native-list-root')!;
+      expect(root.dataset.groupBorderEnabled).toBe('false');
+      expect(mounted.dataset.groupBorder).toBe('true');
+      expect(mountedBody.style.borderRadius).toBe('');
+      expect(item('override').dataset.groupBorder).toBe('false');
+      expect(body(item('override')).style.borderRadius).toBe('4px');
+      expect(item('ungrouped').dataset.groupBorder).toBe('false');
+      expect(body(item('ungrouped')).style.borderRadius).toBe('12px');
+
+      engine.applySnapshot({
+        ...initial,
+        listStyle: { groupBorderWidth: 4, groupCornerRadius: 24 },
+      });
+      expect(body(item('history'))).toBe(mountedBody);
+      expect(root.dataset.groupBorderEnabled).toBe('true');
+      expect(root.style.getPropertyValue('--nl-group-border-width')).toBe('4px');
+      engine.applySnapshot(initial);
+      expect(root.dataset.groupBorderEnabled).toBe('false');
+    } finally {
+      engine.destroy();
+    }
+  });
+});
+
 describe('ListItem parity styles', () => {
   const { JSDOM } = require('jsdom') as {
     JSDOM: new (html: string) => {
@@ -9152,42 +9264,28 @@ describe('ListItem parity styles', () => {
       ...overrides,
     } as IdentityRow);
 
-  it('validates letterSpacing, leading borderWidth and collapseEmptyTrailing', () => {
-    expect(() => validateSnapshot(linear([siteRow()]))).not.toThrow();
-    expect(() =>
-      validateSnapshot(
-        linear([
-          siteRow({
-            leading: {
-              kind: 'token',
-              borderColor: '#0000001A',
-              borderWidth: 0,
-            },
-          }),
-        ])
-      )
-    ).toThrow(/borderWidth/);
-    expect(() =>
-      validateSnapshot(
-        linear([siteRow({ style: { title: { letterSpacing: 12 } } })])
-      )
-    ).toThrow(/letterSpacing/);
-    expect(() =>
-      validateSnapshot(
-        linear([
-          siteRow({
-            style: {
-              title: { tabularNumbers: 'yes' as unknown as boolean },
-            },
-          }),
-        ])
-      )
-    ).toThrow(/tabularNumbers/);
-    expect(() =>
-      validateSnapshot(
-        linear([siteRow({ style: { title: { tabularNumbers: true } } })])
-      )
-    ).not.toThrow();
+  it('preserves letterSpacing, leading borderWidth, tabularNumbers and collapseEmptyTrailing consistently', () => {
+    for (const development of [true, false]) {
+      const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+      const previous = environment.__DEV__;
+      environment.__DEV__ = development;
+      try {
+        const accepted = validateSnapshot(
+          linear([
+            siteRow({
+              style: { title: { letterSpacing: -0.5, tabularNumbers: true } },
+            }),
+          ])
+        );
+        expect(accepted.rows[0]).toMatchObject({
+          collapseEmptyTrailing: true,
+          leading: { borderWidth: 0.5 },
+          style: { title: { letterSpacing: -0.5, tabularNumbers: true } },
+        });
+      } finally {
+        environment.__DEV__ = previous;
+      }
+    }
   });
 
   it('applies, updates and clears the explicit trailing direction on Web', () => {
@@ -9351,49 +9449,33 @@ describe('ListItem parity styles', () => {
       },
     ]);
     expect(cleared.rows[0]).not.toHaveProperty('collapseEmptyTrailing');
-    expect(() =>
-      applyRowPatches(base, [
-        {
-          type: 'identity',
-          key: 'site',
-          changes: { collapseEmptyTrailing: 'false' as unknown as boolean },
-        },
-      ])
-    ).toThrow(/collapseEmptyTrailing/);
   });
 
-  it('drops invalid visual border widths and text spacing in production snapshots and patches', () => {
+  it('preserves visual border widths and text spacing consistently across dev and prod', () => {
     const environment = globalThis as typeof globalThis & { __DEV__: boolean };
     const previous = environment.__DEV__;
     try {
       environment.__DEV__ = false;
       const valid = siteRow();
-      const invalid = siteRow({
-        leading: {
-          ...valid.leading,
-          borderWidth: 100,
-        } as IdentityRow['leading'],
-        style: {
-          title: {
-            letterSpacing: 1000,
-            tabularNumbers: 'false' as unknown as boolean,
-          },
-        },
+      const updated = siteRow({
+        leading: { ...valid.leading, borderWidth: 2 },
+        style: { title: { letterSpacing: 1.5, tabularNumbers: true } },
       });
       const accepted = [
-        validateSnapshot(linear([invalid])),
+        validateSnapshot(linear([updated])),
         applyRowPatches(linear([valid]), [
           {
             type: 'identity',
             key: 'site',
-            changes: { leading: invalid.leading, style: invalid.style },
+            changes: { leading: updated.leading, style: updated.style },
           },
         ]),
       ];
       for (const result of accepted) {
-        expect(result.rows[0]).not.toHaveProperty('leading.borderWidth');
-        expect(result.rows[0]).not.toHaveProperty('style.title.letterSpacing');
-        expect(result.rows[0]).not.toHaveProperty('style.title.tabularNumbers');
+        expect(result.rows[0]).toMatchObject({
+          leading: { borderWidth: 2 },
+          style: { title: { letterSpacing: 1.5, tabularNumbers: true } },
+        });
       }
     } finally {
       environment.__DEV__ = previous;
@@ -9455,6 +9537,270 @@ describe('ListItem parity styles', () => {
       expect(slot.style.letterSpacing).toBe('-0.5px');
       applyTextStyleToSlot(slot, { tabularNumbers: true });
       expect(slot.style.fontVariantNumeric).toBe('tabular-nums');
+    } finally {
+      engine.destroy();
+    }
+  });
+
+  it('renders named icon badges with tintColor, iconSize, and unclipped shape on Market rows and tables', () => {
+    const { document } = new JSDOM('<!doctype html><body></body>').window;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const compactStock: RowModel = {
+      type: 'market',
+      key: 'stock-247',
+      variant: 'stock',
+      leading: { kind: 'token', image },
+      title: 'Vanguard Morningstar Value ETF',
+      subtitle: 'VTV',
+      price: '$175.42',
+      change: { text: '-2.51%', tone: 'negative' },
+      badges: [
+        {
+          key: 'always-open',
+          iconName: 'ChartTrendingUpOutline',
+          tintColor: '#218358',
+          iconSize: 16,
+          accessibilityLabel: '24/7',
+        },
+        {
+          key: 'verified',
+          iconName: 'verified',
+          tone: 'success',
+        },
+      ],
+    };
+    const tableStock: RowModel = {
+      type: 'market',
+      key: 'stock-table-247',
+      variant: 'stock',
+      leading: { kind: 'token', image },
+      title: 'Apple Inc.',
+      subtitle: 'AAPL',
+      price: '$200.00',
+      change: { text: '+1.20%', tone: 'positive' },
+      webTable: {
+        columns: [{ key: 'name', width: 240 }],
+        cells: [
+          {
+            key: 'name',
+            kind: 'asset',
+            leading: { kind: 'token', image },
+            title: { text: 'Apple Inc.' },
+            badges: [
+              {
+                key: 'always-open',
+                iconName: 'ChartTrendingUpOutline',
+                tintColor: '#218358',
+                iconSize: 16,
+                accessibilityLabel: '24/7',
+              },
+              {
+                key: 'verified',
+                iconName: 'verified',
+                textColor: '#218358',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const engine = new NativeListWebEngine(
+      host,
+      linear([compactStock, tableStock]),
+      {},
+      false
+    );
+    try {
+      const compactBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-247"] .ok-native-list-market-badge'
+      );
+      expect(compactBadges).toHaveLength(2);
+      const compactNamed = compactBadges[0]!;
+      expect(compactNamed.style.color).toBe('rgb(33, 131, 88)');
+      expect(compactNamed.style.borderRadius).toBe('0');
+      expect(compactNamed.style.background).toContain('transparent');
+      expect(compactNamed.style.width).toBe('16px');
+      expect(compactNamed.style.height).toBe('16px');
+      expect(compactNamed.getAttribute('aria-label')).toBe('24/7');
+      expect(compactNamed.getAttribute('role')).toBe('img');
+      const compactSvg = compactNamed.querySelector('svg');
+      expect(compactSvg?.getAttribute('width')).toBe('16');
+      expect(compactSvg?.getAttribute('height')).toBe('16');
+      expect(compactSvg?.querySelector('use')?.getAttribute('href')).toContain(
+        'ChartTrendingUpOutline'
+      );
+      const compactVerifiedSvg = compactBadges[1]!.querySelector('svg');
+      expect(
+        compactVerifiedSvg?.querySelector('use')?.getAttribute('href')
+      ).toContain('BadgeRecognizedSolid');
+
+      const tableBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-table-247"] .ok-native-list-market-badge'
+      );
+      expect(tableBadges).toHaveLength(2);
+      const tableNamed = tableBadges[0]!;
+      expect(tableNamed.style.color).toBe('rgb(33, 131, 88)');
+      expect(tableNamed.style.borderRadius).toBe('0');
+      expect(tableNamed.style.width).toBe('16px');
+      expect(tableNamed.style.height).toBe('16px');
+      expect(tableNamed.getAttribute('aria-label')).toBe('24/7');
+      expect(tableNamed.getAttribute('role')).toBe('img');
+      const tableSvg = tableNamed.querySelector('svg');
+      expect(tableSvg?.getAttribute('width')).toBe('16');
+      expect(tableSvg?.style.width).toBe('16px');
+      expect(tableSvg?.querySelector('use')?.getAttribute('href')).toContain(
+        'ChartTrendingUpOutline'
+      );
+      const tableVerifiedSvg = tableBadges[1]!.querySelector('svg');
+      expect(tableVerifiedSvg?.getAttribute('width')).toBe('14');
+      expect(
+        tableVerifiedSvg?.querySelector('use')?.getAttribute('href')
+      ).toContain('BadgeRecognizedSolid');
+
+      const mixedAndLargeCompact: RowModel = {
+        ...compactStock,
+        key: 'stock-mixed-247',
+        badges: [
+          {
+            key: 'mixed-grow',
+            text: '24/7',
+            iconName: 'ChartTrendingUpOutline',
+            iconSize: 24,
+            style: { height: 16, horizontalPadding: 6 },
+          },
+          {
+            key: 'mixed-tall',
+            text: 'LIVE',
+            iconName: 'ChartTrendingUpOutline',
+            iconSize: 24,
+            style: { height: 30, horizontalPadding: 6 },
+          },
+        ],
+      };
+      const mixedAndLargeTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-large-247',
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              badges: [
+                {
+                  key: 'mixed-table',
+                  text: '24/7',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 24,
+                  style: { height: 16, horizontalPadding: 6 },
+                },
+                {
+                  key: 'large-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 32,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      const clippedGuardTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-tall-with-secondary',
+        height: 48,
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              secondary: [{ text: 'AAPL' }],
+              badges: [
+                {
+                  key: 'tall-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 40,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(
+        linear([mixedAndLargeCompact, mixedAndLargeTable, clippedGuardTable])
+      );
+      const mixedCompactBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-mixed-247"] .ok-native-list-market-badge'
+      );
+      expect(mixedCompactBadges).toHaveLength(2);
+      expect(mixedCompactBadges[0]!.style.height).toBe('24px');
+      expect(mixedCompactBadges[0]!.style.paddingInline).toBe('6px');
+      expect(mixedCompactBadges[1]!.style.height).toBe('30px');
+
+      const largeTableBadges = host.querySelectorAll<HTMLElement>(
+        '[data-native-list-row-key="stock-table-large-247"] .ok-native-list-market-badge'
+      );
+      expect(largeTableBadges).toHaveLength(2);
+      expect(largeTableBadges[0]!.style.height).toBe('24px');
+      expect(largeTableBadges[0]!.style.paddingInline).toBe('6px');
+      expect(largeTableBadges[1]!.style.width).toBe('32px');
+      expect(largeTableBadges[1]!.style.height).toBe('32px');
+      expect(largeTableBadges[1]!.parentElement?.style.height).toBe('32px');
+
+      const guardedTableBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-tall-with-secondary"] .ok-native-list-market-badge'
+      );
+      // 48px row height minus 16px secondary line minus 4px lineGap = 28px max title height.
+      expect(guardedTableBadge?.parentElement?.style.height).toBe('28px');
+
+      const containerHeightTable: RowModel = {
+        ...tableStock,
+        key: 'stock-table-container-height',
+        style: { container: { height: 88 } },
+        webTable: {
+          columns: [{ key: 'name', width: 240 }],
+          cells: [
+            {
+              key: 'name',
+              kind: 'asset',
+              leading: { kind: 'token', image },
+              title: { text: 'Apple Inc.' },
+              secondary: [{ text: 'AAPL' }],
+              badges: [
+                {
+                  key: 'tall-icon',
+                  iconName: 'ChartTrendingUpOutline',
+                  iconSize: 64,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      engine.applySnapshot(linear([containerHeightTable]));
+      const tallContainerBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-container-height"] .ok-native-list-market-badge'
+      );
+      // 88px container height minus 16px secondary minus 4px gap = 68px, so 64px fits unclipped.
+      expect(tallContainerBadge?.parentElement?.style.height).toBe('64px');
+
+      engine.applySnapshot(
+        linear([
+          {
+            ...containerHeightTable,
+            style: { container: { height: 48 } },
+          },
+        ])
+      );
+      const shortContainerBadge = host.querySelector<HTMLElement>(
+        '[data-native-list-row-key="stock-table-container-height"] .ok-native-list-market-badge'
+      );
+      expect(shortContainerBadge?.parentElement?.style.height).toBe('28px');
     } finally {
       engine.destroy();
     }

@@ -340,9 +340,21 @@ function bindHistory(
     padding: `${table ? 12 : 8}px 12px`,
     height:
       !table && !footer && row.height !== 60 ? 'calc(100% - 8px)' : '100%',
-    borderRadius: '12px',
+    borderRadius: row.groupPosition === undefined ? '12px' : '',
     gap: '8px',
   });
+  // A `groupId` card member drops the floating history-card chrome and takes
+  // the box padding, like iOS and Android.
+  if (row.groupPosition !== undefined) {
+    Object.assign(body.style, {
+      width: '100%',
+      margin: '0',
+      height: '100%',
+      justifyContent: 'center',
+      paddingInline: `${row.style?.horizontalPadding ?? 12}px`,
+      paddingBlock: `${row.style?.verticalPadding ?? (table ? 12 : 8)}px`,
+    });
+  }
   Object.assign(v.content.style, {
     display: 'flex',
     alignItems: 'center',

@@ -339,6 +339,12 @@ Dynamic header measurements clamp any in-flight target to the latest D.
 This command allows a focused input inside the shared header to move above a
 keyboard without replacing the pager's sole vertical scroll owner.
 
+On Web, the header and sticky slot heights are layout heights, independent of
+ancestor transforms: a measurement taken while a modal is still scaling in divides
+the rendered rect by the element's scale, so the slot keeps the header's real
+height (previously a 48 px header measured at 0.95 scale kept a 45.6 px slot and
+clipped the header).
+
 ## Independent NativeScroller migration
 
 Status: implemented in source. Both native builds pass. Android focused emulator
@@ -369,6 +375,17 @@ Keyboard persist-tap behavior is coordinated by the JS responder wrapper using
 RN 0.86's TextInput registry, while native owns drag-to-dismiss. The RN-private
 registry dependency and keyboard behavior need validation on RN upgrades.
 Arbitrary custom refresh components are not supported.
+
+On iOS the scroller ignores `scrollRectToVisible:animated:` for rects above
+its content (negative y). That is where a collapsible pager attaches its shared
+header, and the header's visibility belongs to the pager
+(`scrollHeaderBy`/`scrollHeaderToOffset`). Before this rule, focusing a text
+input in the shared header let UIKit reveal it by setting an offset past
+`-contentInset.top`, which pushed the header and page down by about a keyboard
+height. Content rects (y >= 0) still scroll into view as before. Acceptance:
+`RNCNativeScrollerTests` `testSharedHeaderRectsDoNotScrollPastTheTopInset`, and
+on the iOS simulator the Perps Pro amount input keeps the page offset when it
+takes focus.
 
 Native views, gestures, insets and refresh controllers belong to the UI thread.
 React content layout remains Fabric-owned. Layout-size updates may cross the
@@ -736,6 +753,34 @@ its inward fade and toolbar hit area remain visible; zero preserves the old
 native-tab foreground order. Acceptance requires focused native layout and hit
 testing for zero, nonzero, reset, and RTL reservations; type forwarding alone
 is insufficient.
+
+## Native tab item minimum width and label offset
+
+Status: implemented locally, unreleased. Focused iOS XCTest, Android
+instrumentation and JS forwarding tests were added; the JS test passes
+locally, and the native tests run in CI.
+
+`nativeTabBar.style.itemMinWidth` is an optional logical width below which a
+tab item does not shrink. A label narrower than it stays centered in the item.
+It defaults to 44, the former fixed touch-target minimum, on iOS, Android and
+Web. Missing, nonfinite or negative values use the default; zero sizes each
+item to its label plus `itemPaddingHorizontal`, so labels keep exactly
+`itemSpacing` between them. The underline indicator keeps the label width.
+Segmented items still divide the track equally and ignore this field.
+
+`nativeTabBar.style.labelOffsetY` is an optional logical offset that moves
+each label from the vertical center of its item; positive is down. Missing or
+nonfinite values mean zero. Only the label moves: the item frame, hit area,
+indicator, bar height and sticky geometry keep their values. iOS applies it as
+symmetric title edge insets, Android and Web as asymmetric vertical padding of
+twice the offset on one side. Callers use it to place a label that sat
+off-center in a former JavaScript tab bar, for example a label with 2 points
+above it and 8 below in a 28 point bar uses `-4`.
+
+Both fields travel in the native tab bar configuration JSON and update an
+existing bar in place. Acceptance requires the focused native geometry checks
+on iOS and Android for the default, zero and invalid minimum and for a
+negative offset.
 
 ## Android refresh foreground coordination
 
@@ -1253,12 +1298,15 @@ host's normal flow height when the owner has no separate inset target.
 The host moves with the scroll owner until the Header has scrolled out. CSS
 sticky positioning then holds the sticky slot at the owner's top boundary.
 Vertical input over either slot goes to the enclosing scroll owner through
-normal browser scrolling. A vertical touch drag over the chrome that reaches
-the owner takes over its restored offset, even when horizontal paging is
-disabled. A nested scroller that can consume the drag retains its input. The
-current-page top commands, shared collapse offset, per-page body offsets,
-and route restoration retain their existing semantics. The existing minimum
-scroll range allows a short page to collapse the Header fully.
+normal browser scrolling. A vertical touch drag over the chrome takes over
+the owner's restored offset only when the owner can scroll in the drag's
+direction, even when horizontal paging is disabled. A nested scroller that
+can consume the drag retains its input. A stationary or outward drag at a
+scroll boundary preserves suspended body memory. The same touch can take over
+if it reverses into the scrollable range. Current-page top commands, shared
+collapse, per-page body offsets, and route restoration retain their existing
+semantics. The minimum scroll range allows a short page to collapse the
+Header fully.
 
 Programmatic page changes and horizontal swipe completion switch the body
 immediately in sticky mode, keeping the shared chrome stationary at the
@@ -1270,6 +1318,19 @@ transition timing, external owner precedence, and unmount cleanup.
 Browser acceptance checks the interval between the sticky slot and the page
 body during partial collapse, pinning at the collapse boundary, and subsequent
 page-body scrolling while the slot is pinned.
+
+### First paint of a Web collapsible pager
+
+At mount measure the connected header and sticky content before paint. A
+self-scrolling page must receive its current insets when its owner connects or
+the measured heights change. On selection restore its saved offset in the
+same commit and retry on the next frame under the existing cancellation and
+identity checks. Keep resize observation, untransformed measurements, explicit
+height precedence and external scroll ownership intact. Test before flushing
+animation frames and after a selection. When a nested owner installs after
+the layout commit, recheck the provisional owner on the next frame. In sticky
+mode, measure the connected chrome again after its portal mounts. Native
+scroll behavior is unchanged.
 
 ## Web page geometry and route restoration
 
@@ -1666,3 +1727,52 @@ An explicit sticky height occupies space in the normal flow, and a controlled
 toolbar follows the settled selected page. Explicit page-top and relative
 header commands use the pager's actual origin inside the scroll owner.
 Ordinary self-scrolling pager behavior remains unchanged.
+
+## Web ordinary PagerView parity
+
+Status: Implemented; unit/DOM verified.
+
+`PagerView` on Web (`src/PagerView.web.tsx`) keeps all child pages mounted while
+enforcing native-parity defaults without introducing new public props:
+
+- **Offscreen page isolation (default on)**: Inactive page wrappers are marked
+  `aria-hidden="true"`, `pointerEvents="none"`, and DOM `inert` before descendants
+  can autofocus on mount and on every page change, with both React DOM 18 and
+  19. This prevents offscreen inputs from stealing focus or scrolling the
+  clipped `overflow: hidden` container. Leaving a page blurs
+  `document.activeElement` when focus resides inside the departing page.
+- **Axis-locked touch swiping and cancellation (default on)**: Touch swipes
+  switch pages only when the primary-axis displacement meets the threshold
+  (`>= 40px`) and strictly dominates the cross-axis displacement
+  (`|primary| > |cross|`), preventing diagonal vertical list scrolling from
+  triggering horizontal page switches. The pager measures the same contact
+  from the browser's `touches` and `changedTouches` lists. Touch cancellation,
+  a second contact, or disabling scrolling during the gesture clears it and
+  returns `pageScrollState` to `"idle"`. For nested ordinary pagers, the nearest
+  enabled pager with pages owns the contact from touch start through its end
+  or cancellation. Ancestor pagers do not join the drag or switch pages for
+  that contact, including if the owning pager rejects the swipe at its edge.
+- **`keyboardDismissMode="on-drag"` on Web**: `onTouchStart` does not eagerly
+  call `Keyboard.dismiss()` before an actual swipe commits; `Keyboard.dismiss()`
+  fires when a touch swipe switches pages.
+- **Full cross-axis page sizing (default on)**: Horizontal page wrappers declare
+  explicit `height: "100%"` (and vertical page wrappers `width: "100%"`) so
+  nested `flex: 1` scroll containers (such as `NativeList`) establish a definite
+  viewport extent in WebKit and Electron.
+- **Transition timing and reduced motion (default on)**: Animated page
+  transitions use `cubic-bezier(0.2, 0, 0, 1)` over 240 ms and honor
+  `prefers-reduced-motion: reduce` by settling immediately without animation.
+  When animated, `onPageScrollStateChanged("idle")` fires once when the
+  track's `transform` transition finishes (or on a 272 ms fallback timeout).
+  If removing pages makes the selected index invalid or leaves the pager empty
+  during settlement, it clamps the selection without animation and emits one
+  terminal `"idle"`.
+  Starting a new drag or selecting another page supersedes the old settlement.
+  Unmount clears its timer and removes the track listener.
+- **Selection after page removal**: When the selected index becomes invalid,
+  the pager clamps it without animation and reports the new valid index once
+  via `onPageScroll` (offset zero) followed by `onPageSelected`. An empty pager
+  resets the index to zero. If that reset changes the index, the selection
+  callbacks fire once when a page is available again. Initial mount and page
+  count changes that leave the selected index valid do not emit selection
+  callbacks.

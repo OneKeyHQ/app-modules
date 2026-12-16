@@ -218,6 +218,29 @@ legacy iOS asset comparisons, shared alpha semantics and real Web/Electron
 source/lib consumers. This is not full App, balance, transaction or signed
 release acceptance.
 
+### Web identity row details and structural updates
+
+Web identity rows can set `style.leadingInset` (0–128 px on horizontal rows)
+and `style.leadingActionSize` (12–24 px glyph with 7 px padding on each side).
+An optional `hoverSubtitle` replaces an existing subtitle on hover or keyboard
+focus. It supports up to four overlapping logos. Each uses the Web thumbnail
+loader for avatar resolution, fallback URIs and disposal independently of the
+title image.
+A trailing button can provide a `hoverActionKey` for help even when disabled.
+A letter fallback accepts `fallbackTextSize` and `fallbackTextBackgroundColor`
+without changing icon fallbacks. Omitted fields keep the previous appearance.
+Shared validation accepts these fields. Only Web renders them.
+
+During an opt-in linear structural transition, unchanged visible rows follow
+their keys. Mounted rows keep snapshot DOM and keyboard traversal order even
+after a middle insertion or reorder. Inserted and removed groups are revealed
+or clipped at the moving boundary, or fade if the offset changes. Retired rows are inert and hidden
+from accessibility. A stationary redraw may retain old visuals until replacement
+images and icons are ready, for at most 300 ms. Cancellation, disposal and
+missing animation support must leave only current rows. Test DOM reuse, inert
+cleanup, hover content, style limits and production sanitization. Visual
+continuity still requires browser verification.
+
 ### Identity trailing accessory direction
 
 Status: implemented in the iOS, Android and Web renderers.
@@ -608,7 +631,11 @@ Android (rounded up to at least one pixel) and a fractional CSS border on Web.
 Web insets the main image into the bordered frame's content box, as iOS and
 Android do, and a sized `fallbackIcon` keeps its requested size there instead
 of shrinking to the content box.
-The image is inset by that border width. An overlay may optionally set
+The image is inset by that border width and clipped to the inset box with the
+concentric inner radius (frame radius minus border width), so a circular or
+rounded frame keeps a whole circular or rounded image inside the ring; it is
+never cut to the inset square. This applies to every renderer that draws a
+bordered leading visual, including Market token rows. An overlay may optionally set
 `fontWeight` to one of the existing text weight names
 (`regular | medium | semibold | bold`). This changes only overlay text;
 omission retains the current platform default. Setting and clearing the field
@@ -1047,86 +1074,77 @@ JS boundary first isolates rejected row/group units, so a native batch contains
 only accepted canonical updates. iOS updates only changed accepted entries in its
 presentation lookup after a valid patch, preserving any retiring rows.
 
-### Validation environments and rejected input
+### Snapshot and patch transformation (`src/transform.ts`)
 
-Status: implemented in source; acceptance and remaining runtime gaps are recorded below.
+Status: implemented in source (`src/transform.ts`).
 
-Development runs strict contract assertions after shared null/empty-image
-normalization. Production sanitizes optional decorations without rejecting
-valid business content: invalid colors/styles are omitted, invalid images use
-existing placeholders, and positive title-image dimensions are clamped to a
-square of 1...40 logical units. Image headers are string dictionaries, never
-interpreted as geometry. Unsafe object graphs are rejected before normalization.
+`transformSnapshot` (exported alongside its `validateSnapshot` alias) and
+`transformPatches` (`validatePatches` alias) run a single unified assembly and
+crash-prevention pipeline in both development and production. There is no
+development-only strict contract mode and no production field-name allowlist
+sanitizer: display styles (`style.columns`, `style.index`, `theme.separator`,
+`listStyle`, custom/platform image URI schemes such as `onekey-avatar:` and
+`android.resource://`, etc.) pass through identically across environments while
+native and Web renderers ignore unknown fields.
 
-The snapshot `theme` and `listStyle` follow their own contracts, not row
-decoration rules. Production applies the decoration color rules to the theme:
-a `*Background` value must be `#RRGGBB` or `#RRGGBBAA`, and the other theme
-colors keep their format, so Web themes may use CSS colors such as `white`.
-`theme.separator` is a color (unlike a row's boolean `separator`) and is kept
-like the other theme colors. Production keeps `listStyle.groupCornerRadius` and
-the separator style's `inset` and `color` within their development bounds.
-Only invalid values are omitted.
-Before this rule, production dropped `theme.separator` and the whole list
-style, so native renderers drew the `#E0E0E0` fallback for wallet-group
-borders and row separators while development showed the theme color.
-Acceptance: `validation.test.ts` checks both environments.
+What the transform layer assembles and repairs:
 
-Shared image URI validation accepts the entire `onekey-avatar:` scheme,
-case-insensitively, in snapshots and row patches on iOS, Android and Web. It does
-not restrict the host, version, path, query string or fragment, and preserves the
-URI without decoding. Existing image URI schemes retain their acceptance rules.
-Unsupported image URIs fail development assertions and are sanitized out in
-production. This is validation acceptance only; avatar decoding and loading
-remain owned by the platform image loader or Web avatar worker.
+- **Typography tokens**: expands `$headingXl`...`$bodyXs` tokens on row text
+  style slots, `market.subtitlePrefix.style`, `walletGroup` members and row
+  patches into numeric `fontSize`, `lineHeight` and `fontWeight`.
+- **Empty image and optional null cleanup**: removes empty image descriptors
+  (`{ uri: '', width, height }`), downgrades empty `leading`/`visual`/
+  `secondaryLeading` `image` descriptors to `{ kind: 'token', ...fallback }`,
+  drops empty `titleImage`/`media`/`overlays` wrappers, clamps `titleImage`
+  dimensions to a 1...40 square, removes empty `priceSegments`/
+  `subtitleSegments` and blank table `accessibilityLabel` values, and drops
+  malformed `activity.descriptionActionStart` offsets.
+- **Contiguous group positions**: computes `groupPosition` (`first`, `middle`,
+  `last`, `single`) for rows carrying `groupId`.
+- **Selection reconciliation**: filters `selection.selectedKeys` to unique
+  existing selectable row keys and enforces `none`/`single` modes so native
+  parsers never fail with `unknownSelectionKey`.
+- **Crash-prone geometry**: filters `sparkline.points` to at most 256 finite
+  numbers (falling back to an empty text cell when fewer than 2 points remain)
+  so Web `Math.min(...points)` cannot overflow the call stack.
 
-Common mobile image URI schemes are accepted case-insensitively in snapshots
-and row patches: `http:`, `https:`, `file:`, `content:`, `android.resource:`,
-`asset:`, `res:`, `ph:`, `assets-library:` and image `data:` URIs. Relative paths
-and bare resource names remain accepted. In particular, production MUST NOT
-strip bundled Android Release resource URIs such as
-`android.resource://<package>/drawable/<name>`. This only permits the URI through
-shared validation; resource lookup, permissions and decoding remain the
-platform loader's responsibility. No new loader is registered by this policy.
-Android Release App rendering acceptance remains pending.
+Crash-prevention invariants enforced identically in development and production:
 
-A complete snapshot remains atomic after decoration sanitization: invalid
-schema, duplicate/missing identities, required business fields or wallet-group
-parent/children relationships reject the snapshot. No row is silently removed.
-Production normalizes contiguous group positions and filters selection to
-selectable keys, respecting none/single modes.
+- Rejects circular references, non-plain objects, unsafe keys (`__proto__`),
+  non-finite numbers (`NaN`/`Infinity`), unsupported `schemaVersion`, invalid
+  `generation`, unsupported `layout.kind`/`orientation`/`gridColumns` (2...7),
+  negative layout padding/spacing, invalid `capabilities.reorderActivation`,
+  invalid `disclosure`, and invalid `structuralTransition`.
+- Rejects duplicate or blank `row.key`, unsupported `row.type`, negative
+  `row.height`, missing required structural fields, invalid `walletGroup`
+  parent/children relationships, invalid `media.probeOrder`, or mismatched
+  `market.webTable` columns and cells.
+- At component boundaries (`containNativeListInput`), unrecoverable snapshot
+  errors log location-only warnings (never payload values) and keep the last
+  accepted snapshot (or empty snapshot on initial mount) without crashing the
+  app.
 
-Patches use omitted/undefined fields as no-ops. Null explicitly removes an
-optional field on JS, Web, iOS and Android; required fields cannot be cleared.
-Empty optional images and empty top-level segment arrays normalize to null in
-patches and absence in snapshots. Empty images remove their outer titleImage
-or media wrapper. This protocol requires native binaries with null-removal
-support; callers must not enable it against older native SDK implementations.
+Patches use omitted/`undefined` fields as no-ops. Explicit `null` removes an
+optional field on JS, Web, iOS and Android; required structural fields and
+snapshot-owned ownership fields (`key`, `type`, `sectionKey`, `groupId`,
+`groupPosition`, `indexTitle`) cannot be patched or cleared. Empty optional
+images and empty segment arrays normalize to `null` in patches. Updating
+`market.price` without `priceSegments` clears stale `priceSegments`; updating
+`subtitle` or `subtitleSegments` clears the other representation unless both
+are supplied; replacing or clearing `activity.description` without restating
+`descriptionActionStart` clears it; patching scalar `market` quote fields
+(`price`, `priceSegments`, `change`) on a row with `webTable` (and no
+`tableColumns`) must also update or explicitly clear `webTable` so visible
+cells stay consistent; changing `tableColumns` geometry requires a full
+snapshot.
 
-Market price remains required and nonblank. Updating nonempty priceSegments
-requires a price in the same canonical patch; callers own matching formatted
-text (the validator does not reconstruct subscript prices). Updating price
-without segments clears an existing overlay. For identity/market subtitles,
-updating one representation clears the old other representation unless both
-are supplied; clearing segments alone retains the base text. Activity has no
-subtitle pair. Market quote changes with an existing/new webTable must include
-matching table data or explicitly remove webTable.
-
-Development rejects invalid patch batches atomically. Production isolates
-failures to each target key and its coupled groupId: all updates to a key are
-merged in order before validation, and a failure rejects that unit while other
-valid units commit. Financial-value and interactive accessories with missing
-required data fail their row; malformed purely decorative accessories are
-removed. Diagnostics contain locations, never row values or image URLs.
-
-All targets share the canonical accepted patches. The accepted JS rows and
-serialized native changes derive from the same result. Native owned snapshots
-and accepted Web engine snapshots validate only changed rows during patches;
-unchanged rows are not rescanned. Direct helpers receiving an unowned baseline
-validate that baseline once before incremental merging. Native owned snapshots
-are immutable and indexed by key. Initial invalid snapshots render empty;
-rejected later snapshots retain the last accepted snapshot. Rejected patch
-units retain their previous complete rows. Direct validators still throw on
-unrecoverable input. Image loading failures remain the loader's responsibility.
+Patch batches coalesce repeated updates per `key` in order and isolate invalid
+units by `key` and coupled `groupId` in both development and production,
+committing unrelated valid rows while warning by index only. Owned snapshots
+keep a `WeakMap` key-to-index map so patches validate only changed rows without
+rescanning unchanged rows. Acceptance: `transform.test.ts`, `activityRich.test.ts`,
+`nativeMediaGrid.test.ts`, `NativeList.ref.test.tsx`, `NativeList.web.test.ts`,
+`NativeListSlotWeb.test.tsx` and `StructuralTransitionWeb.test.ts`.
 
 `planNativeListPatches(previous, next)` is an explicit, pure public helper for
 callers that own two valid, immutable snapshots. It returns a readonly empty
@@ -1280,8 +1298,8 @@ a JVM policy test (`NativeListPressPolicyTest`); iOS Simulator acceptance on the
 app's network selector is recorded in the changelog entry (2026-10-26). Android
 device acceptance pending.
 
-A trailing text accessory (`value`, `valuePair`, `progress`, and a `radio` or
-`switch` without an action key) is display only. It MUST NOT own touches: a tap
+A trailing text accessory (`value`, `valuePair`, `progress`, `badge`, and a
+`radio` or `switch` without an action key) is display only. It MUST NOT own touches: a tap
 on it is a row press, so the whole row, including its value column, is the hit
 area on iOS, Android and Web. Only a text accessory that carries an action key
 (`radio`, `switch`) handles its own tap and emits that action instead of the row
@@ -3044,3 +3062,102 @@ gutter when locked, so classic scrollbars do not change its width, visible
 height, or bottom offset. The pager respects the viewport lock when
 forwarding header gestures. An
 external owner supplied through `webScrollHost` remains controlled by its caller.
+
+## Trailing badge accessory and grouped history rows (2026-12-07)
+
+`TrailingAccessory` adds `{ kind: 'badge'; text; textColor?; backgroundColor? }`:
+a display-only chip matching the App's small `Badge` — 12/16 medium text, 2/8
+padding, radius 4 — drawn at the trailing edge of an identity or action row. The
+colors default to `strongBackground` and `secondaryText`; both must be `#RRGGBB`
+or `#RRGGBBAA`, the text is non-blank and within the text limit, and no other key
+(including `actionKey`) is accepted. It never owns touches. iOS reuses the
+accessory button with interaction disabled, Android the trailing `TextView`, Web a
+`span`. A row's title badges (`badges`) are unchanged.
+
+An action row can display trailing badges with a standalone `checkbox`. Both
+badge slots remain available and selection updates preserve the checkbox's
+own target and action. On iOS and Android, the standalone checkbox retains its
+existing precedence over other trailing accessory kinds.
+
+On Web an `activity` row in history mode (`presentation` or `amounts` set) keeps
+the Home history card chrome (8-point side margin, radius 12, a body 8 points
+shorter than the row) unless it is a `groupId` member. A grouped member fills its
+row and takes `style.horizontalPadding` / `verticalPadding` (defaults 12 / 8, 12
+in a table), as iOS and Android already do. On Web its outer corners follow
+`groupCornerRadius` unless the row overrides `style.container.cornerRadius`.
+Ungrouped rows render as before.
+
+Group outlines follow the normalized group position even when a row template
+uses a different background shape. Changes to the list outline style apply to
+mounted rows and sticky headers with the same row data. On Web, keyboard focus
+remains visible above the group outline on actionable and reorderable rows.
+Each Web list applies its own outline settings, including when nested in a slot.
+
+`validation.test.ts` covers the new list style keys and the badge rules. Device
+acceptance: the app-monorepo Settings → Signature record screen on Web (Chrome),
+the iOS Simulator and an Android emulator.
+
+## Market compact quote layout & named icon badges (OK-69211, OK-69007) — Implemented
+
+### Compact Market row compression priority (OK-69211)
+
+In compact `market` rows (no `metrics` / `tableColumns` / `webTable`), the
+trailing quote (`price` and `change`) MUST keep its full intrinsic / declared
+width while long `title` text truncates with a tail ellipsis in the remaining
+space, including when title `badges` are present.
+
+- **iOS (`NativeListMarketRenderer.swift`)**: `titleLabel` uses horizontal
+  compression resistance `.defaultLow` (never `.required`), while `price` sets
+  horizontal content hugging and compression resistance to `.required` and
+  `change` remains governed by its explicit declared width constraint
+  (`style.changeWidth ?? 80`) without conflicting intrinsic priorities. Short
+  titles retain their natural width with no layout change; long titles truncate
+  cleanly before badges, price, and change without compressing `price` to zero
+  or conflicting with `metrics` column constraints.
+- **Android (`NativeListMarketRenderer.kt`)**: `mainColumn` already receives
+  remaining width after `trailingColumn` via `weight = 1f`, so long titles
+  cannot squeeze `price`. On every `bindContent`, `title.maxWidth` and
+  `tertiary.maxWidth` are reset to `Int.MAX_VALUE` so a recycled row moving from
+  a badged row (`PackedTitleLineLayout` capping `maxWidth`) to a badge-less row
+  does not keep a stale narrower cap.
+
+### Market badge named icons (OK-69007)
+
+`MarketBadgeModel` (and `WebMarketTableCell` `asset.badges`) supports rendering
+arbitrary icon names from the host icon registry in addition to the legacy
+`'verified'` alias:
+
+- `iconName?: string`: non-blank icon name from the host icon catalog.
+  `'verified'` continues to map to the legacy verified glyph
+  (`BadgeVerifiedSolid` / `BadgeRecognizedSolid`). Cannot be combined with
+  `icon`.
+- `tintColor?: string`: optional `#RRGGBB` or `#RRGGBBAA` color applied to
+  `iconName` (precedence: `tintColor ?? textColor ?? toneColor`); when a badge
+  carries both text and `iconName`, `textColor` continues to color the text.
+- `iconSize?: number`: optional square icon edge in logical units within
+  `1...64`, scoped to `iconName` (ignored for remote `icon` badges). Defaults
+  preserve existing behavior: `'verified'` defaults to `16` on `MarketRow` (iOS,
+  Android, Web) and `14` on `WebMarketTableCell`; other named icons default to
+  `badge.style?.height ?? 16`. Mixed text-and-icon badges expand container
+  height to at least `iconSize` across Web, iOS, and Android, and Web table
+  asset title lines expand beyond `24px` when a badge exceeds `24px`.
+- Icon-only named badges (`iconName` without `text` and without an explicit
+  `backgroundColor`) render the icon in its native shape with no circular
+  clipping, `borderRadius = 0`, transparent background, and zero padding across
+  Web (`MarketRowRenderer`, `MarketTableRowRenderer`), iOS
+  (`NativeListMarketRenderer.swift`), and Android
+  (`NativeListMarketRenderer.kt`). Remote image `icon` badges keep their
+  existing circular presentation.
+- Development validation rejects blank/non-string `iconName`, malformed
+  `tintColor`, out-of-range `iconSize`, and `iconName` combined with `icon`.
+  Production sanitization preserves valid `tintColor` and `iconSize` on `badges`
+  (including `WebMarketTableCell` `asset.badges`), drops `icon` when combined
+  with `iconName`, and drops malformed values.
+- Acceptance: `validation.test.ts` (schema + sanitization), `NativeList.web.test.ts`
+  (Web `MarketRow` + `MarketTableRow` named icon badges), iOS XCTest
+  `NativeListMarketMetricsTests.swift` (long title + badge quote preservation
+  and named icon badge sizing/color/radius), and Android unit test for
+  `title.maxWidth` reset and named icon badge binding. Device verification on
+  iOS Simulator and Android emulator remains pending native rebuild.
+
+
