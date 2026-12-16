@@ -30,7 +30,8 @@ test("two independent macOS jobs run every iOS suite and registered pod build", 
   const plans = Object.entries(groups).map(([jobId, group]) => {
     const job = workflow.jobs[jobId];
     assert.equal(job.strategy, undefined);
-    assert.equal(job.needs, "plan");
+    assert.deepEqual(job.needs, ["plan", "native-linux"]);
+    assert.match(job.if, /needs.native-linux.result == 'success'/);
     assert.equal(job["timeout-minutes"], 50);
     assert.equal(job.env.IOS_NATIVE_PLAN, `\${{ toJSON(fromJSON(needs.plan.outputs.native).ios.${group}) }}`);
     const build = job.steps.find((step) => step.name === "Build assigned pods and run assigned XCTest suites");
@@ -72,7 +73,9 @@ test("iOS plan CLI produces each group's full plan and rejects unexpected argume
 });
 
 test("existing required gate waits for both iOS groups", () => {
-  assert.deepEqual(gate.needs, ["plan", ...requiredIosJobs]);
+  assert.deepEqual(gate.needs, ["plan", "native-linux", ...requiredIosJobs]);
+  assert.equal(gateStep.env.NATIVE_LINUX_RESULT, "${{ needs.native-linux.result }}");
+  assert.equal(workflow.jobs["native-linux"]["runs-on"], "ubuntu-24.04");
   assert.equal(gateStep.env.NATIVE_PLAN_RESULT, "${{ needs.plan.result }}");
   assert.equal(gateStep.env.NATIVE_CI_PLAN, "${{ needs.plan.outputs.native }}");
   assert.deepEqual([...requiredIosJobs].sort(), Object.keys(groups).sort());
@@ -81,8 +84,8 @@ test("existing required gate waits for both iOS groups", () => {
   assert.equal(gateStep.env.DEVICE_UTILS_STORE_RESULT, "${{ needs.device-utils-store.result }}");
 });
 
-const fullSelection = JSON.stringify({ jobs: { "ios-native": true, "device-utils-store": true } });
-const gateEnv = { ...process.env, NATIVE_PLAN_RESULT: "success", NATIVE_CI_PLAN: fullSelection };
+const fullSelection = JSON.stringify({ jobs: { "native-linux": true, "ios-native": true, "device-utils-store": true } });
+const gateEnv = { ...process.env, NATIVE_LINUX_RESULT: "success", NATIVE_PLAN_RESULT: "success", NATIVE_CI_PLAN: fullSelection };
 
 const results = ["success", "failure", "cancelled", "skipped", "unknown", "", "PRIVATE-STATE\n/path/user@host"];
 for (const ui of results) {
@@ -136,6 +139,9 @@ test("workflow gate only accepts skips declared by the successful plan", () => {
   for (const [overrides, error] of [
     [{ IOS_NATIVE_RESULT: "failure" }, "ios-native:failure"],
     [{ DEVICE_UTILS_STORE_RESULT: "skipped" }, "device-utils-store:skipped"],
+    [{ NATIVE_LINUX_RESULT: "failure" }, "native_linux_failed"],
+    [{ NATIVE_LINUX_RESULT: "skipped" }, "native_linux_failed"],
+    [{ NATIVE_LINUX_RESULT: "cancelled" }, "native_linux_failed"],
     [{ NATIVE_PLAN_RESULT: "failure" }, "native_plan_failed"],
     [{ NATIVE_CI_PLAN: "{}" }, "invalid_ios_plan"],
     [{ NATIVE_CI_PLAN: "{" }, "invalid_ios_plan"],
@@ -144,5 +150,25 @@ test("workflow gate only accepts skips declared by the successful plan", () => {
     const result = run(overrides);
     assert.equal(result.status, 1);
     assert.equal(result.stderr.trim(), error);
+  }
+});
+
+test("Linux-only changes cannot pass the required gate with missing or failed Linux tests", () => {
+  const graph = readNativeDependents();
+  for (const [path, expected] of [
+    ["native-views/react-native-native-list/src/web/NativeListWebEngine.ts", "success"],
+    ["native-views/react-native-pager-view/docs/SPEC.md", "skipped"],
+    ["native-views/react-native-pager-view/android/src/main/java/Page.kt", "skipped"],
+  ]) {
+    const env = {
+      ...gateEnv, NATIVE_CI_PLAN: JSON.stringify(planNativeCI([path], graph)),
+      IOS_NATIVE_RESULT: "skipped", DEVICE_UTILS_STORE_RESULT: "skipped",
+    };
+    for (const state of ["success", "skipped", "cancelled", "failure", ""]) {
+      const result = spawnSync("bash", ["-ec", gateStep.run], {
+        cwd: root, encoding: "utf8", env: { ...env, NATIVE_LINUX_RESULT: state },
+      });
+      assert.equal(result.status, state === expected ? 0 : 1, path + " " + state);
+    }
   }
 });

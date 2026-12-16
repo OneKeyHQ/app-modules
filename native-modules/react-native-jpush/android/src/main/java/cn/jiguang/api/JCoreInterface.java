@@ -59,12 +59,13 @@ public class JCoreInterface {
     }
 
     public static void restart(Context context, String sdkType, Bundle bundle, boolean force) {
-        JCoreStorage.setPushStopped(context, false);
+        JCoreStorage.resumePushLocally(context);
         if (force) {
             JCoreTcpEngine.getInstance().triggerReconnectNow(context);
         } else {
             JCoreTcpEngine.getInstance().start(context);
         }
+        JCoreTcpEngine.getInstance().sendPendingPushResume(context);
     }
 
     public static String getDeviceId(Context context) {

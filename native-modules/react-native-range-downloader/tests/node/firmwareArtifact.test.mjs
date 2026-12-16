@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -267,13 +269,112 @@ test('a complete partial with only a trusted SHA-256 is promoted without fetchin
   await assertReadable(store, receipt.artifactRef, firmware);
 });
 
-for (const retryStatus of [200, 416]) {
+for (const [label, range, body] of [
+  [
+    'range ends before the declared total',
+    'bytes 0-3/16',
+    firmware.subarray(0, 4),
+  ],
+  [
+    'short body',
+    `bytes 0-${firmware.length - 1}/${firmware.length}`,
+    firmware.subarray(0, 4),
+  ],
+  [
+    'long body',
+    `bytes 0-${firmware.length - 1}/${firmware.length}`,
+    Buffer.concat([firmware, Buffer.of(0)]),
+  ],
+]) {
+  test(`an HTTP 206 does not publish an artifact when it has an invalid ${label}`, async (t) => {
+    const { store, rootPath } = createStore(
+      t,
+      async () =>
+        new Response(body, { status: 206, headers: { 'Content-Range': range } })
+    );
+    const lease = await store.createLease(input.transactionId);
+    await assert.rejects(store.download({ ...input, ...lease }), {
+      code: 'ARTIFACT_PROTOCOL_INVALID',
+    });
+    assert.equal(
+      readdirSync(rootPath).some((name) => name.endsWith('.bin')),
+      false
+    );
+  });
+}
+
+test('a resumed HTTP 206 rejects a partial file with the wrong final length', async (t) => {
+  let partialPath;
+  const { store, rootPath } = createStore(t, async (_url, { headers }) => {
+    assert.equal(headers.Range, 'bytes=4-');
+    appendFileSync(partialPath, Buffer.of(0));
+    return new Response(firmware.subarray(4), {
+      status: 206,
+      headers: {
+        'Content-Range': `bytes 4-${firmware.length - 1}/${firmware.length}`,
+      },
+    });
+  });
+  const lease = await store.createLease(input.transactionId);
+  const partial = storePartial(rootPath, firmware.subarray(0, 4));
+  partialPath = partial.partialPath;
+  await assert.rejects(
+    store.download({
+      ...input,
+      ...lease,
+      expectedSha256: partial.expectedSha256,
+    }),
+    {
+      code: 'ARTIFACT_PROTOCOL_INVALID',
+    }
+  );
+  assert.equal(
+    readdirSync(rootPath).some((name) => name.endsWith('.bin')),
+    false
+  );
+});
+
+for (const offset of [0, 4]) {
+  test(`a complete HTTP 206 publishes firmware from offset ${offset}`, async (t) => {
+    const requests = [];
+    const { store, rootPath } = createStore(t, async (_url, { headers }) => {
+      requests.push(headers.Range);
+      return new Response(firmware.subarray(offset), {
+        status: 206,
+        headers: {
+          'Content-Range': `bytes ${offset}-${firmware.length - 1}/${
+            firmware.length
+          }`,
+        },
+      });
+    });
+    const lease = await store.createLease(input.transactionId);
+    const expected = offset
+      ? {
+          expectedSha256: storePartial(rootPath, firmware.subarray(0, offset))
+            .expectedSha256,
+        }
+      : {};
+    const receipt = await store.download({ ...input, ...lease, ...expected });
+    assert.deepEqual(requests, [offset ? `bytes=${offset}-` : undefined]);
+    assert.equal(receipt.size, firmware.length);
+    assert.equal(receipt.expectedSha256Verified, Boolean(offset));
+    await assertReadable(store, receipt.artifactRef, firmware);
+  });
+}
+
+for (const retryStatus of [200, 206, 416]) {
   test(`a resumed HTTP 416 restarts once on the original deadline (HTTP ${retryStatus})`, async (t) => {
     const requests = [];
     const { store, rootPath } = createStore(t, async (_url, { headers, signal }) => {
       requests.push({ range: headers.Range, signal });
       const status = requests.length === 1 ? 416 : retryStatus;
-      return new Response(status === 200 ? firmware : null, { status });
+      return new Response(status === 416 ? null : firmware, {
+        status,
+        headers: status === 206
+          ? { 'Content-Range': `bytes 0-${firmware.length - 1}/${firmware.length}` }
+          : undefined,
+      });
     });
     const lease = await store.createLease(input.transactionId);
     const { partialPath, expectedSha256 } = storePartial(
@@ -281,7 +382,7 @@ for (const retryStatus of [200, 416]) {
       firmware.subarray(0, 4)
     );
     const download = store.download({ ...input, ...lease, expectedSha256 });
-    if (retryStatus === 200) {
+    if (retryStatus !== 416) {
       const receipt = await download;
       assert.equal(receipt.expectedSha256Verified, true);
       await assertReadable(store, receipt.artifactRef, firmware);

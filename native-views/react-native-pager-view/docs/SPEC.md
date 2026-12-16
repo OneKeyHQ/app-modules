@@ -376,6 +376,17 @@ RN 0.86's TextInput registry, while native owns drag-to-dismiss. The RN-private
 registry dependency and keyboard behavior need validation on RN upgrades.
 Arbitrary custom refresh components are not supported.
 
+On iOS the scroller ignores `scrollRectToVisible:animated:` for rects above
+its content (negative y). That is where a collapsible pager attaches its shared
+header, and the header's visibility belongs to the pager
+(`scrollHeaderBy`/`scrollHeaderToOffset`). Before this rule, focusing a text
+input in the shared header let UIKit reveal it by setting an offset past
+`-contentInset.top`, which pushed the header and page down by about a keyboard
+height. Content rects (y >= 0) still scroll into view as before. Acceptance:
+`RNCNativeScrollerTests` `testSharedHeaderRectsDoNotScrollPastTheTopInset`, and
+on the iOS simulator the Perps Pro amount input keeps the page offset when it
+takes focus.
+
 Native views, gestures, insets and refresh controllers belong to the UI thread.
 React content layout remains Fabric-owned. Layout-size updates may cross the
 bridge when dimensions change; native scrolling and header coordination MUST NOT
@@ -742,6 +753,34 @@ its inward fade and toolbar hit area remain visible; zero preserves the old
 native-tab foreground order. Acceptance requires focused native layout and hit
 testing for zero, nonzero, reset, and RTL reservations; type forwarding alone
 is insufficient.
+
+## Native tab item minimum width and label offset
+
+Status: implemented locally, unreleased. Focused iOS XCTest, Android
+instrumentation and JS forwarding tests were added; the JS test passes
+locally, and the native tests run in CI.
+
+`nativeTabBar.style.itemMinWidth` is an optional logical width below which a
+tab item does not shrink. A label narrower than it stays centered in the item.
+It defaults to 44, the former fixed touch-target minimum, on iOS, Android and
+Web. Missing, nonfinite or negative values use the default; zero sizes each
+item to its label plus `itemPaddingHorizontal`, so labels keep exactly
+`itemSpacing` between them. The underline indicator keeps the label width.
+Segmented items still divide the track equally and ignore this field.
+
+`nativeTabBar.style.labelOffsetY` is an optional logical offset that moves
+each label from the vertical center of its item; positive is down. Missing or
+nonfinite values mean zero. Only the label moves: the item frame, hit area,
+indicator, bar height and sticky geometry keep their values. iOS applies it as
+symmetric title edge insets, Android and Web as asymmetric vertical padding of
+twice the offset on one side. Callers use it to place a label that sat
+off-center in a former JavaScript tab bar, for example a label with 2 points
+above it and 8 below in a 28 point bar uses `-4`.
+
+Both fields travel in the native tab bar configuration JSON and update an
+existing bar in place. Acceptance requires the focused native geometry checks
+on iOS and Android for the default, zero and invalid minimum and for a
+negative offset.
 
 ## Android refresh foreground coordination
 

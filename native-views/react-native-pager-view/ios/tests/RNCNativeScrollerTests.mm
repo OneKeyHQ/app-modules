@@ -51,6 +51,22 @@ using namespace facebook::react;
   [super tearDown];
 }
 
+- (void)testSharedHeaderRectsDoNotScrollPastTheTopInset
+{
+  UIScrollView *scrollView = self.scroller.scrollView;
+  scrollView.contentInset = UIEdgeInsetsMake(535, 0, 0, 0);
+  scrollView.contentSize = CGSizeMake(320, 1200);
+  scrollView.contentOffset = CGPointMake(0, -535);
+
+  // A focused input in the shared header sits above the content (negative y).
+  [scrollView scrollRectToVisible:CGRectMake(0, -300, 320, 44) animated:NO];
+  XCTAssertEqualWithAccuracy(scrollView.contentOffset.y, -535, 0.5);
+
+  // Content rects below the visible area still scroll into view.
+  [scrollView scrollRectToVisible:CGRectMake(0, 1100, 320, 44) animated:NO];
+  XCTAssertGreaterThan(scrollView.contentOffset.y, -535);
+}
+
 - (void)testContentSizeDoesNotRelayoutReactContentOrSharedHeader
 {
   RCTViewComponentView *content = [RCTViewComponentView new];

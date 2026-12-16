@@ -708,9 +708,19 @@ export class FirmwareArtifactNode implements IFirmwareArtifactAdapter {
         partialSize = 0;
       }
     }
-    await this.streamResponseToFile(input, partialPath, partialSize);
+    const rangeTotal = await this.streamResponseToFile(
+      input,
+      partialPath,
+      partialSize
+    );
     this.assertNotCancelled(input.transactionId);
     const completedStat = await stat(partialPath);
+    if (rangeTotal !== undefined && completedStat.size !== rangeTotal) {
+      throw new this.ErrorClass(
+        'ARTIFACT_PROTOCOL_INVALID',
+        'Firmware file size does not match Content-Range'
+      );
+    }
     const actualSha256 = await hashFile(partialPath);
     if (
       completedStat.size <= 0 ||
@@ -745,7 +755,7 @@ export class FirmwareArtifactNode implements IFirmwareArtifactAdapter {
     input: IDownloadInput,
     partialPath: string,
     resumeOffset: number,
-  ): Promise<void> {
+  ): Promise<number | undefined> {
     const timeout = Math.min(
       Math.ceil(input.overallDeadlineSeconds * 1000),
       30 * 60 * 1000,
@@ -789,7 +799,7 @@ export class FirmwareArtifactNode implements IFirmwareArtifactAdapter {
           'Firmware response body is missing',
         );
       }
-      await this.writeResponseBody({
+      return await this.writeResponseBody({
         input,
         partialPath,
         resumeOffset,
@@ -874,17 +884,18 @@ export class FirmwareArtifactNode implements IFirmwareArtifactAdapter {
     contentEncoding: string | undefined;
     body: Readable;
     signal: AbortSignal;
-  }): Promise<void> {
+  }): Promise<number | undefined> {
     const append = resumeOffset > 0 && statusCode === 206;
-    if (
-      statusCode === 206 &&
-      !this.isValidContentRange(
-        contentRange,
-        append ? resumeOffset : 0,
-        input.expectedSize,
-        input.maxBytes,
-      )
-    ) {
+    const rangeTotal =
+      statusCode === 206
+        ? this.parseContentRangeTotal(
+            contentRange,
+            resumeOffset,
+            input.expectedSize,
+            input.maxBytes,
+          )
+        : undefined;
+    if (statusCode === 206 && rangeTotal === undefined) {
       body.destroy();
       throw new this.ErrorClass(
         'ARTIFACT_PROTOCOL_INVALID',
@@ -899,15 +910,18 @@ export class FirmwareArtifactNode implements IFirmwareArtifactAdapter {
       );
     }
     let written = append ? resumeOffset : 0;
+    const limit = rangeTotal ?? input.maxBytes;
     const ErrorClass = this.ErrorClass;
     const limiter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         written += chunk.byteLength;
-        if (written > input.maxBytes) {
+        if (written > limit) {
           callback(
             new ErrorClass(
               'ARTIFACT_PROTOCOL_INVALID',
-              'Firmware response exceeds maxBytes',
+              rangeTotal === undefined
+                ? 'Firmware response exceeds maxBytes'
+                : 'Firmware response exceeds Content-Range',
             ),
           );
         } else {
@@ -923,30 +937,39 @@ export class FirmwareArtifactNode implements IFirmwareArtifactAdapter {
       }),
       { signal },
     );
+    if (rangeTotal !== undefined && written !== rangeTotal) {
+      throw new this.ErrorClass(
+        'ARTIFACT_PROTOCOL_INVALID',
+        'Firmware response length does not match Content-Range',
+      );
+    }
+    return rangeTotal;
   }
 
-  private isValidContentRange(
+  private parseContentRangeTotal(
     value: string | undefined,
     expectedStart: number,
     expectedTotal: number | undefined,
     maxBytes: number,
-  ): boolean {
+  ): number | undefined {
     const match = /^bytes ([0-9]+)-([0-9]+)\/([0-9]+)$/iu.exec(value ?? '');
-    if (!match) return false;
+    if (!match) return undefined;
     const start = Number(match[1]);
     const end = Number(match[2]);
     const total = Number(match[3]);
-    return (
-      Number.isSafeInteger(start) &&
-      Number.isSafeInteger(end) &&
-      Number.isSafeInteger(total) &&
-      start === expectedStart &&
-      end >= start &&
-      end < total &&
-      (expectedTotal !== undefined
-        ? total === expectedTotal
-        : total > 0 && total <= maxBytes)
-    );
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      !Number.isSafeInteger(total) ||
+      start !== expectedStart ||
+      end < start ||
+      end !== total - 1 ||
+      total > maxBytes ||
+      (expectedTotal !== undefined && total !== expectedTotal)
+    ) {
+      return undefined;
+    }
+    return total;
   }
 
   private validateExpectedEntries(

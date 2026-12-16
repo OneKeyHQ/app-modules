@@ -52,6 +52,10 @@ track cancellation until settled so cleanup waits before removing their files.
 Full and diff ASC runs verify uninstalled bundles in per-run staging directories
 and check cancellation before publishing the verified bundle. Extract-only
 cleanup uses the same cancellation and admission barrier and preserves archives.
+If cleanup removed a tree that is still recorded as active or a fallback,
+Desktop full ASC can reconstruct it from the retained ZIP through the same
+staging and verification flow. An existing tree must still pass reuse
+verification, and a symlink is rejected.
 Clearing all JS bundle data removes the active and fallback records after
 filesystem cleanup succeeds. Empty deflated files are accepted when bounded
 inflation yields zero bytes.
@@ -81,7 +85,11 @@ contract.
 
 Desktop installation reads the active bundle and fallback list after
 verification, then commits them synchronously. Rollback history follows the
-order in which verified installs commit. Before recording full fallback or
+order in which verified installs commit. It retains the last three distinct
+fallback version pairs, excluding the new active pair. Eviction preserves
+directories referenced by the active or retained fallback pairs and directories
+whose stored version pairs or matching diff sidecars give conflicting identities.
+Before recording full fallback or
 deleting the diff archive for full fallback, Desktop ASC re-reads the managed
 descriptor in the coordinated download step. A changed release identity,
 archive digest, or fallback flag rejects the stale ASC run with `INCOMPATIBLE`.
@@ -228,6 +236,8 @@ lifecycle acceptance remain pending.
      file entries in `metadata.json`. Cumulative entry count (`<= 4,096`) and
      cumulative uncompressed byte size (`<= 512 MiB`) are enforced across all
      `changedFiles` plus `reusedFiles`.
+     A listed `.DS_Store` follows the same partition, path, and hash rules
+     as any other bundle file, including when it is listed for deletion.
    - Each `reusedFiles` entry is copied and SHA-256 verified from candidate
      same-`appVersion` local OTA directories (active first, then newest; a
      candidate whose SHA-256 does not match the expected hash is skipped before
@@ -346,8 +356,12 @@ descriptor for retry. Duplicate or conflicting file entries in the iOS diff
 archive are invalid archive errors and trigger full ZIP fallback.
 On iOS, diff extraction counts ZIP entries before processing them and counts
 implicit directories before creating them. It checks declared payload sizes
-and checks actual decompressed bytes before each write. An overrun returns
-`SECURITY_REJECTED` and discards the staging directory. The iOS full-ZIP path
+and checks actual decompressed bytes before each write. It accepts leading
+`./` path prefixes and skips an empty `./` root directory marker after
+counting it. A root marker with payload fails with `SECURITY_REJECTED`.
+Normalized paths follow the same confinement and conflict checks.
+An overrun returns `SECURITY_REJECTED` and discards the staging directory.
+The iOS full-ZIP path
 enumerates extracted entries after extraction. The extracted-path constraints
 remain in force. Path validation failures reject the Promise on both platforms.
 

@@ -586,6 +586,30 @@ function retryAfterMs(value: string | string[] | undefined): number | null {
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
 }
 
+function writeChunk(
+  fd: number,
+  bytes: Buffer,
+  part: IPart,
+  signal: AbortSignal | undefined,
+  onWrite: (count: number) => void
+): void {
+  let offset = 0;
+  while (offset < bytes.length) {
+    cancelled(signal);
+    const count = fs.writeSync(
+      fd,
+      bytes,
+      offset,
+      bytes.length - offset,
+      part.start + part.done
+    );
+    if (count === 0) throw failure(NodeRangeDownloadCode.storageError);
+    offset += count;
+    part.done += count;
+    onWrite(count);
+  }
+}
+
 async function downloadPart(
   opts: INodeDownloadOptions,
   manifest: IManifest,
@@ -636,19 +660,20 @@ async function downloadPart(
         throw new RangeFallback('Range response changed');
       }
       let sinceFlush = 0;
+      const onWrite = (count: number) => {
+        sinceFlush += count;
+        emit(opts, manifest, count);
+        if (sinceFlush >= FLUSH_BYTES) {
+          flush();
+          sinceFlush = 0;
+        }
+      };
       for await (const chunk of readResponse(response, opts.signal)) {
         cancelled(opts.signal);
         const bytes = chunk as Buffer;
         if (bytes.length > part.end - part.start + 1 - part.done)
           throw new RangeFallback('Range body exceeds segment');
-        fs.writeSync(fd, bytes, 0, bytes.length, part.start + part.done);
-        part.done += bytes.length;
-        sinceFlush += bytes.length;
-        emit(opts, manifest, bytes.length);
-        if (sinceFlush >= FLUSH_BYTES) {
-          flush();
-          sinceFlush = 0;
-        }
+        writeChunk(fd, bytes, part, opts.signal, onWrite);
       }
       flush();
       if (part.done === part.end - part.start + 1) return;
@@ -872,6 +897,14 @@ async function single(
   const fd = fs.openSync(partial, 'r+');
   const flush = () => saveManifest(manifestPath, manifest, fd);
   let sinceFlush = 0;
+  const onWrite = (count: number) => {
+    sinceFlush += count;
+    emit(opts, manifest, count);
+    if (sinceFlush >= FLUSH_BYTES) {
+      flush();
+      sinceFlush = 0;
+    }
+  };
   try {
     if (status === 200 && offset) {
       fs.ftruncateSync(fd, 0);
@@ -889,14 +922,7 @@ async function single(
         (opts.expectedBytes && part.done + bytes.length > opts.expectedBytes)
       )
         throw failure(NodeRangeDownloadCode.integrityFailed);
-      fs.writeSync(fd, bytes, 0, bytes.length, part.done);
-      part.done += bytes.length;
-      sinceFlush += bytes.length;
-      emit(opts, manifest, bytes.length);
-      if (sinceFlush >= FLUSH_BYTES) {
-        flush();
-        sinceFlush = 0;
-      }
+      writeChunk(fd, bytes, part, opts.signal, onWrite);
     }
     flush();
     if (manifest.size && part.done !== manifest.size)

@@ -46,6 +46,12 @@ public class FcmManifestTest {
             }
         }
         assertTrue("The guarded receive service must be installed", guardedServiceFound);
+        android.content.pm.ResolveInfo tap = packages.resolveActivity(
+            new Intent(cn.jpush.android.api.JPushInterface.ACTION_NOTIFICATION_OPENED)
+                .setPackage(context.getPackageName()), PackageManager.MATCH_DEFAULT_ONLY);
+        assertNotNull(tap);
+        assertEquals(cn.jpush.android.service.JNotifyActivity.class.getName(), tap.activityInfo.name);
+        assertFalse(tap.activityInfo.exported);
         android.content.pm.ResolveInfo handler = packages.resolveService(
             new Intent("com.google.firebase.MESSAGING_EVENT").setPackage(context.getPackageName()), 0);
         assertNotNull(handler);

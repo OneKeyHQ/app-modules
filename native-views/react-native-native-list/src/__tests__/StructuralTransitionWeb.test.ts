@@ -1,5 +1,5 @@
 import type { NativeListSnapshot, RowModel } from '../models';
-import * as validation from '../validation';
+import * as transform from '../transform';
 import { NativeListWebEngine } from '../web/NativeListWebEngine';
 
 jest.mock('@onekeyfe/react-native-image/icon/dom', () =>
@@ -112,7 +112,7 @@ describe('NativeList Web structural transition', () => {
     window.cancelAnimationFrame = jest.fn();
     const host = window.document.createElement('div');
     window.document.body.appendChild(host);
-    const validate = jest.spyOn(validation, 'validateSnapshot');
+    const validate = jest.spyOn(transform, 'transformSnapshot');
     const engine = new NativeListWebEngine(
       host,
       snapshot(['a', 'b'], 'initial'),
@@ -139,7 +139,7 @@ describe('NativeList Web structural transition', () => {
     const { window } = new JSDOM('<!doctype html><body></body>');
     const host = window.document.createElement('div');
     window.document.body.appendChild(host);
-    const validate = jest.spyOn(validation, 'validateSnapshot');
+    const validate = jest.spyOn(transform, 'transformSnapshot');
     const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const invalid: NativeListSnapshot = {
       ...snapshot(['a']),

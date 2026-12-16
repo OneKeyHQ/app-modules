@@ -1096,6 +1096,12 @@ test('extract-only cleanup cancels ASC before it can publish and retains the arc
   const f = await fixture(t);
   const client = f.makeClient();
   const result = await client.downloadBundle({ ...f.params, diffDownloadUrl: undefined });
+  await client.verifyBundleASC(result);
+  await client.installBundle(result);
+  const installed = f.getInstalled();
+  const downloadRequests = f.calls.length;
+  await client.clearBundleExtract();
+  assert.equal(existsSync(f.bundleDir), false);
   const archive = join(client.getDownloadDir(), `${outputName}.zip`);
   let announceHash;
   const hashing = new Promise((resolve) => { announceHash = resolve; });
@@ -1117,7 +1123,50 @@ test('extract-only cleanup cancels ASC before it can publish and retains the arc
 
   reader.mock.restore();
   await client.verifyBundleASC(result);
-  assert.equal(existsSync(f.bundleDir), true);
+  assert.equal(readFileSync(f.metadataPath, 'utf8'), f.metadata);
+  assert.equal(f.calls.length, downloadRequests);
+  assert.deepEqual(f.getInstalled(), installed);
+  assert.equal(f.getRestarts(), 1);
+});
+
+test('full ASC restores a missing fallback tree but rejects damaged and linked trees', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const result = await client.downloadBundle({
+    ...f.params,
+    diffDownloadUrl: undefined,
+  });
+  await client.verifyBundleASC(result);
+  await client.installBundle(result);
+  const retained = [f.getInstalled()];
+  const active = { ...retained[0], bundleVersion: '43' };
+  f.store.setFallbackUpdateBundleData(retained);
+  f.store.setUpdateBundleData(active);
+  const downloadRequests = f.calls.length;
+  await client.clearBundleExtract();
+  await client.verifyBundleASC(result);
+  assert.equal(
+    readFileSync(join(f.bundleDir, 'build/assets/reused.txt'), 'utf8'),
+    f.asset
+  );
+  assert.deepEqual(f.getInstalled(), active);
+  assert.deepEqual(f.store.getFallbackUpdateBundleData(), retained);
+  assert.equal(f.calls.length, downloadRequests);
+
+  rmSync(f.metadataPath);
+  await assert.rejects(
+    client.verifyBundleASC(result),
+    hasCode('PACKAGE_MISSING', 'verifyASC')
+  );
+  assert.equal(existsSync(f.metadataPath), false);
+
+  rmSync(f.bundleDir, { recursive: true });
+  symlinkSync(join(f.root, 'missing-target'), f.bundleDir, 'dir');
+  await assert.rejects(
+    client.verifyBundleASC(result),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+  assert.equal(fs.lstatSync(f.bundleDir).isSymbolicLink(), true);
 });
 
 test('a signed full bundle accepts an empty asset encoded as a stored deflate block', async (t) => {
@@ -1212,6 +1261,130 @@ test('installs and commits the fallback list when evicted-directory cleanup fail
   assert.deepEqual(stateAtEviction, [f.getInstalled(), previous.slice(1)]);
   assert.equal(f.getRestarts(), 1);
   assert.equal(existsSync(evicted), true);
+});
+
+test('installation keeps the latest distinct fallbacks and removes every unambiguous eviction', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const result = await client.downloadBundle({
+    ...f.params,
+    diffDownloadUrl: undefined,
+  });
+  await client.verifyBundleASC(result);
+  const storeEntry = (version) => ({
+    appVersion,
+    bundleVersion: version,
+    signature: f.params.signature,
+  });
+  const directory = (version) =>
+    join(dirname(f.bundleDir), `${appVersion}-${version}`);
+  const [a, b, c, oldest, nextOldest] = ['39', '40', '41', '37', '38'].map(
+    storeEntry
+  );
+  const recentA = {
+    ...a,
+    signature: await signDigest('metadata.json', f.metadata, a.bundleVersion),
+  };
+  cpSync(f.bundleDir, directory(a.bundleVersion), { recursive: true });
+  for (const entry of [b, c, oldest, nextOldest]) {
+    mkdirSync(directory(entry.bundleVersion));
+  }
+  f.store.setUpdateBundleData(c);
+  f.store.setFallbackUpdateBundleData([oldest, nextOldest, a, b, recentA]);
+
+  await client.installBundle(result);
+  assert.deepEqual(f.store.getFallbackUpdateBundleData(), [b, recentA, c]);
+  for (const entry of [oldest, nextOldest]) {
+    assert.equal(existsSync(directory(entry.bundleVersion)), false);
+  }
+  assert.equal(
+    readFileSync(join(directory(a.bundleVersion), 'metadata.json'), 'utf8'),
+    f.metadata
+  );
+  assert.equal(f.getRestarts(), 1);
+  await client.installBundle({ ...recentA, latestVersion: appVersion });
+  assert.deepEqual(f.getInstalled(), recentA);
+  assert.equal(f.getRestarts(), 2);
+});
+
+test('fallback eviction preserves shared active and retained directory names', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const retainedVersion = 'a-41';
+  const dir = join(dirname(f.bundleDir), `${appVersion}-${retainedVersion}`);
+  const retained = {
+    appVersion,
+    bundleVersion: retainedVersion,
+    signature: f.params.signature,
+  };
+  const alias = {
+    ...retained,
+    appVersion: `${appVersion}-a`,
+    bundleVersion: '41',
+  };
+  const older = { ...retained, bundleVersion: '39' };
+  const previous = { ...retained, bundleVersion: '40' };
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'keep'), 'retained');
+  const activeVersion = 'a-42';
+  const activeDir = join(
+    dirname(f.bundleDir),
+    `${appVersion}-${activeVersion}`
+  );
+  const activeAlias = { ...alias, bundleVersion: '42' };
+  const sidecarVersion = 'b-38';
+  const sidecarName = `${appVersion}-${sidecarVersion}`;
+  const sidecarDir = join(dirname(f.bundleDir), sidecarName);
+  const sidecarEntry = { ...retained, bundleVersion: sidecarVersion };
+  const result = await client.downloadBundle({
+    ...f.params,
+    diffDownloadUrl: undefined,
+  });
+  await client.verifyBundleASC(result);
+  cpSync(f.bundleDir, activeDir, { recursive: true });
+  mkdirSync(sidecarDir);
+  writeFileSync(join(sidecarDir, 'keep'), 'sidecar');
+  writeFileSync(
+    join(f.diffDir, `${sidecarName}.diff.zip.meta.json`),
+    JSON.stringify({
+      appVersion: `${appVersion}-b`,
+      bundleVersion: '38',
+      downloadUrl,
+      sha256: f.params.sha256,
+      diffSha256: f.params.diffSha256,
+    })
+  );
+  const signature = await signDigest(
+    'metadata.json',
+    f.metadata,
+    activeVersion
+  );
+  f.store.setUpdateBundleData(previous);
+  f.store.setFallbackUpdateBundleData([
+    alias,
+    activeAlias,
+    sidecarEntry,
+    older,
+    retained,
+  ]);
+
+  await client.installBundle({
+    latestVersion: appVersion,
+    bundleVersion: activeVersion,
+    signature,
+  });
+  assert.deepEqual(f.store.getFallbackUpdateBundleData(), [
+    older,
+    retained,
+    previous,
+  ]);
+  assert.equal(readFileSync(join(dir, 'keep'), 'utf8'), 'retained');
+  assert.equal(readFileSync(join(sidecarDir, 'keep'), 'utf8'), 'sidecar');
+  assert.equal(
+    readFileSync(join(activeDir, 'metadata.json'), 'utf8'),
+    f.metadata
+  );
+  assert.equal(f.getRestarts(), 1);
 });
 
 test(

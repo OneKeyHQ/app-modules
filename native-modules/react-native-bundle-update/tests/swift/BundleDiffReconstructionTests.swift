@@ -1,15 +1,43 @@
+#if canImport(CommonCrypto)
 import CommonCrypto
+#endif
 import Foundation
 import XCTest
 @testable import BundleDiffReconstruction
 
 final class BundleDiffReconstructionTests: XCTestCase {
     private func sha256Hex(data: Data) -> String {
+#if canImport(CommonCrypto)
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
         data.withUnsafeBytes { bytes in
             _ = CC_SHA256(bytes.baseAddress, CC_LONG(data.count), &digest)
         }
         return digest.map { String(format: "%02x", $0) }.joined()
+#else
+        // Linux CI provides GNU coreutils for hashing these test fixtures.
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sha256sum")
+        process.standardInput = input
+        process.standardOutput = output
+        do {
+            try process.run()
+            try input.fileHandleForWriting.write(contentsOf: data)
+            try input.fileHandleForWriting.close()
+            let result = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            if process.terminationStatus == 0,
+               let digest = String(decoding: result, as: UTF8.self).split(separator: " ").first,
+               digest.count == 64 {
+                return String(digest)
+            }
+            XCTFail("sha256sum did not return a SHA-256 digest")
+        } catch {
+            XCTFail("Fixture hashing failed: \(error)")
+        }
+        return ""
+#endif
     }
 
     private func sha256OfFile(_ path: String) -> String? {
@@ -192,6 +220,81 @@ final class BundleDiffReconstructionTests: XCTestCase {
             expectedBundleVersion: "20260102"
         )) { error in
             XCTAssertEqual(error as? BundleDiffReconstructionError, .securityRejected("unsafe relative path in reusedFiles: ../evil.js"))
+        }
+    }
+
+    func testListedRootFinderFileUsesNormalDiffValidationAndReconstruction() throws {
+        try withTempDir { root in
+            let staging = root.appendingPathComponent("staging")
+            let base = root.appendingPathComponent("base")
+            for directory in [staging, base] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            }
+            let finderFile = ".DS_Store"
+            let stagedFile = staging.appendingPathComponent(finderFile)
+            let contents = Data("finder fixture".utf8)
+            let digest = sha256Hex(data: contents)
+            let target = [finderFile: digest]
+            func parse(
+                changed: [String: String] = [:], reused: [String: String] = [:], deleted: [String] = []
+            ) throws -> BundleDiffManifest {
+                let input: [String: Any] = [
+                    "schemaVersion": 1, "appType": "ios", "appVersion": "6.8.0",
+                    "targetBundleVersion": "42", "targetMetadataSha256": digest, "hashAlgorithm": "sha256",
+                    "changedFiles": changed, "reusedFiles": reused, "deletedFiles": deleted,
+                ]
+                return try BundleDiffReconstruction.parseAndValidateManifest(
+                    jsonData: JSONSerialization.data(withJSONObject: input),
+                    expectedAppType: "ios", expectedAppVersion: "6.8.0", expectedBundleVersion: "42"
+                )
+            }
+            func reconstruct(_ manifest: BundleDiffManifest) throws {
+                try BundleDiffReconstruction.reconstruct(
+                    stagingDir: staging.path, manifest: manifest, candidateBundleDirs: [base.path],
+                    sha256OfFile: sha256OfFile, builtinCopy: { _, _, _ in false }
+                )
+            }
+
+            let changed = try parse(changed: target)
+            try BundleDiffReconstruction.validateManifestAgainstTargetMetadata(
+                manifest: changed, targetFileEntries: target
+            )
+            XCTAssertThrowsError(try reconstruct(changed)) { error in
+                XCTAssertEqual(error as? BundleDiffReconstructionError, .fallbackRequired("changed file missing or unsafe: .DS_Store"))
+            }
+            try Data("wrong hash".utf8).write(to: stagedFile)
+            XCTAssertThrowsError(try reconstruct(changed)) { error in
+                XCTAssertEqual(error as? BundleDiffReconstructionError, .fallbackRequired("changed file sha256 mismatch: .DS_Store"))
+            }
+            try contents.write(to: stagedFile)
+            try reconstruct(changed)
+            XCTAssertEqual(try Data(contentsOf: stagedFile), contents)
+            try FileManager.default.removeItem(at: stagedFile)
+
+            let reused = try parse(reused: target)
+            try BundleDiffReconstruction.validateManifestAgainstTargetMetadata(
+                manifest: reused, targetFileEntries: target
+            )
+            try contents.write(to: base.appendingPathComponent(finderFile))
+            try reconstruct(reused)
+            XCTAssertEqual(try Data(contentsOf: stagedFile), contents)
+            try FileManager.default.removeItem(at: stagedFile)
+
+            let deleted = try parse(deleted: [finderFile])
+            try BundleDiffReconstruction.validateManifestAgainstTargetMetadata(manifest: deleted, targetFileEntries: [:])
+            try reconstruct(deleted)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stagedFile.path))
+            let conflict = try parse(reused: target, deleted: [finderFile])
+            XCTAssertThrowsError(try BundleDiffReconstruction.validateManifestAgainstTargetMetadata(
+                manifest: conflict, targetFileEntries: target
+            )) { error in
+                XCTAssertEqual(error as? BundleDiffReconstructionError, .fallbackRequired("deletedFiles entry present in target bundle: .DS_Store"))
+            }
+            for control in ["metadata.json", "diff-manifest.json"] {
+                XCTAssertThrowsError(try parse(deleted: [control])) { error in
+                    XCTAssertEqual(error as? BundleDiffReconstructionError, .securityRejected("unsafe path in deletedFiles: \(control)"))
+                }
+            }
         }
     }
 

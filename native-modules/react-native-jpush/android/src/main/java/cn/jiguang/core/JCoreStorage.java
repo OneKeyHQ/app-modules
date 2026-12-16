@@ -43,6 +43,7 @@ public final class JCoreStorage {
     // JCore 5.2.0 uses this fixed format constant for both the AES key and IV.
     private static final String LEGACY_REGISTRATION_AES_KEY = "DFA84B10B7ACDD25";
     private static final String KEY_PUSH_STOPPED = "push_stopped";
+    private static final String KEY_CONFIRMED_RESUME = "confirmed_push_resume_identity";
     private static final String KEY_PENDING_RESUME_APP_KEY = "pending_push_resume_app_key";
     private static final String UNCONFIGURED_RESUME_APP_KEY = "__jpush_unconfigured__";
     private static final String KEY_COLLECTION_AUTH = "collection_auth";
@@ -100,11 +101,11 @@ public final class JCoreStorage {
     }
 
     static final class PushResumeClaim {
-        final String appKey;
+        final String identity;
         final long policyGeneration;
 
-        PushResumeClaim(String appKey, long policyGeneration) {
-            this.appKey = appKey;
+        PushResumeClaim(String identity, long policyGeneration) {
+            this.identity = identity;
             this.policyGeneration = policyGeneration;
         }
     }
@@ -365,7 +366,9 @@ public final class JCoreStorage {
     }
 
     public static void setCountryCode(Context context, String countryCode) {
-        putStringPref(context, KEY_COUNTRY_CODE, countryCode != null ? countryCode : "");
+        String normalized = JCoreCountryCode.normalize(countryCode);
+        if (normalized.isEmpty() && countryCode != null && !countryCode.trim().isEmpty()) return;
+        putStringPref(context, KEY_COUNTRY_CODE, normalized);
     }
 
     public static String getCountryCode(Context context) {
@@ -626,18 +629,29 @@ public final class JCoreStorage {
     public static synchronized void setPushStopped(Context context, boolean stopped) {
         putBooleanPref(context, KEY_PUSH_STOPPED, stopped);
         if (stopped) {
+            putStringPref(context, KEY_CONFIRMED_RESUME, "");
             clearPendingPushResume(context);
             CONTENT_GENERATION.incrementAndGet();
         }
     }
 
     public static synchronized void resumePushLocally(Context context) {
-        if (isPushStopped(context)) {
-            String appKey = getAppKey(context);
-            putStringPref(context, KEY_PENDING_RESUME_APP_KEY,
-                appKey.isEmpty() ? UNCONFIGURED_RESUME_APP_KEY : appKey);
-            setPushStopped(context, false);
+        boolean stopped = isPushStopped(context);
+        String appKey = getAppKey(context);
+        if (!stopped && appKey.isEmpty()) return;
+        String pending = appKey.isEmpty() ? UNCONFIGURED_RESUME_APP_KEY : appKey;
+        if (!pending.equals(getStringPref(context, KEY_PENDING_RESUME_APP_KEY, ""))) {
+            putStringPref(context, KEY_PENDING_RESUME_APP_KEY, pending);
         }
+        if (stopped) setPushStopped(context, false);
+    }
+
+    private static String currentRegistrationIdentity(Context context) {
+        String appKey = getAppKey(context);
+        long uid = getUid(context);
+        String id = getRegistrationId(context);
+        if (appKey.isEmpty() || uid <= 0 || id.isEmpty() || !isServerRegistered(context)) return "";
+        return registrationIdentity(appKey, uid, id);
     }
 
     static synchronized PushResumeClaim claimPendingPushResume(Context context) {
@@ -652,18 +666,26 @@ public final class JCoreStorage {
         if (UNCONFIGURED_RESUME_APP_KEY.equals(pending)) {
             putStringPref(context, KEY_PENDING_RESUME_APP_KEY, appKey);
         }
-        inFlightResume = new PushResumeClaim(appKey, getContentGeneration());
+        String identity = currentRegistrationIdentity(context);
+        if (identity.isEmpty()) return null;
+        // Login 108 can replace a previously confirmed registration during this resume.
+        if (identity.equals(getStringPref(context, KEY_CONFIRMED_RESUME, ""))) {
+            clearPendingPushResume(context);
+            return null;
+        }
+        inFlightResume = new PushResumeClaim(identity, getContentGeneration());
         return inFlightResume;
     }
 
     static synchronized boolean isPushResumeClaimCurrent(Context context, PushResumeClaim claim) {
         return claim != null && claim == inFlightResume && claim.policyGeneration == getContentGeneration()
-            && claim.appKey.equals(getAppKey(context)) && isCollectionAuth(context) && !isPushStopped(context);
+            && claim.identity.equals(currentRegistrationIdentity(context)) && isCollectionAuth(context) && !isPushStopped(context);
     }
 
     static synchronized void completePushResume(Context context, PushResumeClaim claim, boolean acknowledged) {
         if (claim != inFlightResume) return;
         if (acknowledged && isPushResumeClaimCurrent(context, claim)) {
+            putStringPref(context, KEY_CONFIRMED_RESUME, claim.identity);
             clearPendingPushResume(context);
         } else {
             inFlightResume = null;
@@ -921,7 +943,7 @@ public final class JCoreStorage {
             || !registrationId.equals(getRegistrationId(context))) return;
         saveThirdToken(context, platform, token);
         if (platform == 8) {
-            putStringPref(context, KEY_FCM_BOUND_IDENTITY, isEmpty(token) ? "" : fcmBindingIdentity(appKey, uid, registrationId));
+            putStringPref(context, KEY_FCM_BOUND_IDENTITY, isEmpty(token) ? "" : registrationIdentity(appKey, uid, registrationId));
         }
     }
 
@@ -929,11 +951,11 @@ public final class JCoreStorage {
         long uid = getUid(context);
         String registrationId = getRegistrationId(context);
         return uid > 0 && !registrationId.isEmpty() && !getThirdToken(context, (byte) 8).isEmpty()
-            && fcmBindingIdentity(getAppKey(context), uid, registrationId)
+            && registrationIdentity(getAppKey(context), uid, registrationId)
                 .equals(getStringPref(context, KEY_FCM_BOUND_IDENTITY, ""));
     }
 
-    private static String fcmBindingIdentity(String appKey, long uid, String registrationId) {
+    private static String registrationIdentity(String appKey, long uid, String registrationId) {
         return appKey + ":" + uid + ":" + registrationId;
     }
 

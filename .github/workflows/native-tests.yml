@@ -61,6 +61,54 @@ jobs:
           path: ${{ runner.temp }}/native-ci-plan.json
           if-no-files-found: error
 
+  native-linux:
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.native).jobs['native-linux'] }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      SUITES: ${{ toJSON(fromJSON(needs.plan.outputs.native).linux) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.x'
+      - name: Verify native routing and required checks
+        run: |
+          echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          node --test scripts/plan-native-ci.test.mjs scripts/ios-native-plan.test.mjs
+      - name: Run production Swift and C policies
+        shell: bash
+        run: |
+          selected=$(jq -r '.[] | select(endswith("-jest") | not)' <<< "$SUITES")
+          if [[ -n "$selected" ]]; then
+            mapfile -t suites <<< "$selected"
+            bash scripts/test-native-linux.sh "${suites[@]}"
+          fi
+      - name: Restore Yarn download cache
+        if: contains(env.SUITES, '-jest')
+        uses: actions/cache/restore@v4
+        with:
+          path: .yarn/cache
+          key: yarn-v2-${{ runner.os }}-${{ runner.arch }}-yarn4.1.0-${{ hashFiles('yarn.lock', '.yarnrc.yml', 'package.json', '.yarn/patches/**') }}
+          restore-keys: yarn-v2-${{ runner.os }}-${{ runner.arch }}-yarn4.1.0-
+      - name: Run affected view suites
+        if: contains(env.SUITES, '-jest')
+        shell: bash
+        run: |
+          corepack enable
+          yarn install --immutable
+          selected=$(jq -er '.[] | select(endswith("-jest"))' <<< "$SUITES")
+          mapfile -t suites <<< "$selected"
+          bash scripts/test-native-linux.sh "${suites[@]}"
+      - name: Allow superseding PR pushes to cancel before macOS allocation
+        if: github.event_name == 'pull_request' && (fromJSON(needs.plan.outputs.native).jobs.ios-native || fromJSON(needs.plan.outputs.native).jobs.device-utils-store)
+        run: |
+          remaining=$((15 - $(date +%s) + STARTED))
+          if (( remaining > 0 )); then sleep "$remaining"; fi
+
   native-overlay-package:
     needs: plan
     if: ${{ fromJSON(needs.plan.outputs.native).jobs['native-overlay-package'] }}
@@ -89,8 +137,11 @@ jobs:
           test -f "$RUNNER_TEMP/native-overlay/package/ios/RCTNativeOverlayComponentView.mm"
 
   device-utils-store:
-    needs: plan
-    if: ${{ fromJSON(needs.plan.outputs.native).jobs['device-utils-store'] }}
+    needs: [plan, native-linux]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (github.event_name != 'pull_request' || needs.native-linux.result == 'success') &&
+      fromJSON(needs.plan.outputs.native).jobs['device-utils-store']
     runs-on: macos-26
     timeout-minutes: 50
     env:
@@ -402,7 +453,6 @@ jobs:
           while IFS= read -r package; do
             name=$(basename "$package")
             if [[ "$package" == *range-downloader* ]]; then name=range-downloader; fi
-            if [[ "$package" == *native-list* ]]; then name=native-list; fi
             swift test --package-path "$package" --scratch-path "$RUNNER_TEMP/swift-$name" \
               2>&1 | tee "artifacts/swiftpm/$name.log"
             if ! grep -Eq 'Executed [1-9][0-9]* tests?|Test run with [1-9][0-9]* tests?' "artifacts/swiftpm/$name.log"; then
@@ -675,8 +725,11 @@ jobs:
           if-no-files-found: warn
 
   ios-native:
-    needs: plan
-    if: ${{ fromJSON(needs.plan.outputs.native).jobs['ios-native'] }}
+    needs: [plan, native-linux]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (github.event_name != 'pull_request' || needs.native-linux.result == 'success') &&
+      fromJSON(needs.plan.outputs.native).jobs['ios-native']
     runs-on: macos-26
     timeout-minutes: 50
     env:
@@ -929,7 +982,7 @@ jobs:
 
   ios-xctest:
     if: ${{ always() }}
-    needs: [plan, ios-native, device-utils-store]
+    needs: [plan, native-linux, ios-native, device-utils-store]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -940,6 +993,7 @@ jobs:
       - name: Require iOS native tests to succeed
         id: gate
         env:
+          NATIVE_LINUX_RESULT: ${{ needs.native-linux.result }}
           NATIVE_PLAN_RESULT: ${{ needs.plan.result }}
           NATIVE_CI_PLAN: ${{ needs.plan.outputs.native }}
           IOS_NATIVE_RESULT: ${{ needs.ios-native.result }}

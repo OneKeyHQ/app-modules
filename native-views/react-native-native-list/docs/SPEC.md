@@ -1074,87 +1074,77 @@ JS boundary first isolates rejected row/group units, so a native batch contains
 only accepted canonical updates. iOS updates only changed accepted entries in its
 presentation lookup after a valid patch, preserving any retiring rows.
 
-### Validation environments and rejected input
+### Snapshot and patch transformation (`src/transform.ts`)
 
-Status: implemented in source; acceptance and remaining runtime gaps are recorded below.
+Status: implemented in source (`src/transform.ts`).
 
-Development runs strict contract assertions after shared null/empty-image
-normalization. Production sanitizes optional decorations without rejecting
-valid business content: invalid colors/styles are omitted, invalid images use
-existing placeholders, and positive title-image dimensions are clamped to a
-square of 1...40 logical units. Image headers are string dictionaries, never
-interpreted as geometry. Unsafe object graphs are rejected before normalization.
+`transformSnapshot` (exported alongside its `validateSnapshot` alias) and
+`transformPatches` (`validatePatches` alias) run a single unified assembly and
+crash-prevention pipeline in both development and production. There is no
+development-only strict contract mode and no production field-name allowlist
+sanitizer: display styles (`style.columns`, `style.index`, `theme.separator`,
+`listStyle`, custom/platform image URI schemes such as `onekey-avatar:` and
+`android.resource://`, etc.) pass through identically across environments while
+native and Web renderers ignore unknown fields.
 
-The snapshot `theme` and `listStyle` follow their own contracts, not row
-decoration rules. Production applies the decoration color rules to the theme:
-a `*Background` value must be `#RRGGBB` or `#RRGGBBAA`, and the other theme
-colors keep their format, so Web themes may use CSS colors such as `white`.
-`theme.separator` is a color (unlike a row's boolean `separator`) and is kept
-like the other theme colors. Production keeps `listStyle.groupCornerRadius`,
-`groupBorderWidth`, `groupBorderColor` and the separator style's `inset` and
-`color` within their development bounds.
-Only invalid values are omitted.
-Before this rule, production dropped `theme.separator` and the whole list
-style, so native renderers drew the `#E0E0E0` fallback for wallet-group
-borders and row separators while development showed the theme color.
-Acceptance: `validation.test.ts` checks both environments.
+What the transform layer assembles and repairs:
 
-Shared image URI validation accepts the entire `onekey-avatar:` scheme,
-case-insensitively, in snapshots and row patches on iOS, Android and Web. It does
-not restrict the host, version, path, query string or fragment, and preserves the
-URI without decoding. Existing image URI schemes retain their acceptance rules.
-Unsupported image URIs fail development assertions and are sanitized out in
-production. This is validation acceptance only; avatar decoding and loading
-remain owned by the platform image loader or Web avatar worker.
+- **Typography tokens**: expands `$headingXl`...`$bodyXs` tokens on row text
+  style slots, `market.subtitlePrefix.style`, `walletGroup` members and row
+  patches into numeric `fontSize`, `lineHeight` and `fontWeight`.
+- **Empty image and optional null cleanup**: removes empty image descriptors
+  (`{ uri: '', width, height }`), downgrades empty `leading`/`visual`/
+  `secondaryLeading` `image` descriptors to `{ kind: 'token', ...fallback }`,
+  drops empty `titleImage`/`media`/`overlays` wrappers, clamps `titleImage`
+  dimensions to a 1...40 square, removes empty `priceSegments`/
+  `subtitleSegments` and blank table `accessibilityLabel` values, and drops
+  malformed `activity.descriptionActionStart` offsets.
+- **Contiguous group positions**: computes `groupPosition` (`first`, `middle`,
+  `last`, `single`) for rows carrying `groupId`.
+- **Selection reconciliation**: filters `selection.selectedKeys` to unique
+  existing selectable row keys and enforces `none`/`single` modes so native
+  parsers never fail with `unknownSelectionKey`.
+- **Crash-prone geometry**: filters `sparkline.points` to at most 256 finite
+  numbers (falling back to an empty text cell when fewer than 2 points remain)
+  so Web `Math.min(...points)` cannot overflow the call stack.
 
-Common mobile image URI schemes are accepted case-insensitively in snapshots
-and row patches: `http:`, `https:`, `file:`, `content:`, `android.resource:`,
-`asset:`, `res:`, `ph:`, `assets-library:` and image `data:` URIs. Relative paths
-and bare resource names remain accepted. In particular, production MUST NOT
-strip bundled Android Release resource URIs such as
-`android.resource://<package>/drawable/<name>`. This only permits the URI through
-shared validation; resource lookup, permissions and decoding remain the
-platform loader's responsibility. No new loader is registered by this policy.
-Android Release App rendering acceptance remains pending.
+Crash-prevention invariants enforced identically in development and production:
 
-A complete snapshot remains atomic after decoration sanitization: invalid
-schema, duplicate/missing identities, required business fields or wallet-group
-parent/children relationships reject the snapshot. No row is silently removed.
-Production normalizes contiguous group positions and filters selection to
-selectable keys, respecting none/single modes.
+- Rejects circular references, non-plain objects, unsafe keys (`__proto__`),
+  non-finite numbers (`NaN`/`Infinity`), unsupported `schemaVersion`, invalid
+  `generation`, unsupported `layout.kind`/`orientation`/`gridColumns` (2...7),
+  negative layout padding/spacing, invalid `capabilities.reorderActivation`,
+  invalid `disclosure`, and invalid `structuralTransition`.
+- Rejects duplicate or blank `row.key`, unsupported `row.type`, negative
+  `row.height`, missing required structural fields, invalid `walletGroup`
+  parent/children relationships, invalid `media.probeOrder`, or mismatched
+  `market.webTable` columns and cells.
+- At component boundaries (`containNativeListInput`), unrecoverable snapshot
+  errors log location-only warnings (never payload values) and keep the last
+  accepted snapshot (or empty snapshot on initial mount) without crashing the
+  app.
 
-Patches use omitted/undefined fields as no-ops. Null explicitly removes an
-optional field on JS, Web, iOS and Android; required fields cannot be cleared.
-Empty optional images and empty top-level segment arrays normalize to null in
-patches and absence in snapshots. Empty images remove their outer titleImage
-or media wrapper. This protocol requires native binaries with null-removal
-support; callers must not enable it against older native SDK implementations.
+Patches use omitted/`undefined` fields as no-ops. Explicit `null` removes an
+optional field on JS, Web, iOS and Android; required structural fields and
+snapshot-owned ownership fields (`key`, `type`, `sectionKey`, `groupId`,
+`groupPosition`, `indexTitle`) cannot be patched or cleared. Empty optional
+images and empty segment arrays normalize to `null` in patches. Updating
+`market.price` without `priceSegments` clears stale `priceSegments`; updating
+`subtitle` or `subtitleSegments` clears the other representation unless both
+are supplied; replacing or clearing `activity.description` without restating
+`descriptionActionStart` clears it; patching scalar `market` quote fields
+(`price`, `priceSegments`, `change`) on a row with `webTable` (and no
+`tableColumns`) must also update or explicitly clear `webTable` so visible
+cells stay consistent; changing `tableColumns` geometry requires a full
+snapshot.
 
-Market price remains required and nonblank. Updating nonempty priceSegments
-requires a price in the same canonical patch; callers own matching formatted
-text (the validator does not reconstruct subscript prices). Updating price
-without segments clears an existing overlay. For identity/market subtitles,
-updating one representation clears the old other representation unless both
-are supplied; clearing segments alone retains the base text. Activity has no
-subtitle pair. Market quote changes with an existing/new webTable must include
-matching table data or explicitly remove webTable.
-
-Development rejects invalid patch batches atomically. Production isolates
-failures to each target key and its coupled groupId: all updates to a key are
-merged in order before validation, and a failure rejects that unit while other
-valid units commit. Financial-value and interactive accessories with missing
-required data fail their row; malformed purely decorative accessories are
-removed. Diagnostics contain locations, never row values or image URLs.
-
-All targets share the canonical accepted patches. The accepted JS rows and
-serialized native changes derive from the same result. Native owned snapshots
-and accepted Web engine snapshots validate only changed rows during patches;
-unchanged rows are not rescanned. Direct helpers receiving an unowned baseline
-validate that baseline once before incremental merging. Native owned snapshots
-are immutable and indexed by key. Initial invalid snapshots render empty;
-rejected later snapshots retain the last accepted snapshot. Rejected patch
-units retain their previous complete rows. Direct validators still throw on
-unrecoverable input. Image loading failures remain the loader's responsibility.
+Patch batches coalesce repeated updates per `key` in order and isolate invalid
+units by `key` and coupled `groupId` in both development and production,
+committing unrelated valid rows while warning by index only. Owned snapshots
+keep a `WeakMap` key-to-index map so patches validate only changed rows without
+rescanning unchanged rows. Acceptance: `transform.test.ts`, `activityRich.test.ts`,
+`nativeMediaGrid.test.ts`, `NativeList.ref.test.tsx`, `NativeList.web.test.ts`,
+`NativeListSlotWeb.test.tsx` and `StructuralTransitionWeb.test.ts`.
 
 `planNativeListPatches(previous, next)` is an explicit, pure public helper for
 callers that own two valid, immutable snapshots. It returns a readonly empty

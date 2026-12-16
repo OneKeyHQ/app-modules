@@ -33,7 +33,7 @@ import {
   webWalletGroupReorderBadge,
 } from '../web/NativeListWebEngine';
 import { applyTextStyleToSlot } from '../web/templates/RowText';
-import { applyRowPatches, validateSnapshot } from '../validation';
+import { applyRowPatches, validateSnapshot } from '../transform';
 
 jest.mock('@onekeyfe/react-native-image/icon/dom', () =>
   jest.requireActual('../../../react-native-image/src/icon/dom')
@@ -3628,7 +3628,7 @@ describe('complex renderer lifecycle', () => {
           key: 'stock',
           changes: {
             titleImage: {
-              image: { uri: 'ftp://invalid', width: 14, height: 14 },
+              image: { uri: '', width: 14, height: 14 },
             },
           },
         },
@@ -7830,7 +7830,8 @@ test('commits valid production rows and renders null-cleared overlays in one pat
         type: 'identity',
         key: 'bad',
         changes: {
-          trailing: [{ kind: 'button', label: 'Send', actionKey: '' }],
+          title: null as unknown as string,
+          trailing: [{ kind: 'button', label: 'Send', actionKey: 'send' }],
         },
       },
     ]);
@@ -8478,61 +8479,52 @@ describe('NativeList web handle reorder and host icons', () => {
       );
       const onReorder = jest.fn();
       engine.updateCallbacks({ onReorder });
-      const original = Object.getOwnPropertyDescriptor(
-        globalThis,
-        'HTMLElement'
-      );
-      Object.defineProperty(globalThis, 'HTMLElement', {
-        configurable: true,
-        value: document.defaultView!.HTMLElement,
-      });
       try {
-        const viewport = host.querySelector<HTMLElement>(
-          '.ok-native-list-viewport'
-        )!;
-        viewport.scrollTo = jest.fn();
-        const source = host.querySelector<HTMLElement>(
-          '[data-native-list-row-key="a"]'
-        )!;
-        const destination = host.querySelector<HTMLElement>(
-          '[data-native-list-row-key="b"]'
-        )!;
-        const keyDown = (key: string) =>
-          document.activeElement!.dispatchEvent(
-            new document.defaultView!.KeyboardEvent('keydown', {
-              key,
-              bubbles: true,
-              cancelable: true,
-            })
-          );
+        withElement(document, () => {
+          const viewport = host.querySelector<HTMLElement>(
+            '.ok-native-list-viewport'
+          )!;
+          viewport.scrollTo = jest.fn();
+          const source = host.querySelector<HTMLElement>(
+            '[data-native-list-row-key="a"]'
+          )!;
+          const destination = host.querySelector<HTMLElement>(
+            '[data-native-list-row-key="b"]'
+          )!;
+          const keyDown = (key: string) =>
+            document.activeElement!.dispatchEvent(
+              new document.defaultView!.KeyboardEvent('keydown', {
+                key,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
 
-        source.focus();
-        expect(document.activeElement).toBe(source);
-        keyDown(' ');
-        keyDown('ArrowDown');
-        expect(source.dataset.nativeListRowIndex).toBe('1');
+          source.focus();
+          expect(document.activeElement).toBe(source);
+          keyDown(' ');
+          keyDown('ArrowDown');
+          expect(source.dataset.nativeListRowIndex).toBe('1');
 
-        if (interruption === 'wheel') {
-          source.dispatchEvent(
-            new document.defaultView!.WheelEvent('wheel', { bubbles: true })
-          );
-        } else if (interruption === 'Tab') {
-          expect(keyDown('Tab')).toBe(true);
-        }
-        if (interruption !== 'another row receives a key') {
+          if (interruption === 'wheel') {
+            source.dispatchEvent(
+              new document.defaultView!.WheelEvent('wheel', { bubbles: true })
+            );
+          } else if (interruption === 'Tab') {
+            expect(keyDown('Tab')).toBe(true);
+          }
+          if (interruption !== 'another row receives a key') {
+            expect(source.dataset.nativeListRowIndex).toBe('0');
+          }
+
+          destination.focus();
+          keyDown(' ');
+          expect(onReorder).not.toHaveBeenCalled();
           expect(source.dataset.nativeListRowIndex).toBe('0');
-        }
-
-        destination.focus();
-        keyDown(' ');
-        expect(onReorder).not.toHaveBeenCalled();
-        expect(source.dataset.nativeListRowIndex).toBe('0');
-        expect(destination.getAttribute('aria-grabbed')).toBe('true');
-        expect(document.activeElement).toBe(destination);
+          expect(destination.getAttribute('aria-grabbed')).toBe('true');
+          expect(document.activeElement).toBe(destination);
+        });
       } finally {
-        if (original)
-          Object.defineProperty(globalThis, 'HTMLElement', original);
-        else Reflect.deleteProperty(globalThis, 'HTMLElement');
         engine.destroy();
       }
     }
@@ -9020,55 +9012,50 @@ describe('NativeList web handle reorder and host icons', () => {
     ]);
     const onReorder = jest.fn();
     engine.updateCallbacks({ onReorder });
-    const original = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
-    Object.defineProperty(globalThis, 'HTMLElement', {
-      configurable: true,
-      value: document.defaultView!.HTMLElement,
-    });
     try {
-      const row = host.querySelector<HTMLElement>(
-        '[data-native-list-row-key="a"]'
-      )!;
-      row.focus();
-      const keyDown = (key: string) =>
-        document.activeElement!.dispatchEvent(
-          Object.assign(
-            new document.defaultView!.Event('keydown', {
-              bubbles: true,
-              cancelable: true,
-            }),
-            { key }
-          )
-        );
-      keyDown(' ');
-      expect(dragging()).toBe(true);
+      withElement(document, () => {
+        const row = host.querySelector<HTMLElement>(
+          '[data-native-list-row-key="a"]'
+        )!;
+        row.focus();
+        const keyDown = (key: string) =>
+          document.activeElement!.dispatchEvent(
+            Object.assign(
+              new document.defaultView!.Event('keydown', {
+                bubbles: true,
+                cancelable: true,
+              }),
+              { key }
+            )
+          );
+        keyDown(' ');
+        expect(dragging()).toBe(true);
 
-      keyDown('ArrowDown');
-      expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
-        'a',
-        'b',
-        'c',
-      ]);
-      engine.applySnapshot({
-        ...engine.currentSnapshot(),
-        capabilities: { reorderable: true, reorderActivation: 'handle' },
+        keyDown('ArrowDown');
+        expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
+          'a',
+          'b',
+          'c',
+        ]);
+        engine.applySnapshot({
+          ...engine.currentSnapshot(),
+          capabilities: { reorderable: true, reorderActivation: 'handle' },
+        });
+        expect(dragging()).toBe(false);
+        expect(
+          document.activeElement?.getAttribute('data-native-list-row-key')
+        ).toBe('a');
+        keyDown('ArrowDown');
+        keyDown(' ');
+        expect(dragging()).toBe(false);
+        expect(onReorder).not.toHaveBeenCalled();
+        expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
+          'a',
+          'b',
+          'c',
+        ]);
       });
-      expect(dragging()).toBe(false);
-      expect(
-        document.activeElement?.getAttribute('data-native-list-row-key')
-      ).toBe('a');
-      keyDown('ArrowDown');
-      keyDown(' ');
-      expect(dragging()).toBe(false);
-      expect(onReorder).not.toHaveBeenCalled();
-      expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
-        'a',
-        'b',
-        'c',
-      ]);
     } finally {
-      if (original) Object.defineProperty(globalThis, 'HTMLElement', original);
-      else Reflect.deleteProperty(globalThis, 'HTMLElement');
       engine.destroy();
     }
   });
@@ -9277,42 +9264,28 @@ describe('ListItem parity styles', () => {
       ...overrides,
     } as IdentityRow);
 
-  it('validates letterSpacing, leading borderWidth and collapseEmptyTrailing', () => {
-    expect(() => validateSnapshot(linear([siteRow()]))).not.toThrow();
-    expect(() =>
-      validateSnapshot(
-        linear([
-          siteRow({
-            leading: {
-              kind: 'token',
-              borderColor: '#0000001A',
-              borderWidth: 0,
-            },
-          }),
-        ])
-      )
-    ).toThrow(/borderWidth/);
-    expect(() =>
-      validateSnapshot(
-        linear([siteRow({ style: { title: { letterSpacing: 12 } } })])
-      )
-    ).toThrow(/letterSpacing/);
-    expect(() =>
-      validateSnapshot(
-        linear([
-          siteRow({
-            style: {
-              title: { tabularNumbers: 'yes' as unknown as boolean },
-            },
-          }),
-        ])
-      )
-    ).toThrow(/tabularNumbers/);
-    expect(() =>
-      validateSnapshot(
-        linear([siteRow({ style: { title: { tabularNumbers: true } } })])
-      )
-    ).not.toThrow();
+  it('preserves letterSpacing, leading borderWidth, tabularNumbers and collapseEmptyTrailing consistently', () => {
+    for (const development of [true, false]) {
+      const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+      const previous = environment.__DEV__;
+      environment.__DEV__ = development;
+      try {
+        const accepted = validateSnapshot(
+          linear([
+            siteRow({
+              style: { title: { letterSpacing: -0.5, tabularNumbers: true } },
+            }),
+          ])
+        );
+        expect(accepted.rows[0]).toMatchObject({
+          collapseEmptyTrailing: true,
+          leading: { borderWidth: 0.5 },
+          style: { title: { letterSpacing: -0.5, tabularNumbers: true } },
+        });
+      } finally {
+        environment.__DEV__ = previous;
+      }
+    }
   });
 
   it('applies, updates and clears the explicit trailing direction on Web', () => {
@@ -9476,49 +9449,33 @@ describe('ListItem parity styles', () => {
       },
     ]);
     expect(cleared.rows[0]).not.toHaveProperty('collapseEmptyTrailing');
-    expect(() =>
-      applyRowPatches(base, [
-        {
-          type: 'identity',
-          key: 'site',
-          changes: { collapseEmptyTrailing: 'false' as unknown as boolean },
-        },
-      ])
-    ).toThrow(/collapseEmptyTrailing/);
   });
 
-  it('drops invalid visual border widths and text spacing in production snapshots and patches', () => {
+  it('preserves visual border widths and text spacing consistently across dev and prod', () => {
     const environment = globalThis as typeof globalThis & { __DEV__: boolean };
     const previous = environment.__DEV__;
     try {
       environment.__DEV__ = false;
       const valid = siteRow();
-      const invalid = siteRow({
-        leading: {
-          ...valid.leading,
-          borderWidth: 100,
-        } as IdentityRow['leading'],
-        style: {
-          title: {
-            letterSpacing: 1000,
-            tabularNumbers: 'false' as unknown as boolean,
-          },
-        },
+      const updated = siteRow({
+        leading: { ...valid.leading, borderWidth: 2 },
+        style: { title: { letterSpacing: 1.5, tabularNumbers: true } },
       });
       const accepted = [
-        validateSnapshot(linear([invalid])),
+        validateSnapshot(linear([updated])),
         applyRowPatches(linear([valid]), [
           {
             type: 'identity',
             key: 'site',
-            changes: { leading: invalid.leading, style: invalid.style },
+            changes: { leading: updated.leading, style: updated.style },
           },
         ]),
       ];
       for (const result of accepted) {
-        expect(result.rows[0]).not.toHaveProperty('leading.borderWidth');
-        expect(result.rows[0]).not.toHaveProperty('style.title.letterSpacing');
-        expect(result.rows[0]).not.toHaveProperty('style.title.tabularNumbers');
+        expect(result.rows[0]).toMatchObject({
+          leading: { borderWidth: 2 },
+          style: { title: { letterSpacing: 1.5, tabularNumbers: true } },
+        });
       }
     } finally {
       environment.__DEV__ = previous;

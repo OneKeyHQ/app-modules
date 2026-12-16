@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 enum BundleDiffReconstructionError: Error, Equatable {
@@ -433,7 +434,7 @@ enum BundleDiffReconstruction {
         if relPath.isEmpty || relPath.hasPrefix("/") || relPath.contains("\\") || relPath.contains("\0") {
             return false
         }
-        if relPath == "metadata.json" || relPath == "diff-manifest.json" || relPath == ".DS_Store" {
+        if relPath == "metadata.json" || relPath == "diff-manifest.json" {
             return false
         }
         let components = relPath.split(separator: "/", omittingEmptySubsequences: false)

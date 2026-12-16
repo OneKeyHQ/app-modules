@@ -10,6 +10,10 @@ public abstract class ReactContextBaseJavaModule implements NativeModule {
 
     public void invalidate() {}
 
+    public java.util.Map<String, Object> getConstants() {
+        return null;
+    }
+
     protected final ReactApplicationContext getReactApplicationContext() {
         return reactContext;
     }

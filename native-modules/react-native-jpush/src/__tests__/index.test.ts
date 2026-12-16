@@ -99,7 +99,7 @@ jest.mock('react-native', () => ({
   },
 }));
 
-import { DeviceEventEmitter } from 'react-native';
+import { DeviceEventEmitter, NativeModules, Platform } from 'react-native';
 import JPush, {
   DEMO_TEST_APP_KEY,
   DEMO_TEST_PACKAGE_NAME,
@@ -202,6 +202,25 @@ describe('@onekeyfe/react-native-jpush JS & Nitro API contract', () => {
       13,
       '13800138000'
     );
+  });
+
+  it('requires native Android reset support for temporary country overrides', () => {
+    const bridge = jest.replaceProperty(NativeModules, 'JCoreModule', {
+      getConstants: () => ({ supportsCountryCodeReset: true }),
+    });
+    const platform = jest.replaceProperty(Platform, 'OS', 'ios');
+    try {
+      expect(JCore.supportsCountryCodeReset()).toBe(false);
+      platform.replaceValue('android');
+      expect(JCore.supportsCountryCodeReset()).toBe(true);
+      bridge.replaceValue({ getConstants: () => ({}) });
+      expect(JCore.supportsCountryCodeReset()).toBe(false);
+      bridge.replaceValue(undefined);
+      expect(JCore.supportsCountryCodeReset()).toBe(false);
+    } finally {
+      bridge.restore();
+      platform.restore();
+    }
   });
 
   it('dispatches JCore compliance and log methods to Nitro', () => {

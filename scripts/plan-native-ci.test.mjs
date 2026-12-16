@@ -19,7 +19,7 @@ test("JPush changes select its XCTest, Gradle, and host runs without scheduling 
   );
   assert.equal(plan.mode, "affected");
   assert.deepEqual(plan.affectedModules, ["react-native-jpush"]);
-  assert.deepEqual(scheduledJobs(plan), ["device-utils-store", "android-unit"]);
+  assert.deepEqual(scheduledJobs(plan), ["device-utils-store", "android-unit", "native-linux"]);
   assert.deepEqual(plan.ios.services, { buildTargets: [], testSchemes: ["ReactNativeJpush-Unit-Tests"] });
   assert.deepEqual(plan.ios.host, ["react-native-jpush"]);
   assert.deepEqual(plan.ios.swiftPackages, []);
@@ -33,12 +33,13 @@ test("JPush changes select its XCTest, Gradle, and host runs without scheduling 
   });
 });
 
-test("either native platform or a module spec selects the complete registered JPush suite", () => {
+test("Android sources keep JPush host checks while module documentation alone schedules no native jobs", () => {
   const ios = planFor("native-modules/react-native-jpush/ios/jpush/JPUSHService.m");
   const android = planFor("native-modules/react-native-jpush/tests/android/test/SdkHostRegressionTest.java");
-  assert.deepEqual(ios, android);
-  assert.deepEqual(ios, planFor("native-modules/react-native-jpush/docs/SPEC.md"));
-  assert.deepEqual(scheduledJobs(ios), ["device-utils-store", "android-unit"]);
+  assert.deepEqual(scheduledJobs(android), ["android-unit"]);
+  assert.deepEqual(ios.android, android.android);
+  assert.deepEqual(scheduledJobs(planFor("native-modules/react-native-jpush/docs/SPEC.md")), []);
+  assert.deepEqual(scheduledJobs(ios), ["device-utils-store", "android-unit", "native-linux"]);
 });
 
 test("NativeList reaches Pager's test-specific dependency and BottomTabs' runtime caller", () => {
@@ -49,8 +50,9 @@ test("NativeList reaches Pager's test-specific dependency and BottomTabs' runtim
     "react-native-pager-view-Unit-Tests", "react-native-native-list-Unit-Tests",
     "react-native-bottom-tabs-Unit-Tests",
   ]);
-  assert.deepEqual(plan.ios.swiftPackages, ["native-views/react-native-native-list/tests/swiftpm"]);
-  assert.deepEqual(scheduledJobs(plan), ["ios-native", "device-utils-store", "android-unit"]);
+  assert.deepEqual(plan.ios.swiftPackages, []);
+  assert.deepEqual(plan.linux, ["native-list", "native-list-jest", "pager-view", "pager-view-jest"]);
+  assert.deepEqual(scheduledJobs(plan), ["ios-native", "android-unit", "native-linux"]);
 });
 
 test("Image schedules Overlay and transitive UI consumers of its runtime icon registry", () => {
@@ -85,7 +87,7 @@ test("Overlay and Pager expand runtime callers in the provider-to-consumer direc
     "react-native-bottom-tabs", "react-native-native-list", "react-native-pager-view",
   ]);
   assert.ok(pager.ios.ui.testSchemes.includes("react-native-native-list-Unit-Tests"));
-  assert.ok(pager.ios.swiftPackages.includes("native-views/react-native-native-list/tests/swiftpm"));
+  assert.ok(pager.linux.includes("native-list"));
   assert.ok(pager.android.gradleTasks.includes(":onekeyfe_react-native-native-list:testDebugUnitTest"));
   assert.ok(pager.android.host.includes("react-native-pager-view"));
   assert.ok(pager.android.gradleTasks.includes(":onekeyfe_react-native-pager-view:compileDebugKotlin"));
@@ -98,6 +100,45 @@ test("SNI diagnostics run in both SNI host lanes regardless of the modified plat
   assert.deepEqual(swift.ios.host, ["react-native-sni-connect"]);
   assert.deepEqual(swift.android.host, ["react-native-sni-connect"]);
   assert.deepEqual(swift.affectedModules, ["react-native-sni-connect"]);
+});
+
+test("Android-only view changes keep transitive Android suites and skip both macOS jobs", () => {
+  const kotlin = "native-views/react-native-pager-view/android/src/main/java/WeakPaddingSnapshot.kt";
+  const plan = planFor(kotlin, "native-views/react-native-pager-view/docs/SPEC.md");
+  assert.deepEqual(scheduledJobs(plan), ["android-unit"]);
+  assert.deepEqual(plan.ios.ui.testSchemes, []);
+  assert.deepEqual(plan.linux, []);
+  assert.ok(plan.android.gradleTasks.includes(":onekeyfe_react-native-native-list:testDebugUnitTest"));
+  assert.deepEqual(plan.android.host, ["react-native-pager-view"]);
+  const mixed = planFor(kotlin, "native-views/react-native-native-list/ios/RNCNativeListView.swift");
+  assert.equal(mixed.jobs["ios-native"], true);
+  assert.equal(mixed.jobs["android-unit"], true);
+  assert.equal(planFor(kotlin, "native-views/react-native-image/android/build.gradle").mode, "full");
+});
+
+test("isolated host tests and web changes run only the selected Linux suites", () => {
+  for (const [path, suite] of [
+    ["native-views/react-native-native-list/src/web/NativeListWebEngine.ts", "native-list-jest"],
+    ["native-views/react-native-native-list/src/__tests__/avatar-scheduling.cjs", "native-list-jest"],
+    ["native-views/react-native-pager-view/src/PagerView.web.tsx", "pager-view-jest"],
+    ["native-views/react-native-pager-view/src/__tests__/NativeScroller.test.tsx", "pager-view-jest"],
+    ["native-views/react-native-pager-view/tests/c/ScrollRestorationTest.c", "pager-view"],
+    ["native-views/react-native-native-list/tests/swiftpm/Tests/Alignment.swift", "native-list"],
+    ["native-modules/react-native-bundle-update/tests/swift/PolicyTests.swift", "bundle-update"],
+  ]) {
+    const plan = planFor(path);
+    assert.deepEqual(scheduledJobs(plan), ["native-linux"], path);
+    assert.deepEqual(plan.linux, [suite], path);
+  }
+  const mixed = planFor("native-views/react-native-pager-view/src/PagerView.web.tsx",
+    "native-views/react-native-native-list/android/src/main/java/List.kt");
+  assert.deepEqual(scheduledJobs(mixed), ["android-unit", "native-linux"]);
+  assert.deepEqual(mixed.linux, ["pager-view-jest"]);
+  for (const path of ["src/NativeList.nitro.ts", "src/web/Shared.nitro.ts", "src/models.ts", "ios/NativeListScrollGeometry.swift"]) {
+    const plan = planFor("native-views/react-native-native-list/" + path);
+    assert.equal(plan.jobs["ios-native"], true, path);
+    assert.equal(plan.jobs["android-unit"], true, path);
+  }
 });
 
 test("shared Nitro interfaces have both native targets in the plan", () => {
@@ -138,8 +179,8 @@ test("Docs skip native jobs, while shared, unknown, and unregistered inputs run 
   assert.equal(qrWithDesktop.mode, "affected");
   assert.deepEqual(qrWithDesktop.changedModules, ["react-native-qr-scanner"]);
   assert.deepEqual(qrWithDesktop.affectedModules, ["react-native-qr-scanner"]);
-  assert.deepEqual(scheduledJobs(qrWithDesktop), ["device-utils-store", "android-unit"]);
-  const fullJobs = ["native-overlay-package", "ios-native", "device-utils-store", "android-unit"];
+  assert.deepEqual(scheduledJobs(qrWithDesktop), ["device-utils-store", "android-unit", "native-linux"]);
+  const fullJobs = ["native-overlay-package", "ios-native", "device-utils-store", "android-unit", "native-linux"];
   for (const path of [
     "example/react-native/ios/Podfile.lock",
     ".github/workflows/native-tests.yml",
@@ -162,14 +203,14 @@ test("iOS changes to Android-only registered modules fall back to the full suite
   assert.equal(plan.mode, "full");
   assert.equal(plan.reason, "unregistered-platform");
   assert.deepEqual(plan.changedModules, ["react-native-app-update"]);
-  assert.deepEqual(scheduledJobs(plan), ["native-overlay-package", "ios-native", "device-utils-store", "android-unit"]);
+  assert.deepEqual(scheduledJobs(plan), ["native-overlay-package", "ios-native", "device-utils-store", "android-unit", "native-linux"]);
 });
 
 test("Network Throttle changes build the iOS pod and run the Android tests", () => {
   const plan = planFor("native-modules/react-native-network-throttle/ios/OneKeyNetworkThrottle.m");
   assert.equal(plan.mode, "affected");
   assert.deepEqual(plan.affectedModules, ["react-native-network-throttle"]);
-  assert.deepEqual(scheduledJobs(plan), ["device-utils-store", "android-unit"]);
+  assert.deepEqual(scheduledJobs(plan), ["device-utils-store", "android-unit", "native-linux"]);
   assert.deepEqual(plan.ios.services, { buildTargets: ["ReactNativeNetworkThrottle"], testSchemes: [] });
   assert.deepEqual(plan.android.gradleTasks, [":onekeyfe_react-native-network-throttle:testDebugUnitTest"]);
   assert.deepEqual(planFor("native-modules/react-native-network-throttle/android/src/main/AndroidManifest.xml"), plan);
@@ -187,7 +228,7 @@ test("shared changes trigger full coverage and report every changed native modul
   assert.equal(plan.mode, "full");
   assert.equal(plan.reason, "shared-or-unclassified-path");
   assert.deepEqual(plan.changedModules, [
-    "react-native-app-update", "react-native-jpush", "react-native-pager-view", "react-native-sni-connect",
+    "react-native-app-update", "react-native-jpush", "react-native-sni-connect",
   ]);
   assert.deepEqual(planFor(...paths.toReversed()), plan);
 });
@@ -197,7 +238,7 @@ test("full CI retains the registered native suites and Android test reports", ()
     cwd: root, encoding: "utf8",
   }));
   assert.equal(full.mode, "full");
-  assert.deepEqual(scheduledJobs(full), ["native-overlay-package", "ios-native", "device-utils-store", "android-unit"]);
+  assert.deepEqual(scheduledJobs(full), ["native-overlay-package", "ios-native", "device-utils-store", "android-unit", "native-linux"]);
   assert.equal(full.ios.ui.testSchemes.length + full.ios.services.testSchemes.length, 14);
   assert.deepEqual(full.ios.services.buildTargets, [
     "ReactNativeLiteCard", "NativeOverlay", "AutoSizeInput", "ReactNativeNetworkThrottle",
@@ -208,10 +249,9 @@ test("full CI retains the registered native suites and Android test reports", ()
   ]);
   assert.deepEqual(full.ios.swiftPackages, [
     "native-modules/react-native-sni-connect",
-    "native-modules/react-native-bundle-update",
     "native-modules/react-native-range-downloader/tests/swiftpm",
-    "native-views/react-native-native-list/tests/swiftpm",
   ]);
+  assert.deepEqual(full.linux, ["bundle-update", "native-list", "native-list-jest", "pager-view", "pager-view-jest"]);
   assert.deepEqual(full.android, {
     gradleTasks: [
       ":onekeyfe_react-native-app-update:testDebugUnitTest",
@@ -309,7 +349,7 @@ test("a depth-two PR merge checkout selects every PR commit and both sides of a 
   assert.deepEqual(selected.changedModules, [
     "react-native-jpush", "react-native-network-throttle", "react-native-sni-connect",
   ]);
-  assert.deepEqual(scheduledJobs(selected), ["device-utils-store", "android-unit"]);
+  assert.deepEqual(scheduledJobs(selected), ["device-utils-store", "android-unit", "native-linux"]);
   assert.deepEqual(selected.ios.host, ["react-native-jpush", "react-native-sni-connect"]);
   assert.deepEqual(selected.android.host, ["react-native-jpush", "react-native-sni-connect"]);
   assert.deepEqual(selected.android.gradleTasks, [

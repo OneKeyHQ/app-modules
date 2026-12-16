@@ -1,5 +1,9 @@
 import XCTest
+#if SWIFT_PACKAGE
+@testable import NativeListScrollAlignment
+#else
 @testable import NativeListModule
+#endif
 
 final class NativeListScrollPositionTrackerTests: XCTestCase {
   func testHysteresisAndDisabledLifecycle() {

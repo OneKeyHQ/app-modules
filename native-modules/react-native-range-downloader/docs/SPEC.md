@@ -47,6 +47,10 @@ decision. A resumed single-stream request rejected with HTTP 416 discards
 its partial and manifest before retrying from byte zero. The bundle updater
 keeps its existing public download entry and translates errors at its boundary.
 The range package does not depend on the bundle updater.
+Both segmented and single-stream transfers report and checkpoint only bytes
+successfully written. Short writes continue at the next unwritten position.
+A write that makes no progress fails with `STORAGE_ERROR` and retains the
+checkpoint for the bytes already written.
 
 `FirmwareArtifactNode` owns the Desktop firmware cache. Its constructor takes
 the managed cache directory and may accept a fetch implementation and artifact
@@ -65,6 +69,11 @@ Desktop or standalone Node adapter owns each managed cache directory.
   expected size. If a range request for an incomplete partial returns HTTP 416,
   the store discards the partial and makes at most one request from byte zero
   under the original transfer deadline.
+- A firmware HTTP 206 response must cover the requested offset through the
+  last byte of a known total within the caller's byte limit. Its declared total
+  must match any expected size, and the received bytes plus any resumed prefix
+  and the final partial file length must equal that total before publication.
+  These checks also apply when the caller supplies neither size nor checksum.
 - Firmware ZIP validation counts files and directory entries toward the 4,096
   entry limit. Every archive must contain a materializable file, including when
   the caller omits expected entries.

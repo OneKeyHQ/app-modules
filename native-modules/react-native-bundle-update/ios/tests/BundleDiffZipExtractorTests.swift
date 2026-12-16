@@ -93,6 +93,67 @@ final class BundleDiffZipExtractorTests: XCTestCase {
         }
     }
 
+    func testAcceptsEmptyRootMarkerAndLeadingCurrentDirectoryPrefixes() throws {
+        let payload = Data([1])
+        try withArchive(entries: [("./", Data()), ("././assets/chunk", payload)]) { archive, staging in
+            XCTAssertEqual(BundleDiffZipExtractor.extract(
+                archivePath: archive.path, destination: staging.path, maxBytes: 1, maxEntries: 2
+            ), .success)
+            XCTAssertEqual(try Data(contentsOf: staging.appendingPathComponent("assets/chunk")), payload)
+            try FileManager.default.removeItem(at: staging)
+            XCTAssertEqual(BundleDiffZipExtractor.extract(
+                archivePath: archive.path, destination: staging.path, maxBytes: 1, maxEntries: 1
+            ), .securityRejected)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        }
+    }
+
+    func testRootMarkerAloneIsInvalidAndDirectoryPayloadIsRejected() throws {
+        try withArchive(entries: [("./", Data())]) { archive, staging in
+            XCTAssertEqual(BundleDiffZipExtractor.extract(
+                archivePath: archive.path, destination: staging.path, maxBytes: 1, maxEntries: 1
+            ), .invalidArchive)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        }
+        try withArchive(entries: [("./", Data([1])), ("chunk", Data([2]))]) { archive, staging in
+            XCTAssertEqual(BundleDiffZipExtractor.extract(
+                archivePath: archive.path, destination: staging.path, maxBytes: 2, maxEntries: 2
+            ), .securityRejected)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        }
+    }
+
+    func testNormalizedEntryCollisionsAndUnsafeComponentsAreRejected() throws {
+        try withArchive(entries: [("assets/chunk", Data([1])), ("./assets/chunk", Data([2]))]) { archive, staging in
+            XCTAssertEqual(BundleDiffZipExtractor.extract(
+                archivePath: archive.path, destination: staging.path, maxBytes: 2, maxEntries: 3
+            ), .invalidArchive)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        }
+        for name in ["./../escaped", "./assets/./chunk", ".//chunk", "./assets//chunk", "./assets|chunk"] {
+            try withArchive(entries: [(name, Data([1]))]) { archive, staging in
+                if name == "./assets|chunk" {
+                    // The writer normalizes backslashes, so set the raw name in both ZIP headers.
+                    var bytes = try Data(contentsOf: archive)
+                    let original = Data(name.utf8)
+                    let backslashPath = Data("./assets\\chunk".utf8)
+                    for _ in 0..<2 {
+                        let range = try XCTUnwrap(bytes.range(of: original))
+                        bytes.replaceSubrange(range, with: backslashPath)
+                    }
+                    try bytes.write(to: archive)
+                }
+                XCTAssertEqual(BundleDiffZipExtractor.extract(
+                    archivePath: archive.path, destination: staging.path, maxBytes: 1, maxEntries: 3
+                ), .securityRejected, name)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+                XCTAssertFalse(FileManager.default.fileExists(
+                    atPath: staging.deletingLastPathComponent().appendingPathComponent("escaped").path
+                ))
+            }
+        }
+    }
+
     func testRejectsTraversalBeforeWritingOutsideStaging() throws {
         try withArchive(entries: [("../escaped", Data([1]))]) { archive, staging in
             XCTAssertEqual(BundleDiffZipExtractor.extract(

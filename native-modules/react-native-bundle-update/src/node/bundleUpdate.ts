@@ -211,6 +211,58 @@ function sameBundleIdentity(
   return a.appVersion === b.appVersion && a.bundleVersion === b.bundleVersion;
 }
 
+function bundleDirectoryName({
+  appVersion,
+  bundleVersion,
+}: IBundleUpdateIdentity) {
+  return `${appVersion}-${bundleVersion}`;
+}
+
+function planFallbackBundles(
+  active: IBundleUpdateIdentity,
+  previous: IInstalledBundle | undefined,
+  history: IInstalledBundle[]
+) {
+  const distinct = new Map<string, IInstalledBundle>();
+  for (const entry of history) {
+    if (
+      sameBundleIdentity(entry, active) ||
+      (previous && sameBundleIdentity(entry, previous))
+    ) {
+      continue;
+    }
+    const key = JSON.stringify([entry.appVersion, entry.bundleVersion]);
+    distinct.delete(key);
+    distinct.set(key, entry);
+  }
+  const candidates = [...distinct.values()];
+  if (previous?.signature && !sameBundleIdentity(active, previous)) {
+    candidates.push(previous);
+  }
+  const retained = candidates.slice(-3);
+
+  // Case-insensitive file systems and Windows trailing-dot handling can alias names.
+  const directoryKey = (entry: IBundleUpdateIdentity) =>
+    bundleDirectoryName(entry).toLowerCase().replace(/\.+$/, '');
+  const nameCounts = new Map<string, number>();
+  const knownEntries: IBundleUpdateIdentity[] = [active, ...candidates];
+  if (
+    previous &&
+    !previous.signature &&
+    !sameBundleIdentity(active, previous)
+  ) {
+    knownEntries.push(previous);
+  }
+  for (const entry of knownEntries) {
+    const key = directoryKey(entry);
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const evicted = candidates
+    .slice(0, -3)
+    .filter((entry) => nameCounts.get(directoryKey(entry)) === 1);
+  return { retained, evicted };
+}
+
 interface IDiffManifest {
   schemaVersion: number;
   appType: string;
@@ -308,7 +360,7 @@ export class BundleUpdateNode {
     assertSafeBundleVersion(bundleVersion);
     return resolveBundlePath(
       this.getBundleDirName(),
-      `${appVersion}-${bundleVersion}`
+      bundleDirectoryName({ appVersion, bundleVersion })
     );
   }
 
@@ -1833,15 +1885,14 @@ export class BundleUpdateNode {
         ));
     const resolveExtractionDirectory = () => {
       const directory = this.getBundleExtractDir({ appVersion, bundleVersion });
-      if (
-        fs.lstatSync(directory, { throwIfNoEntry: false })?.isSymbolicLink()
-      ) {
+      const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink()) {
         throw createUpdateError({
           code: EUpdateErrorCode.securityRejected,
           step,
         });
       }
-      return directory;
+      return { extractDir: directory, exists: stat !== undefined };
     };
 
     if (!fs.lstatSync(downloadedFile, { throwIfNoEntry: false })) {
@@ -1873,7 +1924,7 @@ export class BundleUpdateNode {
             step,
           });
         }
-        const extractDir = resolveExtractionDirectory();
+        const { extractDir } = resolveExtractionDirectory();
         const stagingDir = this.createDiffStagingDir(appVersion, bundleVersion);
         try {
           const shouldPromote = await this.reconstructDiffBundle({
@@ -2011,7 +2062,7 @@ export class BundleUpdateNode {
     }
     throwIfCancelled(signal, step);
 
-    const extractDir = resolveExtractionDirectory();
+    const { extractDir, exists } = resolveExtractionDirectory();
     const verifyMetadata = (directory: string) => {
       if (signedMetadataSha256) {
         const metadataFilePath = path.join(directory, 'metadata.json');
@@ -2024,7 +2075,7 @@ export class BundleUpdateNode {
         }
       }
     };
-    if (isInstalled) {
+    if (isInstalled && exists) {
       verifyMetadata(extractDir);
       this.verifyExtractedFiles(extractDir, step);
       return;
@@ -2621,35 +2672,13 @@ export class BundleUpdateNode {
         ? storedCurrentBundle
         : undefined;
     const storedFallbacks = this.options.store.getFallbackUpdateBundleData();
-    const fallbackUpdateBundleData = Array.isArray(storedFallbacks)
-      ? storedFallbacks.filter(
-          (entry) =>
-            isValidStoredBundle(entry) &&
-            !(
-              entry.appVersion === appVersion &&
-              entry.bundleVersion === bundleVersion
-            ) &&
-            !(
-              currentUpdateBundleData &&
-              sameBundleIdentity(entry, currentUpdateBundleData)
-            )
-        )
-      : [];
-    if (
-      currentUpdateBundleData &&
-      currentUpdateBundleData.appVersion &&
-      currentUpdateBundleData.bundleVersion &&
-      currentUpdateBundleData.signature &&
-      (currentUpdateBundleData.appVersion !== appVersion ||
-        currentUpdateBundleData.bundleVersion !== bundleVersion)
-    ) {
-      fallbackUpdateBundleData.push(currentUpdateBundleData);
-    }
-
-    const evictedBundle =
-      fallbackUpdateBundleData.length > 3
-        ? fallbackUpdateBundleData.shift()
-        : undefined;
+    const { retained, evicted } = planFallbackBundles(
+      { appVersion, bundleVersion },
+      currentUpdateBundleData,
+      Array.isArray(storedFallbacks)
+        ? storedFallbacks.filter(isValidStoredBundle)
+        : []
+    );
 
     this.options.store.setUpdateBundleData({
       appVersion,
@@ -2658,12 +2687,26 @@ export class BundleUpdateNode {
     });
     this.options.store.setNativeVersion(this.options.appVersion());
     this.options.store.setNativeBuildNumber(this.options.buildNumber());
-    this.options.store.setFallbackUpdateBundleData(fallbackUpdateBundleData);
+    this.options.store.setFallbackUpdateBundleData(retained);
     this.options.logger?.info('installBundle', { appVersion, bundleVersion });
 
-    if (evictedBundle) {
+    for (const evictedBundle of evicted) {
       try {
-        fs.rmSync(this.getBundleExtractDir(evictedBundle), {
+        const evictedDir = this.getBundleExtractDir(evictedBundle);
+        const descriptor = this.readDiffDescriptor(
+          path.join(
+            this.getDownloadDirPath(),
+            DIFF_DOWNLOAD_DIR_NAME,
+            `${bundleDirectoryName(evictedBundle)}.diff.zip`
+          )
+        );
+        if (
+          (descriptor && !sameBundleIdentity(descriptor, evictedBundle)) ||
+          hasSymlinkOnPathWithinRoot(path.dirname(evictedDir), evictedDir)
+        ) {
+          continue;
+        }
+        fs.rmSync(evictedDir, {
           recursive: true,
           force: true,
         });

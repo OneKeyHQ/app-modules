@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -237,6 +245,96 @@ test('the Node downloader assembles eight ranges and reuses the verified file', 
   await downloadNodeFile(options);
   assert.equal(requests.length, 9);
 });
+
+for (const mode of ['single', 'parallel']) {
+  for (const failureMode of ['none', 'ENOSPC', 'zero']) {
+    test(`${mode} short writes preserve accurate progress and checkpoints (${failureMode})`, async (t) => {
+      const size = mode === 'parallel' ? 3 * 1024 * 1024 : 64;
+      const data = Buffer.alloc(size);
+      for (let i = 0; i < size; i += 1) data[i] = i % 251;
+      const targetPath = join(scratch(t), 'short-write.bin');
+      const requests = [];
+      let progress;
+      let writesAtStart = 0;
+      const originalWrite = fs.writeSync;
+      const write = t.mock.method(
+        fs,
+        'writeSync',
+        (fd, bytes, offset, length, position) => {
+          if (!Buffer.isBuffer(bytes) || typeof position !== 'number') {
+            return originalWrite(fd, bytes, offset, length, position);
+          }
+          if (position < 16) {
+            writesAtStart += 1;
+            if (position === 8 && failureMode === 'ENOSPC') {
+              throw Object.assign(new Error('Fixture disk full'), {
+                code: 'ENOSPC',
+              });
+            }
+            if (position === 8 && failureMode === 'zero') return 0;
+            length = Math.min(4, length);
+          }
+          return originalWrite(fd, bytes, offset, length, position);
+        }
+      );
+      const options = {
+        url: binaryUrl,
+        targetPath,
+        identity: mode,
+        expectedSha256: sha256(data),
+        expectedBytes: size,
+        onProgress: (event) => {
+          progress = event;
+        },
+        async transport(url, headers) {
+          if (headers.Range === 'bytes=0-0')
+            return rangeResponse(url, data, 0, 0);
+          requests.push(headers.Range);
+          if (!headers.Range)
+            return response(url, 200, data, { etag: '"fixture"' });
+          const [, start, end] = /^bytes=(\d+)-(\d*)$/.exec(headers.Range);
+          return rangeResponse(
+            url,
+            data,
+            Number(start),
+            end ? Number(end) : size - 1
+          );
+        },
+      };
+      if (failureMode === 'none') {
+        await downloadNodeFile(options);
+        assert.equal(writesAtStart, 4);
+      } else {
+        await assert.rejects(downloadNodeFile(options), {
+          code: 'STORAGE_ERROR',
+        });
+        assert.equal(writesAtStart, 3);
+        assert.equal(existsSync(targetPath), false);
+        const partialPath = `${targetPath}.partial`;
+        const checkpoint = JSON.parse(
+          readFileSync(`${partialPath}.progress.json`, 'utf8')
+        );
+        assert.equal(checkpoint.mode, mode);
+        assert.equal(checkpoint.parts[0].done, 8);
+        assert.equal(
+          progress.transferred,
+          checkpoint.parts.reduce((sum, part) => sum + part.done, 0)
+        );
+        assert.deepEqual(
+          readFileSync(partialPath).subarray(0, 8),
+          data.subarray(0, 8)
+        );
+        write.mock.restore();
+        requests.length = 0;
+        await downloadNodeFile(options);
+        const end = mode === 'parallel' ? checkpoint.parts[0].end : '';
+        assert.deepEqual(requests, [`bytes=8-${end}`]);
+      }
+      assert.equal(progress.transferred, size);
+      assert.deepEqual(readFileSync(targetPath), data);
+    });
+  }
+}
 
 test('cancelling a single stream retains the bytes for a later Range request', async (t) => {
   const data = Buffer.from('resume at the last verified offset');

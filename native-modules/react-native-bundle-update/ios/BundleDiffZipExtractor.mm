@@ -103,6 +103,31 @@ BundleDiffZipExtractionResult extractEntries(unzFile archive, NSString *destinat
             }
             if (!name) return BundleDiffZipExtractionResultInvalidArchive;
 
+            NSUInteger pathStart = 0;
+            while (pathStart + 1 < name.length &&
+                   [name characterAtIndex:pathStart] == '.' &&
+                   [name characterAtIndex:pathStart + 1] == '/') {
+                pathStart += 2;
+            }
+            if (pathStart == name.length && pathStart > 0) {
+                if (info.uncompressed_size != 0) {
+                    return BundleDiffZipExtractionResultSecurityRejected;
+                }
+                if (unzOpenCurrentFile(archive) != UNZ_OK) {
+                    return BundleDiffZipExtractionResultInvalidArchive;
+                }
+                uint8_t byte;
+                int count = unzReadCurrentFile(archive, &byte, 1);
+                int closeStatus = unzCloseCurrentFile(archive);
+                if (count > 0) return BundleDiffZipExtractionResultSecurityRejected;
+                if (count < 0 || closeStatus != UNZ_OK) {
+                    return BundleDiffZipExtractionResultInvalidArchive;
+                }
+                status = unzGoToNextFile(archive);
+                continue;
+            }
+            if (pathStart > 0) name = [name substringFromIndex:pathStart];
+
             BOOL isDirectory = [name hasSuffix:@"/"];
             NSString *relativePath = isDirectory ? [name substringToIndex:name.length - 1] : name;
             NSArray<NSString *> *components = [relativePath componentsSeparatedByString:@"/"];
