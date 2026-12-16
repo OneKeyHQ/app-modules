@@ -1298,9 +1298,13 @@ host's normal flow height when the owner has no separate inset target.
 The host moves with the scroll owner until the Header has scrolled out. CSS
 sticky positioning then holds the sticky slot at the owner's top boundary.
 Vertical input over either slot goes to the enclosing scroll owner through
-normal browser scrolling. Button activation and keys handled by editable
-controls preserve saved body offsets. Ctrl+wheel zoom, wheel events with no
-vertical delta, and already canceled key or wheel events also preserve them.
+normal browser scrolling. On buttons and inputs of type `button`, `submit`,
+`reset`, or `image`, Space remains available for activation and preserves
+saved body offsets. Other uncanceled vertical scroll keys on those controls
+take over the scroll position. Keys handled by text fields, other form input
+controls, or editable content preserve saved body offsets. Ctrl+wheel zoom,
+wheel events with no vertical delta, and already canceled key or wheel events
+also preserve them.
 A vertical touch drag over the chrome takes over the owner's restored offset
 only when the owner can scroll in the drag's direction, even when horizontal
 paging is disabled. A nested scroller that

@@ -7,13 +7,17 @@ const scrollKeys = [
   "End",
   " ",
 ];
+const buttonInputTypes = ["button", "submit", "reset", "image"];
 
 export function isVerticalScrollKey(event: KeyboardEvent): boolean {
   if (event.defaultPrevented || !scrollKeys.includes(event.key)) return false;
 
   const target = (event.composedPath()[0] ?? event.target) as Element | null;
   if (typeof target?.closest !== "function") return true;
-  if (target.closest("input, textarea, select")) return false;
+  const input = target.closest<HTMLInputElement>("input");
+  const isButtonInput = input !== null && buttonInputTypes.includes(input.type);
+  if ((input && !isButtonInput) || target.closest("textarea, select"))
+    return false;
 
   const editingBoundary = target.closest(
     '[contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i], [contenteditable="false" i]'
@@ -27,7 +31,8 @@ export function isVerticalScrollKey(event: KeyboardEvent): boolean {
 
   return (
     event.key !== " " ||
-    !target.closest('button, summary, [role="button"], [role="tab"]')
+    (!isButtonInput &&
+      !target.closest('button, summary, [role="button"], [role="tab"]'))
   );
 }
 

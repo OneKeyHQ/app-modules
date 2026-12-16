@@ -136,7 +136,7 @@ using namespace facebook::react;
   XCTAssertTrue([tabBar pointInside:CGPointMake(250, 22) withEvent:nil]);
   [tabBar layoutIfNeeded];
   [tabBar setProgress:3];
-  UIScrollView *tabScroll = (UIScrollView *)tabBar.subviews.firstObject;
+  UIScrollView *tabScroll = [tabBar valueForKey:@"scrollView"];
   NSArray<UIButton *> *buttons = [tabScroll.subviews filteredArrayUsingPredicate:
     [NSPredicate predicateWithBlock:^BOOL(UIView *view, NSDictionary *bindings) {
       return [view isKindOfClass:UIButton.class];
@@ -196,7 +196,7 @@ using namespace facebook::react;
     indicatorColor:UIColor.whiteColor indicatorHeight:2 indicatorBottom:0];
   tabBar.frame = CGRectMake(0, 0, 320, 56);
   [tabBar layoutIfNeeded];
-  UIScrollView *scroll = (UIScrollView *)tabBar.subviews.firstObject;
+  UIScrollView *scroll = [tabBar valueForKey:@"scrollView"];
   UIView *track = scroll.subviews.firstObject;
   UIView *thumb = [tabBar valueForKey:@"indicatorView"];
   NSArray<UIButton *> *buttons = [scroll.subviews filteredArrayUsingPredicate:
@@ -272,7 +272,7 @@ using namespace facebook::react;
     activeTextColor:UIColor.blackColor inactiveTextColor:UIColor.grayColor
     indicatorColor:UIColor.blackColor indicatorHeight:2 indicatorBottom:0];
   tabBar.frame = CGRectMake(0, 0, 320, 28);
-  UIScrollView *scroll = (UIScrollView *)tabBar.subviews.firstObject;
+  UIScrollView *scroll = [tabBar valueForKey:@"scrollView"];
   NSArray<UIButton *> *(^tabButtons)(void) = ^NSArray<UIButton *> *{
     return [scroll.subviews filteredArrayUsingPredicate:
       [NSPredicate predicateWithBlock:^BOOL(UIView *view, NSDictionary *bindings) {

@@ -94,6 +94,23 @@ describe("WebCollapsiblePagerPage", () => {
     ],
     ["text input", "<input data-target />", "Home", false, false],
     [
+      "range input",
+      '<input type="range" data-target />',
+      "ArrowDown",
+      false,
+      false,
+    ],
+    ...["button", "submit", "reset", "image"].flatMap<
+      [string, string, string, boolean, boolean]
+    >((type) => {
+      const markup = `<input type="${type}" data-target />`;
+      return [
+        [`scroll key on input type ${type}`, markup, "PageDown", false, true],
+        [`activation on input type ${type}`, markup, " ", false, false],
+        [`canceled key on input type ${type}`, markup, "PageDown", true, false],
+      ];
+    }),
+    [
       "editable descendant",
       "<div contenteditable><span data-target></span></div>",
       " ",

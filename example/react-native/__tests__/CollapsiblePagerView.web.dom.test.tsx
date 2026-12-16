@@ -326,6 +326,48 @@ it('publishes actual owner geometry and restores a pending route top after conte
   await act(async () => cleanup?.());
 });
 
+it('keeps the new scroll position after PageDown on a focused sticky input button', async () => {
+  const render = (active: boolean) => (
+    <CollapsiblePagerView stickyHeaderInScroll isActive={active}
+      header={<div />} headerHeight={80} stickyHeaderHeight={32}
+      stickyHeader={<input type="button" value="Action" />}>
+      {makePage()}
+    </CollapsiblePagerView>
+  );
+  await act(async () => root.render(render(true)));
+  const element = owner();
+  let extent = 1200;
+  prepareOwner(element, () => extent);
+  await flushFrames();
+  await act(async () => {
+    element.scrollTop = 300;
+    element.dispatchEvent(new window.Event('scroll'));
+  });
+  await act(async () => root.render(render(false)));
+  extent = 500;
+  element.scrollTop = 0;
+  await act(async () => root.render(render(true)));
+  expect(latestSnapshot()?.pendingRouteScrollTop).toBe(300);
+
+  const button = element.querySelector<HTMLInputElement>('input[type="button"]')!;
+  await act(async () => {
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    expect(button.dispatchEvent(new window.KeyboardEvent('keydown', {
+      key: 'PageDown', bubbles: true, cancelable: true,
+    }))).toBe(true);
+    // jsdom does not perform the browser's default keyboard scroll.
+    element.scrollTop = 100;
+    element.dispatchEvent(new window.Event('scroll'));
+  });
+
+  extent = 1200;
+  await act(async () => resizeCallbacks.forEach((callback) => callback([], {} as ResizeObserver)));
+  await flushFrames();
+  expect(element.scrollTop).toBe(100);
+  expect(latestSnapshot()?.pendingRouteScrollTop).toBeNull();
+});
+
 it('keeps a route target across a real Activity disconnect and restores it after same-owner growth', async () => {
   const pager = React.createRef<CollapsiblePagerView>();
   const render = (mode: 'visible' | 'hidden', active: boolean) => (
