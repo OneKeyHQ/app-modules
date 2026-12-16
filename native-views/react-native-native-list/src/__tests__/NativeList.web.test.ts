@@ -33,7 +33,7 @@ import {
   webWalletGroupReorderBadge,
 } from '../web/NativeListWebEngine';
 import { applyTextStyleToSlot } from '../web/templates/RowText';
-import { applyRowPatches, validateSnapshot } from '../validation';
+import { applyRowPatches, validateSnapshot } from '../transform';
 
 jest.mock('@onekeyfe/react-native-image/icon/dom', () =>
   jest.requireActual('../../../react-native-image/src/icon/dom')
@@ -3628,7 +3628,7 @@ describe('complex renderer lifecycle', () => {
           key: 'stock',
           changes: {
             titleImage: {
-              image: { uri: 'ftp://invalid', width: 14, height: 14 },
+              image: { uri: '', width: 14, height: 14 },
             },
           },
         },
@@ -7830,7 +7830,8 @@ test('commits valid production rows and renders null-cleared overlays in one pat
         type: 'identity',
         key: 'bad',
         changes: {
-          trailing: [{ kind: 'button', label: 'Send', actionKey: '' }],
+          title: null as unknown as string,
+          trailing: [{ kind: 'button', label: 'Send', actionKey: 'send' }],
         },
       },
     ]);
@@ -9277,42 +9278,28 @@ describe('ListItem parity styles', () => {
       ...overrides,
     } as IdentityRow);
 
-  it('validates letterSpacing, leading borderWidth and collapseEmptyTrailing', () => {
-    expect(() => validateSnapshot(linear([siteRow()]))).not.toThrow();
-    expect(() =>
-      validateSnapshot(
-        linear([
-          siteRow({
-            leading: {
-              kind: 'token',
-              borderColor: '#0000001A',
-              borderWidth: 0,
-            },
-          }),
-        ])
-      )
-    ).toThrow(/borderWidth/);
-    expect(() =>
-      validateSnapshot(
-        linear([siteRow({ style: { title: { letterSpacing: 12 } } })])
-      )
-    ).toThrow(/letterSpacing/);
-    expect(() =>
-      validateSnapshot(
-        linear([
-          siteRow({
-            style: {
-              title: { tabularNumbers: 'yes' as unknown as boolean },
-            },
-          }),
-        ])
-      )
-    ).toThrow(/tabularNumbers/);
-    expect(() =>
-      validateSnapshot(
-        linear([siteRow({ style: { title: { tabularNumbers: true } } })])
-      )
-    ).not.toThrow();
+  it('preserves letterSpacing, leading borderWidth, tabularNumbers and collapseEmptyTrailing consistently', () => {
+    for (const development of [true, false]) {
+      const environment = globalThis as typeof globalThis & { __DEV__: boolean };
+      const previous = environment.__DEV__;
+      environment.__DEV__ = development;
+      try {
+        const accepted = validateSnapshot(
+          linear([
+            siteRow({
+              style: { title: { letterSpacing: -0.5, tabularNumbers: true } },
+            }),
+          ])
+        );
+        expect(accepted.rows[0]).toMatchObject({
+          collapseEmptyTrailing: true,
+          leading: { borderWidth: 0.5 },
+          style: { title: { letterSpacing: -0.5, tabularNumbers: true } },
+        });
+      } finally {
+        environment.__DEV__ = previous;
+      }
+    }
   });
 
   it('applies, updates and clears the explicit trailing direction on Web', () => {
@@ -9476,49 +9463,33 @@ describe('ListItem parity styles', () => {
       },
     ]);
     expect(cleared.rows[0]).not.toHaveProperty('collapseEmptyTrailing');
-    expect(() =>
-      applyRowPatches(base, [
-        {
-          type: 'identity',
-          key: 'site',
-          changes: { collapseEmptyTrailing: 'false' as unknown as boolean },
-        },
-      ])
-    ).toThrow(/collapseEmptyTrailing/);
   });
 
-  it('drops invalid visual border widths and text spacing in production snapshots and patches', () => {
+  it('preserves visual border widths and text spacing consistently across dev and prod', () => {
     const environment = globalThis as typeof globalThis & { __DEV__: boolean };
     const previous = environment.__DEV__;
     try {
       environment.__DEV__ = false;
       const valid = siteRow();
-      const invalid = siteRow({
-        leading: {
-          ...valid.leading,
-          borderWidth: 100,
-        } as IdentityRow['leading'],
-        style: {
-          title: {
-            letterSpacing: 1000,
-            tabularNumbers: 'false' as unknown as boolean,
-          },
-        },
+      const updated = siteRow({
+        leading: { ...valid.leading, borderWidth: 2 },
+        style: { title: { letterSpacing: 1.5, tabularNumbers: true } },
       });
       const accepted = [
-        validateSnapshot(linear([invalid])),
+        validateSnapshot(linear([updated])),
         applyRowPatches(linear([valid]), [
           {
             type: 'identity',
             key: 'site',
-            changes: { leading: invalid.leading, style: invalid.style },
+            changes: { leading: updated.leading, style: updated.style },
           },
         ]),
       ];
       for (const result of accepted) {
-        expect(result.rows[0]).not.toHaveProperty('leading.borderWidth');
-        expect(result.rows[0]).not.toHaveProperty('style.title.letterSpacing');
-        expect(result.rows[0]).not.toHaveProperty('style.title.tabularNumbers');
+        expect(result.rows[0]).toMatchObject({
+          leading: { borderWidth: 2 },
+          style: { title: { letterSpacing: 1.5, tabularNumbers: true } },
+        });
       }
     } finally {
       environment.__DEV__ = previous;

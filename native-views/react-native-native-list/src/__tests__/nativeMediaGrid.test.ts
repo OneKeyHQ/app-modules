@@ -1,5 +1,5 @@
 import type { MediaTileRow, NativeListSnapshot } from '../models';
-import { validateSnapshot, validatePatches } from '../validation';
+import { validateSnapshot, validatePatches } from '../transform';
 
 const media: MediaTileRow = {
   type: 'mediaTile',

@@ -64,11 +64,11 @@ import {
   type NormalizedPositionScroll,
 } from '../scrolling';
 import {
-  applyValidatedRowPatches,
+  applyTransformedRowPatches,
   containNativeListInput,
   emptyNativeListSnapshot,
-  validateSnapshot,
-} from '../validation';
+  transformSnapshot,
+} from '../transform';
 import { avatarPrefetchWindow } from '../avatarPrefetch';
 import {
   acquireNativeListAvatar,
@@ -2263,7 +2263,7 @@ export class NativeListWebEngine {
     );
     this.document = host.ownerDocument;
     this.snapshot =
-      containNativeListInput(() => validateSnapshot(snapshot)) ??
+      containNativeListInput(() => transformSnapshot(snapshot)) ??
       emptyNativeListSnapshot();
     this.callbacks = callbacks;
     this.virtualizationEnabled = virtualizationEnabled;
@@ -2561,7 +2561,7 @@ export class NativeListWebEngine {
 
   applySnapshot(snapshot: NativeListSnapshot) {
     const validated = containNativeListInput(() => {
-      const next = validateSnapshot(snapshot);
+      const next = transformSnapshot(snapshot);
       if (this.externalScrollHost && next.layout.orientation === 'horizontal')
         throw new Error('External scrolling supports vertical lists only');
       return next;
@@ -3331,7 +3331,7 @@ export class NativeListWebEngine {
 
   applyPatches(patches: readonly RowPatch[]) {
     const accepted = containNativeListInput(() =>
-      applyValidatedRowPatches(this.snapshot, patches)
+      applyTransformedRowPatches(this.snapshot, patches)
     );
     if (!accepted || accepted.patches.length === 0) return;
     patches = accepted.patches;
