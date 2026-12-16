@@ -52,9 +52,9 @@ import {
   captureNativeListInput,
   containNativeListInput,
   emptyNativeListSnapshot,
-  ownValidatedNativeSnapshot,
-  validateSnapshot,
-} from './validation';
+  ownNativeSnapshot,
+  transformSnapshot,
+} from './transform';
 
 export type {
   NativeListProps,
@@ -249,9 +249,9 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
     );
     const prepareSnapshot = useCallback(
       (next: NativeListSnapshot) => {
-        const accepted = validateSnapshot(captureNativeListInput(next));
+        const accepted = transformSnapshot(captureNativeListInput(next));
         validateContainerConfiguration(accepted);
-        return ownValidatedNativeSnapshot(accepted);
+        return ownNativeSnapshot(accepted);
       },
       [validateContainerConfiguration]
     );

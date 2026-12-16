@@ -4,7 +4,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { View } from 'react-native';
 
 import { NativeList } from '../NativeList.web';
-import * as validation from '../validation';
+import * as transform from '../transform';
 import type { NativeListRef } from '../NativeList.types';
 import type { NativeListSnapshot } from '../models';
 
@@ -28,7 +28,7 @@ const snapshot: NativeListSnapshot = {
 };
 
 it('validates a snapshot once while preparing React empty-slot layout', () => {
-  const validate = jest.spyOn(validation, 'validateSnapshot');
+  const validate = jest.spyOn(transform, 'transformSnapshot');
   try {
     renderToStaticMarkup(
       <NativeList snapshot={snapshot} listEmpty={<span>Empty</span>} />
@@ -223,7 +223,7 @@ it('keeps an imperative patch when only the sidecar layout object changes', asyn
   const sidecar = <span>Sidecar</span>;
   const firstLayout = { width: 400, gap: 24, maxContentWidth: 1140 };
   const nextLayout = { ...firstLayout };
-  const patch = jest.spyOn(validation, 'applyRowPatches');
+  const patch = jest.spyOn(transform, 'applyRowPatches');
   let renderer!: TestRenderer.ReactTestRenderer;
   try {
     await act(async () => {
