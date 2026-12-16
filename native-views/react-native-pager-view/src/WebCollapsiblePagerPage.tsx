@@ -1,4 +1,5 @@
 import React from "react";
+import { isVerticalScrollKey } from "./webScrollInput";
 
 export type WebCollapsiblePagerPageState = Readonly<{
   isFocused: boolean;
@@ -223,11 +224,7 @@ export function WebCollapsiblePagerPage({
       requestMeasure();
     };
     const handleKey = (event: KeyboardEvent) => {
-      if (
-        ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(
-          event.key,
-        )
-      )
+      if (isVerticalScrollKey(event))
         inputsRef.current.onUserInput(inputsRef.current.pageKey);
     };
     const handleUserInput = () =>

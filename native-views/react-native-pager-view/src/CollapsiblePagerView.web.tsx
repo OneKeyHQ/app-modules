@@ -10,6 +10,7 @@ import type * as ReactNative from "react-native";
 import { getPagerScrollContent, WebCollapsiblePagerPage } from "./WebCollapsiblePagerPage";
 import { resolveTabItemMinWidth, resolveTabLabelPadding } from "./nativeTabBarItemLayout";
 import type { WebCollapsiblePagerPageBridge } from "./WebCollapsiblePagerPage";
+import { isVerticalScrollKey, isVerticalWheel } from "./webScrollInput";
 
 export type OnPageScrollEventData = Readonly<{
   position: number;
@@ -735,7 +736,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private onQueuedTopWheel = (event: WheelEvent) => {
-    if (event.deltaY !== 0) this.takeOverVerticalScroll();
+    if (isVerticalWheel(event)) this.takeOverVerticalScroll();
   };
 
   private onScrollbarPointerDown = (event: PointerEvent) => {
@@ -765,18 +766,7 @@ export class CollapsiblePagerView extends React.PureComponent<
   };
 
   private onQueuedTopKey = (event: KeyboardEvent) => {
-    if (
-      [
-        "ArrowUp",
-        "ArrowDown",
-        "PageUp",
-        "PageDown",
-        "Home",
-        "End",
-        " ",
-      ].includes(event.key)
-    )
-      this.takeOverVerticalScroll();
+    if (isVerticalScrollKey(event)) this.takeOverVerticalScroll();
   };
 
   private externalPagerOrigin(owner: HTMLElement) {
@@ -1252,8 +1242,7 @@ export class CollapsiblePagerView extends React.PureComponent<
     if (
       !target ||
       !owner ||
-      event.defaultPrevented ||
-      event.ctrlKey ||
+      !isVerticalWheel(event) ||
       Math.abs(event.deltaX) > Math.abs(event.deltaY)
     )
       return;

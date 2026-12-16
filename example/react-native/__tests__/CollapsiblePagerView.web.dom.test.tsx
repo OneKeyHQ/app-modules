@@ -644,6 +644,57 @@ it('keeps horizontal wheel input inert and cancels pending on a vertical owner w
   expect(latestSnapshot()?.pendingRouteScrollTop).toBeNull();
 });
 
+it.each([
+  { input: 'Ctrl+wheel', ctrlKey: true, consumed: false, restore: true },
+  { input: 'canceled wheel', ctrlKey: false, consumed: true, restore: true },
+  { input: 'vertical wheel', ctrlKey: false, consumed: false, restore: false },
+])('handles pending sticky route restoration after $input', async ({
+  ctrlKey, consumed, restore,
+}) => {
+  const render = (active: boolean) => (
+    <CollapsiblePagerView stickyHeaderInScroll isActive={active}
+      header={<div />} headerHeight={120}
+      stickyHeader={<div data-testid="wheel-target">Tabs</div>} stickyHeaderHeight={40}>
+      {makePage()}
+    </CollapsiblePagerView>
+  );
+  await act(async () => root.render(render(true)));
+  const element = owner();
+  let extent = 1200;
+  prepareOwner(element, () => extent);
+  const scrollTo = jest.fn(function (this: HTMLElement, options: ScrollToOptions) {
+    if (options.top !== undefined) this.scrollTop = options.top;
+  });
+  Object.defineProperty(window.Element.prototype, 'scrollTo', { value: scrollTo });
+  await flushFrames();
+  await act(async () => {
+    element.scrollTop = 420;
+    element.dispatchEvent(new window.Event('scroll'));
+  });
+  await act(async () => root.render(render(false)));
+  extent = 520;
+  element.scrollTop = 0;
+  await act(async () => root.render(render(true)));
+  expect(latestSnapshot()?.pendingRouteScrollTop).toBe(420);
+
+  const target = element.querySelector<HTMLElement>('[data-testid="wheel-target"]')!;
+  if (consumed) target.addEventListener('wheel', (event) => event.preventDefault());
+  const wheel = new window.WheelEvent('wheel', {
+    bubbles: true, cancelable: true, ctrlKey, deltaY: 10,
+  });
+  await act(async () => target.dispatchEvent(wheel));
+  expect(wheel.defaultPrevented).toBe(consumed);
+  expect(latestSnapshot()?.pendingRouteScrollTop).toBe(restore ? 420 : null);
+  expect(scrollTo).not.toHaveBeenCalled();
+
+  extent = 1200;
+  await act(async () => resizeCallbacks.forEach((callback) => callback([], {} as ResizeObserver)));
+  await flushFrames();
+  expect(latestSnapshot()?.pendingRouteScrollTop).toBeNull();
+  expect(element.scrollTop).toBe(restore ? 420 : 0);
+  expect(scrollTo).toHaveBeenCalledTimes(restore ? 1 : 0);
+});
+
 it('lets accepted same-offset top and NativeList commands take over an older route target', async () => {
   const pager = React.createRef<CollapsiblePagerView>();
   const renderPage = (active: boolean) => (
@@ -1497,6 +1548,64 @@ test('moves the same sticky header with the active owner and restores each tab o
   await act(async () => root.render(null));
   expect(chrome.isConnected).toBe(false);
   expect(secondContent.style.paddingTop).toBe('');
+});
+
+test('preserves sticky body memory when Space activates the focused tab button', async () => {
+  const pager = React.createRef<CollapsiblePagerView>();
+  const onTabPress = jest.fn();
+  await act(async () => root.render(
+    <CollapsiblePagerView ref={pager} stickyHeaderInScroll
+      header={<div>Balance</div>} headerHeight={120} stickyHeaderHeight={40}
+      nativeTabBar={{
+        items: [{ key: 'A', title: 'Page A' }, { key: 'B', title: 'Page B' }],
+        style: { variant: 'text' },
+      }}
+      onNativeTabPress={onTabPress}>
+      {['A', 'B'].map(makePage)}
+    </CollapsiblePagerView>,
+  ));
+  const first = owner();
+  const second = container.querySelector<HTMLElement>('[data-collapsible-pager-scroll-key="B"]')!;
+  prepareOwner(first, () => 1200);
+  prepareOwner(second, () => 1200);
+  const scroll = (element: HTMLElement, top: number) => {
+    element.dispatchEvent(new window.WheelEvent('wheel', { deltaY: top - element.scrollTop }));
+    element.scrollTop = top;
+  };
+  await act(async () => {
+    scroll(first, 420);
+    pager.current!.setPageWithoutAnimation(1);
+  });
+  await act(async () => {
+    scroll(second, 0);
+    pager.current!.setPageWithoutAnimation(0);
+  });
+  expect(first.scrollTop).toBe(0);
+
+  const button = first.querySelector<HTMLButtonElement>('[aria-label="Page B"]')!;
+  await act(async () => {
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    for (const type of ['keydown', 'keyup']) {
+      const key = new window.KeyboardEvent(type, { key: ' ', bubbles: true, cancelable: true });
+      expect(button.dispatchEvent(key)).toBe(true);
+    }
+    expect(onTabPress).not.toHaveBeenCalled();
+    // jsdom does not synthesize the browser's click after Space.
+    button.click();
+  });
+  expect(onTabPress).toHaveBeenCalledTimes(1);
+  expect(onTabPress).toHaveBeenCalledWith(expect.objectContaining({
+    nativeEvent: { position: 1, key: 'B' },
+  }));
+  expect(second.contains(button)).toBe(true);
+
+  await act(async () => {
+    scroll(second, 120);
+    pager.current!.setPageWithoutAnimation(0);
+  });
+  await flushFrames();
+  expect(first.scrollTop).toBe(420);
 });
 
 test.each([
