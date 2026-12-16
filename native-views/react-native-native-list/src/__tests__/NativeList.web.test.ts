@@ -8479,61 +8479,52 @@ describe('NativeList web handle reorder and host icons', () => {
       );
       const onReorder = jest.fn();
       engine.updateCallbacks({ onReorder });
-      const original = Object.getOwnPropertyDescriptor(
-        globalThis,
-        'HTMLElement'
-      );
-      Object.defineProperty(globalThis, 'HTMLElement', {
-        configurable: true,
-        value: document.defaultView!.HTMLElement,
-      });
       try {
-        const viewport = host.querySelector<HTMLElement>(
-          '.ok-native-list-viewport'
-        )!;
-        viewport.scrollTo = jest.fn();
-        const source = host.querySelector<HTMLElement>(
-          '[data-native-list-row-key="a"]'
-        )!;
-        const destination = host.querySelector<HTMLElement>(
-          '[data-native-list-row-key="b"]'
-        )!;
-        const keyDown = (key: string) =>
-          document.activeElement!.dispatchEvent(
-            new document.defaultView!.KeyboardEvent('keydown', {
-              key,
-              bubbles: true,
-              cancelable: true,
-            })
-          );
+        withElement(document, () => {
+          const viewport = host.querySelector<HTMLElement>(
+            '.ok-native-list-viewport'
+          )!;
+          viewport.scrollTo = jest.fn();
+          const source = host.querySelector<HTMLElement>(
+            '[data-native-list-row-key="a"]'
+          )!;
+          const destination = host.querySelector<HTMLElement>(
+            '[data-native-list-row-key="b"]'
+          )!;
+          const keyDown = (key: string) =>
+            document.activeElement!.dispatchEvent(
+              new document.defaultView!.KeyboardEvent('keydown', {
+                key,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
 
-        source.focus();
-        expect(document.activeElement).toBe(source);
-        keyDown(' ');
-        keyDown('ArrowDown');
-        expect(source.dataset.nativeListRowIndex).toBe('1');
+          source.focus();
+          expect(document.activeElement).toBe(source);
+          keyDown(' ');
+          keyDown('ArrowDown');
+          expect(source.dataset.nativeListRowIndex).toBe('1');
 
-        if (interruption === 'wheel') {
-          source.dispatchEvent(
-            new document.defaultView!.WheelEvent('wheel', { bubbles: true })
-          );
-        } else if (interruption === 'Tab') {
-          expect(keyDown('Tab')).toBe(true);
-        }
-        if (interruption !== 'another row receives a key') {
+          if (interruption === 'wheel') {
+            source.dispatchEvent(
+              new document.defaultView!.WheelEvent('wheel', { bubbles: true })
+            );
+          } else if (interruption === 'Tab') {
+            expect(keyDown('Tab')).toBe(true);
+          }
+          if (interruption !== 'another row receives a key') {
+            expect(source.dataset.nativeListRowIndex).toBe('0');
+          }
+
+          destination.focus();
+          keyDown(' ');
+          expect(onReorder).not.toHaveBeenCalled();
           expect(source.dataset.nativeListRowIndex).toBe('0');
-        }
-
-        destination.focus();
-        keyDown(' ');
-        expect(onReorder).not.toHaveBeenCalled();
-        expect(source.dataset.nativeListRowIndex).toBe('0');
-        expect(destination.getAttribute('aria-grabbed')).toBe('true');
-        expect(document.activeElement).toBe(destination);
+          expect(destination.getAttribute('aria-grabbed')).toBe('true');
+          expect(document.activeElement).toBe(destination);
+        });
       } finally {
-        if (original)
-          Object.defineProperty(globalThis, 'HTMLElement', original);
-        else Reflect.deleteProperty(globalThis, 'HTMLElement');
         engine.destroy();
       }
     }
@@ -9021,55 +9012,50 @@ describe('NativeList web handle reorder and host icons', () => {
     ]);
     const onReorder = jest.fn();
     engine.updateCallbacks({ onReorder });
-    const original = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
-    Object.defineProperty(globalThis, 'HTMLElement', {
-      configurable: true,
-      value: document.defaultView!.HTMLElement,
-    });
     try {
-      const row = host.querySelector<HTMLElement>(
-        '[data-native-list-row-key="a"]'
-      )!;
-      row.focus();
-      const keyDown = (key: string) =>
-        document.activeElement!.dispatchEvent(
-          Object.assign(
-            new document.defaultView!.Event('keydown', {
-              bubbles: true,
-              cancelable: true,
-            }),
-            { key }
-          )
-        );
-      keyDown(' ');
-      expect(dragging()).toBe(true);
+      withElement(document, () => {
+        const row = host.querySelector<HTMLElement>(
+          '[data-native-list-row-key="a"]'
+        )!;
+        row.focus();
+        const keyDown = (key: string) =>
+          document.activeElement!.dispatchEvent(
+            Object.assign(
+              new document.defaultView!.Event('keydown', {
+                bubbles: true,
+                cancelable: true,
+              }),
+              { key }
+            )
+          );
+        keyDown(' ');
+        expect(dragging()).toBe(true);
 
-      keyDown('ArrowDown');
-      expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
-        'a',
-        'b',
-        'c',
-      ]);
-      engine.applySnapshot({
-        ...engine.currentSnapshot(),
-        capabilities: { reorderable: true, reorderActivation: 'handle' },
+        keyDown('ArrowDown');
+        expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
+          'a',
+          'b',
+          'c',
+        ]);
+        engine.applySnapshot({
+          ...engine.currentSnapshot(),
+          capabilities: { reorderable: true, reorderActivation: 'handle' },
+        });
+        expect(dragging()).toBe(false);
+        expect(
+          document.activeElement?.getAttribute('data-native-list-row-key')
+        ).toBe('a');
+        keyDown('ArrowDown');
+        keyDown(' ');
+        expect(dragging()).toBe(false);
+        expect(onReorder).not.toHaveBeenCalled();
+        expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
+          'a',
+          'b',
+          'c',
+        ]);
       });
-      expect(dragging()).toBe(false);
-      expect(
-        document.activeElement?.getAttribute('data-native-list-row-key')
-      ).toBe('a');
-      keyDown('ArrowDown');
-      keyDown(' ');
-      expect(dragging()).toBe(false);
-      expect(onReorder).not.toHaveBeenCalled();
-      expect(engine.currentSnapshot().rows.map(({ key }) => key)).toEqual([
-        'a',
-        'b',
-        'c',
-      ]);
     } finally {
-      if (original) Object.defineProperty(globalThis, 'HTMLElement', original);
-      else Reflect.deleteProperty(globalThis, 'HTMLElement');
       engine.destroy();
     }
   });

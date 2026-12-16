@@ -40,11 +40,12 @@ const iosHostModules = [
 ];
 const swiftPackages = {
   "react-native-sni-connect": "native-modules/react-native-sni-connect",
-  "react-native-bundle-update": "native-modules/react-native-bundle-update",
   "react-native-range-downloader": "native-modules/react-native-range-downloader/tests/swiftpm",
-  "react-native-native-list": "native-views/react-native-native-list/tests/swiftpm",
 };
-const iosModules = new Set([...iosNativeModules, ...iosHostModules, ...Object.keys(swiftPackages)]);
+const list = "react-native-native-list";
+const pager = "react-native-pager-view";
+const bundleUpdate = "react-native-bundle-update";
+const iosModules = new Set([...iosNativeModules, ...iosHostModules, ...Object.keys(swiftPackages), bundleUpdate]);
 const androidModules = new Set([
   ...Object.keys(androidUnitModules), ...Object.keys(androidBuildTasks), ...androidHostModules,
 ]);
@@ -137,12 +138,18 @@ export function readNativeDependents(directory = root) {
   return dependents;
 }
 
-function assemblePlan(reason, changedModules, ios, android, packageOverlay) {
+function assemblePlan(reason, changedModules, ios, android, packageOverlay, portable = new Set()) {
   const full = reason !== "affected";
   const ui = getIosNativePlan("ui", full ? undefined : ios);
   const services = getIosNativePlan("services", full ? undefined : ios);
   const iosHost = iosHostModules.filter((module) => ios.has(module));
   const swift = Object.entries(swiftPackages).filter(([module]) => ios.has(module)).map(([, path]) => path);
+  const linux = new Set(portable);
+  if (ios.has(bundleUpdate)) linux.add("bundle-update");
+  if (ios.has(list)) linux.add("native-list");
+  if (ios.has(pager)) linux.add("pager-view");
+  if (ios.has(list)) linux.add("native-list-jest");
+  if (ios.has(pager)) linux.add("pager-view-jest");
   const gradleTasks = [];
   const androidReports = [];
   for (const [module, directory] of Object.entries(androidUnitModules)) {
@@ -162,12 +169,14 @@ function assemblePlan(reason, changedModules, ios, android, packageOverlay) {
     mode: full ? "full" : "affected",
     reason,
     changedModules: [...changedModules].sort(),
-    affectedModules: [...new Set([...ios, ...android, ...(packageOverlay ? [overlay] : [])])].sort(),
+    affectedModules: [...new Set([...changedModules, ...ios, ...android, ...(packageOverlay ? [overlay] : [])])].sort(),
+    linux: [...linux].sort(),
     jobs: {
       "native-overlay-package": packageOverlay,
       "ios-native": ui.testSchemes.length + ui.buildTargets.length > 0,
       "device-utils-store": services.testSchemes.length + services.buildTargets.length + iosHost.length + swift.length > 0,
       "android-unit": gradleTasks.length + androidHost.length > 0,
+      "native-linux": linux.size > 0 || ios.size > 0,
     },
     ios: { ui, services, host: iosHost, swiftPackages: swift },
     android: { gradleTasks, reportDirectories: androidReports, host: androidHost },
@@ -178,21 +187,48 @@ function fullPlan(reason, changedModules = new Set()) {
   return assemblePlan(reason, changedModules, iosModules, androidModules, true);
 }
 
+// Only isolated host tests and Web sources can bypass the native dependency graph.
+function portableSuite(module, input) {
+  if (module === bundleUpdate && /^tests\/swift\/.+\.swift$/.test(input)) return "bundle-update";
+  if (module === list && /^tests\/swiftpm\/(?:Sources|Tests)\/.+\.swift$/.test(input)) return "native-list";
+  if (module === pager && input === "tests/c/ScrollRestorationTest.c") return "pager-view";
+
+  if (input.endsWith(".nitro.ts") || input.endsWith("NativeComponent.ts")) return;
+  const webOrTest = /^src\/(?:[^/]+\.web|__tests__\/[^/]+\.test)\.tsx?$/.test(input);
+  if (module === list && (webOrTest || /^src\/web\/.+\.[jt]sx?$/.test(input) ||
+      input === "src/__tests__/avatar-scheduling.cjs")) return "native-list-jest";
+  if (module === pager && (webOrTest || input === "src/WebCollapsiblePagerPage.tsx")) return "pager-view-jest";
+}
+
 export function planNativeCI(paths, dependents) {
   const changedModules = new Set();
+  const nativeChanges = new Set();
+  const portable = new Set();
+  let androidOnly = true;
   let fullReason;
   for (const path of paths) {
     if (docsOnly.test(path) || nonNativeInput.test(path)) continue;
     const match = /^native-(?:modules|views)\/([^/]+)\/(.+)$/.exec(path);
+    if (match && docsOnly.test(match[2])) continue;
     if (match) changedModules.add(match[1]);
     if (!match || buildInput.test(path)) {
       fullReason = "shared-or-unclassified-path";
       continue;
     }
 
-    // A missing check for the changed platform requires a full run.
-    // When coverage is available, selection still includes the whole module.
     const [, module, input] = match;
+    const suite = portableSuite(module, input);
+    if (suite && dependents.has(module)) {
+      portable.add(suite);
+      continue;
+    }
+    nativeChanges.add(module);
+    // SNI diagnostics intentionally verify both hosts for every platform change.
+    if (module === "react-native-sni-connect" ||
+        !/^(?:android\/src|native-tests\/android|tests\/(?:android|kotlin))\/.+\.(?:java|kt)$/.test(input)) {
+      androidOnly = false;
+    }
+    // A missing check for the changed platform requires a full run.
     const hasIosChecks = iosModules.has(module);
     const hasAndroidChecks = androidModules.has(module);
     if ((iosInput.test(input) && !hasIosChecks && hasAndroidChecks) ||
@@ -202,7 +238,7 @@ export function planNativeCI(paths, dependents) {
   }
   if (fullReason) return fullPlan(fullReason, changedModules);
 
-  const affected = new Set(changedModules);
+  const affected = new Set(nativeChanges);
   for (const module of affected) {
     const consumers = dependents.get(module);
     if (!consumers || (!iosModules.has(module) && !androidModules.has(module))) {
@@ -212,9 +248,9 @@ export function planNativeCI(paths, dependents) {
     for (const dependent of consumers) affected.add(dependent);
   }
 
-  const ios = new Set([...affected].filter((module) => iosModules.has(module)));
+  const ios = androidOnly ? new Set() : new Set([...affected].filter((module) => iosModules.has(module)));
   const android = new Set([...affected].filter((module) => androidModules.has(module)));
-  return assemblePlan("affected", changedModules, ios, android, affected.has(overlay));
+  return assemblePlan("affected", changedModules, ios, android, affected.has(overlay), portable);
 }
 
 function git(...args) {

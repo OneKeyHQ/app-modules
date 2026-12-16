@@ -2,7 +2,7 @@
 import PackageDescription
 
 // Compile the symlink to the shipping helper, matching other native SwiftPM tests.
-// Geometry tests run on macOS; UIKit and complete-app checks are separate.
+// SwiftPM runs the same helpers on Linux without linking the UIKit app host.
 let package = Package(
   name: "NativeListScrollAlignment",
   platforms: [.macOS(.v12)],
