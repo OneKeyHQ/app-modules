@@ -22,7 +22,6 @@ use crate::{
 ///
 /// Implementors must be flat (no drop glue, pointers, or niches) so all-zero bytes are valid.
 pub(crate) unsafe trait FlatKey {}
-unsafe impl FlatKey for SpendingKey {}
 unsafe impl FlatKey for AccountPrivKey {}
 
 /// Wipes a key lacking `ZeroizeOnDrop` on drop; moved-from stack copies are out of reach.
@@ -50,10 +49,11 @@ impl<T: FlatKey> Drop for Wiped<T> {
     }
 }
 
-/// Spending keys for one account, wiped on drop. `review::verify_signer` binds both keys to the reviewed UFVK.
+/// Spending keys for one account, wiped on drop (`orchard::keys::SpendingKey` implements
+/// `ZeroizeOnDrop` natively since orchard 0.16). `review::verify_signer` binds both keys to the reviewed UFVK.
 pub struct AccountSigningKeys {
     params: Network,
-    orchard: Wiped<SpendingKey>,
+    orchard: SpendingKey,
     transparent: Wiped<AccountPrivKey>,
 }
 
@@ -90,7 +90,7 @@ impl AccountSigningKeys {
     pub fn ufvk(&self) -> Result<String> {
         ufvk_from_parts(
             self.params,
-            &FullViewingKey::from(&*self.orchard),
+            &FullViewingKey::from(&self.orchard),
             &self.transparent.to_account_pubkey(),
         )
     }
@@ -115,7 +115,7 @@ fn account_id(account_index: u32) -> Result<AccountId> {
     })
 }
 
-pub(crate) fn parse_orchard_sk(bytes: &[u8]) -> Result<Wiped<SpendingKey>> {
+pub(crate) fn parse_orchard_sk(bytes: &[u8]) -> Result<SpendingKey> {
     let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(bytes.try_into().map_err(|_| {
         KeysError::with(
             ErrorCode::InvalidSpendingKey,
@@ -123,7 +123,6 @@ pub(crate) fn parse_orchard_sk(bytes: &[u8]) -> Result<Wiped<SpendingKey>> {
         )
     })?);
     Option::from(SpendingKey::from_bytes(*bytes))
-        .map(Wiped::new)
         .ok_or_else(|| KeysError::new(ErrorCode::InvalidSpendingKey))
 }
 
@@ -133,13 +132,19 @@ pub(crate) fn ufvk_from_parts(
     fvk: &FullViewingKey,
     account: &AccountPubKey,
 ) -> Result<String> {
-    use zcash_address::unified::{Encoding, Fvk, Ufvk};
+    use zcash_address::unified::{Encoding, Fvk, Revision, Ufvk, Uitem};
     let p2pkh: [u8; 65] = account
         .serialize()
         .try_into()
         .map_err(|_| KeysError::new(ErrorCode::DeriveFailed))?;
-    let container = Ufvk::try_from_items(vec![Fvk::P2pkh(p2pkh), Fvk::Orchard(fvk.to_bytes())])
-        .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
+    let container = Ufvk::try_from_items(
+        Revision::R0,
+        vec![
+            Uitem::Data(Fvk::P2pkh(p2pkh)),
+            Uitem::Data(Fvk::Orchard(fvk.to_bytes())),
+        ],
+    )
+    .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
     Ok(container.encode(&params.network_type()))
 }
 
@@ -154,7 +159,7 @@ pub fn ufvk_from_account_keys(
     account_id(account_index)?;
     let orchard = parse_orchard_sk(orchard_sk)?;
     let transparent = transparent_send::parse_account_xpub(account_xpub, account_index)?;
-    ufvk_from_parts(params, &FullViewingKey::from(&*orchard), &transparent)
+    ufvk_from_parts(params, &FullViewingKey::from(&orchard), &transparent)
 }
 
 pub fn sign_reviewed_pczt(
@@ -496,7 +501,7 @@ mod tests {
         assert_eq!(hex::encode(fingerprint.to_bytes()), FINGERPRINT);
 
         let fvk_items = |s: &str| {
-            let (_, u) = Ufvk::decode(s).expect("decode UFVK");
+            let (_, _, u) = Ufvk::decode(s).expect("decode UFVK");
             let mut orchard = None;
             let mut p2pkh = None;
             for item in u.items() {
@@ -509,7 +514,7 @@ mod tests {
             (orchard.expect("orchard item"), p2pkh.expect("p2pkh item"))
         };
         let ua_receivers = |s: &str| {
-            let (_, a) = zcash_address::unified::Address::decode(s).expect("decode UA");
+            let (_, _, a) = zcash_address::unified::Address::decode(s).expect("decode UA");
             let mut orchard = None;
             let mut p2pkh = None;
             for item in a.items() {

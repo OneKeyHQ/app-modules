@@ -1,0 +1,24 @@
+diff --git a/src/roles/creator/mod.rs b/src/roles/creator/mod.rs
+index cff91cad33..b6840efea1 100644
+--- a/src/roles/creator/mod.rs
++++ b/src/roles/creator/mod.rs
+@@ -122,6 +122,7 @@ impl Creator {
+             | BranchId::Nu6_2 => (V5_TX_VERSION, V5_VERSION_GROUP_ID),
+             BranchId::Nu6_3 => (V6_TX_VERSION, V6_VERSION_GROUP_ID),
+             BranchId::Nu7 => (V6_TX_VERSION, V6_VERSION_GROUP_ID),
++            BranchId::Nu8 => (V6_TX_VERSION, V6_VERSION_GROUP_ID),
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => (V7_TX_VERSION, V7_VERSION_GROUP_ID),
+         };
+diff --git a/src/roles/updater/mod.rs b/src/roles/updater/mod.rs
+index d22177f543..da520851ca 100644
+--- a/src/roles/updater/mod.rs
++++ b/src/roles/updater/mod.rs
+@@ -248,6 +248,7 @@ fn ensure_anchor_update_supported(global: &Global) -> Result<(), AnchorUpdateErr
+     match BranchId::try_from(global.consensus_branch_id) {
+         Ok(BranchId::Nu6_3) => Ok(()),
+         Ok(BranchId::Nu7) => Ok(()),
++        Ok(BranchId::Nu8) => Ok(()),
+         #[cfg(zcash_unstable = "nutachyon")]
+         Ok(BranchId::NuTachyon) => Ok(()),
+         Ok(_) => Err(AnchorUpdateError::UnsupportedConsensusBranchId),

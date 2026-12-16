@@ -125,6 +125,8 @@ pub fn inspect_json(request_json: &str) -> Result<String> {
                         Some(recipient),
                         None,
                         None,
+                        None,
+                        None,
                     )
                     .ok_or_else(|| KeysError::new(ErrorCode::InvalidAddress))?
                     .encode(&MAIN_NETWORK);

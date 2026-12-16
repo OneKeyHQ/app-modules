@@ -463,9 +463,12 @@ fn paid_address(stored: &str, pool: i64, created_locally: bool) -> String {
         unified::Receiver::Orchard(data)
             if (pool == 3 || pool == 4) && (!created_locally || is_address_table_shape) =>
         {
-            unified::Address::try_from_items(vec![unified::Receiver::Orchard(data)])
-                .ok()
-                .map(|orchard_only| ZcashAddress::from_unified(net, orchard_only))
+            unified::Address::try_from_items(
+                unified::Revision::R0,
+                vec![unified::Uitem::Data(unified::Receiver::Orchard(data))],
+            )
+            .ok()
+            .map(|orchard_only| ZcashAddress::from_unified(net, orchard_only))
         }
         _ => None,
     });
@@ -1274,19 +1277,23 @@ mod recipient_tests {
     /// A UFVK as OneKey builds it (keys runtime `ufvkFromAccountKeys`):
     /// transparent and Orchard only.
     fn ufvk(seed: &[u8; 32], index: u32) -> UnifiedFullViewingKey {
-        use zcash_address::unified::{Fvk, Ufvk};
-        let (net, full) = Ufvk::decode(&full_ufvk(seed, index).encode(&NET)).unwrap();
+        use zcash_address::unified::{Fvk, Revision, Ufvk, Uitem};
+        let full_encoded = full_ufvk(seed, index).encode(&NET).unwrap();
+        let (net, _, full) = Ufvk::decode(&full_encoded).unwrap();
         let items = full
             .items()
             .into_iter()
             .filter(|item| matches!(item, Fvk::P2pkh(_) | Fvk::Orchard(_)))
+            .map(Uitem::Data)
             .collect();
-        let onekey = Ufvk::try_from_items(items).unwrap().encode(&net);
+        let onekey = Ufvk::try_from_items(Revision::R0, items)
+            .unwrap()
+            .encode(&net);
         UnifiedFullViewingKey::decode(&NET, &onekey).unwrap()
     }
 
     fn taddr(ufvk: &UnifiedFullViewingKey, index: u32) -> TransparentAddress {
-        ufvk.transparent()
+        ufvk.p2pkh()
             .unwrap()
             .derive_external_ivk()
             .unwrap()
@@ -1526,7 +1533,7 @@ mod recipient_tests {
         wallet.remove(1);
         let (stored, _) = wallet.stored_payment();
         assert_ne!(stored, receive);
-        let (_, rewritten) = unified::Address::decode(&stored).unwrap();
+        let (_, _, rewritten) = unified::Address::decode(&stored).unwrap();
         let mut kinds = rewritten
             .items()
             .iter()

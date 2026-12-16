@@ -135,8 +135,7 @@ pub async fn install_persistent_vfs() -> Result<()> {
     Ok(())
 }
 
-/// COMMIT already syncs through the VFS under synchronous=FULL, so there is no
-/// write queue to drain; this only checks the storage is still usable.
+/// Ensures committed writes are durable and checkpoints WAL on native targets.
 pub async fn durability_barrier() -> Result<()> {
     if requires_worker_restart() {
         return Err(RuntimeError::with(
@@ -146,6 +145,10 @@ pub async fn durability_barrier() -> Result<()> {
     }
     if !is_ready() {
         return Err(RuntimeError::new(ErrorCode::NotInitialized));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::runtime::checkpoint_open_db();
     }
     Ok(())
 }
@@ -170,6 +173,54 @@ pub fn is_ready() -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+static DATA_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+/// Configures the base directory for native SQLite databases.
+///
+/// When set (mobile/desktop), database names are validated against path traversal
+/// and resolved inside `dir`. When unset (local Rust tests), paths pass through.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_data_dir(dir: std::path::PathBuf) -> Result<()> {
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        RuntimeError::with(
+            ErrorCode::DatabaseError,
+            json!({ "operation": "createDataDir" }),
+        )
+        .detail(error)
+    })?;
+    if let Ok(mut guard) = DATA_DIR.write() {
+        *guard = Some(dir);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_db_path(db_name: &str) -> Result<std::path::PathBuf> {
+    if let Ok(guard) = DATA_DIR.read() {
+        if let Some(dir) = guard.as_ref() {
+            if db_name.is_empty()
+                || db_name.contains('/')
+                || db_name.contains('\\')
+                || db_name.contains("..")
+            {
+                return Err(RuntimeError::with(
+                    ErrorCode::InvalidDbName,
+                    json!({ "value": db_name }),
+                ));
+            }
+            return Ok(dir.join(db_name));
+        }
+    }
+    if db_name.is_empty() {
+        return Err(RuntimeError::with(
+            ErrorCode::InvalidDbName,
+            json!({ "value": db_name }),
+        ));
+    }
+    Ok(std::path::PathBuf::from(db_name))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn is_ready() -> bool {
     true
 }
@@ -178,15 +229,19 @@ pub fn open_connection(db_name: &str) -> Result<rusqlite::Connection> {
     if !is_ready() {
         return Err(RuntimeError::new(ErrorCode::NotInitialized));
     }
-    let bad_name = db_name.is_empty()
-        || (cfg!(target_arch = "wasm32") && (db_name.contains('/') || db_name.contains('\\')));
-    if bad_name {
-        return Err(RuntimeError::with(
-            ErrorCode::InvalidDbName,
-            json!({ "value": db_name }),
-        ));
-    }
-    let conn = rusqlite::Connection::open(db_name)?;
+    #[cfg(target_arch = "wasm32")]
+    let conn = {
+        let bad_name = db_name.is_empty() || db_name.contains('/') || db_name.contains('\\');
+        if bad_name {
+            return Err(RuntimeError::with(
+                ErrorCode::InvalidDbName,
+                json!({ "value": db_name }),
+            ));
+        }
+        rusqlite::Connection::open(db_name)?
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let conn = rusqlite::Connection::open(resolve_db_path(db_name)?)?;
     // Only takes effect before the first table exists, so every database
     // created from here on can hand freed pages back; see reclaim_free_pages.
     conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
@@ -197,8 +252,29 @@ pub fn open_connection(db_name: &str) -> Result<rusqlite::Connection> {
     // Never weaken transaction durability to improve scan throughput.
     #[cfg(target_arch = "wasm32")]
     conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;")?;
+    #[cfg(not(target_arch = "wasm32"))]
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;",
+    )?;
     rusqlite::vtab::array::load_module(&conn)?;
     Ok(conn)
+}
+
+/// Opens a native read-only SQLite connection for concurrent WAL snapshot reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_readonly_connection(db_name: &str) -> Result<rusqlite::Connection> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(resolve_db_path(db_name)?, flags)?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    rusqlite::vtab::array::load_module(&conn)?;
+    Ok(conn)
+}
+
+/// Checkpoints and truncates the WAL file so `secure_delete` zeroed pages overwrite
+/// historical plaintext frames in both the main DB and `-wal` sidecar.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn checkpoint_truncate(conn: &rusqlite::Connection) {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 }
 
 /// Free pages below which a reclaim is not worth its write transaction.
@@ -238,7 +314,7 @@ pub async fn database_exists(db_name: &str) -> Result<bool> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn database_exists(db_name: &str) -> Result<bool> {
-    Ok(std::path::Path::new(db_name).exists())
+    Ok(resolve_db_path(db_name)?.exists())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -250,15 +326,25 @@ pub async fn delete_database(db_name: &str) -> Result<bool> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn delete_database(db_name: &str) -> Result<bool> {
-    match std::fs::remove_file(db_name) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(RuntimeError::with(
-            ErrorCode::DatabaseError,
-            json!({ "operation": "deleteDatabase", "dbName": db_name }),
-        )
-        .detail(error)),
+    let base = resolve_db_path(db_name)?;
+    let existed = match std::fs::remove_file(&base) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(RuntimeError::with(
+                ErrorCode::DatabaseError,
+                json!({ "operation": "deleteDatabase", "dbName": db_name }),
+            )
+            .detail(error));
+        }
+    };
+    // Remove SQLite WAL/SHM/journal sidecars so reopening never resurrects stale pages.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = base.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
     }
+    Ok(existed)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -391,13 +477,25 @@ mod tests {
                 .unwrap();
             conn.execute("DELETE FROM secret WHERE value = ?1", [&secret])
                 .unwrap();
+            #[cfg(not(target_arch = "wasm32"))]
+            checkpoint_truncate(&conn);
         };
         let contains_marker = |path: &std::path::Path| {
             let bytes = std::fs::read(path).unwrap();
+            let mut wal_path = path.as_os_str().to_os_string();
+            wal_path.push("-wal");
+            let wal_bytes = std::fs::read(&wal_path).unwrap_or_default();
             let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&wal_path);
+            let mut shm_path = path.as_os_str().to_os_string();
+            shm_path.push("-shm");
+            let _ = std::fs::remove_file(&shm_path);
             bytes
                 .windows(MARKER.len())
                 .any(|window| window == MARKER.as_bytes())
+                || wal_bytes
+                    .windows(MARKER.len())
+                    .any(|window| window == MARKER.as_bytes())
         };
 
         // Control: the same steps with the pragma off keep the bytes, so the

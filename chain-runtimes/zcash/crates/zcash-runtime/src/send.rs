@@ -378,6 +378,7 @@ pub fn create_pczt(
     )
     .ok_or_else(|| build_err("expiryHeight", "network upgrade is too close"))?;
 
+    let mut rng = rand::rng();
     // InputsErrT / ChangeErrT appear only in the Err branch and cannot be inferred.
     let pczt = create_pczt_from_proposal::<
         Db,
@@ -389,6 +390,8 @@ pub fn create_pczt(
     >(
         db,
         &params,
+        &crate::clock::HostClock,
+        &mut rng,
         account_id,
         OvkPolicy::Sender,
         &proposal,
@@ -647,12 +650,22 @@ pub fn combine_pczt(original: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
-pub fn prove_pczt(db: &Db, pczt_bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn proving_context(
+    db: &Db,
+) -> Result<(
+    zcash_protocol::consensus::Network,
+    zcash_protocol::consensus::BlockHeight,
+)> {
     let params = *db.params();
     let chain_tip = db
         .chain_height()
         .map_err(|error| build_err("chainHeight", error))?
         .ok_or_else(|| RuntimeError::new(ErrorCode::NotSynced))?;
+    Ok((params, chain_tip))
+}
+
+pub fn prove_pczt(db: &Db, pczt_bytes: &[u8]) -> Result<Vec<u8>> {
+    let (params, chain_tip) = proving_context(db)?;
     prove_pczt_at_height(&params, chain_tip, pczt_bytes)
 }
 
@@ -688,7 +701,7 @@ pub fn extract_pczt(pczt: pczt::Pczt) -> Result<zcash_primitives::transaction::T
         // Let upstream report unsupported branches and malformed bundles.
         None => extractor,
     };
-    extractor.extract().map_err(|error| {
+    extractor.extract(rand::rng()).map_err(|error| {
         RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "extract" }))
             .detail(format!("{error:?}"))
     })
@@ -710,7 +723,9 @@ pub fn prove_pczt_at_height(
 
     let prover = if prover.requires_ironwood_proof() {
         let proving_key = crate::circuit_keys::proving_key(version)?;
-        prover.create_ironwood_proof(proving_key).map_err(|error| {
+        prover
+            .create_ironwood_proof(rand::rng(), proving_key)
+            .map_err(|error| {
             RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "ironwoodProof" }))
                 .detail(format!("{error:?}"))
         })?
@@ -727,7 +742,9 @@ pub fn prove_pczt_at_height(
 
     let prover = if prover.requires_orchard_proof() {
         let proving_key = crate::circuit_keys::proving_key(version)?;
-        prover.create_orchard_proof(proving_key).map_err(|error| {
+        prover
+            .create_orchard_proof(rand::rng(), proving_key)
+            .map_err(|error| {
             RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "orchardProof" }))
                 .detail(format!("{error:?}"))
         })?
@@ -845,8 +862,11 @@ fn extract_and_store(
     pczt: pczt::Pczt,
     orchard_vk: &orchard::circuit::VerifyingKey,
 ) -> Result<TxId> {
+    let mut rng = rand::rng();
     extract_and_store_transaction_from_pczt::<_, zcash_client_sqlite::ReceivedNoteId>(
         wallet,
+        &crate::clock::HostClock,
+        &mut rng,
         pczt,
         None,
         Some(orchard_vk),
@@ -1463,9 +1483,42 @@ mod policy_tests {
             OrchardCircuitVersion::FixedPostNu6_2
         );
         assert_eq!(
+            circuit_version_for_branch(&params, u32::from(BranchId::Nu8), before),
+            OrchardCircuitVersion::PostNu6_3
+        );
+        assert_eq!(
             circuit_version_for_branch(&params, 0xdead_beef, activation),
             OrchardCircuitVersion::PostNu6_3,
             "unknown branch falls back to the tip"
+        );
+    }
+
+    #[test]
+    fn pczt_creator_and_updater_accept_nu8() {
+        use pczt::roles::creator::Creator;
+        use pczt::roles::updater::Updater;
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::constants::{V6_TX_VERSION, V6_VERSION_GROUP_ID};
+
+        let created = Creator::new(BranchId::Nu8.into(), 3_685_120, 133, None, None)
+            .expect("NU8 branch id must be accepted by PCZT Creator")
+            .build()
+            .expect("PCZT build must succeed for NU8");
+        assert_eq!(*created.global().tx_version(), V6_TX_VERSION);
+        assert_eq!(*created.global().version_group_id(), V6_VERSION_GROUP_ID);
+        assert_eq!(
+            *created.global().consensus_branch_id(),
+            u32::from(BranchId::Nu8)
+        );
+        let updated = Updater::new(created)
+            .set_orchard_anchor(orchard::Anchor::empty_tree())
+            .expect("NU8 branch id must be accepted by PCZT orchard anchor updater")
+            .set_ironwood_anchor(orchard::Anchor::empty_tree())
+            .expect("NU8 branch id must be accepted by PCZT ironwood anchor updater")
+            .finish();
+        assert_eq!(
+            *updated.global().consensus_branch_id(),
+            u32::from(BranchId::Nu8)
         );
     }
 
@@ -1528,15 +1581,14 @@ mod combine_tests {
     use zcash_protocol::consensus::{BlockHeight, Network};
 
     fn secret_key() -> secp256k1::SecretKey {
-        secp256k1::SecretKey::from_slice(&[0x11; 32]).unwrap()
+        secp256k1::SecretKey::from_secret_bytes([0x11; 32]).unwrap()
     }
 
     /// A transparent-only PCZT, io-finalized. `extra` appends a second
     /// input/output pair; the first pair stays byte-identical so the two PCZTs
     /// still merge.
     fn transparent_pczt(send_zat: u64, recipient: u8, extra: bool) -> Vec<u8> {
-        let secp = secp256k1::Secp256k1::new();
-        let pubkey = secp256k1::PublicKey::from_secret_key(&secp, &secret_key());
+        let pubkey = secp256k1::PublicKey::from_secret_key(&secret_key());
         let from = TransparentAddress::from_pubkey(&pubkey);
         let mut builder = Builder::new(
             Network::MainNetwork,
@@ -1577,11 +1629,11 @@ mod combine_tests {
                 .unwrap();
         }
         let parts = builder
-            .build_for_pczt(rand::rngs::OsRng, &Zip317FeeRule::standard())
+            .build_for_pczt(rand::rng(), &Zip317FeeRule::standard())
             .unwrap();
         let pczt = Creator::build_from_parts(parts.pczt_parts).unwrap();
         IoFinalizer::new(pczt)
-            .finalize_io()
+            .finalize_io(rand::rng())
             .unwrap()
             .serialize()
             .unwrap()
@@ -1876,7 +1928,7 @@ mod owned_output_tests {
         let fee_rule = Zip317FeeRule::standard();
         let fee = u64::from(builder(1).get_fee(&fee_rule).unwrap());
         let result = builder(INPUT - SEND - fee)
-            .build_for_pczt(rand::rngs::OsRng, &fee_rule)
+            .build_for_pczt(rand::rng(), &fee_rule)
             .unwrap();
         let ironwood_recipient = result.ironwood_meta.output_action_index(0).unwrap();
         let (orchard_change, ironwood_change) = if orchard_change {
@@ -1885,7 +1937,7 @@ mod owned_output_tests {
             (None, result.ironwood_meta.output_action_index(1))
         };
         let pczt = IoFinalizer::new(Creator::build_from_parts(result.pczt_parts).unwrap())
-            .finalize_io()
+            .finalize_io(rand::rng())
             .unwrap();
         let pczt = pczt::roles::updater::Updater::new(pczt)
             .update_ironwood_with(|mut updater| {
@@ -1956,9 +2008,7 @@ mod owned_output_tests {
             crate::clock::HostClock,
             ChaCha20Rng::from_seed([0; 32]),
         );
-        let mut client = crate::network::LightClient::new(
-            tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
-        );
+        let mut client = crate::network::connect("http://127.0.0.1:1").unwrap();
 
         // The second payment has no proof or authorization. A stored shared
         // input must never let it skip extraction and return the first txid.
@@ -2189,7 +2239,7 @@ mod owned_output_tests {
             let actions = parsed.orchard().actions().len();
             let mut signer = Signer::new(parsed).unwrap();
             let signed = (0..actions)
-                .filter(|&i| signer.sign_orchard(i, &ask).is_ok())
+                .filter(|&i| signer.sign_orchard(rand::rng(), i, &ask).is_ok())
                 .count();
             assert!(signed >= 1);
         }

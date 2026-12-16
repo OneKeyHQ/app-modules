@@ -19,11 +19,13 @@ pub mod storage;
 pub mod tx_state;
 pub mod wallet;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_grpc_web;
 pub mod network;
 pub mod sync;
 
-// Cross-call state uses thread_local, valid only in the single-threaded wasm host.
-#[cfg(target_arch = "wasm32")]
+// Cross-call state uses thread_local; on native, each chain runs on a dedicated
+// single-threaded Tokio LocalSet actor thread so the same state machine is sound.
 pub mod runtime;
 
 #[cfg(target_arch = "wasm32")]
@@ -34,9 +36,9 @@ pub use error::{ErrorCode, Result, RuntimeError};
 /// Upstream crate versions this runtime is built on, for host checks and logs.
 pub fn dependency_versions() -> serde_json::Value {
     serde_json::json!({
-        "zcash_client_backend": "0.24.0",
-        "zcash_client_sqlite": "0.22.0",
-        "zcash_keys": "0.16.1",
+        "zcash_client_backend": "0.25.0",
+        "zcash_client_sqlite": "0.23.0",
+        "zcash_keys": "0.17.0",
         "runtime": env!("CARGO_PKG_VERSION"),
     })
 }

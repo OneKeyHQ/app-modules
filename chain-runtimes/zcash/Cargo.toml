@@ -8,33 +8,34 @@ members = [
 exclude = ["vendor/sqlite-wasm-vfs-0.2.0"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.89"
 
-# Unmodified crates.io releases, except zcash_client_sqlite's Cargo.toml drops rusqlite "bundled"
-# (needs a libc sysroot wasm32 lacks) and zcash_protocol gains NU7 mainnet. See patches/manifest.json.
+# Unmodified crates.io releases, except zcash_client_sqlite (split into 3 focused patches:
+# no-bundled for wasm32, height-dependent fee policy, paused-account scan floor).
+# See patches/manifest.json.
 [workspace.dependencies]
 blake2b_simd = "1"
-zcash_client_backend = { version = "0.24.0", default-features = false, features = ["orchard", "transparent-inputs", "lightwalletd-tonic", "sync", "pczt"] }
+zcash_client_backend = { version = "0.25.0", default-features = false, features = ["orchard", "transparent-inputs", "lightwalletd-tonic", "sync", "pczt"] }
 # serde: create_pczt_from_proposal requires AccountId: Serialize.
-zcash_client_sqlite = { version = "0.22.0", default-features = false, features = ["orchard", "transparent-inputs", "serde"] }
-zcash_keys = { version = "0.16.1", features = ["orchard", "sapling", "transparent-inputs"] }
-zcash_protocol = "0.10"
+zcash_client_sqlite = { version = "0.23.0", default-features = false, features = ["orchard", "transparent-inputs", "serde"] }
+zcash_keys = { version = "0.17.0", features = ["orchard", "sapling", "transparent-inputs"] }
+zcash_protocol = "0.11"
 # default-features = false: multicore makes halo2_proofs compile_error on wasm32 without atomics.
-zcash_primitives = { version = "0.30", default-features = false, features = ["non-standard-fees"] }
+zcash_primitives = { version = "0.31", default-features = false, features = ["non-standard-fees"] }
 onekey-zcash-send-policy = { path = "crates/zcash-send-policy" }
-transparent = { package = "zcash_transparent", version = "0.10" }
-zcash_address = "0.13"
-zip321 = "0.9.0"
+transparent = { package = "zcash_transparent", version = "0.11" }
+zcash_address = "0.14"
+zip321 = "0.10.0"
 # Default features pull the yanked core2 0.3.
-pczt = { version = "0.9.3", default-features = false }
-orchard = { version = "0.15", default-features = false }
+pczt = { version = "0.10.0", default-features = false }
+orchard = { version = "0.16", default-features = false }
 
 rusqlite = { version = "0.37", default-features = false }
 sqlite-wasm-rs = "0.5"
-sqlite-wasm-vfs = { version = "0.2", path = "vendor/sqlite-wasm-vfs-0.2.0" }
+sqlite-wasm-vfs = "0.2"
 
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -42,18 +43,18 @@ js-sys = "0.3"
 gloo-timers = { version = "0.3", features = ["futures"] }
 tracing = "0.1"
 
-# Must match zcash_client_sqlite's rand_core major (0.6) so RngCore unifies.
-rand = "0.8"
-rand_chacha = "0.3"
+# Must match zcash_client_sqlite's rand_core major (0.10) so RngCore unifies.
+rand = "0.10"
+rand_chacha = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["js"] }
 getrandom = "0.4"
 thiserror = "2"
-schemerz = "0.2"
-schemerz-rusqlite = "0.370"
+schemerz = "0.3"
+schemerz-rusqlite = "0.371"
 futures-util = { version = "0.3", default-features = false }
-sapling = { package = "sapling-crypto", version = "0.7", default-features = false }
+sapling = { package = "sapling-crypto", version = "0.9", default-features = false }
 
 # tonic-web-wasm-client >= 0.9.1: 0.8.0 drops gRPC trailers.
 hex = "0.4"
@@ -64,10 +65,12 @@ tonic-web-wasm-client = "0.9.1"
 
 # Run `bash scripts/vendor-deps.sh` first to create vendor/.
 [patch.crates-io]
-# Sets NU7's mainnet height and real branch ID; needs the nu7 cfg in .cargo/config.toml.
-zcash_protocol = { path = "vendor/zcash_protocol-0.10.5" }
-zcash_client_sqlite = { path = "vendor/zcash_client_sqlite-0.22.0" }
+zcash_protocol = { path = "vendor/zcash_protocol-0.11.0" }
+zcash_primitives = { path = "vendor/zcash_primitives-0.31.1" }
+pczt = { path = "vendor/pczt-0.10.0" }
+zcash_client_sqlite = { path = "vendor/zcash_client_sqlite-0.23.0" }
 tonic-web-wasm-client = { path = "vendor/tonic-web-wasm-client-0.9.1" }
+sqlite-wasm-vfs = { path = "vendor/sqlite-wasm-vfs-0.2.0" }
 
 [profile.release]
 # opt-level 3 is no faster but ~30% larger.

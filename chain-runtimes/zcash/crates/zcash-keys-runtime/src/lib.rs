@@ -19,9 +19,9 @@ pub use error::{ErrorCode, KeysError, Result};
 
 pub fn dependency_versions() -> serde_json::Value {
     serde_json::json!({
-        "zcash_keys": "0.16.1",
-        "zcash_primitives": "0.30.1",
-        "zcash_transparent": "0.10.0",
+        "zcash_keys": "0.17.0",
+        "zcash_primitives": "0.31.1",
+        "zcash_transparent": "0.11.1",
         "crate": env!("CARGO_PKG_VERSION"),
     })
 }

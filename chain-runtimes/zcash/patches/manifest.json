@@ -1,15 +1,31 @@
 [
   {
     "name": "zcash_protocol",
-    "version": "0.10.5",
-    "sha256": "314329b91ec4bbb517441840e47d0b2029bf0b946f086980c96c889c2d92dc5d",
-    "patch": "zcash_protocol-0.10.5-nu7-mainnet.patch"
+    "version": "0.11.0",
+    "sha256": "266da226b6be42545b9fc299f1def9f5e525764845b8afa874f167155de943ba",
+    "patch": "zcash_protocol-0.11.0-nu8.patch"
+  },
+  {
+    "name": "zcash_primitives",
+    "version": "0.31.1",
+    "sha256": "94ea929da9f67bbfc75ae719f8a302ae45827bc040a8e44086838a6ce1ff2371",
+    "patch": "zcash_primitives-0.31.1-nu8.patch"
+  },
+  {
+    "name": "pczt",
+    "version": "0.10.0",
+    "sha256": "c6b48fdfdc5c6b58a00514f9b2504fae98f7cde9f741f3477264b411cd69134d",
+    "patch": "pczt-0.10.0-nu8.patch"
   },
   {
     "name": "zcash_client_sqlite",
-    "version": "0.22.0",
-    "sha256": "dd92e4334619b1e3f67019254049318ec0d0240a3c15d853bdf2ac4bba597078",
-    "patch": "zcash_client_sqlite-0.22.0-no-bundled.patch"
+    "version": "0.23.0",
+    "sha256": "d1d85c3c832c8554da6ed6114c81afef84f7dbb84c2279a3889277a8d2225019",
+    "patches": [
+      "zcash_client_sqlite-0.23.0-01-no-bundled.patch",
+      "zcash_client_sqlite-0.23.0-02-fee-policy.patch",
+      "zcash_client_sqlite-0.23.0-03-paused-scan-floor.patch"
+    ]
   },
   {
     "name": "sqlite-wasm-vfs",

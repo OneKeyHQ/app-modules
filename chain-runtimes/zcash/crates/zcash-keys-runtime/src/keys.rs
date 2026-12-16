@@ -91,15 +91,19 @@ pub(crate) fn ufvk_from_seed_bytes(
 
 #[cfg(test)]
 pub(crate) fn without_sapling(params: Network, ufvk: &UnifiedFullViewingKey) -> Result<String> {
-    use zcash_address::unified::{Container, Encoding, Fvk, Ufvk};
-    let (network, container) = Ufvk::decode(&ufvk.encode(&params))
+    use zcash_address::unified::{Container, Encoding, Fvk, Revision, Ufvk, Uitem};
+    let encoded = ufvk
+        .encode(&params)
+        .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
+    let (network, _, container) = Ufvk::decode(&encoded)
         .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
     let items = container
         .items()
         .into_iter()
         .filter(|item| matches!(item, Fvk::P2pkh(_) | Fvk::Orchard(_)))
+        .map(Uitem::Data)
         .collect::<Vec<_>>();
-    let container = Ufvk::try_from_items(items)
+    let container = Ufvk::try_from_items(Revision::R0, items)
         .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
     Ok(container.encode(&network))
 }
@@ -159,7 +163,7 @@ pub fn transparent_account_pubkey(network: &str, ufvk_str: &str) -> Result<Strin
     let params = parse_network(network)?;
     let ufvk = UnifiedFullViewingKey::decode(&params, ufvk_str)
         .map_err(|e| KeysError::new(ErrorCode::InvalidUfvk).detail(e))?;
-    let account_pubkey = ufvk.transparent().ok_or_else(|| {
+    let account_pubkey = ufvk.p2pkh().ok_or_else(|| {
         KeysError::with(
             ErrorCode::DeriveFailed,
             json!({ "reason": "noTransparentFvk" }),
@@ -185,7 +189,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let (_, container) = Ufvk::decode(&encoded).unwrap();
+        let (_, _, container) = Ufvk::decode(&encoded).unwrap();
         let mut kinds = container
             .items()
             .into_iter()
@@ -219,7 +223,7 @@ mod tests {
             let ufvk = ufvk_from_mnemonic(network, TEST_MNEMONIC, 0).unwrap();
             for policy in ["all", "orchard"] {
                 let ua = unified_address_with(network, &ufvk, policy).unwrap();
-                let (_, address) = Address::decode(&ua).unwrap();
+                let (_, _, address) = Address::decode(&ua).unwrap();
                 let receivers = address.items();
                 assert!(
                     !receivers.iter().any(|r| matches!(r, Receiver::Sapling(_))),
@@ -255,7 +259,7 @@ mod tests {
 
     #[test]
     fn recipient_validation_checks_network_checksum_and_supported_receivers() {
-        use zcash_address::unified::{Address, Encoding, Receiver};
+        use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
         use zcash_protocol::consensus::NetworkType;
 
         let ufvk = ufvk_from_mnemonic("main", TEST_MNEMONIC, 0).unwrap();
@@ -268,13 +272,16 @@ mod tests {
         corrupt.push(if ua.ends_with('q') { 'p' } else { 'q' });
         assert!(!validate_address("main", &corrupt).unwrap());
         for receiver in [Receiver::P2pkh([1; 20]), Receiver::P2sh([2; 20])] {
-            let no_orchard = Address::try_from_items(vec![
-                receiver,
-                Receiver::Unknown {
-                    typecode: 65535,
-                    data: vec![1; 43],
-                },
-            ])
+            let no_orchard = Address::try_from_items(
+                Revision::R0,
+                vec![
+                    Uitem::Data(receiver),
+                    Uitem::Data(Receiver::Unknown {
+                        typecode: 65535,
+                        data: vec![1; 43],
+                    }),
+                ],
+            )
             .unwrap()
             .encode(&NetworkType::Main);
             assert!(!validate_address("main", &no_orchard).unwrap());

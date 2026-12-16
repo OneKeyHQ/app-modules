@@ -32,7 +32,7 @@ fn outgoing_viewing_key(
     };
     let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(&MAIN_NETWORK, ufvk)
         .map_err(|e| KeysError::new(ErrorCode::InvalidUfvk).detail(e))?;
-    if ufvk.transparent() != Some(key) {
+    if ufvk.p2pkh() != Some(key) {
         return Err(mismatch());
     }
     let fvk = ufvk
@@ -115,7 +115,7 @@ fn create_with_public_key(
     }
     // Use the plan's fee: sub-dust change was folded into it at quote time, and ZIP-317 would reject that with ChangeRequired.
     let parts = builder
-        .build_for_pczt(rand::rngs::OsRng, &FixedFeeRule::non_standard(plan.fee))
+        .build_for_pczt(rand::rng(), &FixedFeeRule::non_standard(plan.fee))
         .map_err(failure)?;
     let pczt = Creator::build_from_parts(parts.pczt_parts)
         .ok_or_else(|| KeysError::new(ErrorCode::TransactionBuildFailed))?;
@@ -162,7 +162,7 @@ fn create_with_public_key(
         .map_err(failure)?
         .finish();
     IoFinalizer::new(pczt)
-        .finalize_io()
+        .finalize_io(rand::rng())
         .map_err(failure)?
         .serialize()
         .map_err(failure)
@@ -303,7 +303,7 @@ pub fn combine_hardware_signed(
                     secp256k1::ecdsa::Signature::from_der(&signature[..signature.len() - 1])
                         .map_err(|_| TransparentError::Custom(mismatch()))?;
                 secp.verify_ecdsa(
-                    &secp256k1::Message::from_digest(sighashes[index]),
+                    secp256k1::Message::from_digest(sighashes[index]),
                     &signature,
                     &public,
                 )
@@ -402,7 +402,7 @@ fn validate_ironwood(
                 note,
                 *approved_memo.as_array(),
             );
-            if encryptor.encrypt_note_plaintext() != output.encrypted_note().enc_ciphertext
+            if encryptor.encrypt_note_plaintext().0 != output.encrypted_note().enc_ciphertext.0
                 || orchard::note_encryption::IronwoodDomain::epk_bytes(encryptor.epk()).0
                     != output.encrypted_note().epk_bytes
             {
@@ -624,10 +624,11 @@ mod tests {
             },
         )
         .unwrap();
-        TransparentAddress::from_pubkey(&secp256k1::PublicKey::from_secret_key(
-            &secp256k1::Secp256k1::new(),
-            &secret,
-        ))
+        TransparentAddress::from_pubkey(&secp256k1::PublicKey::from_secret_key(&secret))
+    }
+
+    fn encode_taddr(addr: &TransparentAddress) -> String {
+        zcash_keys::encoding::encode_transparent_address_p(&MAIN_NETWORK, addr)
     }
 
     fn recipient(index: u32) -> String {
@@ -635,6 +636,8 @@ mod tests {
         let fvk = orchard::keys::FullViewingKey::from(&sk);
         zcash_keys::address::UnifiedAddress::from_receivers(
             Some(fvk.address_at(index, zip32::Scope::External)),
+            None,
+            None,
             None,
             None,
         )
@@ -654,7 +657,7 @@ mod tests {
             "recipients": [{ "address": recipient(0), "amountZat": if send_max { Value::Null } else { "50000".into() } }],
             "sendMax": send_max,
             "change": if send_max { Value::Null } else { json!({
-                "address": transparent_address(1, 0).to_zcash_address(NetworkType::Main).to_string(),
+                "address": encode_taddr(&transparent_address(1, 0)),
                 "derivationPath": "m/44'/133'/0'/1/0" }) },
         })
     }
@@ -707,9 +710,7 @@ mod tests {
         let cases = [
             (recipient(0), "83000", false),
             (
-                transparent_address(0, 9)
-                    .to_zcash_address(NetworkType::Main)
-                    .to_string(),
+                encode_taddr(&transparent_address(0, 9)),
                 "88000",
                 true,
             ),
@@ -737,7 +738,7 @@ mod tests {
             { "address": recipient(0), "amountZat": "10000" },
             { "address": recipient(1), "amountZat": "10000" },
             { "address": recipient(0), "amountZat": "10000" },
-            { "address": transparent_address(0, 9).to_zcash_address(NetworkType::Main).to_string(), "amountZat": "10000" },
+            { "address": encode_taddr(&transparent_address(0, 9)), "amountZat": "10000" },
         ]);
         for _ in 0..4 {
             let original = create_with_account_xpub(
@@ -850,9 +851,7 @@ mod tests {
 
     #[test]
     fn hardware_can_return_change_to_the_receive_address() {
-        let receive = transparent_address(0, 0)
-            .to_zcash_address(NetworkType::Main)
-            .to_string();
+        let receive = encode_taddr(&transparent_address(0, 0));
         for (destination, change_zat) in [(recipient(0), 35_000), (receive.clone(), 40_000)] {
             let mut request = request(false);
             request["recipients"][0]["address"] = destination.into();
@@ -882,10 +881,7 @@ mod tests {
                 })
                 .unwrap();
 
-            request["change"]["address"] = transparent_address(1, 0)
-                .to_zcash_address(NetworkType::Main)
-                .to_string()
-                .into();
+            request["change"]["address"] = encode_taddr(&transparent_address(1, 0)).into();
             assert!(create_with_account_xpub(
                 &request.to_string(),
                 &account_xpub(),
@@ -902,10 +898,8 @@ mod tests {
             for send_max in [false, true] {
                 let mut request = request(send_max);
                 if transparent_destination {
-                    request["recipients"][0]["address"] = transparent_address(0, 9)
-                        .to_zcash_address(NetworkType::Main)
-                        .to_string()
-                        .into();
+                    request["recipients"][0]["address"] =
+                        encode_taddr(&transparent_address(0, 9)).into();
                 }
                 let request_json = request.to_string();
                 let original = create_with_account_xpub(
@@ -959,10 +953,8 @@ mod tests {
         for transparent_destination in [false, true] {
             let mut request = request(false);
             if transparent_destination {
-                request["recipients"][0]["address"] = transparent_address(0, 9)
-                    .to_zcash_address(NetworkType::Main)
-                    .to_string()
-                    .into();
+                request["recipients"][0]["address"] =
+                    encode_taddr(&transparent_address(0, 9)).into();
             }
             let request_json = request.to_string();
             let original =
@@ -1049,10 +1041,8 @@ mod tests {
                 }
                 "value" => changed["utxos"][0]["valueZat"] = "110000".into(),
                 "change" => {
-                    changed["change"]["address"] = transparent_address(1, 1)
-                        .to_zcash_address(NetworkType::Main)
-                        .to_string()
-                        .into();
+                    changed["change"]["address"] =
+                        encode_taddr(&transparent_address(1, 1)).into();
                     changed["change"]["derivationPath"] = "m/44'/133'/0'/1/1".into();
                 }
                 "expiry" => changed["expiryHeight"] = 3_500_021.into(),
@@ -1149,7 +1139,7 @@ mod tests {
             let (public, signature) = &input[0];
             assert_eq!(signature.last(), Some(&1), "SIGHASH_ALL");
             secp.verify_ecdsa(
-                &secp256k1::Message::from_digest(checker.transparent_sighash(index).unwrap()),
+                secp256k1::Message::from_digest(checker.transparent_sighash(index).unwrap()),
                 &secp256k1::ecdsa::Signature::from_der(&signature[..signature.len() - 1]).unwrap(),
                 &secp256k1::PublicKey::from_slice(public).unwrap(),
             )
@@ -1255,7 +1245,7 @@ mod tests {
             { "address": recipient(0), "amountZat": "10000" },
             { "address": recipient(0), "amountZat": "10000" },
             { "address": recipient(1), "amountZat": "10000" },
-            { "address": transparent_address(0, 2).to_zcash_address(NetworkType::Main).to_string(), "amountZat": "10000" },
+            { "address": encode_taddr(&transparent_address(0, 2)), "amountZat": "10000" },
         ]);
         let request = request.to_string();
         let original = create(&request).unwrap();
