@@ -48,9 +48,18 @@ public final class FcmMessagingService extends FirebaseMessagingService {
             if (raw == null || TextUtils.isEmpty(JThirdPlatFormInterface.parseMessage(this, raw).msgId)) {
                 return intent;
             }
-            return new Intent(intent)
+            Intent routed = new Intent(intent)
                 .putExtra("gcm.n.click_action", JPushInterface.ACTION_NOTIFICATION_OPENED)
                 .putExtra("JMessageExtra", raw);
+            if (defaultTap) {
+                // Keep Firebase's original custom strings separate from the normalized opened event.
+                Bundle data = new Bundle();
+                for (Map.Entry<String, String> entry : remote.getData().entrySet()) {
+                    data.putString(entry.getKey(), entry.getValue());
+                }
+                routed.putExtra(ActionHelper.EXTRA_FCM_LAUNCH_DATA, data);
+            }
+            return routed;
         } catch (Exception invalidMessage) {
             JLogger.w("FCM tap metadata rejected");
             return intent;

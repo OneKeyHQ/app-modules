@@ -638,13 +638,7 @@ public final class JCoreStorage {
     public static synchronized void resumePushLocally(Context context) {
         boolean stopped = isPushStopped(context);
         String appKey = getAppKey(context);
-        if (!stopped) {
-            if (appKey.isEmpty()) return;
-            // Older installations can be locally enabled without a server acknowledgement.
-            migrateLegacyRegistrationIfNeeded(context);
-            String identity = currentRegistrationIdentity(context);
-            if (!identity.isEmpty() && identity.equals(getStringPref(context, KEY_CONFIRMED_RESUME, ""))) return;
-        }
+        if (!stopped && appKey.isEmpty()) return;
         String pending = appKey.isEmpty() ? UNCONFIGURED_RESUME_APP_KEY : appKey;
         if (!pending.equals(getStringPref(context, KEY_PENDING_RESUME_APP_KEY, ""))) {
             putStringPref(context, KEY_PENDING_RESUME_APP_KEY, pending);
@@ -674,6 +668,11 @@ public final class JCoreStorage {
         }
         String identity = currentRegistrationIdentity(context);
         if (identity.isEmpty()) return null;
+        // Login 108 can replace a previously confirmed registration during this resume.
+        if (identity.equals(getStringPref(context, KEY_CONFIRMED_RESUME, ""))) {
+            clearPendingPushResume(context);
+            return null;
+        }
         inFlightResume = new PushResumeClaim(identity, getContentGeneration());
         return inFlightResume;
     }

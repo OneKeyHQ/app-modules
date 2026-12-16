@@ -1209,6 +1209,7 @@ public class FcmAdapterTest {
         installHostLauncher();
         Intent receive = firebaseReceiveIntent("transport_id", true)
             .putExtra("JMessageExtra", compress("{\"msg_id\":\"cold_tap\",\"n_extras\":{\"route\":\"synthetic_route\"}}"));
+        receive.putExtra("route", "original_route");
         Intent tap = backgroundTap(receive);
         assertEquals(JPushInterface.ACTION_NOTIFICATION_OPENED, tap.getAction());
         assertEquals(context.getPackageName(), tap.getPackage());
@@ -1218,6 +1219,10 @@ public class FcmAdapterTest {
         Intent launched = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity();
         assertNotNull(launched);
         assertEquals(context.getPackageName() + ".MainActivity", launched.getComponent().getClassName());
+        assertEquals(receive.getStringExtra("JMessageExtra"), launched.getStringExtra("JMessageExtra"));
+        assertEquals("original_route", launched.getStringExtra("route"));
+        assertFalse(launched.hasExtra("google.message_id"));
+        assertFalse(launched.hasExtra("gcm.n.title"));
         assertNull(Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity());
         assertTrue(opened.get(0).notificationExtras.contains("synthetic_route"));
     }
@@ -1231,6 +1236,9 @@ public class FcmAdapterTest {
         Robolectric.buildActivity(JNotifyActivity.class, tap).create();
         assertEquals(1, opened.size());
         assertEquals("transport_id", opened.get(0).msgId);
+        Intent launched = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity();
+        assertNotNull(launched);
+        assertFalse(launched.hasExtra("JMessageExtra"));
         assertTrue(opened.get(0).notificationExtras.contains("synthetic_route"));
     }
 
@@ -1251,6 +1259,11 @@ public class FcmAdapterTest {
         assertTrue(opened.get(0).notificationExtras.contains("synthetic_payload"));
         assertEquals("private_title", opened.get(0).notificationTitle);
         assertEquals("private_body", opened.get(0).notificationContent);
+        Intent launched = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity();
+        assertNotNull(launched);
+        assertEquals("synthetic_mode", launched.getStringExtra("mode"));
+        assertEquals("synthetic_payload", launched.getStringExtra("payload"));
+        assertFalse(launched.hasExtra("JMessageExtra"));
         assertLogsExclude("private_title", "private_body", "synthetic_mode", "synthetic_payload");
     }
 

@@ -3316,6 +3316,90 @@ public final class SdkHostRegressionTest {
     }
 
     @org.junit.Test
+    public void testLoginDropsCountryRevokedWhileWaitingForWriter() throws Exception {
+        Context context = new Context();
+        JCoreTcpEngine engine = JCoreTcpEngine.getInstance();
+        try (ServerSocket listener = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            listener.setSoTimeout(3000);
+            for (boolean regrant : new boolean[] {false, true}) {
+                prepareResumeRaceFixture(context, engine, "country-writer");
+                if (!regrant) JCoreStorage.clearRegistration(context);
+                JCoreStorage.setCountryCode(context, "sg");
+                engine.setCustomEndpoint("127.0.0.1", listener.getLocalPort());
+                engine.start(context);
+                try (Socket socket = listener.accept()) {
+                    socket.setSoTimeout(3000);
+                    if (regrant) {
+                        JCoreWireCodec.DecodedFrame first = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), RESUME_FIXTURE_UID);
+                        check(first.command == JCoreWireCodec.CMD_LOGIN
+                            && "sg".equals(JCoreWireCodec.parseLoginRequest(first.body).countryCode),
+                            "An authorized fast Login must include the configured country");
+                        writeLoopbackAck(socket, first, RESUME_FIXTURE_UID, 0, 108, new byte[0]);
+                    }
+                    JCoreWireCodec.DecodedFrame register = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), 0L);
+                    check(register.command == JCoreWireCodec.CMD_REGISTER, "Expected registration before Login");
+                    java.lang.reflect.Field attempt = JCoreTcpEngine.class.getDeclaredField("activeAttempt");
+                    attempt.setAccessible(true);
+                    Object owner = attempt.get(engine);
+                    java.lang.reflect.Field writer = owner.getClass().getDeclaredField("writerLock");
+                    writer.setAccessible(true);
+                    java.lang.reflect.Field requests = JCoreTcpEngine.class.getDeclaredField("pendingRequests");
+                    requests.setAccessible(true);
+                    Map<?, ?> slots = (Map<?, ?>) requests.get(engine);
+                    synchronized (writer.get(owner)) {
+                        writeLoopbackAck(socket, register, RESUME_FIXTURE_UID, 0, 0,
+                            JCoreWireCodec.buildRegisterResponsePayload(RESUME_FIXTURE_UID, "resume-password", "country-rid"));
+                        awaitCondition(() -> slots.keySet().stream().anyMatch(id -> !id.equals(register.requestId)),
+                            "Login must reach the writer after country lookup");
+                        JCoreStorage.setCollectionAuth(context, false);
+                        if (regrant) JCoreStorage.setCollectionAuth(context, true);
+                    }
+                    JCoreWireCodec.DecodedFrame login = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), RESUME_FIXTURE_UID);
+                    check(login != null && login.command == JCoreWireCodec.CMD_LOGIN
+                        && JCoreWireCodec.parseLoginRequest(login.body).countryCode.isEmpty(),
+                        "A revoked country must be omitted without dropping Login");
+                }
+            }
+        } finally {
+            engine.stop(context);
+            JCoreStorage.setCountryCode(context, "");
+            JCoreStorage.setCollectionAuth(context, true);
+            engine.setAutoReconnectEnabled(true);
+            engine.setDefaultRequestTimeoutMs(5000L);
+        }
+    }
+
+    @org.junit.Test
+    public void testConfirmedResumeSurvivesLoginReplacement() throws Exception {
+        Context context = new Context();
+        JCoreTcpEngine engine = JCoreTcpEngine.getInstance();
+        String appKey = "confirmed-replacement";
+        try (ServerSocket listener = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            listener.setSoTimeout(3000);
+            for (boolean restart : new boolean[] {false, true}) {
+                prepareResumeRaceFixture(context, engine, appKey);
+                JCoreStorage.putSpValue(context, "confirmed_push_resume_identity", appKey + ":" + RESUME_FIXTURE_UID + ":resume-rid");
+                engine.setCustomEndpoint("127.0.0.1", listener.getLocalPort());
+                if (restart) JCoreInterface.restart(context, "PUSH", null, false);
+                else JPushInterface.resumePush(context);
+                try (Socket socket = listener.accept()) {
+                    socket.setSoTimeout(3000);
+                    JCoreWireCodec.DecodedFrame login = JCoreWireCodec.readClientFrameFromStream(socket.getInputStream(), RESUME_FIXTURE_UID);
+                    check(login.command == JCoreWireCodec.CMD_LOGIN, "Confirmed registration must fast-login");
+                    writeLoopbackAck(socket, login, RESUME_FIXTURE_UID, 0, 108, new byte[0]);
+                    acknowledgeRegistration(socket, RESUME_FIXTURE_UID, "replacement-password", "replacement-rid");
+                    acknowledgeResumeFixtureLogin(socket, 8755);
+                    acknowledgeSingleResume(context, socket, 8755);
+                }
+            }
+        } finally {
+            engine.stop(context);
+            engine.setAutoReconnectEnabled(true);
+            engine.setDefaultRequestTimeoutMs(5000L);
+        }
+    }
+
+    @org.junit.Test
     public void testEnabledRegistrationReconcilesOnceAndRestartRecovers() throws Exception {
         Context context = new Context();
         JCoreTcpEngine engine = JCoreTcpEngine.getInstance();
@@ -3342,6 +3426,8 @@ public final class SdkHostRegressionTest {
                 acknowledgeResumeFixtureLogin(socket, 8752);
                 check(engine.awaitHandshake(2000L), "Confirmed registration must reconnect");
                 assertNoResume(socket);
+                check(JCoreStorage.getSpValue(context, PENDING_RESUME_APP_KEY, "").isEmpty(),
+                    "A matching confirmation must consume the pending request");
             }
             engine.stop(context);
             JCoreStorage.updateRegistration(context, RESUME_FIXTURE_UID, "resume-password", "changed-rid");
