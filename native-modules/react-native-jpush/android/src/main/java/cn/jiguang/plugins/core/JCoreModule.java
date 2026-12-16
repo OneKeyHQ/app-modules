@@ -17,7 +17,9 @@ import com.facebook.react.bridge.WritableMap;
 
 import org.json.JSONObject;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import cn.jiguang.api.utils.JCollectionAuth;
 import cn.jiguang.api.JCoreInterface;
@@ -48,6 +50,11 @@ public class JCoreModule extends ReactContextBaseJavaModule {
     @Override
     public String getName() {
         return "JCoreModule";
+    }
+
+    @Override
+    public Map<String, Object> getConstants() {
+        return Collections.singletonMap("supportsCountryCodeReset", true);
     }
 
     @ReactMethod
