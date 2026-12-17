@@ -4,6 +4,13 @@ import type {
   HybridViewProps,
 } from 'react-native-nitro-modules';
 
+export interface KeypadState {
+  value: string;
+  caret: number;
+  revision: number;
+  animated: boolean;
+}
+
 export interface AutoSizeInputProps extends HybridViewProps {
   // Text content
   mostRecentEventCount?: number;
@@ -53,6 +60,11 @@ export interface AutoSizeInputProps extends HybridViewProps {
 
   // Keep prefix + input + suffix centered as a whole inside the container
   contentCentered?: boolean;
+
+  // Single-line external keypad. Supply this instead of text.
+  keypadState?: KeypadState;
+  onKeypadSelection?: (value: string, start: number, end: number) => void;
+  onKeypadInput?: (text: string, paste: boolean) => void;
 
   // Event callbacks
   onChangeText?: (text: string) => void;

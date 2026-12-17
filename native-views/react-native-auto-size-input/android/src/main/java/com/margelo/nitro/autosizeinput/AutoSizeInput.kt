@@ -16,7 +16,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.widget.EditText
 import android.widget.TextView
 import com.facebook.proguard.annotations.DoNotStrip
 import com.facebook.react.common.assets.ReactFontManager
@@ -27,7 +26,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
 
   // Subviews
   private val prefixView = TextView(context)
-  private val inputView = EditText(context)
+  private val inputView = KeypadEditText(context)
   private val suffixView = TextView(context)
 
   // State
@@ -46,6 +45,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+      cancelDigits()
       super.onSizeChanged(w, h, oldw, oldh)
       if (w > 0 && h > 0) {
         post { recalculateFontSize() }
@@ -170,6 +170,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
       if (isDisposed) return
       field = value
       val color = parseColor(value) ?: Color.BLACK
+      cancelDigits()
       inputView.setTextColor(color)
       if (prefixColor == null) prefixView.setTextColor(color)
       if (suffixColor == null) suffixView.setTextColor(color)
@@ -196,6 +197,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     set(value) {
       if (isDisposed) return
       field = value
+      cancelDigits()
       inputView.setHintTextColor(parseColor(value) ?: Color.GRAY)
     }
 
@@ -233,7 +235,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     set(value) {
       if (isDisposed) return
       field = value
-      val isEditable = value ?: true
+      val isEditable = value != false || appliedKeypad != null
       inputView.isFocusable = isEditable
       inputView.isFocusableInTouchMode = isEditable
       inputView.isCursorVisible = isEditable
@@ -435,7 +437,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
 
     // Make the whole composed area (prefix + input + suffix) tappable for focus.
     val focusFromContainer = View.OnClickListener {
-      if (isDisposed || editable == false) return@OnClickListener
+      if (isDisposed || (editable == false && appliedKeypad == null)) return@OnClickListener
       requestInputFocus()
     }
     view.isClickable = true
@@ -465,11 +467,14 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     recalculateFontSize()
   }
 
+  private val keypadAutoWidth: Boolean
+    get() = keypadState != null && contentAutoWidth == true && multiline != true
+
   private fun performLayout(width: Int, height: Int) {
     if (width <= 0 || height <= 0) return
 
     val density = context.resources.displayMetrics.density
-    val edgeInset = (2f * density).toInt()
+    val edgeInset = if (keypadAutoWidth) 0 else (2f * density).toInt()
 
     // Measure prefix
     val prefixW = if (prefixView.visibility == View.VISIBLE) {
@@ -495,8 +500,8 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     val inputW: Int
 
     if (isContentAutoWidthEnabled) {
-      val minInputWidth = (24f * density).toInt()
-      val singleLineWidthPadding = contentAutoWidthPaddingPx()
+      val minInputWidth = if (keypadAutoWidth) 1 else (24f * density).toInt()
+      val singleLineWidthPadding = if (keypadAutoWidth) 0 else contentAutoWidthPaddingPx()
       val desiredInputWidth = maxOf(
         measureSingleLineTextWidthPx(displayInputText) + singleLineWidthPadding,
         minInputWidth
@@ -607,7 +612,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
       if (isContentAutoWidthEnabled) {
         val density = context.resources.displayMetrics.density
         val scaledDensity = context.resources.displayMetrics.scaledDensity
-        val edgeInset = (2f * density).toInt()
+        val edgeInset = if (keypadAutoWidth) 0 else (2f * density).toInt()
         val singleLineWidthPadding = contentAutoWidthPaddingPx()
         val minInputWidth = (24f * density).toInt()
         // Measure prefix/suffix at every candidate size instead of
@@ -626,6 +631,24 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
         val textForSizing = if (inputText.isEmpty()) (placeholder ?: "") else inputText
         val probeText = if (textForSizing.isEmpty()) "0" else textForSizing
         val typeface = makeTypeface()
+
+        if (keypadAutoWidth) {
+          // The amount uses unscaled logical units, like allowFontScaling=false.
+          val probe = TextPaint(inputView.paint).apply {
+            isSubpixelText = true
+            textSize = maxSize * density
+            this.typeface = typeface
+          }
+          val glyphs = prefixText + probeText + suffixText
+          fun advance(i: Int) = kotlin.math.ceil(probe.measureText(glyphs, i, i + 1).toDouble())
+          val natural = glyphs.indices.sumOf(::advance)
+          val available = maxOf(0.0, availableGroupWidth - 2.0 * density)
+          val fit = kotlin.math.floor(maxSize * available / maxOf(natural, density.toDouble()))
+          val size = maxOf(minSize, minOf(maxSize, fit.toFloat()))
+          inputView.setDigitWidths(size.toDouble() / maxSize) { advance(prefixText.length + it) }
+          applyFontSize(size)
+          return
+        }
 
         // Keep both width and line-height within the input slot. The width probe
         // mirrors performLayout: input slot (text + padding, at least the minimum
@@ -772,11 +795,12 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
   private fun applyFontSize(size: Float) {
     currentFontSize = size
     val typeface = makeTypeface()
-    inputView.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+    val unit = if (keypadAutoWidth) TypedValue.COMPLEX_UNIT_DIP else TypedValue.COMPLEX_UNIT_SP
+    inputView.setTextSize(unit, size)
     inputView.typeface = typeface
-    prefixView.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+    prefixView.setTextSize(unit, size)
     prefixView.typeface = typeface
-    suffixView.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+    suffixView.setTextSize(unit, size)
     suffixView.typeface = typeface
     resetSingleLineVerticalOffset()
     if (contentAutoWidth == true && multiline != true && view.width > 0 && view.height > 0) {
@@ -829,6 +853,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     if (isDisposed) return
     runOnViewThread {
       inputView.clearFocus()
+      if (appliedKeypad != null) return@runOnViewThread
       val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
       imm?.hideSoftInputFromWindow(inputView.windowToken, 0)
     }
@@ -858,9 +883,10 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
   }
 
   private fun measureSingleLineTextWidthPx(text: String): Int {
+    if (keypadAutoWidth) inputView.digitWidth?.let { return it }
     return measureSingleLineTextWidthPx(
       text,
-      currentFontSize * context.resources.displayMetrics.scaledDensity,
+      if (keypadAutoWidth) inputView.textSize else currentFontSize * context.resources.displayMetrics.scaledDensity,
       makeTypeface()
     )
   }
@@ -900,6 +926,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
       View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
       View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
     )
+    if (keypadAutoWidth) return textView.measuredWidth
     val desiredWidth = textView.measuredWidth + sideLabelSafetyPaddingPx(textView.textSize)
     val paintWidth = measureSideLabelWidthPx(content, textView.textSize, textView.typeface)
     return maxOf(paintWidth, desiredWidth)
@@ -907,6 +934,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
 
   private fun requestInputFocus() {
     inputView.requestFocus()
+    if (appliedKeypad != null) return
     val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
     imm?.showSoftInput(inputView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
   }
@@ -941,16 +969,100 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     return rawTop.coerceIn(0, maxTop)
   }
 
+  override var keypadState: KeypadState? = null
+  override var onKeypadSelection: ((String, Double, Double) -> Unit)? = null
+  override var onKeypadInput: ((String, Boolean) -> Unit)? = null
+  private var appliedKeypad: KeypadState? = null
+  private var digits: DigitOverlay? = null
+
+  private fun cancelDigits() {
+    digits?.cancel()
+    digits = null
+  }
+
+  private fun configureKeypad(enabled: Boolean) {
+    inputView.selectionChanged = if (!enabled) null else { start, end ->
+      val value = appliedKeypad?.value
+      if (!isUpdatingFromJS && !isDisposed && value != null) {
+        onKeypadSelection?.invoke(value, start.toDouble(), end.toDouble())
+      }
+    }
+    inputView.externalInput = if (!enabled) null else { text, paste ->
+      if (!isDisposed) onKeypadInput?.invoke(text, paste)
+    }
+    inputView.cancelTransition = if (enabled) ::cancelDigits else null
+    val focusable = enabled || editable != false
+    inputView.isFocusable = focusable
+    inputView.isFocusableInTouchMode = focusable
+    inputView.isCursorVisible = focusable
+    inputView.setKeypadMode(enabled)
+  }
+
+  private fun updateKeypad() {
+    val state = keypadState.takeUnless { multiline == true }
+    val previous = appliedKeypad
+    if (state == null && previous == null) return
+    if (previous != null && previous.value == state?.value &&
+      previous.revision == state.revision && previous.caret == state.caret) {
+      if (!state.animated) cancelDigits()
+      appliedKeypad = state
+      return
+    }
+
+    val change = if (previous?.animated == true && state?.animated == true) {
+      DigitTransition.between(
+        DigitTransition.displayText(previous.value, placeholder),
+        DigitTransition.displayText(state.value, placeholder)
+      )
+    } else null
+    val before = change?.let {
+      digits?.currentLayout() ?: DigitLayout.capture(inputView, prefixView, suffixView)
+    }
+    cancelDigits()
+    isUpdatingFromJS = true
+    try {
+      appliedKeypad = state
+      if ((state == null) != (previous == null)) configureKeypad(state != null)
+      if (state == null) return
+      if (inputView.text.toString() != state.value) {
+        inputView.applyAcceptedText(state.value)
+      }
+      if (previous?.value != state.value) recalculateFontSize()
+      inputView.setSelection(keypadOffset(state.caret, inputView.length()))
+      if (change != null && before != null) {
+        val after = DigitLayout.capture(inputView, prefixView, suffixView) ?: return
+        digits = DigitOverlay(
+          view as ViewGroup, inputView, prefixView, suffixView, before, after, change
+        ).also { it.start() }
+      }
+    } finally {
+      isUpdatingFromJS = false
+    }
+  }
+
   override fun afterUpdate() {
     super.afterUpdate()
     if (!isDisposed) {
+      updateKeypad()
       view.requestLayout()
     }
   }
 
+  override fun onDropView() {
+    cancelDigits()
+    inputView.externalInput = null
+    inputView.selectionChanged = null
+    inputView.cancelTransition = null
+    super.onDropView()
+  }
+
   override fun dispose() {
     isDisposed = true
-    inputView.removeTextChangedListener(textWatcher)
-    inputView.onFocusChangeListener = null
+    val cleanup = Runnable {
+      cancelDigits()
+      inputView.removeTextChangedListener(textWatcher)
+      inputView.onFocusChangeListener = null
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run() else inputView.post(cleanup)
   }
 }

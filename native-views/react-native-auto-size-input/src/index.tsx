@@ -11,3 +11,5 @@ export const AutoSizeInputView = getHostComponent<
   AutoSizeInputProps,
   AutoSizeInputMethods
 >('AutoSizeInput', () => AutoSizeInputConfig);
+
+export type { KeypadState } from './AutoSizeInput.nitro';
