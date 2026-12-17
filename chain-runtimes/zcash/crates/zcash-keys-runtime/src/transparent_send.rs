@@ -244,7 +244,7 @@ fn plan_transaction(request: TransparentTxRequest) -> Result<TransactionPlan> {
     // Built as v6, which needs NU6.3 or later.
     if !matches!(
         BranchId::for_height(&MAIN_NETWORK, target_height),
-        BranchId::Nu6_3 | BranchId::Nu7
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8
     ) {
         return Err(KeysError::with(
             ErrorCode::InvalidTargetHeight,
@@ -1520,6 +1520,30 @@ mod tests {
 
         // Before activation the expiry must stay below NU7.
         request["targetHeight"] = (nu7 - 20).into();
+        let error = build_with_account_xprv_json(&request.to_string(), &xprv()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidTargetHeight);
+    }
+
+    #[test]
+    fn builds_under_nu8_from_its_activation() {
+        use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
+        let nu8 = u32::from(MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap());
+        let mut request: serde_json::Value =
+            serde_json::from_str(&request_json(&[100_000], true)).unwrap();
+        request["targetHeight"] = nu8.into();
+        request["expiryHeight"] = (nu8 + onekey_zcash_send_policy::NU7_EXPIRY_DELTA).into();
+        let raw = build_with_account_xprv_json(&request.to_string(), &xprv()).unwrap();
+        let result: TransparentBuildResult = serde_json::from_str(&raw).unwrap();
+        let tx = zcash_primitives::transaction::Transaction::read(
+            &hex::decode(&result.raw_tx).unwrap()[..],
+            BranchId::Sprout,
+        )
+        .unwrap();
+        assert_eq!(tx.consensus_branch_id(), BranchId::Nu8);
+        assert_eq!(tx.txid().to_string(), result.txid);
+
+        // Before activation the expiry must stay below NU8.
+        request["targetHeight"] = (nu8 - 20).into();
         let error = build_with_account_xprv_json(&request.to_string(), &xprv()).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidTargetHeight);
     }

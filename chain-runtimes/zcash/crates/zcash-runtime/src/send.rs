@@ -1463,9 +1463,42 @@ mod policy_tests {
             OrchardCircuitVersion::FixedPostNu6_2
         );
         assert_eq!(
+            circuit_version_for_branch(&params, u32::from(BranchId::Nu8), before),
+            OrchardCircuitVersion::PostNu6_3
+        );
+        assert_eq!(
             circuit_version_for_branch(&params, 0xdead_beef, activation),
             OrchardCircuitVersion::PostNu6_3,
             "unknown branch falls back to the tip"
+        );
+    }
+
+    #[test]
+    fn pczt_creator_and_updater_accept_nu8() {
+        use pczt::roles::creator::Creator;
+        use pczt::roles::updater::Updater;
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::constants::{V6_TX_VERSION, V6_VERSION_GROUP_ID};
+
+        let created = Creator::new(BranchId::Nu8.into(), 3_685_120, 133, None, None)
+            .expect("NU8 branch id must be accepted by PCZT Creator")
+            .build()
+            .expect("PCZT build must succeed for NU8");
+        assert_eq!(*created.global().tx_version(), V6_TX_VERSION);
+        assert_eq!(*created.global().version_group_id(), V6_VERSION_GROUP_ID);
+        assert_eq!(
+            *created.global().consensus_branch_id(),
+            u32::from(BranchId::Nu8)
+        );
+        let updated = Updater::new(created)
+            .set_orchard_anchor(orchard::Anchor::empty_tree())
+            .expect("NU8 branch id must be accepted by PCZT orchard anchor updater")
+            .set_ironwood_anchor(orchard::Anchor::empty_tree())
+            .expect("NU8 branch id must be accepted by PCZT ironwood anchor updater")
+            .finish();
+        assert_eq!(
+            *updated.global().consensus_branch_id(),
+            u32::from(BranchId::Nu8)
         );
     }
 

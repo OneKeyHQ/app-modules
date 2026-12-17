@@ -271,6 +271,35 @@ mod tests {
     }
 
     #[test]
+    fn nu8_activates_on_mainnet_with_its_branch_id() {
+        let nu8 = MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap();
+        assert_eq!(u32::from(nu8), 3_685_000);
+        assert_eq!(BranchId::for_height(&MAIN_NETWORK, nu8 - 1), BranchId::Nu7);
+        assert_eq!(BranchId::for_height(&MAIN_NETWORK, nu8), BranchId::Nu8);
+        assert_eq!(u32::from(BranchId::Nu8), 0x42e1_3092);
+        assert_eq!(BranchId::try_from(0x42e1_3092), Ok(BranchId::Nu8));
+        assert_eq!(
+            TEST_NETWORK.activation_height(NetworkUpgrade::Nu8),
+            Some(BlockHeight::from_u32(4_726_000))
+        );
+    }
+
+    #[test]
+    fn expiry_stays_clamped_before_nu8_and_keeps_duration_after() {
+        let nu8 = MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap();
+        // An NU7 transaction cannot be mined from NU8 on.
+        assert_eq!(expiry_height(&MAIN_NETWORK, nu8 - 20), Some(nu8 - 1));
+        assert_eq!(expiry_height(&MAIN_NETWORK, nu8 - 8), None);
+        assert_eq!(
+            expiry_height(&MAIN_NETWORK, nu8),
+            Some(nu8 + NU7_EXPIRY_DELTA)
+        );
+        let policy = transaction_policy(&MAIN_NETWORK, nu8);
+        assert_eq!(policy.minimum_fee_zat, "2000");
+        assert_eq!(policy.expiry_height, Some(u32::from(nu8) + NU7_EXPIRY_DELTA));
+    }
+
+    #[test]
     fn overflow_cannot_create_a_nonexpiring_transaction() {
         assert_eq!(
             expiry_height(&MAIN_NETWORK, BlockHeight::from_u32(u32::MAX)),

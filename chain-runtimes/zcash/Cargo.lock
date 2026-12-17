@@ -1655,7 +1655,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "onekey-zcash-keys"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bip0039",
  "bip32",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "onekey-zcash-runtime"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "blake2b_simd",
  "console_error_panic_hook",
@@ -1738,7 +1738,7 @@ dependencies = [
 
 [[package]]
 name = "onekey-zcash-send-policy"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1836,8 +1836,6 @@ dependencies = [
 [[package]]
 name = "pczt"
 version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5592f4f3eba7f9344cc423f45b6e65911e0630c9b89968d5a20792aadd5a0eb"
 dependencies = [
  "blake2b_simd",
  "bls12_381",
@@ -3496,8 +3494,6 @@ dependencies = [
 [[package]]
 name = "zcash_primitives"
 version = "0.30.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "403d5be1e96339534be098e3377fb8a78d68ca7585b1780133d884b810277418"
 dependencies = [
  "blake2b_simd",
  "block-buffer 0.11.0-rc.3",
