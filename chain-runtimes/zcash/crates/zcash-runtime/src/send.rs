@@ -178,6 +178,27 @@ pub fn parse_send_policy(
 type TransferProposal =
     zcash_client_backend::proposal::Proposal<Zip317FeeRule, zcash_client_sqlite::ReceivedNoteId>;
 
+/// ZIP 316 Revision 2 UAs (`zu1...` / `tu1...`) and PQ receivers are not yet supported by
+/// v6 builders or hardware firmware; refuse before proposing a transfer.
+fn recipient_uses_unsupported_ua_or_pq(
+    params: &zcash_protocol::consensus::Network,
+    encoded: &str,
+    recipient: &zcash_address::ZcashAddress,
+) -> bool {
+    use zcash_address::unified::{self, Encoding as _};
+    use zcash_keys::address::Address;
+    match Address::try_from_zcash_address(params, recipient.clone()) {
+        Ok(Address::Unified(ua)) => {
+            ua.has_pq_p2sh()
+                || !matches!(
+                    unified::Address::decode(encoded),
+                    Ok((_, unified::Revision::R0, _))
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Recipient can only receive into Sapling, which this runtime cannot prove;
 /// refuse before building.
 fn recipient_needs_sapling_output(
@@ -255,6 +276,13 @@ fn build_proposal(
         return Err(RuntimeError::with(
             ErrorCode::InvalidAddress,
             json!({ "reason": "texRequiresTransparentSource" }),
+        ));
+    }
+
+    if recipient_uses_unsupported_ua_or_pq(&params, to_address, &recipient) {
+        return Err(RuntimeError::with(
+            ErrorCode::InvalidAddress,
+            json!({ "reason": "unsupportedUnifiedAddressRevisionOrPq" }),
         ));
     }
 
@@ -1577,6 +1605,74 @@ mod policy_tests {
             !recipient_needs_sapling_output(&params, &parse(&ua.encode(&params))),
             "a UA with an Orchard receiver is fine"
         );
+    }
+
+    #[test]
+    fn r2_and_pq_unified_recipients_are_refused_before_building() {
+        use zcash_address::unified::{
+            Address, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem,
+        };
+        use zcash_protocol::consensus::NetworkType;
+
+        let params = zcash_protocol::consensus::Network::MainNetwork;
+        let key = zcash_keys::keys::UnifiedSpendingKey::from_seed(
+            &params,
+            &[9; 32],
+            0u32.try_into().unwrap(),
+        )
+        .unwrap()
+        .to_unified_full_viewing_key();
+        let (ua, _) = key
+            .default_address(zcash_keys::keys::UnifiedAddressRequest::ORCHARD)
+            .unwrap();
+        let r0_encoded = ua.encode(&params);
+        let parse = |s: &str| zcash_address::ZcashAddress::try_from_encoded(s).unwrap();
+        assert!(!recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r0_encoded,
+            &parse(&r0_encoded)
+        ));
+
+        let orchard_bytes = ua.orchard().unwrap().to_raw_address_bytes();
+        let r2_shielded = Address::try_from_items(
+            Revision::R2,
+            vec![Uitem::Data(Receiver::Orchard(orchard_bytes))],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r2_shielded,
+            &parse(&r2_shielded)
+        ));
+
+        let pq_receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, [5; 32]);
+        let r2_pq_only = Address::try_from_items(
+            Revision::R2,
+            vec![Uitem::Data(Receiver::PqP2sh(pq_receiver))],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r2_pq_only,
+            &parse(&r2_pq_only)
+        ));
+
+        let r2_with_pq = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::PqP2sh(pq_receiver)),
+                Uitem::Data(Receiver::Orchard(orchard_bytes)),
+            ],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r2_with_pq,
+            &parse(&r2_with_pq)
+        ));
     }
 
     #[test]

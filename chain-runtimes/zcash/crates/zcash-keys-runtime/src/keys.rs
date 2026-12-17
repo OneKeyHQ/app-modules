@@ -28,6 +28,7 @@ pub(crate) fn supported_recipient(
     params: &impl zcash_protocol::consensus::Parameters,
     encoded: &str,
 ) -> Option<zcash_keys::address::Address> {
+    use zcash_address::unified::{self, Encoding as _};
     use zcash_keys::address::Address;
     // Only lowercase UA prefixes are canonical.
     if encoded.starts_with("U") {
@@ -35,7 +36,14 @@ pub(crate) fn supported_recipient(
     }
     match Address::decode(params, encoded)? {
         address @ (Address::Transparent(_) | Address::Tex(_)) => Some(address),
-        Address::Unified(address) if address.has_orchard() => Some(Address::Unified(address)),
+        Address::Unified(address) if address.has_orchard() => {
+            // Pro2 firmware and v6 builders only support ZIP 316 Revision 0 UAs without PQ receivers.
+            let (_, revision, _) = unified::Address::decode(encoded).ok()?;
+            if revision != unified::Revision::R0 || address.has_pq_p2sh() {
+                return None;
+            }
+            Some(Address::Unified(address))
+        }
         _ => None,
     }
 }
@@ -262,7 +270,7 @@ mod tests {
 
     #[test]
     fn recipient_validation_checks_network_checksum_and_supported_receivers() {
-        use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
+        use zcash_address::unified::{Address, Container, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem};
         use zcash_protocol::consensus::NetworkType;
 
         let ufvk = ufvk_from_mnemonic("main", TEST_MNEMONIC, 0).unwrap();
@@ -291,6 +299,49 @@ mod tests {
         assert!(!validate_address("test", &transparent).unwrap());
         assert!(!validate_address("main", "u1not-an-address").unwrap());
         assert!(validate_address("regtest", &ua).is_err());
+
+        // Reject ZIP 316 Revision 2 (`zu1...` / `tu1...`) and PQ-carrying UAs until hardware supports them.
+        let (_, _, parsed_ua) = Address::decode(&ua).unwrap();
+        let orchard_item = parsed_ua
+            .items()
+            .into_iter()
+            .find(|r| matches!(r, Receiver::Orchard(_)))
+            .unwrap();
+        let r2_shielded = Address::try_from_items(
+            Revision::R2,
+            vec![Uitem::Data(orchard_item.clone())],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(r2_shielded.starts_with("zu1"));
+        assert!(!validate_address("main", &r2_shielded).unwrap());
+
+        let r2_transparent_including = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::P2pkh([1; 20])),
+                Uitem::Data(orchard_item.clone()),
+            ],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(r2_transparent_including.starts_with("tu1"));
+        assert!(!validate_address("main", &r2_transparent_including).unwrap());
+
+        let r2_with_pq = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::PqP2sh(PqP2shReceiver::from_parts(
+                    PqScheme::BONSAI,
+                    [3; 32],
+                ))),
+                Uitem::Data(orchard_item),
+            ],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(r2_with_pq.starts_with("tu1"));
+        assert!(!validate_address("main", &r2_with_pq).unwrap());
     }
 
     #[test]
