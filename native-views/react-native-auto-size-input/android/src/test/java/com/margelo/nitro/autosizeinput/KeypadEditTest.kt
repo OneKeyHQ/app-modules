@@ -48,6 +48,12 @@ class KeypadEditTest {
     ReactNativeFeatureFlags.dangerouslyReset()
   }
 
+  private fun assertClipboardText(expected: String) {
+    val clipboard = requireNotNull(field.context.getSystemService(ClipboardManager::class.java))
+    val clip = requireNotNull(clipboard.primaryClip)
+    assertEquals(expected, clip.getItemAt(0).text.toString())
+  }
+
   private fun update(value: String, animated: Boolean = true) {
     input.keypadState = KeypadState(value, value.length.toDouble(), 0.0, animated)
     input.afterUpdate()
@@ -71,8 +77,7 @@ class KeypadEditTest {
     assertTrue(field.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, range))
     assertEquals(1 to 3, selection)
     assertTrue(field.onTextContextMenuItem(android.R.id.cut))
-    val clipboard = field.context.getSystemService(ClipboardManager::class.java)
-    assertEquals("23", clipboard.primaryClip?.getItemAt(0)?.text.toString())
+    assertClipboardText("23")
     assertEquals(listOf(1 to 3), deletions)
     assertEquals("1234", field.text.toString())
     assertEquals(1 to 3, field.selectionStart to field.selectionEnd)
@@ -92,8 +97,7 @@ class KeypadEditTest {
     assertEquals(0, deletions)
     field.setSelection(3, 1)
     field.onTextContextMenuItem(android.R.id.cut)
-    val clipboard = field.context.getSystemService(ClipboardManager::class.java)
-    assertEquals("23", clipboard.primaryClip?.getItemAt(0)?.text.toString())
+    assertClipboardText("23")
     assertEquals(1, deletions)
     assertEquals(1 to 3, range)
   }
