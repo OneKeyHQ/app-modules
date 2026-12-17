@@ -5,17 +5,19 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.os.Bundle
 import android.text.InputFilter
 import android.text.Spanned
 import android.text.style.ReplacementSpan
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.EditText
 import kotlin.math.roundToInt
 
 internal class KeypadEditText(context: Context) : EditText(context) {
   var selectionChanged: ((Int, Int) -> Unit)? = null
-  var externalInput: ((String, Boolean) -> Unit)? = null
+  var externalInput: ((String, Boolean, Pair<Int, Int>?) -> Unit)? = null
   var cancelTransition: (() -> Unit)? = null
   private var refocus = false
 
@@ -118,12 +120,37 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     if (isFocused && start >= 0 && end >= 0) selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
   }
 
+  // A delete request normally means backspace. Give the caller the exact
+  // target range first without mutating the accepted text or moving the caret.
+  private fun deleteRange(start: Int, end: Int) {
+    if (start < 0 || start >= end || end > length()) return
+    externalInput?.invoke("", false, start to end)
+  }
+
+  override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+    val input = externalInput
+    if (input == null || action != AccessibilityNodeInfo.ACTION_SET_TEXT) {
+      return super.performAccessibilityAction(action, arguments)
+    }
+    if (!isEnabled) return false
+    // TextView.setText filters against an empty destination, so rejectEdit
+    // cannot preserve the current value for a whole-field replacement.
+    val value = arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)
+    if (value.isNullOrEmpty()) deleteRange(0, length()) else input(value.toString(), true, null)
+    return true
+  }
+
   override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
     val input = externalInput
     if (input != null && !event.isCtrlPressed && !event.isMetaPressed) {
       when {
-        keyCode == KeyEvent.KEYCODE_DEL -> input("", false)
-        event.isPrintingKey -> input(event.unicodeChar.toChar().toString(), false)
+        keyCode == KeyEvent.KEYCODE_DEL -> input("", false, null)
+        keyCode == KeyEvent.KEYCODE_FORWARD_DEL -> {
+          val start = minOf(selectionStart, selectionEnd)
+          val end = maxOf(selectionStart, selectionEnd)
+          deleteRange(start, if (start == end) start + 1 else end)
+        }
+        event.isPrintingKey -> input(event.unicodeChar.toChar().toString(), false, null)
         else -> return super.onKeyDown(keyCode, event)
       }
       return true
@@ -137,7 +164,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
       android.R.id.paste, android.R.id.pasteAsPlainText -> {
         val clipboard = context.getSystemService(ClipboardManager::class.java)
         val clip = clipboard?.primaryClip ?: return true
-        if (clip.itemCount > 0) clip.getItemAt(0).text?.let { input(it.toString(), true) }
+        if (clip.itemCount > 0) clip.getItemAt(0).text?.let { input(it.toString(), true, null) }
       }
       android.R.id.cut -> {
         // Android's Copy closes the selection toolbar and collapses the range
@@ -153,7 +180,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
           // A failed copy must never delete the selection.
           return true
         }
-        input("", false)
+        deleteRange(start, end)
       }
       else -> return super.onTextContextMenuItem(id)
     }

@@ -30,6 +30,11 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   On Android, Cut copies the selected plain text and requests deletion while
   the original range is still selected. An empty selection or a clipboard
   write failure does not request deletion. Only the caller can accept the edit.
+  Android accessibility Set Text requests whole-amount validation through
+  the paste callback. Clearing requests deletion of the full range. Forward
+  Delete targets the selection or the character after the caret and does
+  nothing at the end. Report the target range before requesting deletion.
+  Range deletions require both the selection and input listeners.
 - Use the ordinary input for normal typing. Keypad state and ordinary text
   must not be supplied together. Older native binaries require a caller fallback.
 
@@ -56,8 +61,9 @@ matching the reference scheduler. The previous refresh time would delay
 the motion by one frame.
 For single-line auto-width keypad mode, measure individual glyphs at maximum
 size and floor the proportional fit after reserving gaps and two logical
-units. Keep within the configured limits. Use the actual field layout for
-the final positions so that the caret follows native font metrics. Android
+units. Constrain the Android keypad font to the available line height,
+using the same units as the rendered text. Keep within the configured limits.
+Use the actual field layout for the final positions so that the caret follows native font metrics. Android
 reserves a separate advance for each numeric character in the editable text,
 matching the reference's per-character pixel rounding. The string and UTF-16
 selection indices remain unchanged. On iOS, match React Native text measurement
@@ -89,7 +95,8 @@ On the simulator, tap inside `0.5029` after the second zero. Inserting `8`
 must give `0.50829`. Backspace must restore the original text and caret.
 
 Run the Android `KeypadEditTest` with Robolectric to check Cut with the
-selection toolbar open, reversed ranges, and animation at both widths.
+selection toolbar open, reversed ranges, forward deletion, accessibility
+edits, short containers and animation at both widths.
 
 Verify the Nitro contract against both AutoSizeInput implementations. Test the
 digit mapping and offset bounds. Exercise focus, long press, middle insertion,

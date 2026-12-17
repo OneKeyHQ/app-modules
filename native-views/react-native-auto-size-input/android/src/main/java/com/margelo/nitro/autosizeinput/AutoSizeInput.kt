@@ -644,7 +644,8 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
           val natural = glyphs.indices.sumOf(::advance)
           val available = maxOf(0.0, availableGroupWidth - 2.0 * density)
           val fit = kotlin.math.floor(maxSize * available / maxOf(natural, density.toDouble()))
-          val size = maxOf(minSize, minOf(maxSize, fit.toFloat()))
+          val widthFit = maxOf(minSize, minOf(maxSize, fit.toFloat()))
+          val size = findOptimalFontSizeForSingleLineHeight(maxTextHeight.toFloat(), minSize, widthFit)
           inputView.setDigitWidths(size.toDouble() / maxSize) { advance(prefixText.length + it) }
           applyFontSize(size)
           return
@@ -701,7 +702,9 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
         val maxLines = (maxNumberOfLines ?: 1.0).toInt()
         findOptimalFontSizeMultiline(fullText, availableWidth, height.toFloat(), maxLines, minSize, maxSize)
       } else {
-        findOptimalFontSizeSingleLine(fullText, availableWidth, minSize, maxSize)
+        val widthFit = findOptimalFontSizeSingleLine(fullText, availableWidth, minSize, maxSize)
+        if (keypadState == null) widthFit
+        else findOptimalFontSizeForSingleLineHeight(height.toFloat(), minSize, widthFit)
       }
 
       applyFontSize(optimalSize)
@@ -776,13 +779,19 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     var high = maxSize
     val paint = TextPaint(Paint.ANTI_ALIAS_FLAG)
     paint.typeface = makeTypeface()
-
+    val metrics = context.resources.displayMetrics
+    val scale = if (keypadAutoWidth) metrics.density else metrics.scaledDensity
+    fun fits(size: Float): Boolean {
+      paint.textSize = size * scale
+      val fm = paint.fontMetrics
+      val lineHeight = kotlin.math.ceil((fm.descent - fm.ascent).toDouble())
+      return lineHeight <= availableHeight
+    }
+    // Keep the exact width fit when there is enough vertical room.
+    if (keypadState != null && fits(maxSize)) return maxSize
     while (high - low > 0.5f) {
       val mid = (low + high) / 2f
-      paint.textSize = mid * context.resources.displayMetrics.scaledDensity
-      val fm = paint.fontMetrics
-      val lineHeight = kotlin.math.ceil((fm.descent - fm.ascent).toDouble()).toFloat()
-      if (lineHeight <= availableHeight) {
+      if (fits(mid)) {
         low = mid
       } else {
         high = mid
@@ -980,6 +989,18 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     digits = null
   }
 
+  private fun requestKeypadEdit(text: String, paste: Boolean, deletion: Pair<Int, Int>?) {
+    if (isDisposed || isUpdatingFromJS) return
+    val input = onKeypadInput ?: return
+    if (deletion != null) {
+      // Do not turn a range deletion into a backspace if selection is unavailable.
+      val select = onKeypadSelection ?: return
+      val value = appliedKeypad?.value ?: return
+      select(value, deletion.first.toDouble(), deletion.second.toDouble())
+    }
+    input(text, paste)
+  }
+
   private fun configureKeypad(enabled: Boolean) {
     inputView.selectionChanged = if (!enabled) null else { start, end ->
       val value = appliedKeypad?.value
@@ -987,9 +1008,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
         onKeypadSelection?.invoke(value, start.toDouble(), end.toDouble())
       }
     }
-    inputView.externalInput = if (!enabled) null else { text, paste ->
-      if (!isDisposed) onKeypadInput?.invoke(text, paste)
-    }
+    inputView.externalInput = if (enabled) ::requestKeypadEdit else null
     inputView.cancelTransition = if (enabled) ::cancelDigits else null
     val focusable = enabled || editable != false
     inputView.isFocusable = focusable

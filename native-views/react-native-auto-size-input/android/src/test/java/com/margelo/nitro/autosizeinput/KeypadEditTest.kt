@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.graphics.Color
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.textclassifier.TextClassifier
@@ -21,6 +22,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -83,6 +85,8 @@ class KeypadEditTest {
   fun cutIgnoresACaretAndCopiesReversedSelectionsInTextOrder() {
     update("1234")
     var deletions = 0
+    var range = 0 to 0
+    input.onKeypadSelection = { _, start, end -> range = start.toInt() to end.toInt() }
     input.onKeypadInput = { _, _ -> deletions++ }
     field.onTextContextMenuItem(android.R.id.cut)
     assertEquals(0, deletions)
@@ -91,6 +95,7 @@ class KeypadEditTest {
     val clipboard = field.context.getSystemService(ClipboardManager::class.java)
     assertEquals("23", clipboard.primaryClip?.getItemAt(0)?.text.toString())
     assertEquals(1, deletions)
+    assertEquals(1 to 3, range)
   }
 
   @Test
@@ -100,6 +105,84 @@ class KeypadEditTest {
   fun autoWidthStillStartsAnOverlayAfterReplacingText() {
     input.contentAutoWidth = true
     checkOverlay()
+  }
+
+  private fun setAccessibleText(value: String) {
+    val args = Bundle().apply {
+      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+    }
+    assertTrue(field.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
+  }
+
+  @Test
+  fun accessibilityReplacementWaitsForAcceptance() {
+    update("1234")
+    field.setSelection(2)
+    val edits = mutableListOf<Pair<String, Boolean>>()
+    val ordinary = mutableListOf<String>()
+    input.onKeypadInput = { text, paste -> edits.add(text to paste) }
+    input.onChangeText = { ordinary.add(it) }
+    setAccessibleText("invalid")
+    assertEquals("1234", field.text.toString())
+    assertEquals(2, field.selectionStart)
+    setAccessibleText("7")
+    assertEquals(listOf("invalid" to true, "7" to true), edits)
+    update("7")
+    assertEquals("7", field.text.toString())
+    assertTrue(ordinary.isEmpty())
+  }
+
+  @Test
+  fun ordinaryAccessibilityEditStillSetsText() {
+    setAccessibleText("123")
+    assertEquals("123", field.text.toString())
+  }
+
+  @Test
+  fun forwardDeleteAndAccessibilityClearTargetTheRightRanges() {
+    update("1234")
+    assertTrue(field.requestFocus())
+    var range = 0 to 0
+    val deletions = mutableListOf<Pair<Int, Int>>()
+    input.onKeypadSelection = { _, start, end -> range = start.toInt() to end.toInt() }
+    input.onKeypadInput = { text, paste -> if (text.isEmpty() && !paste) deletions.add(range) }
+    val key = KeyEvent.KEYCODE_FORWARD_DEL
+    fun delete() = field.onKeyDown(key, KeyEvent(KeyEvent.ACTION_DOWN, key))
+    field.setSelection(2)
+    delete()
+    field.setSelection(1, 3)
+    delete()
+    field.setSelection(4)
+    delete()
+    setAccessibleText("")
+    assertEquals(listOf(2 to 3, 1 to 3, 0 to 4), deletions)
+    assertEquals("1234", field.text.toString())
+  }
+
+  @Test
+  fun missingSelectionListenerCannotTurnAClearIntoBackspace() {
+    update("1234")
+    val requests = mutableListOf<String>()
+    input.onKeypadInput = { text, _ -> requests.add(text) }
+    setAccessibleText("")
+    assertTrue(requests.isEmpty())
+    assertEquals("1234", field.text.toString())
+  }
+
+  @Test
+  @GraphicsMode(GraphicsMode.Mode.NATIVE)
+  fun shortAmountFitsTheHeightEvenWithWidthToSpare() {
+    input.contentAutoWidth = true
+    input.fontSize = 64.0
+    input.minFontSize = 10.0
+    input.view.layout(0, 0, 600, 32)
+    update("1.2")
+    assertTrue("Line height ${field.lineHeight}", field.lineHeight <= 32)
+    val density = field.resources.displayMetrics.density
+    assertTrue(field.textSize >= 10 * density)
+    input.view.layout(0, 0, 600, 180)
+    update("1.3")
+    assertEquals(64 * density, field.textSize, 0.01f)
   }
 
   private fun checkOverlay() {
