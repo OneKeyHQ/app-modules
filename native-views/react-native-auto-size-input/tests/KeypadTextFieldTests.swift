@@ -15,7 +15,6 @@ final class KeypadTextFieldTests: XCTestCase {
       XCTAssertEqual(text, "")
       XCTAssertFalse(paste)
       deletions.append(range)
-      range = nil
     }
     let targets = [NSRange(location: 2, length: 1), NSRange(location: 1, length: 1),
                    NSRange(location: 1, length: 2)]
@@ -24,6 +23,9 @@ final class KeypadTextFieldTests: XCTestCase {
         XCTAssertEqual(value, "1234")
         range = NSRange(location: Int(start), length: Int(end - start))
       })
+      // Reject the request. The next typed digit still belongs at 12|34.
+      let live = try XCTUnwrap(range)
+      XCTAssertEqual(("1234" as NSString).replacingCharacters(in: live, with: "7"), "12734")
     }
     XCTAssertFalse(field.shouldChangeKeypadText(in: targets[0], replacement: "", onSelection: nil))
     XCTAssertEqual(deletions, targets)

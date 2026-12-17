@@ -115,8 +115,17 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
             range.location >= 0, range.location <= value.utf16.count,
             range.length <= value.utf16.count - range.location else { return false }
       onSelection(value, Double(range.location), Double(NSMaxRange(range)))
+      input("", false)
+      // The range above belongs only to this request. Until the caller
+      // accepts it the field still owns the original caret or selection.
+      if text == value, let live = selectedTextRange {
+        let start = offset(from: beginningOfDocument, to: live.start)
+        let end = offset(from: beginningOfDocument, to: live.end)
+        onSelection(value, Double(start), Double(end))
+      }
+    } else {
+      input(string, string.utf16.count > 1)
     }
-    input(string, string.utf16.count > 1)
     return false
   }
 

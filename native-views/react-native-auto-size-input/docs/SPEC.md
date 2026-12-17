@@ -31,13 +31,16 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   the original range is still selected. An empty selection or a clipboard
   write failure does not request deletion. Only the caller can accept the edit.
   Android accessibility Set Text requests whole-amount validation through
-  the paste callback. Clearing requests deletion of the full range. Forward
+  the paste callback. Replacement and clear both target the full range.
+  Re-report the live selection after any explicit Android range request
+  so a rejected edit leaves the next input at its original target. Forward
   Delete targets the selection or the character after the caret and does
   nothing at the end. Report the target range before requesting deletion.
   On iOS, report UIKit's UTF-16 deletion range before the empty input
   callback for Backspace, forward Delete and selection deletion. Ignore
   empty or invalid deletion ranges. Leave the native text and caret intact
-  until the caller accepts the edit.
+  until the caller accepts the edit. After the request, report the live
+  selection again so a rejected deletion cannot retarget the next key.
   Range deletions require both the selection and input listeners.
 - Use the ordinary input for normal typing. Keypad state and ordinary text
   must not be supplied together. Older native binaries require a caller fallback.
