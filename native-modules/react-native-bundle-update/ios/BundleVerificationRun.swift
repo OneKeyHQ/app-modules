@@ -1,10 +1,22 @@
+#if os(Linux)
+import COpenSSL
+#else
 import CryptoKit
+#endif
 import Foundation
 
 final class BundleVerificationRun: @unchecked Sendable {
     static func stagingName(appVersion: String, bundleVersion: String) -> String {
         let identity = Data("\(appVersion)\0\(bundleVersion)".utf8)
-        let digest = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+#if os(Linux)
+        var digestBytes = [UInt8](repeating: 0, count: Int(SHA256_DIGEST_LENGTH))
+        identity.withUnsafeBytes { bytes in
+            _ = SHA256(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, &digestBytes)
+        }
+#else
+        let digestBytes = SHA256.hash(data: identity)
+#endif
+        let digest = digestBytes.map { String(format: "%02x", $0) }.joined()
         let runId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         return "\(digest)-\(runId)"
     }

@@ -1,6 +1,16 @@
 // swift-tools-version: 5.9
 import PackageDescription
 
+#if os(Linux)
+let digestTargets: [Target] = [
+    .systemLibrary(name: "COpenSSL", pkgConfig: "libcrypto", providers: [.apt(["libssl-dev"])]),
+]
+let digestDependencies: [Target.Dependency] = ["COpenSSL"]
+#else
+let digestTargets: [Target] = []
+let digestDependencies: [Target.Dependency] = []
+#endif
+
 let package = Package(
     name: "BundleStorageSchemaPolicy",
     platforms: [.macOS(.v12)],
@@ -16,6 +26,7 @@ let package = Package(
         ),
         .target(
             name: "BundleDiffReconstruction",
+            dependencies: digestDependencies,
             path: "ios",
             exclude: [
                 "ReactNativeBundleUpdate.swift", "BundleStorageSchemaPolicy.swift",
@@ -28,5 +39,5 @@ let package = Package(
             dependencies: ["BundleStorageSchemaPolicy", "BundleDiffReconstruction"],
             path: "tests/swift"
         ),
-    ]
+    ] + digestTargets
 )
