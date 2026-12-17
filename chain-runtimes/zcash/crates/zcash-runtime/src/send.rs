@@ -191,7 +191,7 @@ fn recipient_uses_unsupported_ua_or_pq(
         Ok(Address::Unified(ua)) => {
             ua.has_pq_p2sh()
                 || !matches!(
-                    unified::Address::decode(encoded),
+                    unified::Address::decode(encoded.trim()),
                     Ok((_, unified::Revision::R0, _))
                 )
         }
@@ -1631,6 +1631,12 @@ mod policy_tests {
             &params,
             &r0_encoded,
             &parse(&r0_encoded)
+        ));
+        let r0_with_newline = format!("{r0_encoded}\n");
+        assert!(!recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r0_with_newline,
+            &parse(&r0_with_newline)
         ));
 
         let orchard_bytes = ua.orchard().unwrap().to_raw_address_bytes();

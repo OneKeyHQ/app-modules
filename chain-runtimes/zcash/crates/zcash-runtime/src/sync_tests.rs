@@ -1742,6 +1742,43 @@ fn a_paused_account_does_not_hold_back_an_active_one() {
 }
 
 #[test]
+fn a_paused_account_inside_the_prunable_window_does_not_block_an_active_account() {
+    // Tip is 59 blocks above A's birthday (< PRUNING_DEPTH = 100), so paused A's
+    // unscanned range [f.birthday, b_birthday) lies inside the prunable window.
+    let mut f = old_birthday_fixture(60);
+    f.sapling
+        .retain(|r| r.subtree_end_height() <= height(f.tip));
+    f.orchard
+        .retain(|r| r.subtree_end_height() <= height(f.tip));
+    f.ironwood
+        .retain(|r| r.subtree_end_height() <= height(f.tip));
+    let b_birthday = f.birthday + 20;
+    let b_key = &f.keys[1..2];
+
+    let mut alone = crate::wallet::open_and_migrate("test", ":memory:").unwrap();
+    let b_alone = import(&mut alone, &f, 1, 20);
+    alone.put_sapling_subtree_roots(0, &f.sapling).unwrap();
+    alone.put_orchard_subtree_roots(0, &f.orchard).unwrap();
+    alone.put_ironwood_subtree_roots(0, &f.ironwood).unwrap();
+    alone.update_chain_tip(height(f.tip)).unwrap();
+    finish_above_floor(&mut alone, &f, 53, b_key);
+    let expected = spendable(&mut alone, b_alone, f.tip);
+    assert!(expected[0].0 > 0 && expected[0].1 > 0);
+
+    let mut db = wallet(&f, &[0, 20]);
+    let b = account_at(&db, b_birthday);
+    crate::scan_floor::pause_inactive_accounts(&mut db, &[b]).unwrap();
+    assert_eq!(db.get_wallet_birthday().unwrap(), Some(height(b_birthday)));
+    finish_above_floor(&mut db, &f, 53, b_key);
+    assert_eq!(spendable(&mut db, b, f.tip), expected);
+    assert!(db
+        .suggest_scan_ranges()
+        .unwrap()
+        .iter()
+        .any(|r| u32::from(r.block_range().end) <= b_birthday));
+}
+
+#[test]
 fn a_resumed_account_catches_up_as_if_never_paused() {
     let f = fixture();
     let b_birthday = f.birthday + 20;

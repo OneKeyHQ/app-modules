@@ -30,15 +30,16 @@ pub(crate) fn supported_recipient(
 ) -> Option<zcash_keys::address::Address> {
     use zcash_address::unified::{self, Encoding as _};
     use zcash_keys::address::Address;
+    let trimmed = encoded.trim();
     // Only lowercase UA prefixes are canonical.
-    if encoded.starts_with("U") {
+    if trimmed.starts_with("U") {
         return None;
     }
-    match Address::decode(params, encoded)? {
+    match Address::decode(params, trimmed)? {
         address @ (Address::Transparent(_) | Address::Tex(_)) => Some(address),
         Address::Unified(address) if address.has_orchard() => {
             // Pro2 firmware and v6 builders only support ZIP 316 Revision 0 UAs without PQ receivers.
-            let (_, revision, _) = unified::Address::decode(encoded).ok()?;
+            let (_, revision, _) = unified::Address::decode(trimmed).ok()?;
             if revision != unified::Revision::R0 || address.has_pq_p2sh() {
                 return None;
             }
@@ -276,8 +277,10 @@ mod tests {
         let ufvk = ufvk_from_mnemonic("main", TEST_MNEMONIC, 0).unwrap();
         let ua = unified_address_with("main", &ufvk, "orchard").unwrap();
         assert!(validate_address("main", &ua).unwrap());
+        assert!(validate_address("main", &format!("  {ua}\n")).unwrap());
         assert!(!validate_address("test", &ua).unwrap());
         assert!(!validate_address("main", &ua.to_uppercase()).unwrap());
+        assert!(!validate_address("main", &format!("  {}\n", ua.to_uppercase())).unwrap());
         let mut corrupt = ua.clone();
         corrupt.pop();
         corrupt.push(if ua.ends_with('q') { 'p' } else { 'q' });
