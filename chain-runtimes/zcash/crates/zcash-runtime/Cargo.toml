@@ -11,8 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 onekey-zcash-send-policy.workspace = true
-incrementalmerkletree = "0.8.2"
-shardtree = "=0.7.1"
+incrementalmerkletree = "0.9"
+shardtree = { version = "0.8.2", features = ["legacy-api"] }
 blake2b_simd.workspace = true
 zcash_client_backend.workspace = true
 zcash_client_sqlite.workspace = true
@@ -22,12 +22,12 @@ zcash_primitives.workspace = true
 transparent.workspace = true
 zcash_address.workspace = true
 zip321.workspace = true
-zip32 = "0.2"
+zip32 = "0.3"
 pczt.workspace = true
 # circuit: Orchard and Ironwood proving. This is the main WASM size cost.
 orchard = { workspace = true, features = ["circuit"] }
 # Trial-decrypts PCZT outputs to tell real change from randomized fabricated outputs.
-zcash_note_encryption = "0.4"
+zcash_note_encryption = "0.5.1"
 
 rusqlite.workspace = true
 serde.workspace = true
@@ -55,7 +55,7 @@ tokio = { workspace = true }
 tokio.workspace = true
 # Only for building a signed PCZT fixture in the combine_pczt tests; must track
 # the version `transparent`/`pczt` use or the key types will not unify.
-secp256k1 = { version = "0.29", features = ["alloc"], default-features = false }
+secp256k1 = { version = "0.33", features = ["alloc"], default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 sqlite-wasm-rs.workspace = true

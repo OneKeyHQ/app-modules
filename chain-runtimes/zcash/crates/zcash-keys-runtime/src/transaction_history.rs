@@ -73,15 +73,13 @@ pub fn inspect_json(request_json: &str) -> Result<String> {
         .iter()
         .map(|raw| parse(raw).map(|tx| (tx.txid().to_string(), tx)))
         .collect::<Result<HashMap<_, _>>>()?;
-    let is_coinbase = tx
-        .transparent_bundle()
-        .is_some_and(|bundle| bundle.is_coinbase());
+    let is_coinbase = zcash_primitives::transaction::coinbase::is_coinbase(&tx);
     let inputs = tx
         .transparent_bundle()
         .filter(|_| !is_coinbase)
         .map(|bundle| {
             bundle
-                .vin
+                .vin()
                 .iter()
                 .map(|input| Outpoint {
                     txid: TxId::from_bytes(*input.prevout().hash()).to_string(),
@@ -97,7 +95,7 @@ pub fn inspect_json(request_json: &str) -> Result<String> {
             Ok(previous
                 .get(&TxId::from_bytes(*outpoint.hash()).to_string())
                 .and_then(|tx| tx.transparent_bundle())
-                .and_then(|bundle| bundle.vout.get(outpoint.n() as usize))
+                .and_then(|bundle| bundle.vout().get(outpoint.n() as usize))
                 .map(|output| output.value()))
         })
         .map_err(|e| KeysError::new(ErrorCode::InvalidAmount).detail(e))?
@@ -123,6 +121,8 @@ pub fn inspect_json(request_json: &str) -> Result<String> {
                     }
                     let recipient = zcash_keys::address::UnifiedAddress::from_receivers(
                         Some(recipient),
+                        None,
+                        None,
                         None,
                         None,
                     )
@@ -164,14 +164,14 @@ mod tests {
             .map(|prevout: OutPoint| TxIn::from_parts(prevout, Script::default(), u32::MAX))
             .into_iter()
             .collect();
-        let bundle = Bundle {
+        let bundle = Bundle::from_legacy_parts(
             vin,
-            vout: vec![TxOut::new(
+            vec![TxOut::new(
                 Zatoshis::from_u64(value).unwrap(),
                 TransparentAddress::PublicKeyHash([1; 20]).script().into(),
             )],
-            authorization: transparent::bundle::Authorized,
-        };
+            transparent::bundle::Authorized,
+        );
         let tx = TransactionData::<Authorized>::from_parts_v6(
             BranchId::Nu6_3,
             0,

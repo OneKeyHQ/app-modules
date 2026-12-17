@@ -34,9 +34,9 @@ pub use error::{ErrorCode, Result, RuntimeError};
 /// Upstream crate versions this runtime is built on, for host checks and logs.
 pub fn dependency_versions() -> serde_json::Value {
     serde_json::json!({
-        "zcash_client_backend": "0.24.0",
-        "zcash_client_sqlite": "0.22.0",
-        "zcash_keys": "0.16.1",
+        "zcash_client_backend": "0.26.0",
+        "zcash_client_sqlite": "0.24.0",
+        "zcash_keys": "0.18.1",
         "runtime": env!("CARGO_PKG_VERSION"),
     })
 }

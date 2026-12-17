@@ -12,17 +12,17 @@ use transparent::{
     address::TransparentAddress,
     builder::TransparentBuilder,
     bundle::{OutPoint, TxOut},
-    keys::{AccountPrivKey, AccountPubKey, NonHardenedChildIndex, TransparentKeyScope},
 };
-use zcash_address::ZcashAddress;
-use zcash_keys::address::Address;
+use zcash_keys::{
+    address::Address,
+    keys::transparent::{AccountPrivKey, AccountPubKey, NonHardenedChildIndex, TransparentKeyScope},
+};
 use zcash_primitives::transaction::{
     fees::{
         transparent::{InputSize, OutputView},
         FeeRule as _,
     },
-    sighash::{signature_hash, SignableInput},
-    txid::TxIdDigester,
+    sighash::{PrecomputedSighashData, SignableInput},
     Authorization, Authorized, TransactionData,
 };
 use zcash_protocol::{
@@ -157,7 +157,7 @@ struct TransactionPlan {
 struct TransparentUnauthorized;
 
 impl Authorization for TransparentUnauthorized {
-    type TransparentAuth = transparent::builder::Unauthorized;
+    type TransparentAuth = transparent::builder::Unauthorized<Zatoshis>;
     type SaplingAuth = SaplingAuthorized;
     type OrchardAuth = OrchardAuthorized;
 }
@@ -244,7 +244,7 @@ fn plan_transaction(request: TransparentTxRequest) -> Result<TransactionPlan> {
     // Built as v6, which needs NU6.3 or later.
     if !matches!(
         BranchId::for_height(&MAIN_NETWORK, target_height),
-        BranchId::Nu6_3 | BranchId::Nu7
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8
     ) {
         return Err(KeysError::with(
             ErrorCode::InvalidTargetHeight,
@@ -612,9 +612,8 @@ fn build_transaction(
                 serde_json::json!({ "field": "change.address" }),
             ));
         }
-        let encoded = derived_address
-            .to_zcash_address(NetworkType::Main)
-            .to_string();
+        let encoded =
+            zcash_keys::encoding::encode_transparent_address_p(&MAIN_NETWORK, &derived_address);
         if encoded != change_request.address {
             return Err(KeysError::with(
                 ErrorCode::KeyMismatch,
@@ -641,16 +640,16 @@ fn build_transaction(
         None,
         None,
     );
-    let txid_parts = unsigned_tx.digest(TxIdDigester);
+    let sighash_data = PrecomputedSighashData::new(unsigned_tx, &())
+        .map_err(|e| KeysError::new(ErrorCode::TransactionBuildFailed).detail(e))?;
 
     // Each key signs its own input and is erased right away. Upstream's `TransparentSigningSet`
     // would hold every key until the end and free its list without wiping it.
-    let signer = secp256k1::Secp256k1::signing_only();
     let mut vin = Vec::with_capacity(plan.inputs.len());
     for (index, ((input, unsigned_input), (coin, pubkey))) in plan
         .inputs
         .iter()
-        .zip(&transparent_bundle.vin)
+        .zip(transparent_bundle.vin())
         .zip(coins.iter().zip(&pubkeys))
         .enumerate()
     {
@@ -665,14 +664,12 @@ fn build_transaction(
             input.value,
         )
         .map_err(|e| KeysError::new(ErrorCode::TransactionBuildFailed).detail(e))?;
-        let sighash = signature_hash(
-            &unsigned_tx,
-            &SignableInput::Transparent(signable),
-            &txid_parts,
-        );
+        let sighash = sighash_data
+            .signature_hash(&SignableInput::Transparent(signable))
+            .map_err(|e| KeysError::new(ErrorCode::TransactionBuildFailed).detail(e))?;
         let message = secp256k1::Message::from_digest(*sighash.as_ref());
         let mut secret_key = derive_secret_key(account_key, input.path)?;
-        let signature = signer.sign_ecdsa(&message, &secret_key);
+        let signature = secp256k1::ecdsa::sign(message, &secret_key);
         secret_key.non_secure_erase();
         vin.push(transparent::bundle::TxIn::from_parts(
             unsigned_input.prevout().clone(),
@@ -680,11 +677,11 @@ fn build_transaction(
             unsigned_input.sequence(),
         ));
     }
-    let authorized_bundle = transparent::bundle::Bundle {
+    let authorized_bundle = transparent::bundle::Bundle::from_legacy_parts(
         vin,
-        vout: transparent_bundle.vout.clone(),
-        authorization: transparent::bundle::Authorized,
-    };
+        transparent_bundle.vout().to_vec(),
+        transparent::bundle::Authorized,
+    );
     let transaction = TransactionData::<Authorized>::from_parts_v6(
         branch,
         0,
@@ -888,24 +885,17 @@ fn parse_derivation_path(path: &str, expected_account: u32) -> Result<Derivation
 }
 
 fn parse_transparent_address(encoded: &str, field: &str) -> Result<TransparentAddress> {
-    ZcashAddress::try_from_encoded(encoded)
-        .map_err(|_| {
-            KeysError::with(
-                ErrorCode::InvalidAddress,
-                serde_json::json!({ "field": field }),
-            )
-        })?
-        .convert_if_network(NetworkType::Main)
-        .map_err(|_| {
-            KeysError::with(
-                ErrorCode::InvalidAddress,
-                serde_json::json!({ "field": field, "network": "main" }),
-            )
-        })
+    match Address::decode(&MAIN_NETWORK, encoded) {
+        Some(Address::Transparent(address)) => Ok(address),
+        _ => Err(KeysError::with(
+            ErrorCode::InvalidAddress,
+            serde_json::json!({ "field": field, "network": "main" }),
+        )),
+    }
 }
 
 fn parse_txid(encoded: &str) -> Result<TxId> {
-    TxId::from_hex(encoded).ok_or_else(|| {
+    TxId::from_hex(encoded).map_err(|_| {
         KeysError::with(
             ErrorCode::InvalidOutpoint,
             serde_json::json!({ "reason": "invalidTxid" }),
@@ -994,7 +984,7 @@ mod tests {
         .unwrap();
         let address = TransparentAddress::from_pubkey(&public);
         (
-            address.to_zcash_address(NetworkType::Main).to_string(),
+            zcash_keys::encoding::encode_transparent_address_p(&MAIN_NETWORK, &address),
             hex::encode(address.script().to_bytes()),
         )
     }
@@ -1077,14 +1067,18 @@ mod tests {
             None,
             None,
         );
-        let txid_parts = unsigned.digest(TxIdDigester);
+        let sighash_data = PrecomputedSighashData::new(unsigned, &()).unwrap();
         let signed = bundle
             .apply_signatures(
-                |input| {
-                    *signature_hash(&unsigned, &SignableInput::Transparent(input), &txid_parts)
-                        .as_ref()
+                |input| match input {
+                    transparent::sighash::SignableTransparentInput::Legacy(legacy) => *sighash_data
+                        .signature_hash(&SignableInput::Transparent(legacy))
+                        .unwrap()
+                        .as_ref(),
+                    _ => unreachable!("legacy inputs only"),
                 },
                 &signing_set,
+                &transparent::builder::NoPqKeys,
             )
             .unwrap();
         let tx = TransactionData::<Authorized>::from_parts_v6(
@@ -1128,6 +1122,8 @@ mod tests {
         let fvk = orchard::keys::FullViewingKey::from(&sk);
         let recipient = zcash_keys::address::UnifiedAddress::from_receivers(
             Some(fvk.address_at(0u32, zip32::Scope::External)),
+            None,
+            None,
             None,
             None,
         )
@@ -1249,7 +1245,7 @@ mod tests {
                 BranchId::Nu6_3,
             )
             .unwrap();
-            let outputs = &tx.transparent_bundle().unwrap().vout;
+            let outputs = tx.transparent_bundle().unwrap().vout();
             assert_eq!(outputs.len(), 2);
             assert_eq!(u64::from(outputs[1].value()), 40_000);
             assert_eq!(hex::encode(outputs[1].script_pubkey().0.to_bytes()), script);
@@ -1288,7 +1284,7 @@ mod tests {
             BranchId::Nu6_3,
         )
         .unwrap();
-        let outputs = &tx.transparent_bundle().unwrap().vout;
+        let outputs = tx.transparent_bundle().unwrap().vout();
         assert_eq!(outputs.len(), 2);
         assert_eq!(u64::from(outputs[0].value()), 50_000);
         assert_eq!(u64::from(outputs[1].value()), 40_000);
@@ -1441,10 +1437,11 @@ mod tests {
         let seed = seed();
         let mut request: serde_json::Value =
             serde_json::from_str(&request_json(&[100_000], true)).unwrap();
-        request["recipients"][0]["address"] = TransparentAddress::ScriptHash([7; 20])
-            .to_zcash_address(NetworkType::Main)
-            .to_string()
-            .into();
+        request["recipients"][0]["address"] = zcash_keys::encoding::encode_transparent_address_p(
+            &MAIN_NETWORK,
+            &TransparentAddress::ScriptHash([7; 20]),
+        )
+        .into();
 
         let mut encoded = XPRV_VERSION.to_vec();
         encoded.extend(account_key(&seed, 0).to_bytes());
@@ -1467,10 +1464,11 @@ mod tests {
         let hash = [9u8; 20];
         let mut request: serde_json::Value =
             serde_json::from_str(&request_json(&[100_000], true)).unwrap();
-        request["recipients"][0]["address"] = TransparentAddress::PublicKeyHash(hash)
-            .to_zcash_address(NetworkType::Main)
-            .to_string()
-            .into();
+        request["recipients"][0]["address"] = zcash_keys::encoding::encode_transparent_address_p(
+            &MAIN_NETWORK,
+            &TransparentAddress::PublicKeyHash(hash),
+        )
+        .into();
         let via_t1 = build_with_account_xprv_json(&request.to_string(), &xprv()).unwrap();
         request["recipients"][0]["address"] =
             <zcash_address::ZcashAddress as zcash_address::ToAddress>::from_tex(
@@ -1520,6 +1518,30 @@ mod tests {
 
         // Before activation the expiry must stay below NU7.
         request["targetHeight"] = (nu7 - 20).into();
+        let error = build_with_account_xprv_json(&request.to_string(), &xprv()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidTargetHeight);
+    }
+
+    #[test]
+    fn builds_under_nu8_from_its_activation() {
+        use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
+        let nu8 = u32::from(MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap());
+        let mut request: serde_json::Value =
+            serde_json::from_str(&request_json(&[100_000], true)).unwrap();
+        request["targetHeight"] = nu8.into();
+        request["expiryHeight"] = (nu8 + onekey_zcash_send_policy::NU7_EXPIRY_DELTA).into();
+        let raw = build_with_account_xprv_json(&request.to_string(), &xprv()).unwrap();
+        let result: TransparentBuildResult = serde_json::from_str(&raw).unwrap();
+        let tx = zcash_primitives::transaction::Transaction::read(
+            &hex::decode(&result.raw_tx).unwrap()[..],
+            BranchId::Sprout,
+        )
+        .unwrap();
+        assert_eq!(tx.consensus_branch_id(), BranchId::Nu8);
+        assert_eq!(tx.txid().to_string(), result.txid);
+
+        // Before activation the expiry must stay below NU8.
+        request["targetHeight"] = (nu8 - 20).into();
         let error = build_with_account_xprv_json(&request.to_string(), &xprv()).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidTargetHeight);
     }

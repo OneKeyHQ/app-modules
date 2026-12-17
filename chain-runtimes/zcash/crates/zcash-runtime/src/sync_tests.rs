@@ -15,7 +15,7 @@ use orchard::{
     },
     tree::MerkleHashOrchard,
 };
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use zcash_client_backend::data_api::{Account, AccountBirthday, AccountPurpose};
 use zcash_client_backend::proto::compact_formats::{
@@ -173,6 +173,7 @@ impl ChainBuilder {
                     .map(|k| {
                         k.to_unified_full_viewing_key()
                             .encode(&Network::TestNetwork)
+                            .unwrap()
                     })
                     .collect(),
                 sapling,
@@ -183,7 +184,7 @@ impl ChainBuilder {
             },
             fvks: usks
                 .iter()
-                .map(|k| FullViewingKey::from(k.orchard()))
+                .map(|k| FullViewingKey::from(k.orchard().unwrap()))
                 .collect(),
         }
     }
@@ -252,7 +253,7 @@ impl ChainBuilder {
                     .to_bytes()
                     .to_vec(),
                 ephemeral_key: ephemeral_key.0.to_vec(),
-                ciphertext: ciphertext[..52].to_vec(),
+                ciphertext: ciphertext.as_ref()[..52].to_vec(),
             },
             note.nullifier(&self.fvks[key]),
         )
@@ -397,7 +398,7 @@ impl ChainBuilder {
         self.receive(I, 2, 33_000);
         self.filler_to(40);
         // Complete Sapling's second shard with two unowned, valid outputs.
-        let sk = sapling::zip32::ExtendedSpendingKey::master(&[0xf6; 32]);
+        let sk = sapling::zip32::ExtendedSpendingKey::master(&[0xf6; 32]).unwrap();
         let outputs = (0..2)
             .map(|_| {
                 let note = sapling::Note::from_parts(
@@ -416,7 +417,7 @@ impl ChainBuilder {
                     ephemeral_key: sapling::note_encryption::SaplingDomain::epk_bytes(enc.epk())
                         .0
                         .to_vec(),
-                    ciphertext: enc.encrypt_note_plaintext()[..52].to_vec(),
+                    ciphertext: enc.encrypt_note_plaintext().as_ref()[..52].to_vec(),
                 }
             })
             .collect();
@@ -667,7 +668,17 @@ const LANES: [ScanPriority; 5] = [
 fn next(db: &mut Db, f: &Fixture, order: Order, lane: ScanPriority) -> Option<ScanRange> {
     let suggested = db.suggest_scan_ranges().unwrap();
     match order {
-        Order::Upstream => suggested.into_iter().find(|r| r.priority() == lane),
+        Order::Upstream => {
+            if lane == ScanPriority::ChainTip {
+                suggested
+                    .iter()
+                    .find(|r| r.priority() == ScanPriority::Anchor)
+                    .or_else(|| suggested.iter().find(|r| r.priority() == ScanPriority::ChainTip))
+                    .cloned()
+            } else {
+                suggested.into_iter().find(|r| r.priority() == lane)
+            }
+        }
         Order::Ascending => suggested.into_iter().min_by_key(|r| r.block_range().start),
         Order::Window | Order::Any => {
             let selected = pick_range(
@@ -756,17 +767,6 @@ fn all_table_rows(db: &mut Db) -> Vec<String> {
     out
 }
 
-fn assert_checkpoints_diverged(error: RuntimeError) {
-    assert_eq!(error.code, ErrorCode::DatabaseError);
-    assert_eq!(
-        error.params,
-        json!({ "operation": "importAccount", "reason": "checkpointsDiverged", "checkpointHeight": 4135105 })
-    );
-    assert!(error.detail.unwrap().contains(
-        "the Orchard note commitment tree retains checkpoints both above and below height 4135105"
-    ));
-}
-
 /// Compare values, spentness, nullifiers, transaction deltas, spendable balances,
 /// final roots and every unspent note's witness. Compact-only is_change is an
 /// upstream order-dependent hint; full-transaction enhancement corrects it.
@@ -778,7 +778,7 @@ fn snapshot(db: &mut Db, f: &Fixture) -> Vec<String> {
             &format!(
                 "SELECT rn.account_id, hex(t.txid), rn.value, t.mined_height,
                     rn.commitment_tree_position, hex(rn.nf), rn.recipient_key_scope,
-                    rn.witness_stabilized, hex(spent.txid)
+                    rn.witness_settled_height, hex(spent.txid)
              FROM {pool}_received_notes rn JOIN transactions t ON t.id_tx = rn.transaction_id
              LEFT JOIN {pool}_received_note_spends s ON s.{pool}_received_note_id = rn.id
              LEFT JOIN transactions spent ON spent.id_tx = s.transaction_id
@@ -1007,7 +1007,7 @@ fn progress_heights_do_not_depend_on_balance_queries() {
     finish(&mut db, f, Order::Ascending, 53, &f.keys[..2]);
     let expected = scan_heights(&db).unwrap();
     let conn = rusqlite::Connection::open(uri).unwrap();
-    conn.execute_batch("DROP VIEW v_orchard_shards_scan_state")
+    conn.execute_batch("DROP TABLE orchard_received_notes")
         .unwrap();
     assert!(db
         .get_wallet_summary(zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default())
@@ -1094,7 +1094,6 @@ fn checkpoint_repair_imports_without_an_active_registered_identity() {
     let conn = rusqlite::Connection::open(uri).unwrap();
     seed_unmined_sends(&conn, f.tip, 0);
     let sends = send_evidence(&mut db);
-    assert_checkpoints_diverged(try_import(&mut db, &f, 2, 30).unwrap_err());
     let accounts = db.get_account_ids().unwrap();
     let birthdays: Vec<_> = accounts
         .iter()
@@ -1299,107 +1298,29 @@ fn a_later_birthday_starts_the_account_over_at_that_height() {
 }
 
 #[test]
-fn old_birthday_import_rolls_back_and_a_completed_rescan_heals() {
-    let f = old_birthday_fixture(303);
-    let mut db = scanned_a(&f);
-    import(&mut db, &f, 1, 20);
-    import(&mut db, &f, 2, 30);
-    assert_eq!(db.get_account_ids().unwrap().len(), 3);
-
-    let f = old_birthday_fixture(304);
-    let mut reference = wallet(&f, &[0, 20]);
-    finish(&mut reference, &f, Order::Ascending, 304, &f.keys[..2]);
-    let expected_ab = snapshot(&mut reference, &f);
-    let mut reference = wallet(&f, &[0, 20, 30]);
-    finish(&mut reference, &f, Order::Ascending, 304, &f.keys);
-    let expected = snapshot(&mut reference, &f);
-    for order in [Order::Window, Order::Any] {
-        for batch in [53, 200] {
-            let mut db = scanned_a(&f);
-            let b = import(&mut db, &f, 1, 20);
-            let accounts = db.get_account_ids().unwrap();
-            let before = all_table_rows(&mut db);
-            for _ in 0..2 {
-                assert_checkpoints_diverged(try_import(&mut db, &f, 2, 30).unwrap_err());
-                assert_eq!(all_table_rows(&mut db), before);
-                assert_eq!(db.get_account_ids().unwrap(), accounts);
-                assert_eq!(
-                    crate::account::account_by_ufvk(&db, &f.keys[2]).unwrap(),
-                    "null"
-                );
-            }
-            finish(&mut db, &f, order, batch, &f.keys[..2]);
-            assert_same(snapshot(&mut db, &f), &expected_ab);
-            let status: serde_json::Value =
-                serde_json::from_str(&account_status(&db, &b.expose_uuid().to_string()).unwrap())
-                    .unwrap();
-            assert_eq!(status["isComplete"], true);
-            import(&mut db, &f, 2, 30);
-            finish(&mut db, &f, order, batch, &f.keys);
-            assert_same(snapshot(&mut db, &f), &expected);
-        }
-    }
-}
-
-#[test]
-fn old_birthday_import_heals_at_the_first_repaired_checkpoint() {
-    let f = old_birthday_fixture(304);
-    let mut reference = wallet(&f, &[0, 20, 30]);
-    finish(&mut reference, &f, Order::Ascending, 304, &f.keys);
-    let expected = snapshot(&mut reference, &f);
-    for (order, batch, expected_steps, expected_blocks) in [
-        (Order::Window, 1, 18, 18),
-        (Order::Any, 1, 86, 86),
-        (Order::Window, 53, 3, 133),
-        (Order::Any, 53, 3, 133),
-        (Order::Window, 200, 1, 200),
-        (Order::Any, 200, 1, 200),
-    ] {
-        let mut db = scanned_a(&f);
-        import(&mut db, &f, 1, 20);
-        assert_checkpoints_diverged(try_import(&mut db, &f, 2, 30).unwrap_err());
-        let initial = db.block_max_scanned().unwrap().unwrap().block_height();
-        assert_eq!(initial, height(f.birthday + 204));
-        let mut blocks = 0;
-        let mut steps = 0;
-        'scanning: for _ in 0..expected_steps {
-            for lane in LANES {
-                let Some(r) = next(&mut db, &f, order, lane) else {
-                    continue;
-                };
-                let start = u32::from(r.block_range().start);
-                let len = batch.min(r.len() as u32);
-                let checkpoint_sql = format!(
-                    "SELECT checkpoint_id FROM orchard_tree_checkpoints WHERE checkpoint_id = {}",
-                    f.birthday + 105,
-                );
-                if batch == 1 && steps + 1 == expected_steps {
-                    assert!(rows(&mut db, &checkpoint_sql).is_empty());
-                }
-                scan(&mut db, &f, start, len, &f.keys[..2]).unwrap();
-                blocks += len;
-                steps += 1;
-                if steps == expected_steps {
-                    if batch == 1 {
-                        assert_eq!(start, f.birthday + 105);
-                        assert_eq!(rows(&mut db, &checkpoint_sql).len(), 1);
-                    }
-                    if batch <= 53 {
-                        assert_eq!(
-                            db.block_max_scanned().unwrap().unwrap().block_height(),
-                            initial
-                        );
-                    }
-                    import(&mut db, &f, 2, 30);
-                    break 'scanning;
-                }
-                assert_checkpoints_diverged(try_import(&mut db, &f, 2, 30).unwrap_err());
+fn consecutive_old_birthday_imports_converge_to_a_fresh_scan() {
+    for blocks in [303, 304] {
+        let f = old_birthday_fixture(blocks);
+        let mut reference = wallet(&f, &[0, 20, 30]);
+        finish(&mut reference, &f, Order::Ascending, blocks, &f.keys);
+        let expected = snapshot(&mut reference, &f);
+        for order in [Order::Window, Order::Any] {
+            for batch in [53, 200] {
+                let mut db = scanned_a(&f);
+                let b = import(&mut db, &f, 1, 20);
+                // zcash_client_sqlite 0.24.0 selects a pool-compatible truncation height
+                // instead of failing with diverged checkpoints on consecutive old imports.
+                import(&mut db, &f, 2, 30);
+                assert_eq!(db.get_account_ids().unwrap().len(), 3);
+                finish(&mut db, &f, order, batch, &f.keys);
+                let status: serde_json::Value = serde_json::from_str(
+                    &account_status(&db, &b.expose_uuid().to_string()).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(status["isComplete"], true);
+                assert_same(snapshot(&mut db, &f), &expected);
             }
         }
-        assert_eq!((steps, blocks), (expected_steps, expected_blocks));
-        assert_eq!(db.get_account_ids().unwrap().len(), 3);
-        finish(&mut db, &f, order, 53, &f.keys);
-        assert_same(snapshot(&mut db, &f), &expected);
     }
 }
 
@@ -1818,6 +1739,43 @@ fn a_paused_account_does_not_hold_back_an_active_one() {
         .any(|r| u32::from(r.block_range().end) <= b_birthday));
     let peek: serde_json::Value = serde_json::from_str(&peek(&db).unwrap()).unwrap();
     assert_eq!(peek["totalBlocks"], 0);
+}
+
+#[test]
+fn a_paused_account_inside_the_prunable_window_does_not_block_an_active_account() {
+    // Tip is 59 blocks above A's birthday (< PRUNING_DEPTH = 100), so paused A's
+    // unscanned range [f.birthday, b_birthday) lies inside the prunable window.
+    let mut f = old_birthday_fixture(60);
+    f.sapling
+        .retain(|r| r.subtree_end_height() <= height(f.tip));
+    f.orchard
+        .retain(|r| r.subtree_end_height() <= height(f.tip));
+    f.ironwood
+        .retain(|r| r.subtree_end_height() <= height(f.tip));
+    let b_birthday = f.birthday + 20;
+    let b_key = &f.keys[1..2];
+
+    let mut alone = crate::wallet::open_and_migrate("test", ":memory:").unwrap();
+    let b_alone = import(&mut alone, &f, 1, 20);
+    alone.put_sapling_subtree_roots(0, &f.sapling).unwrap();
+    alone.put_orchard_subtree_roots(0, &f.orchard).unwrap();
+    alone.put_ironwood_subtree_roots(0, &f.ironwood).unwrap();
+    alone.update_chain_tip(height(f.tip)).unwrap();
+    finish_above_floor(&mut alone, &f, 53, b_key);
+    let expected = spendable(&mut alone, b_alone, f.tip);
+    assert!(expected[0].0 > 0 && expected[0].1 > 0);
+
+    let mut db = wallet(&f, &[0, 20]);
+    let b = account_at(&db, b_birthday);
+    crate::scan_floor::pause_inactive_accounts(&mut db, &[b]).unwrap();
+    assert_eq!(db.get_wallet_birthday().unwrap(), Some(height(b_birthday)));
+    finish_above_floor(&mut db, &f, 53, b_key);
+    assert_eq!(spendable(&mut db, b, f.tip), expected);
+    assert!(db
+        .suggest_scan_ranges()
+        .unwrap()
+        .iter()
+        .any(|r| u32::from(r.block_range().end) <= b_birthday));
 }
 
 #[test]

@@ -178,6 +178,27 @@ pub fn parse_send_policy(
 type TransferProposal =
     zcash_client_backend::proposal::Proposal<Zip317FeeRule, zcash_client_sqlite::ReceivedNoteId>;
 
+/// ZIP 316 Revision 2 UAs (`zu1...` / `tu1...`) and PQ receivers are not yet supported by
+/// v6 builders or hardware firmware; refuse before proposing a transfer.
+fn recipient_uses_unsupported_ua_or_pq(
+    params: &zcash_protocol::consensus::Network,
+    encoded: &str,
+    recipient: &zcash_address::ZcashAddress,
+) -> bool {
+    use zcash_address::unified::{self, Encoding as _};
+    use zcash_keys::address::Address;
+    match Address::try_from_zcash_address(params, recipient.clone()) {
+        Ok(Address::Unified(ua)) => {
+            ua.has_pq_p2sh()
+                || !matches!(
+                    unified::Address::decode(encoded.trim()),
+                    Ok((_, unified::Revision::R0, _))
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Recipient can only receive into Sapling, which this runtime cannot prove;
 /// refuse before building.
 fn recipient_needs_sapling_output(
@@ -258,6 +279,13 @@ fn build_proposal(
         ));
     }
 
+    if recipient_uses_unsupported_ua_or_pq(&params, to_address, &recipient) {
+        return Err(RuntimeError::with(
+            ErrorCode::InvalidAddress,
+            json!({ "reason": "unsupportedUnifiedAddressRevisionOrPq" }),
+        ));
+    }
+
     if recipient_needs_sapling_output(&params, &recipient) {
         return Err(RuntimeError::with(
             ErrorCode::InvalidAddress,
@@ -321,6 +349,7 @@ fn build_proposal(
             request,
             confirmations,
             &spend_policy,
+            zcash_client_backend::proposal::MaxTransactionSize::default(),
             None,
             None,
         );
@@ -379,6 +408,7 @@ pub fn create_pczt(
     .ok_or_else(|| build_err("expiryHeight", "network upgrade is too close"))?;
 
     // InputsErrT / ChangeErrT appear only in the Err branch and cannot be inferred.
+    let mut rng = rand::rng();
     let pczt = create_pczt_from_proposal::<
         Db,
         _,
@@ -389,6 +419,8 @@ pub fn create_pczt(
     >(
         db,
         &params,
+        &crate::clock::HostClock,
+        &mut rng,
         account_id,
         OvkPolicy::Sender,
         &proposal,
@@ -438,7 +470,6 @@ fn mark_wallet_outputs(
         derivation,
         db.params().network_type().coin_type(),
     )
-    .map_err(|e| build_err("markWalletOutputs", format!("{e:?}")))
 }
 
 /// Sets `zip32_derivation` on each output whose recipient `fvk` owns (either
@@ -451,7 +482,7 @@ fn mark_owned_outputs(
     fvk: &orchard::keys::FullViewingKey,
     derivation: &zcash_client_backend::data_api::Zip32Derivation,
     coin_type: u32,
-) -> std::result::Result<pczt::Pczt, pczt::roles::updater::OrchardError> {
+) -> Result<pczt::Pczt> {
     use orchard::keys::PreparedIncomingViewingKey;
     use orchard::note_encryption::{IronwoodDomain, OrchardDomain};
     use orchard::pczt::{Action, Bundle, Updater, UpdaterError, Zip32Derivation};
@@ -501,8 +532,11 @@ fn mark_owned_outputs(
         try_note_decryption(&IronwoodDomain::for_pczt_action(action), ivk, action).is_some()
     };
     Ok(pczt::roles::updater::Updater::new(pczt)
-        .update_orchard_with(|updater| mark(updater, orchard_decrypts))?
-        .update_ironwood_with(|updater| mark(updater, ironwood_decrypts))?
+        .map_err(|e| build_err("markWalletOutputs", format!("{e:?}")))?
+        .update_orchard_with(|updater| mark(updater, orchard_decrypts))
+        .map_err(|e| build_err("markWalletOutputs", format!("{e:?}")))?
+        .update_ironwood_with(|updater| mark(updater, ironwood_decrypts))
+        .map_err(|e| build_err("markWalletOutputs", format!("{e:?}")))?
         .finish())
 }
 
@@ -558,8 +592,20 @@ pub fn combine_pczt(original: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
             .detail(format!("{error:?}"))
         })
     };
-    let signer = |pczt: pczt::Pczt, which: &str| {
-        Signer::new(pczt).map_err(|error| {
+    let network_for_coin_type = |coin_type: u32, which: &str| {
+        use zcash_protocol::consensus::NetworkType;
+        use zcash_protocol::constants::{mainnet, testnet};
+        match coin_type {
+            mainnet::COIN_TYPE => Ok(NetworkType::Main),
+            testnet::COIN_TYPE => Ok(NetworkType::Test),
+            other => Err(RuntimeError::with(
+                ErrorCode::PcztError,
+                json!({ "stage": "signer", "which": which, "coinType": other }),
+            )),
+        }
+    };
+    let signer = |pczt: pczt::Pczt, network: zcash_protocol::consensus::NetworkType, which: &str| {
+        Signer::new(pczt, network).map_err(|error| {
             RuntimeError::with(
                 ErrorCode::PcztError,
                 json!({ "stage": "signer", "which": which }),
@@ -580,8 +626,9 @@ pub fn combine_pczt(original: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
 
     let original = parse(original, "original")?;
     let signed = parse(signed, "signed")?;
+    let network = network_for_coin_type(*original.global().coin_type(), "original")?;
     let transparent_inputs = original.transparent().inputs().len();
-    let approved = signer(original.clone(), "original")?;
+    let approved = signer(original.clone(), network, "original")?;
 
     let combined = pczt::roles::combiner::Combiner::new(vec![original, signed])
         .combine()
@@ -589,9 +636,23 @@ pub fn combine_pczt(original: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
             RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "combine" }))
                 .detail(format!("{error:?}"))
         })?;
-    let result = signer(combined.clone(), "combined")?;
+    let result = signer(combined.clone(), network, "combined")?;
 
-    if result.shielded_sighash() != approved.shielded_sighash() {
+    let approved_shielded = approved.shielded_sighash().map_err(|error| {
+        RuntimeError::with(
+            ErrorCode::PcztError,
+            json!({ "stage": "shieldedSighash", "which": "original" }),
+        )
+        .detail(format!("{error:?}"))
+    })?;
+    let combined_shielded = result.shielded_sighash().map_err(|error| {
+        RuntimeError::with(
+            ErrorCode::PcztError,
+            json!({ "stage": "shieldedSighash", "which": "combined" }),
+        )
+        .detail(format!("{error:?}"))
+    })?;
+    if combined_shielded != approved_shielded {
         return Err(mismatch("shieldedSighash"));
     }
     if combined.transparent().inputs().len() != transparent_inputs {
@@ -620,6 +681,13 @@ pub fn combine_pczt(original: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
     // Check a clone: Verifier reparses and reserializes the bundle.
     if transparent_inputs > 0 {
         Verifier::new(combined.clone())
+            .map_err(|error| {
+                RuntimeError::with(
+                    ErrorCode::PcztError,
+                    json!({ "stage": "verifyTransparent" }),
+                )
+                .detail(format!("{error:?}"))
+            })?
             .with_transparent(|bundle| {
                 if bundle
                     .inputs()
@@ -688,7 +756,7 @@ pub fn extract_pczt(pczt: pczt::Pczt) -> Result<zcash_primitives::transaction::T
         // Let upstream report unsupported branches and malformed bundles.
         None => extractor,
     };
-    extractor.extract().map_err(|error| {
+    extractor.extract(rand::rng()).map_err(|error| {
         RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "extract" }))
             .detail(format!("{error:?}"))
     })
@@ -706,14 +774,19 @@ pub fn prove_pczt_at_height(
     })?;
     let version =
         circuit_version_for_branch(params, *pczt.global().consensus_branch_id(), chain_tip);
-    let prover = pczt::roles::prover::Prover::new(pczt);
+    let prover = pczt::roles::prover::Prover::new(pczt).map_err(|error| {
+        RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "proverInit" }))
+            .detail(format!("{error:?}"))
+    })?;
 
     let prover = if prover.requires_ironwood_proof() {
         let proving_key = crate::circuit_keys::proving_key(version)?;
-        prover.create_ironwood_proof(proving_key).map_err(|error| {
-            RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "ironwoodProof" }))
-                .detail(format!("{error:?}"))
-        })?
+        prover
+            .create_ironwood_proof(rand::rng(), proving_key)
+            .map_err(|error| {
+                RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "ironwoodProof" }))
+                    .detail(format!("{error:?}"))
+            })?
     } else {
         prover
     };
@@ -727,10 +800,12 @@ pub fn prove_pczt_at_height(
 
     let prover = if prover.requires_orchard_proof() {
         let proving_key = crate::circuit_keys::proving_key(version)?;
-        prover.create_orchard_proof(proving_key).map_err(|error| {
-            RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "orchardProof" }))
-                .detail(format!("{error:?}"))
-        })?
+        prover
+            .create_orchard_proof(rand::rng(), proving_key)
+            .map_err(|error| {
+                RuntimeError::with(ErrorCode::PcztError, json!({ "stage": "orchardProof" }))
+                    .detail(format!("{error:?}"))
+            })?
     } else {
         prover
     };
@@ -845,8 +920,11 @@ fn extract_and_store(
     pczt: pczt::Pczt,
     orchard_vk: &orchard::circuit::VerifyingKey,
 ) -> Result<TxId> {
+    let mut rng = rand::rng();
     extract_and_store_transaction_from_pczt::<_, zcash_client_sqlite::ReceivedNoteId>(
         wallet,
+        &crate::clock::HostClock,
+        &mut rng,
         pczt,
         None,
         Some(orchard_vk),
@@ -1463,9 +1541,43 @@ mod policy_tests {
             OrchardCircuitVersion::FixedPostNu6_2
         );
         assert_eq!(
+            circuit_version_for_branch(&params, u32::from(BranchId::Nu8), before),
+            OrchardCircuitVersion::PostNu6_3
+        );
+        assert_eq!(
             circuit_version_for_branch(&params, 0xdead_beef, activation),
             OrchardCircuitVersion::PostNu6_3,
             "unknown branch falls back to the tip"
+        );
+    }
+
+    #[test]
+    fn pczt_creator_and_updater_accept_nu8() {
+        use pczt::roles::creator::Creator;
+        use pczt::roles::updater::Updater;
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::constants::{V6_TX_VERSION, V6_VERSION_GROUP_ID};
+
+        let created = Creator::new(BranchId::Nu8.into(), 3_685_120, 133, None, None)
+            .expect("NU8 branch id must be accepted by PCZT Creator")
+            .build()
+            .expect("PCZT build must succeed for NU8");
+        assert_eq!(*created.global().tx_version(), V6_TX_VERSION);
+        assert_eq!(*created.global().version_group_id(), V6_VERSION_GROUP_ID);
+        assert_eq!(
+            *created.global().consensus_branch_id(),
+            u32::from(BranchId::Nu8)
+        );
+        let updated = Updater::new(created)
+            .expect("NU8 PCZT must pass validation")
+            .set_orchard_anchor(orchard::Anchor::empty_tree())
+            .expect("NU8 branch id must be accepted by PCZT orchard anchor updater")
+            .set_ironwood_anchor(orchard::Anchor::empty_tree())
+            .expect("NU8 branch id must be accepted by PCZT ironwood anchor updater")
+            .finish();
+        assert_eq!(
+            *updated.global().consensus_branch_id(),
+            u32::from(BranchId::Nu8)
         );
     }
 
@@ -1493,6 +1605,80 @@ mod policy_tests {
             !recipient_needs_sapling_output(&params, &parse(&ua.encode(&params))),
             "a UA with an Orchard receiver is fine"
         );
+    }
+
+    #[test]
+    fn r2_and_pq_unified_recipients_are_refused_before_building() {
+        use zcash_address::unified::{
+            Address, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem,
+        };
+        use zcash_protocol::consensus::NetworkType;
+
+        let params = zcash_protocol::consensus::Network::MainNetwork;
+        let key = zcash_keys::keys::UnifiedSpendingKey::from_seed(
+            &params,
+            &[9; 32],
+            0u32.try_into().unwrap(),
+        )
+        .unwrap()
+        .to_unified_full_viewing_key();
+        let (ua, _) = key
+            .default_address(zcash_keys::keys::UnifiedAddressRequest::ORCHARD)
+            .unwrap();
+        let r0_encoded = ua.encode(&params);
+        let parse = |s: &str| zcash_address::ZcashAddress::try_from_encoded(s).unwrap();
+        assert!(!recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r0_encoded,
+            &parse(&r0_encoded)
+        ));
+        let r0_with_newline = format!("{r0_encoded}\n");
+        assert!(!recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r0_with_newline,
+            &parse(&r0_with_newline)
+        ));
+
+        let orchard_bytes = ua.orchard().unwrap().to_raw_address_bytes();
+        let r2_shielded = Address::try_from_items(
+            Revision::R2,
+            vec![Uitem::Data(Receiver::Orchard(orchard_bytes))],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r2_shielded,
+            &parse(&r2_shielded)
+        ));
+
+        let pq_receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, [5; 32]);
+        let r2_pq_only = Address::try_from_items(
+            Revision::R2,
+            vec![Uitem::Data(Receiver::PqP2sh(pq_receiver))],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r2_pq_only,
+            &parse(&r2_pq_only)
+        ));
+
+        let r2_with_pq = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::PqP2sh(pq_receiver)),
+                Uitem::Data(Receiver::Orchard(orchard_bytes)),
+            ],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(recipient_uses_unsupported_ua_or_pq(
+            &params,
+            &r2_with_pq,
+            &parse(&r2_with_pq)
+        ));
     }
 
     #[test]
@@ -1528,15 +1714,14 @@ mod combine_tests {
     use zcash_protocol::consensus::{BlockHeight, Network};
 
     fn secret_key() -> secp256k1::SecretKey {
-        secp256k1::SecretKey::from_slice(&[0x11; 32]).unwrap()
+        secp256k1::SecretKey::from_secret_bytes([0x11; 32]).unwrap()
     }
 
     /// A transparent-only PCZT, io-finalized. `extra` appends a second
     /// input/output pair; the first pair stays byte-identical so the two PCZTs
     /// still merge.
     fn transparent_pczt(send_zat: u64, recipient: u8, extra: bool) -> Vec<u8> {
-        let secp = secp256k1::Secp256k1::new();
-        let pubkey = secp256k1::PublicKey::from_secret_key(&secp, &secret_key());
+        let pubkey = secp256k1::PublicKey::from_secret_key(&secret_key());
         let from = TransparentAddress::from_pubkey(&pubkey);
         let mut builder = Builder::new(
             Network::MainNetwork,
@@ -1577,18 +1762,22 @@ mod combine_tests {
                 .unwrap();
         }
         let parts = builder
-            .build_for_pczt(rand::rngs::OsRng, &Zip317FeeRule::standard())
+            .build_for_pczt(rand::rng(), &Zip317FeeRule::standard())
             .unwrap();
         let pczt = Creator::build_from_parts(parts.pczt_parts).unwrap();
         IoFinalizer::new(pczt)
-            .finalize_io()
+            .finalize_io(rand::rng())
             .unwrap()
             .serialize()
             .unwrap()
     }
 
     fn signed_copy(original: &[u8]) -> Vec<u8> {
-        let mut signer = Signer::new(pczt::Pczt::parse(original).unwrap()).unwrap();
+        let mut signer = Signer::new(
+            pczt::Pczt::parse(original).unwrap(),
+            zcash_protocol::consensus::NetworkType::Main,
+        )
+        .unwrap();
         for index in 0..pczt::Pczt::parse(original)
             .unwrap()
             .transparent()
@@ -1608,9 +1797,20 @@ mod combine_tests {
     fn combining_a_signature_copy_keeps_the_approved_transaction() {
         let original = transparent_pczt(90_000, 0xaa, false);
         let combined = combine_pczt(&original, &signed_copy(&original)).unwrap();
-        let approved = Signer::new(pczt::Pczt::parse(&original).unwrap()).unwrap();
-        let result = Signer::new(pczt::Pczt::parse(&combined).unwrap()).unwrap();
-        assert_eq!(result.shielded_sighash(), approved.shielded_sighash());
+        let approved = Signer::new(
+            pczt::Pczt::parse(&original).unwrap(),
+            zcash_protocol::consensus::NetworkType::Main,
+        )
+        .unwrap();
+        let result = Signer::new(
+            pczt::Pczt::parse(&combined).unwrap(),
+            zcash_protocol::consensus::NetworkType::Main,
+        )
+        .unwrap();
+        assert_eq!(
+            result.shielded_sighash().unwrap(),
+            approved.shielded_sighash().unwrap()
+        );
     }
 
     #[test]
@@ -1683,6 +1883,7 @@ mod combine_tests {
         let original = transparent_pczt(90_000, 0xaa, false);
         let device_copy =
             pczt::roles::redactor::Redactor::new(pczt::Pczt::parse(&original).unwrap())
+                .unwrap()
                 .redact_sapling_with(|mut sapling| sapling.clear_bsk())
                 .finish()
                 .serialize()
@@ -1876,7 +2077,7 @@ mod owned_output_tests {
         let fee_rule = Zip317FeeRule::standard();
         let fee = u64::from(builder(1).get_fee(&fee_rule).unwrap());
         let result = builder(INPUT - SEND - fee)
-            .build_for_pczt(rand::rngs::OsRng, &fee_rule)
+            .build_for_pczt(rand::rng(), &fee_rule)
             .unwrap();
         let ironwood_recipient = result.ironwood_meta.output_action_index(0).unwrap();
         let (orchard_change, ironwood_change) = if orchard_change {
@@ -1885,12 +2086,22 @@ mod owned_output_tests {
             (None, result.ironwood_meta.output_action_index(1))
         };
         let pczt = IoFinalizer::new(Creator::build_from_parts(result.pczt_parts).unwrap())
-            .finalize_io()
+            .finalize_io(rand::rng())
             .unwrap();
+        let recipient_ua = zcash_keys::address::UnifiedAddress::from_receivers(
+            Some(recipient),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .encode(&Network::MainNetwork);
         let pczt = pczt::roles::updater::Updater::new(pczt)
+            .unwrap()
             .update_ironwood_with(|mut updater| {
                 updater.update_action_with(ironwood_recipient, |mut action| {
-                    action.set_output_user_address("recipient-ua".into());
+                    action.set_output_user_address(recipient_ua);
                     Ok(())
                 })
             })
@@ -1978,7 +2189,7 @@ mod owned_output_tests {
     /// Runs `f` on the parsed Orchard (or Ironwood) bundle of `pczt`.
     fn inspect<T>(pczt: &pczt::Pczt, ironwood: bool, f: impl FnOnce(&Bundle) -> T) -> T {
         let mut out = None;
-        let verifier = pczt::roles::verifier::Verifier::new(pczt.clone());
+        let verifier = pczt::roles::verifier::Verifier::new(pczt.clone()).unwrap();
         let run = |bundle: &Bundle| {
             out = Some(f(bundle));
             Ok::<_, pczt::roles::verifier::OrchardError<()>>(())
@@ -2138,7 +2349,12 @@ mod owned_output_tests {
         inspect(&pczt, true, |bundle| {
             assert_only_marked(bundle, &[change]);
             let recipient = bundle.actions()[built.ironwood_recipient].output();
-            assert_eq!(recipient.user_address().as_deref(), Some("recipient-ua"));
+            assert!(
+                recipient
+                    .user_address()
+                    .as_deref()
+                    .is_some_and(|addr| addr.starts_with("u1"))
+            );
             assert_eq!(firmware_rejection(bundle, true), None);
         });
         // The Orchard bundle holds the real spend's fabricated zero output (to
@@ -2187,9 +2403,10 @@ mod owned_output_tests {
 
             let ask = SpendAuthorizingKey::from(&spending_key(&SEED, ACCOUNT));
             let actions = parsed.orchard().actions().len();
-            let mut signer = Signer::new(parsed).unwrap();
+            let mut signer =
+                Signer::new(parsed, zcash_protocol::consensus::NetworkType::Main).unwrap();
             let signed = (0..actions)
-                .filter(|&i| signer.sign_orchard(i, &ask).is_ok())
+                .filter(|&i| signer.sign_orchard(rand::rng(), i, &ask).is_ok())
                 .count();
             assert!(signed >= 1);
         }
@@ -2204,6 +2421,7 @@ mod owned_output_tests {
                 .unwrap()
         });
         let pczt = pczt::roles::updater::Updater::new(pczt)
+            .unwrap()
             .update_orchard_with(|mut updater| {
                 updater.update_action_with(fabricated, |mut action| {
                     let path = expected_path();

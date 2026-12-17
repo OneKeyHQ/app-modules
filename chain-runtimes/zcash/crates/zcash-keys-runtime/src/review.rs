@@ -175,7 +175,7 @@ pub fn verify(pczt_bytes: &[u8], request: &ReviewRequest) -> Result<()> {
                     orchard::note_encryption::OrchardDomain::epk_bytes(encryptor.epk()).0,
                 )
             };
-            if ciphertext != output.encrypted_note().enc_ciphertext
+            if ciphertext.as_ref() != output.encrypted_note().enc_ciphertext.as_ref()
                 || epk != output.encrypted_note().epk_bytes
             {
                 return Err(custom("outputCiphertext"));
@@ -188,6 +188,7 @@ pub fn verify(pczt_bytes: &[u8], request: &ReviewRequest) -> Result<()> {
         Ok(())
     };
     Verifier::new(pczt)
+        .map_err(|_| mismatch("pczt"))?
         .with_orchard(|bundle| check_bundle(bundle, "orchard"))
         .and_then(|verifier| verifier.with_ironwood(|bundle| check_bundle(bundle, "ironwood")))
         .map_err(|_| mismatch("shieldedEffects"))?;
@@ -241,9 +242,12 @@ mod tests {
         let other = test_keys::signing_keys(&[8; 32], 0).ufvk().unwrap();
         let other = UnifiedFullViewingKey::decode(&Network::MainNetwork, &other).unwrap();
         let receiver = other.orchard().unwrap().address_at(0u32, Scope::External);
-        let to_address =
-            keys::unified_address_with("main", &other.encode(&Network::MainNetwork), "orchard")
-                .unwrap();
+        let to_address = keys::unified_address_with(
+            "main",
+            &other.encode(&Network::MainNetwork).unwrap(),
+            "orchard",
+        )
+        .unwrap();
         let rho = orchard::note::Rho::from_bytes(&[1; 32]).unwrap();
         let rseed = (0u8..=255)
             .find_map(|byte| orchard::note::RandomSeed::from_bytes([byte; 32], &rho).into_option())
@@ -326,14 +330,17 @@ mod tests {
         }
         let built = builder
             .build_for_pczt(
-                rand::rngs::OsRng,
+                rand::rng(),
                 &FeeRule::non_standard(Zatoshis::const_from_u64(20_000)),
             )
             .unwrap();
-        let pczt = Creator::build_from_parts(built.pczt_parts)
-            .unwrap()
-            .serialize()
-            .unwrap();
+        let pczt = pczt::roles::io_finalizer::IoFinalizer::new(
+            Creator::build_from_parts(built.pczt_parts).unwrap(),
+        )
+        .finalize_io(rand::rng())
+        .unwrap()
+        .serialize()
+        .unwrap();
         (
             pczt,
             ReviewRequest {
@@ -507,24 +514,41 @@ mod tests {
         )));
     }
 
-    /// Verifies each spend auth signature against the action's `rk`; returns signed (pool, action) positions.
+    /// Verifies each newly added spend auth signature against the action's `rk`;
+    /// returns newly signed (pool, action) positions (excluding dummy signatures
+    /// already produced by `IoFinalizer`).
     fn verified_signatures(unsigned: &[u8], signed: &pczt::Pczt) -> Vec<(bool, usize)> {
+        let unsigned_pczt = pczt::Pczt::parse(unsigned).unwrap();
+        let already_signed: std::collections::HashSet<(bool, usize)> =
+            extract_orchard_spend_auth_signatures(&unsigned_pczt)
+                .iter()
+                .map(|s| {
+                    (
+                        s.value_pool() == orchard::ValuePool::Ironwood,
+                        s.action_index(),
+                    )
+                })
+                .collect();
         let signatures = extract_orchard_spend_auth_signatures(signed);
-        let mut signer = Signer::new(pczt::Pczt::parse(unsigned).unwrap()).unwrap();
+        let mut signer = Signer::new(
+            unsigned_pczt,
+            zcash_protocol::consensus::NetworkType::Main,
+        )
+        .unwrap();
+        let mut added = Vec::new();
         for signature in &signatures {
-            signer
-                .apply_orchard_spend_auth_signature(signature)
-                .expect("signature verifies under rk");
+            let pos = (
+                signature.value_pool() == orchard::ValuePool::Ironwood,
+                signature.action_index(),
+            );
+            if !already_signed.contains(&pos) {
+                signer
+                    .apply_orchard_spend_auth_signature(signature)
+                    .expect("signature verifies under rk");
+                added.push(pos);
+            }
         }
-        signatures
-            .iter()
-            .map(|s| {
-                (
-                    s.value_pool() == orchard::ValuePool::Ironwood,
-                    s.action_index(),
-                )
-            })
-            .collect()
+        added
     }
 
     #[test]
@@ -544,18 +568,19 @@ mod tests {
                     .all(|(ironwood, _)| *ironwood == (source == "ironwood")));
 
                 let oracle = test_keys::usk(&seed, 0);
-                let ask = orchard::keys::SpendAuthorizingKey::from(oracle.orchard());
+                let ask = orchard::keys::SpendAuthorizingKey::from(oracle.orchard().unwrap());
                 let unsigned = pczt::Pczt::parse(&bytes).unwrap();
                 let (orchard_actions, ironwood_actions) = (
                     unsigned.orchard().actions().len(),
                     unsigned.ironwood().actions().len(),
                 );
-                let mut signer = Signer::new(unsigned).unwrap();
+                let mut signer =
+                    Signer::new(unsigned, zcash_protocol::consensus::NetworkType::Main).unwrap();
                 for index in 0..orchard_actions {
-                    let _ = signer.sign_orchard(index, &ask);
+                    let _ = signer.sign_orchard(rand::rng(), index, &ask);
                 }
                 for index in 0..ironwood_actions {
-                    let _ = signer.sign_ironwood(index, &ask);
+                    let _ = signer.sign_ironwood(rand::rng(), index, &ask);
                 }
                 assert_eq!(
                     verified_signatures(&bytes, &signer.finish()),
@@ -571,19 +596,20 @@ mod tests {
         let (mut bytes, request) = fixture("ironwood", true, false);
         let mut ciphertext = None;
         Verifier::new(pczt::Pczt::parse(&bytes).unwrap())
+            .unwrap()
             .with_ironwood::<std::convert::Infallible, _>(|bundle| {
                 ciphertext = bundle
                     .actions()
                     .iter()
                     .find(|action| action.output().value().unwrap().inner() > 0)
-                    .map(|action| action.output().encrypted_note().enc_ciphertext);
+                    .map(|action| action.output().encrypted_note().enc_ciphertext.0.to_vec());
                 Ok(())
             })
             .unwrap();
         let ciphertext = ciphertext.unwrap();
         let position = bytes
             .windows(ciphertext.len())
-            .position(|part| part == ciphertext)
+            .position(|part| part == ciphertext.as_slice())
             .unwrap();
         bytes[position] ^= 1;
         assert!(

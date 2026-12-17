@@ -28,14 +28,23 @@ pub(crate) fn supported_recipient(
     params: &impl zcash_protocol::consensus::Parameters,
     encoded: &str,
 ) -> Option<zcash_keys::address::Address> {
+    use zcash_address::unified::{self, Encoding as _};
     use zcash_keys::address::Address;
+    let trimmed = encoded.trim();
     // Only lowercase UA prefixes are canonical.
-    if encoded.starts_with("U") {
+    if trimmed.starts_with("U") {
         return None;
     }
-    match Address::decode(params, encoded)? {
+    match Address::decode(params, trimmed)? {
         address @ (Address::Transparent(_) | Address::Tex(_)) => Some(address),
-        Address::Unified(address) if address.has_orchard() => Some(Address::Unified(address)),
+        Address::Unified(address) if address.has_orchard() => {
+            // Pro2 firmware and v6 builders only support ZIP 316 Revision 0 UAs without PQ receivers.
+            let (_, revision, _) = unified::Address::decode(trimmed).ok()?;
+            if revision != unified::Revision::R0 || address.has_pq_p2sh() {
+                return None;
+            }
+            Some(Address::Unified(address))
+        }
         _ => None,
     }
 }
@@ -91,15 +100,19 @@ pub(crate) fn ufvk_from_seed_bytes(
 
 #[cfg(test)]
 pub(crate) fn without_sapling(params: Network, ufvk: &UnifiedFullViewingKey) -> Result<String> {
-    use zcash_address::unified::{Container, Encoding, Fvk, Ufvk};
-    let (network, container) = Ufvk::decode(&ufvk.encode(&params))
+    use zcash_address::unified::{Container, Encoding, Fvk, Ufvk, Uitem};
+    let encoded = ufvk
+        .encode(&params)
+        .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
+    let (network, revision, container) = Ufvk::decode(&encoded)
         .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
     let items = container
         .items()
         .into_iter()
         .filter(|item| matches!(item, Fvk::P2pkh(_) | Fvk::Orchard(_)))
+        .map(Uitem::Data)
         .collect::<Vec<_>>();
-    let container = Ufvk::try_from_items(items)
+    let container = Ufvk::try_from_items(revision, items)
         .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
     Ok(container.encode(&network))
 }
@@ -142,12 +155,15 @@ pub fn transparent_address(network: &str, ufvk_str: &str) -> Result<String> {
         .default_address(receiver_policy("all")?)
         .map_err(|e| KeysError::new(ErrorCode::DeriveFailed).detail(format!("{e:?}")))?;
 
-    let t = addr.transparent().ok_or_else(|| {
-        KeysError::with(
-            ErrorCode::DeriveFailed,
-            json!({ "reason": "noTransparentReceiver" }),
-        )
-    })?;
+    let t = addr
+        .transparent()
+        .and_then(|r| r.legacy())
+        .ok_or_else(|| {
+            KeysError::with(
+                ErrorCode::DeriveFailed,
+                json!({ "reason": "noTransparentReceiver" }),
+            )
+        })?;
 
     Ok(zcash_keys::encoding::encode_transparent_address_p(
         &params, t,
@@ -159,7 +175,7 @@ pub fn transparent_account_pubkey(network: &str, ufvk_str: &str) -> Result<Strin
     let params = parse_network(network)?;
     let ufvk = UnifiedFullViewingKey::decode(&params, ufvk_str)
         .map_err(|e| KeysError::new(ErrorCode::InvalidUfvk).detail(e))?;
-    let account_pubkey = ufvk.transparent().ok_or_else(|| {
+    let account_pubkey = ufvk.p2pkh().ok_or_else(|| {
         KeysError::with(
             ErrorCode::DeriveFailed,
             json!({ "reason": "noTransparentFvk" }),
@@ -185,7 +201,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let (_, container) = Ufvk::decode(&encoded).unwrap();
+        let (_, _, container) = Ufvk::decode(&encoded).unwrap();
         let mut kinds = container
             .items()
             .into_iter()
@@ -219,7 +235,7 @@ mod tests {
             let ufvk = ufvk_from_mnemonic(network, TEST_MNEMONIC, 0).unwrap();
             for policy in ["all", "orchard"] {
                 let ua = unified_address_with(network, &ufvk, policy).unwrap();
-                let (_, address) = Address::decode(&ua).unwrap();
+                let (_, _, address) = Address::decode(&ua).unwrap();
                 let receivers = address.items();
                 assert!(
                     !receivers.iter().any(|r| matches!(r, Receiver::Sapling(_))),
@@ -242,7 +258,7 @@ mod tests {
             assert_eq!(
                 zcash_keys::encoding::encode_transparent_address_p(
                     &params,
-                    all.transparent().unwrap()
+                    all.transparent().and_then(|r| r.legacy()).unwrap()
                 ),
                 transparent_address(network, &ufvk).unwrap()
             );
@@ -255,26 +271,28 @@ mod tests {
 
     #[test]
     fn recipient_validation_checks_network_checksum_and_supported_receivers() {
-        use zcash_address::unified::{Address, Encoding, Receiver};
+        use zcash_address::unified::{Address, Container, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem};
         use zcash_protocol::consensus::NetworkType;
 
         let ufvk = ufvk_from_mnemonic("main", TEST_MNEMONIC, 0).unwrap();
         let ua = unified_address_with("main", &ufvk, "orchard").unwrap();
         assert!(validate_address("main", &ua).unwrap());
+        assert!(validate_address("main", &format!("  {ua}\n")).unwrap());
         assert!(!validate_address("test", &ua).unwrap());
         assert!(!validate_address("main", &ua.to_uppercase()).unwrap());
+        assert!(!validate_address("main", &format!("  {}\n", ua.to_uppercase())).unwrap());
         let mut corrupt = ua.clone();
         corrupt.pop();
         corrupt.push(if ua.ends_with('q') { 'p' } else { 'q' });
         assert!(!validate_address("main", &corrupt).unwrap());
         for receiver in [Receiver::P2pkh([1; 20]), Receiver::P2sh([2; 20])] {
-            let no_orchard = Address::try_from_items(vec![
-                receiver,
-                Receiver::Unknown {
-                    typecode: 65535,
-                    data: vec![1; 43],
-                },
-            ])
+            let no_orchard = Address::try_from_items(
+                Revision::R0,
+                vec![
+                    Uitem::Data(receiver),
+                    Uitem::Data(Receiver::Sapling([1; 43])),
+                ],
+            )
             .unwrap()
             .encode(&NetworkType::Main);
             assert!(!validate_address("main", &no_orchard).unwrap());
@@ -284,6 +302,49 @@ mod tests {
         assert!(!validate_address("test", &transparent).unwrap());
         assert!(!validate_address("main", "u1not-an-address").unwrap());
         assert!(validate_address("regtest", &ua).is_err());
+
+        // Reject ZIP 316 Revision 2 (`zu1...` / `tu1...`) and PQ-carrying UAs until hardware supports them.
+        let (_, _, parsed_ua) = Address::decode(&ua).unwrap();
+        let orchard_item = parsed_ua
+            .items()
+            .into_iter()
+            .find(|r| matches!(r, Receiver::Orchard(_)))
+            .unwrap();
+        let r2_shielded = Address::try_from_items(
+            Revision::R2,
+            vec![Uitem::Data(orchard_item.clone())],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(r2_shielded.starts_with("zu1"));
+        assert!(!validate_address("main", &r2_shielded).unwrap());
+
+        let r2_transparent_including = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::P2pkh([1; 20])),
+                Uitem::Data(orchard_item.clone()),
+            ],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(r2_transparent_including.starts_with("tu1"));
+        assert!(!validate_address("main", &r2_transparent_including).unwrap());
+
+        let r2_with_pq = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::PqP2sh(PqP2shReceiver::from_parts(
+                    PqScheme::BONSAI,
+                    [3; 32],
+                ))),
+                Uitem::Data(orchard_item),
+            ],
+        )
+        .unwrap()
+        .encode(&NetworkType::Main);
+        assert!(r2_with_pq.starts_with("tu1"));
+        assert!(!validate_address("main", &r2_with_pq).unwrap());
     }
 
     #[test]

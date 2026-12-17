@@ -2,7 +2,9 @@
 
 use pczt::roles::signer::Signer;
 use pczt::roles::verifier::{TransparentError, Verifier};
-use transparent::{keys::AccountPrivKey, sighash::SighashType};
+use transparent::sighash::SighashType;
+use zcash_keys::keys::transparent::AccountPrivKey;
+use zcash_protocol::{consensus::Parameters, value::Zatoshis};
 
 use crate::{
     account_keys::AccountSigningKeys,
@@ -10,7 +12,7 @@ use crate::{
 };
 
 /// Whether a transparent input is `SIGHASH_ALL`; any other type lets a holder of the signed tx rewrite recipients.
-pub(crate) fn is_sighash_all(input: &transparent::pczt::Input) -> bool {
+pub(crate) fn is_sighash_all(input: &transparent::pczt::Input<Zatoshis>) -> bool {
     *input.sighash_type() == SighashType::ALL
 }
 
@@ -29,7 +31,7 @@ fn sign_transparent_inputs(
     account_key: &AccountPrivKey,
     input_count: usize,
 ) -> (usize, Option<String>) {
-    use transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+    use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 
     let mut signed = 0usize;
     let mut last_err = None;
@@ -73,6 +75,7 @@ pub fn sign_pczt_with_account_keys(
 
     // Require `SIGHASH_ALL` on every transparent input; upstream does not check.
     let pczt = Verifier::new(pczt)
+        .map_err(|e| KeysError::new(ErrorCode::PcztSignFailed).detail(format!("{e:?}")))?
         .with_transparent(|bundle| {
             match bundle
                 .inputs()
@@ -92,7 +95,7 @@ pub fn sign_pczt_with_account_keys(
         .map_err(|e| KeysError::new(ErrorCode::PcztSignFailed).detail(format!("{e:?}")))?
         .finish();
 
-    let mut signer = Signer::new(pczt)
+    let mut signer = Signer::new(pczt, keys.params().network_type())
         .map_err(|e| KeysError::new(ErrorCode::PcztSignFailed).detail(format!("{e:?}")))?;
 
     let ask = orchard::keys::SpendAuthorizingKey::from(keys.orchard());
@@ -121,13 +124,13 @@ pub fn sign_pczt_with_account_keys(
     signed_any |= transparent_signed > 0;
 
     for index in 0..orchard_count {
-        match signer.sign_orchard(index, &ask) {
+        match signer.sign_orchard(rand::rng(), index, &ask) {
             Ok(()) => signed_any = true,
             Err(e) => last_err = Some(format!("orchard[{index}]: {e:?}")),
         }
     }
     for index in 0..ironwood_count {
-        match signer.sign_ironwood(index, &ask) {
+        match signer.sign_ironwood(rand::rng(), index, &ask) {
             Ok(()) => signed_any = true,
             Err(e) => last_err = Some(format!("ironwood[{index}]: {e:?}")),
         }
@@ -165,6 +168,7 @@ pub fn redact_for_hardware_signer(pczt_bytes: &[u8]) -> Result<Vec<u8>> {
     let pczt = pczt::Pczt::parse(pczt_bytes)
         .map_err(|e| KeysError::new(ErrorCode::PcztParseFailed).detail(format!("{e:?}")))?;
     pczt::roles::redactor::Redactor::new(pczt)
+        .map_err(|e| KeysError::new(ErrorCode::PcztParseFailed).detail(format!("{e:?}")))?
         .redact_sapling_with(|mut sapling| sapling.clear_bsk())
         .redact_orchard_with(redact_orchard_protocol)
         .redact_ironwood_with(redact_orchard_protocol)

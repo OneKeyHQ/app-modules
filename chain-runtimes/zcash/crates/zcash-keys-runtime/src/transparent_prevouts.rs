@@ -51,9 +51,9 @@ pub fn parse_json(request_json: &str) -> Result<String> {
             let bundle = tx.transparent_bundle().ok_or_else(invalid)?;
             Ok(ParsedTransaction {
                 txid,
-                is_coinbase: bundle.is_coinbase(),
+                is_coinbase: zcash_primitives::transaction::coinbase::is_coinbase(&tx),
                 outputs: bundle
-                    .vout
+                    .vout()
                     .iter()
                     .map(|output| Output {
                         value_zat: u64::from(output.value()).to_string(),
@@ -134,5 +134,69 @@ mod tests {
         let parsed: Value =
             serde_json::from_str(&parse_json(&request.to_string()).unwrap()).unwrap();
         assert_eq!(parsed[0]["outputs"][0]["valueZat"], "1000");
+    }
+
+    #[test]
+    fn parses_outputs_of_an_nu8_transaction() {
+        let mut request = request();
+        let mut bytes = hex::decode(request["transactions"][1]["rawTx"].as_str().unwrap()).unwrap();
+        // v6 header: version, version group id, then the consensus branch id.
+        bytes[8..12].copy_from_slice(&u32::from(BranchId::Nu8).to_le_bytes());
+        let tx = Transaction::read(&bytes[..], BranchId::Sprout).unwrap();
+        assert_eq!(tx.consensus_branch_id(), BranchId::Nu8);
+        request["transactions"] = json!([{
+            "txid": tx.txid().to_string(), "rawTx": hex::encode(bytes),
+        }]);
+        let parsed: Value =
+            serde_json::from_str(&parse_json(&request.to_string()).unwrap()).unwrap();
+        assert_eq!(parsed[0]["outputs"][0]["valueZat"], "1000");
+    }
+
+    #[test]
+    fn parses_outputs_of_an_nu8_v7_transaction() {
+        use transparent::address::{Script, TransparentAddress};
+        use transparent::bundle::{Bundle, OutPoint, TxIn, TxOut};
+        use zcash_primitives::transaction::{Authorized, TransactionData};
+        use zcash_protocol::{
+            consensus::BlockHeight,
+            value::{ZatBalance, Zatoshis},
+        };
+
+        let outpoint = OutPoint::new([0x11; 32], 0);
+        let bundle = Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(outpoint, Script::default(), u32::MAX)],
+            vec![TxOut::new(
+                Zatoshis::const_from_u64(90_000),
+                TransparentAddress::PublicKeyHash([0x22; 20]).script().into(),
+            )],
+            transparent::bundle::Authorized,
+        );
+        let tx = TransactionData::<Authorized>::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(3_685_040),
+            ZatBalance::const_from_i64(10_000),
+            |_| Some(Zatoshis::const_from_u64(100_000)),
+            Zatoshis::ZERO,
+            Zatoshis::const_from_u64(10_000),
+            Some(bundle),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut bytes = Vec::new();
+        tx.write(&mut bytes).unwrap();
+        let req = json!({
+            "transactions": [{
+                "txid": tx.txid().to_string(),
+                "rawTx": hex::encode(&bytes),
+            }]
+        });
+        let parsed: Value = serde_json::from_str(&parse_json(&req.to_string()).unwrap()).unwrap();
+        assert_eq!(parsed[0]["isCoinbase"], false);
+        assert_eq!(parsed[0]["outputs"][0]["valueZat"], "90000");
     }
 }

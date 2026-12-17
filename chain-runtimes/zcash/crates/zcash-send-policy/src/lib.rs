@@ -87,15 +87,16 @@ pub fn marginal_fee<P: Parameters>(params: &P, target: BlockHeight) -> Zatoshis 
     if params.network_type() != NetworkType::Main || zip2009_switch().applies_at(target) {
         Zatoshis::const_from_u64(1_000)
     } else {
-        zip317::MARGINAL_FEE
+        Zatoshis::const_from_u64(5_000)
     }
 }
 
 pub fn fee_rule<P: Parameters>(params: &P, target: BlockHeight) -> FeeRule {
+    let standard = FeeRule::standard();
     FeeRule::non_standard(
         marginal_fee(params, target),
         zip317::GRACE_ACTIONS,
-        zip317::P2PKH_STANDARD_INPUT_SIZE,
+        standard.legacy_input_bytes_per_action(params, target),
         zip317::P2PKH_STANDARD_OUTPUT_SIZE,
     )
     .expect("standard ZIP-317 input and output sizes are nonzero")
@@ -144,7 +145,8 @@ mod tests {
     // Each test runs on its own thread, so the setting stays local to it.
     fn mainnet_fee(height: u32, zip2009: Zip2009Switch) -> u64 {
         set_zip2009_switch(zip2009);
-        u64::from(fee_rule(&MAIN_NETWORK, BlockHeight::from_u32(height)).marginal_fee())
+        let target = BlockHeight::from_u32(height);
+        u64::from(fee_rule(&MAIN_NETWORK, target).marginal_fee(&MAIN_NETWORK, target))
     }
 
     #[test]
@@ -268,6 +270,35 @@ mod tests {
             expiry_height(&MAIN_NETWORK, nu7),
             Some(nu7 + NU7_EXPIRY_DELTA)
         );
+    }
+
+    #[test]
+    fn nu8_activates_on_mainnet_with_its_branch_id() {
+        let nu8 = MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap();
+        assert_eq!(u32::from(nu8), 3_685_000);
+        assert_eq!(BranchId::for_height(&MAIN_NETWORK, nu8 - 1), BranchId::Nu7);
+        assert_eq!(BranchId::for_height(&MAIN_NETWORK, nu8), BranchId::Nu8);
+        assert_eq!(u32::from(BranchId::Nu8), 0x42e1_3092);
+        assert_eq!(BranchId::try_from(0x42e1_3092), Ok(BranchId::Nu8));
+        assert_eq!(
+            TEST_NETWORK.activation_height(NetworkUpgrade::Nu8),
+            Some(BlockHeight::from_u32(4_726_000))
+        );
+    }
+
+    #[test]
+    fn expiry_stays_clamped_before_nu8_and_keeps_duration_after() {
+        let nu8 = MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap();
+        // An NU7 transaction cannot be mined from NU8 on.
+        assert_eq!(expiry_height(&MAIN_NETWORK, nu8 - 20), Some(nu8 - 1));
+        assert_eq!(expiry_height(&MAIN_NETWORK, nu8 - 8), None);
+        assert_eq!(
+            expiry_height(&MAIN_NETWORK, nu8),
+            Some(nu8 + NU7_EXPIRY_DELTA)
+        );
+        let policy = transaction_policy(&MAIN_NETWORK, nu8);
+        assert_eq!(policy.minimum_fee_zat, "2000");
+        assert_eq!(policy.expiry_height, Some(u32::from(nu8) + NU7_EXPIRY_DELTA));
     }
 
     #[test]
