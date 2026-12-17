@@ -34,6 +34,10 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   the paste callback. Clearing requests deletion of the full range. Forward
   Delete targets the selection or the character after the caret and does
   nothing at the end. Report the target range before requesting deletion.
+  On iOS, report UIKit's UTF-16 deletion range before the empty input
+  callback for Backspace, forward Delete and selection deletion. Ignore
+  empty or invalid deletion ranges. Leave the native text and caret intact
+  until the caller accepts the edit.
   Range deletions require both the selection and input listeners.
 - Use the ordinary input for normal typing. Keypad state and ordinary text
   must not be supplied together. Older native binaries require a caller fallback.

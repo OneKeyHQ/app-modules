@@ -4,6 +4,36 @@ import XCTest
 
 @MainActor
 final class KeypadTextFieldTests: XCTestCase {
+  func testDeletionReportsUIKitRangeBeforeRequestingAnEdit() throws {
+    let field = KeypadTextField()
+    field.text = "1234"
+    let caret = try XCTUnwrap(field.position(from: field.beginningOfDocument, offset: 2))
+    field.selectedTextRange = field.textRange(from: caret, to: caret)
+    var range: NSRange?
+    var deletions: [NSRange?] = []
+    field.keypadInput = { text, paste in
+      XCTAssertEqual(text, "")
+      XCTAssertFalse(paste)
+      deletions.append(range)
+      range = nil
+    }
+    let targets = [NSRange(location: 2, length: 1), NSRange(location: 1, length: 1),
+                   NSRange(location: 1, length: 2)]
+    for target in targets + [NSRange(location: 4, length: 0), NSRange(location: NSNotFound, length: 1)] {
+      XCTAssertFalse(field.shouldChangeKeypadText(in: target, replacement: "") { value, start, end in
+        XCTAssertEqual(value, "1234")
+        range = NSRange(location: Int(start), length: Int(end - start))
+      })
+    }
+    XCTAssertFalse(field.shouldChangeKeypadText(in: targets[0], replacement: "", onSelection: nil))
+    XCTAssertEqual(deletions, targets)
+    XCTAssertEqual(field.text, "1234")
+    let selection = try XCTUnwrap(field.selectedTextRange)
+    XCTAssertEqual(field.offset(from: field.beginningOfDocument, to: selection.start), 2)
+    field.keypadInput = nil
+    XCTAssertTrue(field.shouldChangeKeypadText(in: targets[0], replacement: "", onSelection: nil))
+  }
+
   func testOverlayStartsAtGlyphOriginsRatherThanCaretEdges() throws {
     let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
     let field = KeypadTextField(frame: CGRect(x: 30, y: 80, width: 320, height: 64))

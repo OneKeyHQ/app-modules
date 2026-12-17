@@ -866,9 +866,8 @@ private class InputDelegate: NSObject, UITextFieldDelegate, UITextViewDelegate {
 
   func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange,
                  replacementString string: String) -> Bool {
-    guard let input = (textField as? KeypadTextField)?.keypadInput else { return true }
-    input(string, string.utf16.count > 1)
-    return false
+    guard let field = textField as? KeypadTextField else { return true }
+    return field.shouldChangeKeypadText(in: range, replacement: string, onSelection: owner?.onKeypadSelection)
   }
 
   func textFieldDidBeginEditing(_ textField: UITextField) {

@@ -106,6 +106,20 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     }
   }
 
+  func shouldChangeKeypadText(in range: NSRange, replacement string: String,
+                              onSelection: ((String, Double, Double) -> Void)?) -> Bool {
+    guard let input = keypadInput else { return true }
+    if string.isEmpty {
+      // The live caret alone cannot distinguish Backspace from forward Delete.
+      guard let onSelection, let value = text, range.length > 0,
+            range.location >= 0, range.location <= value.utf16.count,
+            range.length <= value.utf16.count - range.location else { return false }
+      onSelection(value, Double(range.location), Double(NSMaxRange(range)))
+    }
+    input(string, string.utf16.count > 1)
+    return false
+  }
+
   override func paste(_ sender: Any?) {
     guard let input = keypadInput else { return super.paste(sender) }
     if let text = UIPasteboard.general.string { input(text, true) }
