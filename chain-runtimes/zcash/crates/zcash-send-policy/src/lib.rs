@@ -87,15 +87,16 @@ pub fn marginal_fee<P: Parameters>(params: &P, target: BlockHeight) -> Zatoshis 
     if params.network_type() != NetworkType::Main || zip2009_switch().applies_at(target) {
         Zatoshis::const_from_u64(1_000)
     } else {
-        zip317::MARGINAL_FEE
+        Zatoshis::const_from_u64(5_000)
     }
 }
 
 pub fn fee_rule<P: Parameters>(params: &P, target: BlockHeight) -> FeeRule {
+    let standard = FeeRule::standard();
     FeeRule::non_standard(
         marginal_fee(params, target),
         zip317::GRACE_ACTIONS,
-        zip317::P2PKH_STANDARD_INPUT_SIZE,
+        standard.legacy_input_bytes_per_action(params, target),
         zip317::P2PKH_STANDARD_OUTPUT_SIZE,
     )
     .expect("standard ZIP-317 input and output sizes are nonzero")
@@ -144,7 +145,8 @@ mod tests {
     // Each test runs on its own thread, so the setting stays local to it.
     fn mainnet_fee(height: u32, zip2009: Zip2009Switch) -> u64 {
         set_zip2009_switch(zip2009);
-        u64::from(fee_rule(&MAIN_NETWORK, BlockHeight::from_u32(height)).marginal_fee())
+        let target = BlockHeight::from_u32(height);
+        u64::from(fee_rule(&MAIN_NETWORK, target).marginal_fee(&MAIN_NETWORK, target))
     }
 
     #[test]

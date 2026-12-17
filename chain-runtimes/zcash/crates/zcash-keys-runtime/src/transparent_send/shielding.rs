@@ -32,7 +32,7 @@ fn outgoing_viewing_key(
     };
     let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(&MAIN_NETWORK, ufvk)
         .map_err(|e| KeysError::new(ErrorCode::InvalidUfvk).detail(e))?;
-    if ufvk.transparent() != Some(key) {
+    if ufvk.p2pkh() != Some(key) {
         return Err(mismatch());
     }
     let fvk = ufvk
@@ -115,10 +115,9 @@ fn create_with_public_key(
     }
     // Use the plan's fee: sub-dust change was folded into it at quote time, and ZIP-317 would reject that with ChangeRequired.
     let parts = builder
-        .build_for_pczt(rand::rngs::OsRng, &FixedFeeRule::non_standard(plan.fee))
+        .build_for_pczt(rand::rng(), &FixedFeeRule::non_standard(plan.fee))
         .map_err(failure)?;
-    let pczt = Creator::build_from_parts(parts.pczt_parts)
-        .ok_or_else(|| KeysError::new(ErrorCode::TransactionBuildFailed))?;
+    let pczt = Creator::build_from_parts(parts.pczt_parts).map_err(failure)?;
     let mut transparent_index = 0;
     let mut ironwood_index = 0;
     let mut transparent_addresses = Vec::new();
@@ -140,6 +139,7 @@ fn create_with_public_key(
         }
     }
     let pczt = Updater::new(pczt)
+        .map_err(failure)?
         .update_transparent_with(|mut bundle| {
             for (index, address) in transparent_addresses {
                 bundle.update_output_with(index, |mut output| {
@@ -162,7 +162,7 @@ fn create_with_public_key(
         .map_err(failure)?
         .finish();
     IoFinalizer::new(pczt)
-        .finalize_io()
+        .finalize_io(rand::rng())
         .map_err(failure)?
         .serialize()
         .map_err(failure)
@@ -223,6 +223,7 @@ pub fn create_with_account_xpub(
         .filter(|output| matches!(output.address, RecipientAddress::Transparent(_)))
         .count();
     let updated = Updater::new(pczt)
+        .map_err(failure)?
         .update_transparent_with(|mut updater| {
             for (index, (public, path)) in input_keys.into_iter().enumerate() {
                 updater.update_input_with(index, |mut input| {
@@ -260,14 +261,14 @@ pub fn combine_hardware_signed(
         ovk.as_ref(),
         pczt::Pczt::parse(original).map_err(failure)?,
     )?;
-    let original_signer = Signer::new(original.clone()).map_err(failure)?;
+    let original_signer = Signer::new(original.clone(), NetworkType::Main).map_err(failure)?;
     let combined = Combiner::new(vec![original, pczt::Pczt::parse(signed).map_err(failure)?])
         .combine()
         .map_err(failure)?;
     if combined.transparent().inputs().len() != plan.inputs.len() {
         return Err(mismatch());
     }
-    let combined_signer = Signer::new(combined.clone()).map_err(failure)?;
+    let combined_signer = Signer::new(combined.clone(), NetworkType::Main).map_err(failure)?;
     let mut sighashes = Vec::with_capacity(plan.inputs.len());
     for index in 0..plan.inputs.len() {
         let approved = original_signer
@@ -282,8 +283,8 @@ pub fn combine_hardware_signed(
         }
         sighashes.push(approved);
     }
-    let secp = secp256k1::Secp256k1::verification_only();
     let combined = Verifier::new(combined)
+        .map_err(failure)?
         .with_transparent(|bundle| {
             for (index, input) in bundle.inputs().iter().enumerate() {
                 let public = derive_public_key(&key, plan.inputs[index].path)
@@ -302,12 +303,12 @@ pub fn combine_hardware_signed(
                 let signature =
                     secp256k1::ecdsa::Signature::from_der(&signature[..signature.len() - 1])
                         .map_err(|_| TransparentError::Custom(mismatch()))?;
-                secp.verify_ecdsa(
-                    &secp256k1::Message::from_digest(sighashes[index]),
-                    &signature,
-                    &public,
-                )
-                .map_err(|_| TransparentError::Custom(mismatch()))?;
+                signature
+                    .verify(
+                        secp256k1::Message::from_digest(sighashes[index]),
+                        &public,
+                    )
+                    .map_err(|_| TransparentError::Custom(mismatch()))?;
             }
             Ok(())
         })
@@ -347,7 +348,7 @@ fn validate_ironwood(
     };
     if bundle.actions().len() != action_count
         || *bundle.bundle_version() != orchard::bundle::BundleVersion::ironwood_v3()
-        || *bundle.anchor() != orchard::Anchor::empty_tree()
+        || *bundle.anchor() != Some(orchard::Anchor::empty_tree())
         || bundle.value_sum().magnitude_sign().0 != total
         || (total != 0
             && !matches!(
@@ -402,7 +403,8 @@ fn validate_ironwood(
                 note,
                 *approved_memo.as_array(),
             );
-            if encryptor.encrypt_note_plaintext() != output.encrypted_note().enc_ciphertext
+            if encryptor.encrypt_note_plaintext().as_ref()
+                != output.encrypted_note().enc_ciphertext.as_ref()
                 || orchard::note_encryption::IronwoodDomain::epk_bytes(encryptor.epk()).0
                     != output.encrypted_note().epk_bytes
             {
@@ -444,7 +446,11 @@ fn validate_original(
         || *global.consensus_branch_id()
             != u32::from(BranchId::for_height(&MAIN_NETWORK, plan.target_height))
         || *global.expiry_height() != u32::from(plan.expiry_height)
-        || pczt::common::determine_lock_time(global, pczt.transparent().inputs()) != Some(0)
+        || pczt::common::determine_lock_time(
+            global,
+            pczt.transparent().inputs(),
+            pczt.transparent().pq_inputs(),
+        ) != Some(0)
         || !pczt.sapling().spends().is_empty()
         || !pczt.sapling().outputs().is_empty()
         || !pczt.orchard().actions().is_empty()
@@ -498,6 +504,7 @@ fn validate_original(
         }
     }
     let verified = Verifier::new(pczt)
+        .map_err(failure)?
         .with_transparent(|bundle| {
             if bundle.inputs().iter().any(|input| {
                 !crate::sign::is_sighash_all(input)
@@ -558,6 +565,7 @@ fn sign_with_key(
         return Err(mismatch());
     }
     let pczt = Verifier::new(pczt)
+        .map_err(failure)?
         .with_transparent(|bundle| {
             if bundle
                 .inputs()
@@ -570,8 +578,8 @@ fn sign_with_key(
         })
         .map_err(failure)?
         .finish();
-    let original_signer = Signer::new(original).map_err(failure)?;
-    let mut signer = Signer::new(pczt).map_err(failure)?;
+    let original_signer = Signer::new(original, NetworkType::Main).map_err(failure)?;
+    let mut signer = Signer::new(pczt, NetworkType::Main).map_err(failure)?;
     // After request validation, SIGHASH_ALL pins the prover to the approved effects.
     for index in 0..plan.inputs.len() {
         if original_signer
@@ -624,10 +632,7 @@ mod tests {
             },
         )
         .unwrap();
-        TransparentAddress::from_pubkey(&secp256k1::PublicKey::from_secret_key(
-            &secp256k1::Secp256k1::new(),
-            &secret,
-        ))
+        TransparentAddress::from_pubkey(&secp256k1::PublicKey::from_secret_key(&secret))
     }
 
     fn recipient(index: u32) -> String {
@@ -637,9 +642,15 @@ mod tests {
             Some(fvk.address_at(index, zip32::Scope::External)),
             None,
             None,
+            None,
+            None,
         )
         .unwrap()
         .encode(&MAIN_NETWORK)
+    }
+
+    fn encode_transparent(addr: &TransparentAddress) -> String {
+        zcash_keys::encoding::encode_transparent_address_p(&MAIN_NETWORK, addr)
     }
 
     fn request(send_max: bool) -> Value {
@@ -654,7 +665,7 @@ mod tests {
             "recipients": [{ "address": recipient(0), "amountZat": if send_max { Value::Null } else { "50000".into() } }],
             "sendMax": send_max,
             "change": if send_max { Value::Null } else { json!({
-                "address": transparent_address(1, 0).to_zcash_address(NetworkType::Main).to_string(),
+                "address": encode_transparent(&transparent_address(1, 0)),
                 "derivationPath": "m/44'/133'/0'/1/0" }) },
         })
     }
@@ -673,7 +684,8 @@ mod tests {
 
     fn simulated_device_signatures(original: &[u8], input_count: usize) -> Vec<u8> {
         let key = crate::account_keys::test_keys::account_priv_key(&SEED, 0);
-        let mut signer = Signer::new(pczt::Pczt::parse(original).unwrap()).unwrap();
+        let mut signer =
+            Signer::new(pczt::Pczt::parse(original).unwrap(), NetworkType::Main).unwrap();
         for index in 0..input_count {
             signer
                 .sign_transparent(
@@ -691,6 +703,7 @@ mod tests {
                 .unwrap();
         }
         pczt::roles::redactor::Redactor::new(signer.finish())
+            .unwrap()
             .redact_transparent_with(|mut bundle| {
                 bundle.redact_inputs(|mut input| input.clear_bip32_derivation());
                 bundle.redact_outputs(|mut output| output.clear_bip32_derivation());
@@ -706,13 +719,7 @@ mod tests {
         let fingerprint = "00".repeat(32);
         let cases = [
             (recipient(0), "83000", false),
-            (
-                transparent_address(0, 9)
-                    .to_zcash_address(NetworkType::Main)
-                    .to_string(),
-                "88000",
-                true,
-            ),
+            (encode_transparent(&transparent_address(0, 9)), "88000", true),
         ];
         for (to, amount, hardware) in cases {
             let mut request = request(false);
@@ -737,7 +744,7 @@ mod tests {
             { "address": recipient(0), "amountZat": "10000" },
             { "address": recipient(1), "amountZat": "10000" },
             { "address": recipient(0), "amountZat": "10000" },
-            { "address": transparent_address(0, 9).to_zcash_address(NetworkType::Main).to_string(), "amountZat": "10000" },
+            { "address": encode_transparent(&transparent_address(0, 9)), "amountZat": "10000" },
         ]);
         for _ in 0..4 {
             let original = create_with_account_xpub(
@@ -749,6 +756,7 @@ mod tests {
             .unwrap();
             let pczt = pczt::Pczt::parse(&original).unwrap();
             Verifier::new(pczt)
+                .unwrap()
                 .with_transparent::<KeysError, _>(|bundle| {
                     assert_eq!(bundle.inputs()[0].bip32_derivation().len(), 1);
                     let external = &bundle.outputs()[0];
@@ -824,6 +832,7 @@ mod tests {
         let parsed = pczt::Pczt::parse(&signed).unwrap();
         let mut signature = Vec::new();
         Verifier::new(parsed)
+            .unwrap()
             .with_transparent::<KeysError, _>(|bundle| {
                 signature = bundle.inputs()[0]
                     .partial_signatures()
@@ -850,9 +859,7 @@ mod tests {
 
     #[test]
     fn hardware_can_return_change_to_the_receive_address() {
-        let receive = transparent_address(0, 0)
-            .to_zcash_address(NetworkType::Main)
-            .to_string();
+        let receive = encode_transparent(&transparent_address(0, 0));
         for (destination, change_zat) in [(recipient(0), 35_000), (receive.clone(), 40_000)] {
             let mut request = request(false);
             request["recipients"][0]["address"] = destination.into();
@@ -869,6 +876,7 @@ mod tests {
                 combine_hardware_signed(&request_json, &account_xpub(), &original, &signed, None)
                     .unwrap();
             Verifier::new(pczt::Pczt::parse(&finalized).unwrap())
+                .unwrap()
                 .with_transparent::<KeysError, _>(|bundle| {
                     let change = bundle.outputs().last().unwrap();
                     assert_eq!(u64::from(*change.value()), change_zat);
@@ -882,10 +890,7 @@ mod tests {
                 })
                 .unwrap();
 
-            request["change"]["address"] = transparent_address(1, 0)
-                .to_zcash_address(NetworkType::Main)
-                .to_string()
-                .into();
+            request["change"]["address"] = encode_transparent(&transparent_address(1, 0)).into();
             assert!(create_with_account_xpub(
                 &request.to_string(),
                 &account_xpub(),
@@ -902,10 +907,8 @@ mod tests {
             for send_max in [false, true] {
                 let mut request = request(send_max);
                 if transparent_destination {
-                    request["recipients"][0]["address"] = transparent_address(0, 9)
-                        .to_zcash_address(NetworkType::Main)
-                        .to_string()
-                        .into();
+                    request["recipients"][0]["address"] =
+                        encode_transparent(&transparent_address(0, 9)).into();
                 }
                 let request_json = request.to_string();
                 let original = create_with_account_xpub(
@@ -925,6 +928,7 @@ mod tests {
                 )
                 .unwrap();
                 Verifier::new(pczt::Pczt::parse(&finalized).unwrap())
+                    .unwrap()
                     .with_transparent::<KeysError, _>(|bundle| {
                         assert!(bundle.inputs()[0].script_sig().is_some());
                         Ok(())
@@ -959,10 +963,8 @@ mod tests {
         for transparent_destination in [false, true] {
             let mut request = request(false);
             if transparent_destination {
-                request["recipients"][0]["address"] = transparent_address(0, 9)
-                    .to_zcash_address(NetworkType::Main)
-                    .to_string()
-                    .into();
+                request["recipients"][0]["address"] =
+                    encode_transparent(&transparent_address(0, 9)).into();
             }
             let request_json = request.to_string();
             let original =
@@ -1049,10 +1051,8 @@ mod tests {
                 }
                 "value" => changed["utxos"][0]["valueZat"] = "110000".into(),
                 "change" => {
-                    changed["change"]["address"] = transparent_address(1, 1)
-                        .to_zcash_address(NetworkType::Main)
-                        .to_string()
-                        .into();
+                    changed["change"]["address"] =
+                        encode_transparent(&transparent_address(1, 1)).into();
                     changed["change"]["derivationPath"] = "m/44'/133'/0'/1/1".into();
                 }
                 "expiry" => changed["expiryHeight"] = 3_500_021.into(),
@@ -1090,6 +1090,7 @@ mod tests {
     fn partial_signatures(pczt: &[u8]) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut all = Vec::new();
         Verifier::new(pczt::Pczt::parse(pczt).unwrap())
+            .unwrap()
             .with_transparent::<KeysError, _>(|bundle| {
                 for input in bundle.inputs() {
                     all.push(
@@ -1127,12 +1128,14 @@ mod tests {
         let oracle = test_keys::usk(&SEED, 0);
         let secret = oracle
             .transparent()
+            .unwrap()
             .derive_secret_key(
                 TransparentKeyScope::EXTERNAL,
                 NonHardenedChildIndex::from_index(0).unwrap(),
             )
             .unwrap();
-        let mut signer = Signer::new(pczt::Pczt::parse(&original).unwrap()).unwrap();
+        let mut signer =
+            Signer::new(pczt::Pczt::parse(&original).unwrap(), NetworkType::Main).unwrap();
         for index in 0..2 {
             signer.sign_transparent(index, &secret).unwrap();
         }
@@ -1143,17 +1146,18 @@ mod tests {
         assert!(signatures.iter().all(|input| input.len() == 1));
         assert_eq!(signatures, partial_signatures(&by_oracle));
 
-        let secp = secp256k1::Secp256k1::verification_only();
-        let checker = Signer::new(pczt::Pczt::parse(&original).unwrap()).unwrap();
+        let checker =
+            Signer::new(pczt::Pczt::parse(&original).unwrap(), NetworkType::Main).unwrap();
         for (index, input) in signatures.iter().enumerate() {
             let (public, signature) = &input[0];
             assert_eq!(signature.last(), Some(&1), "SIGHASH_ALL");
-            secp.verify_ecdsa(
-                &secp256k1::Message::from_digest(checker.transparent_sighash(index).unwrap()),
-                &secp256k1::ecdsa::Signature::from_der(&signature[..signature.len() - 1]).unwrap(),
-                &secp256k1::PublicKey::from_slice(public).unwrap(),
-            )
-            .unwrap();
+            secp256k1::ecdsa::Signature::from_der(&signature[..signature.len() - 1])
+                .unwrap()
+                .verify(
+                    secp256k1::Message::from_digest(checker.transparent_sighash(index).unwrap()),
+                    &secp256k1::PublicKey::from_slice(public).unwrap(),
+                )
+                .unwrap();
         }
     }
 
@@ -1255,7 +1259,7 @@ mod tests {
             { "address": recipient(0), "amountZat": "10000" },
             { "address": recipient(0), "amountZat": "10000" },
             { "address": recipient(1), "amountZat": "10000" },
-            { "address": transparent_address(0, 2).to_zcash_address(NetworkType::Main).to_string(), "amountZat": "10000" },
+            { "address": encode_transparent(&transparent_address(0, 2)), "amountZat": "10000" },
         ]);
         let request = request.to_string();
         let original = create(&request).unwrap();
@@ -1299,6 +1303,7 @@ mod tests {
     ) -> Vec<(orchard::Address, u64, Vec<u8>)> {
         let mut recovered = Vec::new();
         Verifier::new(pczt::Pczt::parse(pczt).unwrap())
+            .unwrap()
             .with_ironwood::<KeysError, _>(|bundle| {
                 for action in bundle.actions() {
                     if let Some((note, address, memo)) =

@@ -20,7 +20,7 @@ use zcash_client_backend::data_api::{
 };
 use zcash_client_backend::decrypt_transaction;
 use zcash_client_backend::proto::service;
-use zcash_client_backend::scanning::{scan_block, Nullifiers, ScanningKeys};
+use zcash_client_backend::scanning::{scan_block, ScanningKeys, SpendIdentifiers};
 use zcash_client_sqlite::AccountUuid;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::merkle_tree::HashSer;
@@ -37,8 +37,12 @@ use crate::wallet::Db;
 const FAST_WINDOW_MAX_BLOCKS: u32 = 34_560;
 const FAST_WINDOW_REORG_MARGIN: u32 = 200;
 
-/// Keeps upstream Verify / FoundNote / OpenAdjacent handling; only ChainTip is split into a
-/// fast-lane suffix and a Historic prefix. Returned ranges keep their original priority.
+/// Keeps upstream Verify / Anchor / FoundNote / OpenAdjacent handling; only ChainTip is split into
+/// a fast-lane suffix and a Historic prefix. Returned ranges keep their original priority.
+///
+/// The `"chainTip"` lane also drains `ScanPriority::Anchor` ranges first so hosts that schedule
+/// `verify -> chainTip -> foundNote -> openAdjacent -> historic` re-establish anchors without
+/// needing a separate lane name.
 fn pick_range(
     suggested: &[ScanRange],
     preferred: Option<ScanPriority>,
@@ -47,6 +51,7 @@ fn pick_range(
     let Some(lane) = preferred else {
         return [
             ScanPriority::Verify,
+            ScanPriority::Anchor,
             ScanPriority::ChainTip,
             ScanPriority::FoundNote,
             ScanPriority::OpenAdjacent,
@@ -55,6 +60,11 @@ fn pick_range(
         .into_iter()
         .find_map(|lane| pick_range(suggested, Some(lane), window_start));
     };
+    if lane == ScanPriority::ChainTip {
+        if let Some(anchor) = pick_range(suggested, Some(ScanPriority::Anchor), window_start) {
+            return Some(anchor);
+        }
+    }
     suggested
         .iter()
         .filter(|r| !r.is_empty())
@@ -224,6 +234,7 @@ async fn range_chain_state(
 pub fn parse_priority(name: &str) -> Result<Option<ScanPriority>> {
     Ok(match name {
         "" | "any" => None,
+        "anchor" => Some(ScanPriority::Anchor),
         "chainTip" => Some(ScanPriority::ChainTip),
         "historic" => Some(ScanPriority::Historic),
         "verify" => Some(ScanPriority::Verify),
@@ -232,7 +243,7 @@ pub fn parse_priority(name: &str) -> Result<Option<ScanPriority>> {
         other => {
             return Err(RuntimeError::with(
                 ErrorCode::InvalidScanPriority,
-                json!({ "value": other, "allowed": ["any", "chainTip", "historic", "verify", "openAdjacent", "foundNote"] }),
+                json!({ "value": other, "allowed": ["any", "anchor", "chainTip", "historic", "verify", "openAdjacent", "foundNote"] }),
             ))
         }
     })
@@ -578,7 +589,10 @@ async fn enhance_transactions(
         .get_unified_full_viewing_keys()
         .map_err(|error| db_err("enhancementKeys", error))?
         .into_iter()
-        .filter(|(_, key)| active.contains(key.encode(&params).as_str()))
+        .filter(|(_, key)| {
+            key.encode(&params)
+                .is_ok_and(|encoded| active.contains(encoded.as_str()))
+        })
         .collect::<HashMap<_, _>>();
     if keys.is_empty() {
         return Ok(0);
@@ -716,7 +730,7 @@ fn scan_blocks_inline<IvkTag>(
 where
     IvkTag: Copy + Hash + Eq + Send + 'static,
 {
-    let mut nullifiers = Nullifiers::unspent(db).map_err(|e| db_err("unspentNullifiers", e))?;
+    let mut spend_ids = SpendIdentifiers::unspent(db).map_err(|e| db_err("unspentNullifiers", e))?;
 
     let mut prior = if from_height > BlockHeight::from(0) {
         db.block_metadata(from_height - 1)
@@ -728,9 +742,22 @@ where
     let mut scanned_blocks = Vec::new();
     cache
         .with_blocks::<_, <Db as WalletRead>::Error>(Some(from_height), Some(limit), |block| {
-            let scanned = scan_block(params, block, scanning_keys, &nullifiers, prior.as_ref())
-                .map_err(ChainError::Scan)?;
-            nullifiers.update_with(&scanned);
+            let scanned = scan_block(
+                params,
+                block,
+                scanning_keys,
+                &spend_ids,
+                prior.as_ref(),
+                |_| Ok::<_, <Db as WalletRead>::Error>(None),
+            )
+            .map_err(|e| match e {
+                zcash_client_backend::scanning::ScanBlockError::Scan(err) => ChainError::Scan(err),
+                zcash_client_backend::scanning::ScanBlockError::AddressLookup(err) => {
+                    ChainError::Wallet(err)
+                }
+                other => unreachable!("unexpected ScanBlockError variant: {other:?}"),
+            })?;
+            spend_ids.update_with(&scanned);
             prior = Some(scanned.to_block_metadata());
             scanned_blocks.push(scanned);
             Ok(())
@@ -776,15 +803,18 @@ where
         .iter()
         .map(|encoded| {
             UnifiedFullViewingKey::decode(params, encoded)
-                .map(|ufvk| ufvk.encode(params))
-                .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))
+                .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))?
+                .encode(params)
+                .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(format!("{e:?}")))
         })
         .collect::<Result<HashSet<_>>>()?;
 
     let mut selected = Vec::with_capacity(requested.len());
     let mut matched = HashSet::with_capacity(requested.len());
     for (account_id, ufvk) in wallet_ufvks {
-        let canonical = ufvk.encode(params);
+        let canonical = ufvk
+            .encode(params)
+            .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(format!("{e:?}")))?;
         if requested.contains(&canonical) && matched.insert(canonical) {
             selected.push((account_id, orchard_only_ufvk(params, &ufvk)?));
         }
@@ -807,15 +837,18 @@ fn orchard_only_ufvk(
     params: &zcash_protocol::consensus::Network,
     ufvk: &UnifiedFullViewingKey,
 ) -> Result<UnifiedFullViewingKey> {
-    let encoded = ufvk.encode(params);
-    let (network, container) =
+    let encoded = ufvk
+        .encode(params)
+        .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(format!("{e:?}")))?;
+    let (network, revision, container) =
         Ufvk::decode(&encoded).map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))?;
     let orchard = container
         .items()
         .into_iter()
         .filter(|item| matches!(item, Fvk::Orchard(_)))
+        .map(zcash_address::unified::Uitem::Data)
         .collect::<Vec<_>>();
-    let container = Ufvk::try_from_items(orchard)
+    let container = Ufvk::try_from_items(revision, orchard)
         .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))?;
     UnifiedFullViewingKey::decode(params, &container.encode(&network))
         .map_err(|e| RuntimeError::new(ErrorCode::InvalidUfvk).detail(e))
@@ -1265,7 +1298,7 @@ mod tests {
             selected_ufvks_for(
                 &network,
                 HashMap::from([(10, active.clone()), (20, inactive)]),
-                &[active.encode(&network)],
+                &[active.encode(&network).unwrap()],
             )
             .expect("active UFVK is present in the wallet database"),
         );
@@ -1287,7 +1320,7 @@ mod tests {
     fn duplicate_active_ufvk_is_deduplicated() {
         let network = Network::TestNetwork;
         let ufvk = test_ufvk(&network, 3);
-        let encoded = ufvk.encode(&network);
+        let encoded = ufvk.encode(&network).unwrap();
         let keys = ScanningKeys::from_account_ufvks(
             selected_ufvks_for(
                 &network,
@@ -1318,7 +1351,7 @@ mod tests {
         assert!(ufvk.sapling().is_some());
         assert!(ufvk.orchard().is_some());
 
-        let encoded = ufvk.encode(&network);
+        let encoded = ufvk.encode(&network).unwrap();
         let selected =
             select_active_scanning_ufvks(&network, HashMap::from([(10, ufvk)]), &[encoded])
                 .expect("active UFVK is present in the wallet database");
@@ -1340,7 +1373,7 @@ mod tests {
             selected_ufvks_for(
                 &network,
                 HashMap::from([(10, active.clone()), (20, paused.clone())]),
-                &[active.encode(&network)],
+                &[active.encode(&network).unwrap()],
             )
             .expect("the active identity can advance the shared queue alone"),
         );
@@ -1380,7 +1413,7 @@ mod tests {
             selected_ufvks_for(
                 &network,
                 HashMap::from([(10, active), (20, paused.clone())]),
-                &[paused.encode(&network)],
+                &[paused.encode(&network).unwrap()],
             )
             .expect("the resumed identity is explicitly selected"),
         );
@@ -1388,5 +1421,48 @@ mod tests {
             .orchard()
             .keys()
             .all(|(account_id, _)| *account_id == 20));
+    }
+
+    #[test]
+    fn parse_enhancement_accepts_nu8_v7_transaction() {
+        use transparent::address::{Script, TransparentAddress};
+        use transparent::bundle::{Authorized as TransparentAuthorized, Bundle, OutPoint, TxIn, TxOut};
+        use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion};
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+
+        let bundle = Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(
+                OutPoint::new([0x33; 32], 0),
+                Script::default(),
+                u32::MAX,
+            )],
+            vec![TxOut::new(
+                Zatoshis::const_from_u64(80_000),
+                TransparentAddress::PublicKeyHash([0x44; 20]).script().into(),
+            )],
+            TransparentAuthorized,
+        );
+        let tx = TransactionData::<Authorized>::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(3_685_040),
+            ZatBalance::const_from_i64(20_000),
+            |_| Some(Zatoshis::const_from_u64(100_000)),
+            Zatoshis::ZERO,
+            Zatoshis::const_from_u64(20_000),
+            Some(bundle),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut raw = Vec::new();
+        tx.write(&mut raw).unwrap();
+        let parsed = parse_enhancement(&raw, BranchId::Nu8, tx.txid()).unwrap();
+        assert_eq!(parsed.version(), TxVersion::V7);
+        assert_eq!(parsed.consensus_branch_id(), BranchId::Nu8);
+        assert_eq!(parsed.txid(), tx.txid());
     }
 }

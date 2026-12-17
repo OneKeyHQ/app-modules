@@ -463,9 +463,12 @@ fn paid_address(stored: &str, pool: i64, created_locally: bool) -> String {
         unified::Receiver::Orchard(data)
             if (pool == 3 || pool == 4) && (!created_locally || is_address_table_shape) =>
         {
-            unified::Address::try_from_items(vec![unified::Receiver::Orchard(data)])
-                .ok()
-                .map(|orchard_only| ZcashAddress::from_unified(net, orchard_only))
+            unified::Address::try_from_items(
+                unified::Revision::R0,
+                vec![unified::Uitem::Data(unified::Receiver::Orchard(data))],
+            )
+            .ok()
+            .map(|orchard_only| ZcashAddress::from_unified(net, orchard_only))
         }
         _ => None,
     });
@@ -1065,7 +1068,7 @@ mod recipient_tests {
     use rand_chacha::ChaCha20Rng;
     use transparent::address::{Script, TransparentAddress};
     use transparent::bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut};
-    use transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
+    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
     use zcash_client_backend::data_api::chain::ChainState;
     use zcash_client_backend::data_api::wallet::TargetHeight;
     use zcash_client_backend::data_api::{
@@ -1274,19 +1277,21 @@ mod recipient_tests {
     /// A UFVK as OneKey builds it (keys runtime `ufvkFromAccountKeys`):
     /// transparent and Orchard only.
     fn ufvk(seed: &[u8; 32], index: u32) -> UnifiedFullViewingKey {
-        use zcash_address::unified::{Fvk, Ufvk};
-        let (net, full) = Ufvk::decode(&full_ufvk(seed, index).encode(&NET)).unwrap();
+        use zcash_address::unified::{Fvk, Ufvk, Uitem};
+        let encoded = full_ufvk(seed, index).encode(&NET).unwrap();
+        let (net, revision, full) = Ufvk::decode(&encoded).unwrap();
         let items = full
             .items()
             .into_iter()
             .filter(|item| matches!(item, Fvk::P2pkh(_) | Fvk::Orchard(_)))
+            .map(Uitem::Data)
             .collect();
-        let onekey = Ufvk::try_from_items(items).unwrap().encode(&net);
+        let onekey = Ufvk::try_from_items(revision, items).unwrap().encode(&net);
         UnifiedFullViewingKey::decode(&NET, &onekey).unwrap()
     }
 
     fn taddr(ufvk: &UnifiedFullViewingKey, index: u32) -> TransparentAddress {
-        ufvk.transparent()
+        ufvk.p2pkh()
             .unwrap()
             .derive_external_ivk()
             .unwrap()
@@ -1409,14 +1414,14 @@ mod recipient_tests {
 
     fn transaction(
         input: OutPoint,
-        outputs: Vec<TxOut>,
+        outputs: Vec<TxOut<Zatoshis>>,
         ironwood: Option<orchard::Bundle<OrchardAuthorized, ZatBalance>>,
     ) -> Transaction {
-        let transparent = Bundle {
-            vin: vec![TxIn::from_parts(input, Script::default(), u32::MAX)],
-            vout: outputs,
-            authorization: Authorized,
-        };
+        let transparent = Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(input, Script::default(), u32::MAX)],
+            outputs,
+            Authorized,
+        );
         TransactionData::<zcash_primitives::transaction::Authorized>::from_parts_v6(
             BranchId::Nu6_3,
             0,
@@ -1430,7 +1435,7 @@ mod recipient_tests {
         .unwrap()
     }
 
-    fn pay(address: &TransparentAddress) -> TxOut {
+    fn pay(address: &TransparentAddress) -> TxOut<Zatoshis> {
         TxOut::new(Zatoshis::const_from_u64(20_000), address.script().into())
     }
 
@@ -1526,7 +1531,7 @@ mod recipient_tests {
         wallet.remove(1);
         let (stored, _) = wallet.stored_payment();
         assert_ne!(stored, receive);
-        let (_, rewritten) = unified::Address::decode(&stored).unwrap();
+        let (_, _, rewritten) = unified::Address::decode(&stored).unwrap();
         let mut kinds = rewritten
             .items()
             .iter()
