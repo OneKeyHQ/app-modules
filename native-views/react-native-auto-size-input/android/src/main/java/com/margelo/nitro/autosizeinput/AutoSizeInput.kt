@@ -989,14 +989,16 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     digits = null
   }
 
-  private fun requestKeypadEdit(text: String, paste: Boolean, deletion: Pair<Int, Int>?) {
+  private fun requestKeypadEdit(text: String, paste: Boolean, range: Pair<Int, Int>?) {
     if (isDisposed || isUpdatingFromJS) return
     val input = onKeypadInput ?: return
-    if (deletion != null) {
-      // Do not turn a range deletion into a backspace if selection is unavailable.
-      val select = onKeypadSelection ?: return
+    if (range != null) {
+      // Paste-only consumers replace the full value. A deletion without a
+      // selection listener would instead become an unintended backspace.
+      val select = onKeypadSelection
+      if (select == null && !paste) return
       val value = appliedKeypad?.value ?: return
-      select(value, deletion.first.toDouble(), deletion.second.toDouble())
+      select?.invoke(value, range.first.toDouble(), range.second.toDouble())
     }
     input(text, paste)
   }

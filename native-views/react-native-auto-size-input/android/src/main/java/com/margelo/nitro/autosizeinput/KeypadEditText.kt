@@ -136,7 +136,16 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     // TextView.setText filters against an empty destination, so rejectEdit
     // cannot preserve the current value for a whole-field replacement.
     val value = arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)
-    if (value.isNullOrEmpty()) deleteRange(0, length()) else input(value.toString(), true, null)
+    if (value.isNullOrEmpty()) {
+      deleteRange(0, length())
+    } else {
+      // ACTION_SET_TEXT replaces the entire field, even with a partial selection.
+      input(value.toString(), true, 0 to length())
+      // Until JS accepts the request, the next key still targets the live selection.
+      val start = selectionStart
+      val end = selectionEnd
+      if (start >= 0 && end >= 0) selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
+    }
     return true
   }
 

@@ -137,6 +137,27 @@ class KeypadEditTest {
   }
 
   @Test
+  fun accessibilityPasteTargetsTheWholeFieldWithoutChangingTheLiveSelection() {
+    update("1234")
+    assertTrue(field.requestFocus())
+    var range = 0 to 0
+    val replacements = mutableListOf<String>()
+    input.onKeypadSelection = { _, start, end -> range = start.toInt() to end.toInt() }
+    input.onKeypadInput = { text, paste ->
+      assertTrue(paste)
+      replacements.add(field.text.toString().replaceRange(range.first, range.second, text))
+    }
+    field.setSelection(1, 3)
+    setAccessibleText("7")
+    assertEquals(listOf("7"), replacements)
+    // A rejected replacement must leave the next key targeting the original range.
+    assertEquals(1 to 3, range)
+    assertEquals("1234", field.text.toString())
+    assertEquals(1, field.selectionStart)
+    assertEquals(3, field.selectionEnd)
+  }
+
+  @Test
   fun ordinaryAccessibilityEditStillSetsText() {
     setAccessibleText("123")
     assertEquals("123", field.text.toString())
