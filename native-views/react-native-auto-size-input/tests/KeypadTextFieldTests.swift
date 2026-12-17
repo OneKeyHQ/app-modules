@@ -4,6 +4,19 @@ import XCTest
 
 @MainActor
 final class KeypadTextFieldTests: XCTestCase {
+  func testSameValueCommitReportsTheAppliedCaret() throws {
+    let field = KeypadTextField()
+    field.text = "1234"
+    var ranges: [NSRange] = []
+    field.applyKeypadCaret(9) { value, start, end in
+      XCTAssertEqual(value, "1234")
+      ranges.append(NSRange(location: Int(start), length: Int(end - start)))
+    }
+    XCTAssertEqual(ranges, [NSRange(location: 4, length: 0)])
+    let live = try XCTUnwrap(field.selectedTextRange)
+    XCTAssertEqual(field.offset(from: field.beginningOfDocument, to: live.start), 4)
+  }
+
   func testDeletionReportsUIKitRangeBeforeRequestingAnEdit() throws {
     let field = KeypadTextField()
     field.text = "1234"

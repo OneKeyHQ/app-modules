@@ -327,10 +327,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       singleLineInput.text = next.value
       performLayout()
     }
-    let offset = keypadOffset(next.caret, length: next.value.utf16.count)
-    if let position = singleLineInput.position(from: singleLineInput.beginningOfDocument, offset: offset) {
-      singleLineInput.selectedTextRange = singleLineInput.textRange(from: position, to: position)
-    }
+    singleLineInput.applyKeypadCaret(next.caret, onSelection: old?.value == next.value ? onKeypadSelection : nil)
     if let before, let change { singleLineInput.animateDigits(from: before, change: change, sides: sides) }
   }
 

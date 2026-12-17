@@ -1049,7 +1049,12 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
         inputView.applyAcceptedText(state.value)
       }
       if (previous?.value != state.value) recalculateFontSize()
-      inputView.setSelection(keypadOffset(state.caret, inputView.length()))
+      val offset = keypadOffset(state.caret, inputView.length())
+      inputView.setSelection(offset)
+      // A same-value commit supersedes the live range restored after a request.
+      if (previous?.value == state.value) {
+        onKeypadSelection?.invoke(state.value, offset.toDouble(), offset.toDouble())
+      }
       if (change != null && before != null) {
         // setText invalidates the EditText layout. Auto-width already measured
         // the new text in applyFontSize, but the default width would wait a frame.

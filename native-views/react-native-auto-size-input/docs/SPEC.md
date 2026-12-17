@@ -18,7 +18,9 @@ text, precision, validation and paste policy. The view knows no asset or currenc
 - `keypadState: {value, caret, revision, animated}` supplies the accepted string
   and collapsed UTF-16 offset together. The caller increments revision for a new
   edit that preserves the string. A repeated value, revision and caret leaves a
-  user selection alone. Clamp offsets to the string and default invalid offsets
+  user selection alone. When a new revision or caret preserves the value,
+  report the applied collapsed caret so a temporary range from a request
+  cannot outlive acceptance. Clamp offsets to the string and default invalid offsets
   to the end. An empty value displays the placeholder.
 - The field gains focus on entry and suppresses the software keyboard.
   A single tap within an iOS keypad field places the caret at the nearest

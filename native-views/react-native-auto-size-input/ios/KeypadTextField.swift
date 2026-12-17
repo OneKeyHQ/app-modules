@@ -106,6 +106,14 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     }
   }
 
+  func applyKeypadCaret(_ caret: Double, onSelection: ((String, Double, Double) -> Void)?) {
+    guard let value = text else { return }
+    let offset = keypadOffset(caret, length: value.utf16.count)
+    guard let position = position(from: beginningOfDocument, offset: offset) else { return }
+    selectedTextRange = textRange(from: position, to: position)
+    onSelection?(value, Double(offset), Double(offset))
+  }
+
   func shouldChangeKeypadText(in range: NSRange, replacement string: String,
                               onSelection: ((String, Double, Double) -> Void)?) -> Bool {
     guard let input = keypadInput else { return true }

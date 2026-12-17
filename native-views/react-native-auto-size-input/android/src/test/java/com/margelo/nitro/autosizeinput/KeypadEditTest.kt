@@ -158,6 +158,25 @@ class KeypadEditTest {
   }
 
   @Test
+  fun acceptingTheSameAmountPublishesTheCommittedCaret() {
+    update("1234")
+    assertTrue(field.requestFocus())
+    val ranges = mutableListOf<Pair<Int, Int>>()
+    input.onKeypadSelection = { _, start, end -> ranges.add(start.toInt() to end.toInt()) }
+    input.onKeypadInput = { _, _ -> }
+    field.setSelection(1, 3)
+    setAccessibleText("1234")
+    assertEquals(1 to 3, ranges.last())
+    input.keypadState = KeypadState("1234", 4.0, 1.0, false)
+    input.afterUpdate()
+    assertEquals(4 to 4, ranges.last())
+    assertEquals(4, field.selectionStart)
+    ranges.clear()
+    input.afterUpdate()
+    assertTrue(ranges.isEmpty())
+  }
+
+  @Test
   fun ordinaryAccessibilityEditStillSetsText() {
     setAccessibleText("123")
     assertEquals("123", field.text.toString())
