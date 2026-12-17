@@ -232,7 +232,8 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
   }
 
   @objc private func advanceDigits(_ link: CADisplayLink) {
-    let now = link.timestamp * 1000
+    // Sample the upcoming presentation, as AnimatedAmountText does on iOS.
+    let now = link.targetTimestamp * 1000
     guard now - started < DigitMotion.duration else { return cancelDigits() }
     drawDigits(at: now)
   }

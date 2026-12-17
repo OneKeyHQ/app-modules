@@ -47,6 +47,9 @@ Fade removed digits down from opacity one at their last X. Keep earlier
 exits running for their own 200 ms, retaining the most recent 128 at most.
 Retarget only changed horizontal destinations, starting from the current
 position. Use the same curve for horizontal motion, opacity and translation.
+On iOS, sample each frame at the display link's target presentation time,
+matching the reference scheduler. The previous refresh time would delay
+the motion by one frame.
 For single-line auto-width keypad mode, measure individual glyphs at maximum
 size and floor the proportional fit after reserving gaps and two logical
 units. Keep within the configured limits. Use the actual field layout for
