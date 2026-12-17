@@ -4,6 +4,18 @@ import XCTest
 
 @MainActor
 final class KeypadTextFieldTests: XCTestCase {
+  func testDisplayOnlyKeypadIgnoresEditsAndKeepsItsText() {
+    let field = KeypadTextField()
+    field.isEnabled = false
+    field.text = "12"
+    field.keypadInput = { _, _ in XCTFail("A display cannot request edits") }
+    field.setKeypadMode(true)
+    XCTAssertFalse(field.shouldChangeKeypadText(
+      in: NSRange(location: 2, length: 0), replacement: "3", onSelection: nil))
+    XCTAssertEqual(field.text, "12")
+    XCTAssertFalse(field.isFirstResponder)
+  }
+
   func testSameValueCommitReportsTheAppliedCaret() throws {
     let field = KeypadTextField()
     field.text = "1234"

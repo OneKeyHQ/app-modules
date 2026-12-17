@@ -92,7 +92,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     if enabled {
       inputAssistantItem.leadingBarButtonGroups = []
       inputAssistantItem.trailingBarButtonGroups = []
-      if window != nil { becomeFirstResponder() }
+      if isEnabled && window != nil { becomeFirstResponder() }
     }
     if isFirstResponder { reloadInputViews() }
   }
@@ -101,7 +101,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     super.didMoveToWindow()
     if window == nil {
       cancelDigits()
-    } else if keypadInput != nil {
+    } else if isEnabled && keypadInput != nil {
       becomeFirstResponder()
     }
   }
@@ -117,6 +117,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
   func shouldChangeKeypadText(in range: NSRange, replacement string: String,
                               onSelection: ((String, Double, Double) -> Void)?) -> Bool {
     guard let input = keypadInput else { return true }
+    guard isEnabled else { return false }
     if string.isEmpty {
       // The live caret alone cannot distinguish Backspace from forward Delete.
       guard let onSelection, let value = text, range.length > 0,
@@ -139,6 +140,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
 
   override func paste(_ sender: Any?) {
     guard let input = keypadInput else { return super.paste(sender) }
+    guard isEnabled else { return }
     if let text = UIPasteboard.general.string { input(text, true) }
   }
 

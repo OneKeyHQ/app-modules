@@ -126,6 +126,8 @@ Use `onKeypadSelection` to remember the range for the next edit. Replaying a
 selection as a new revision would collapse it while a handle is moving.
 `onKeypadInput` sends hardware input and paste requests to the same validator
 as the custom keys. The component keeps the system keyboard hidden.
+For an animated display with no focus or external input, use `editable={false}`
+with `keypadState`. Mount a separate view for the interactive keypad.
 
 ## Caveats
 

@@ -235,7 +235,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     set(value) {
       if (isDisposed) return
       field = value
-      val isEditable = value != false || appliedKeypad != null
+      val isEditable = value != false
       inputView.isFocusable = isEditable
       inputView.isFocusableInTouchMode = isEditable
       inputView.isCursorVisible = isEditable
@@ -437,7 +437,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
 
     // Make the whole composed area (prefix + input + suffix) tappable for focus.
     val focusFromContainer = View.OnClickListener {
-      if (isDisposed || (editable == false && appliedKeypad == null)) return@OnClickListener
+      if (isDisposed || editable == false) return@OnClickListener
       requestInputFocus()
     }
     view.isClickable = true
@@ -990,7 +990,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
   }
 
   private fun requestKeypadEdit(text: String, paste: Boolean, range: Pair<Int, Int>?) {
-    if (isDisposed || isUpdatingFromJS) return
+    if (isDisposed || isUpdatingFromJS || editable == false) return
     val input = onKeypadInput ?: return
     if (range != null) {
       // Paste-only consumers replace the full value. A deletion without a
@@ -1012,10 +1012,6 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     }
     inputView.externalInput = if (enabled) ::requestKeypadEdit else null
     inputView.cancelTransition = if (enabled) ::cancelDigits else null
-    val focusable = enabled || editable != false
-    inputView.isFocusable = focusable
-    inputView.isFocusableInTouchMode = focusable
-    inputView.isCursorVisible = focusable
     inputView.setKeypadMode(enabled)
   }
 

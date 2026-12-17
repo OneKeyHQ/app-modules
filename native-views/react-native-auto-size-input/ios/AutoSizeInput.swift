@@ -192,7 +192,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   var editable: Bool? {
     didSet {
       let isEditable = editable ?? true
-      singleLineInput.isEnabled = isEditable || appliedKeypad != nil
+      singleLineInput.isEnabled = isEditable
       multiLineInput.isEditable = isEditable
     }
   }
@@ -318,7 +318,6 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       return
     }
     if old == nil {
-      singleLineInput.isEnabled = true
       singleLineInput.keypadInput = { [weak self] text, paste in self?.onKeypadInput?(text, paste) }
       singleLineInput.setKeypadMode(true)
       view.setNeedsLayout()
@@ -718,7 +717,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   }
 
   @objc private func handleContainerTap() {
-    guard editable != false || appliedKeypad != nil else { return }
+    guard editable != false else { return }
     if multiline == true {
       _ = multiLineInput.becomeFirstResponder()
     } else {

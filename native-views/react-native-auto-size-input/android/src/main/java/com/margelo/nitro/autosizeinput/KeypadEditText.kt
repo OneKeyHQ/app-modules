@@ -83,12 +83,12 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     showSoftInputOnFocus = !enabled
     filters = if (enabled) arrayOf(rejectEdit) else emptyArray()
     refocus = false
-    if (enabled && isAttachedToWindow) requestFocus()
+    if (enabled && isFocusable && isAttachedToWindow) requestFocus()
   }
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
-    if (externalInput != null) requestFocus()
+    if (externalInput != null && isFocusable) requestFocus()
   }
 
   override fun onDetachedFromWindow() {
@@ -134,7 +134,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     if (externalInput == null || action != AccessibilityNodeInfo.ACTION_SET_TEXT) {
       return super.performAccessibilityAction(action, arguments)
     }
-    if (!isEnabled) return false
+    if (!isEnabled || !isFocusable) return false
     // TextView.setText filters against an empty destination, so rejectEdit
     // cannot preserve the current value for a whole-field replacement.
     val value = arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)
@@ -162,6 +162,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
 
   override fun onTextContextMenuItem(id: Int): Boolean {
     val input = externalInput ?: return super.onTextContextMenuItem(id)
+    if (!isFocusable) return false
     when (id) {
       android.R.id.paste, android.R.id.pasteAsPlainText -> {
         val clipboard = context.getSystemService(ClipboardManager::class.java)

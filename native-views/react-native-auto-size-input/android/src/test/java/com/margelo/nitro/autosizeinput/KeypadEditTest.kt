@@ -60,6 +60,22 @@ class KeypadEditTest {
   }
 
   @Test
+  fun displayOnlyKeypadKeepsRenderingWithoutFocusOrExternalEdits() {
+    input.editable = false
+    var requests = 0
+    input.onKeypadInput = { _, _ -> requests++ }
+    update("12")
+    input.view.performClick()
+    assertTrue(!field.requestFocus())
+    assertTrue(!field.isCursorVisible)
+    field.onKeyDown(KeyEvent.KEYCODE_3, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_3))
+    assertEquals(0, requests)
+    update("123")
+    assertEquals("123", field.text.toString())
+    assertTrue(!field.isFocused)
+  }
+
+  @Test
   fun cutRequestsDeletionOfTheOriginalRangeWithoutEditingTheField() {
     update("1234")
     input.view.layout(0, 0, 600, 120)
