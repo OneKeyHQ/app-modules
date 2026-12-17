@@ -1,0 +1,89 @@
+import UIKit
+import XCTest
+@testable import AutoSizeInput
+
+@MainActor
+final class KeypadTextFieldTests: XCTestCase {
+  func testOverlayStartsAtGlyphOriginsRatherThanCaretEdges() throws {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
+    let field = KeypadTextField(frame: CGRect(x: 30, y: 80, width: 320, height: 64))
+    window.addSubview(field)
+    field.font = .systemFont(ofSize: 52)
+    field.textAlignment = .left
+    field.setKeypadMode(true)
+    field.text = "123.24"
+    let digits = try XCTUnwrap(field.captureDigits(sides: []))
+    let font = try XCTUnwrap(field.font)
+    var origin = field.frame.minX
+    XCTAssertEqual(digits.active.count, 6)
+    for (glyph, char) in zip(digits.active, "123.24") {
+      XCTAssertEqual(glyph.motion.target, Double(origin), accuracy: 0.001)
+      origin += (String(char) as NSString).size(withAttributes: [.font: font]).width
+    }
+  }
+
+  func testScaledAdvancesPreserveSelectionAndUseMaximumSizePixelRounding() throws {
+    let field = KeypadTextField(frame: CGRect(x: 0, y: 0, width: 320, height: 64))
+    let maximum = UIFont.systemFont(ofSize: 56)
+    let metrics = KeypadMetrics(maximum: maximum, scale: 3)
+    field.metrics = metrics
+    field.font = maximum.withSize(37)
+    field.setKeypadMode(true)
+    field.text = "0.5029"
+    let start = try XCTUnwrap(field.position(from: field.beginningOfDocument, offset: 2))
+    let end = try XCTUnwrap(field.position(from: field.beginningOfDocument, offset: 4))
+    field.selectedTextRange = field.textRange(from: start, to: end)
+    field.alignAdvances()
+    field.alignAdvances()
+    let range = try XCTUnwrap(field.selectedTextRange)
+    XCTAssertEqual(field.text(in: range), "50")
+    let line = CTLineCreateWithAttributedString(try XCTUnwrap(field.attributedText))
+    var x: CGFloat = 0
+    for (index, char) in "0.5029".enumerated() {
+      // Core Text can split a pair's spacing across both neighbors. Bound
+      // each rendered insertion point to half a physical pixel.
+      XCTAssertEqual(CTLineGetOffsetForStringIndex(line, index, nil), x, accuracy: 0.5 / metrics.scale)
+      let width = (String(char) as NSString).size(withAttributes: [.font: maximum]).width
+      x += ceil((width + 0.001) * 3) / 3 * 37 / 56
+    }
+    XCTAssertEqual(metrics.width("0.5029", at: 37), x, accuracy: 0.001)
+  }
+
+  func testInterruptionPreservesMovingDigitsAndRestoresTheFieldOnDetach() throws {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
+    let field = KeypadTextField(frame: CGRect(x: 30, y: 80, width: 320, height: 64))
+    window.addSubview(field)
+    field.setKeypadMode(true)
+    field.textColor = .blue
+    field.text = "12"
+    let before = try XCTUnwrap(field.captureDigits(sides: []))
+    field.text = "182"
+    let insert = try XCTUnwrap(DigitTransition.between("12", "182"))
+    field.animateDigits(from: before, change: insert, sides: [])
+    let moving = try XCTUnwrap(field.captureDigits(sides: []))
+    XCTAssertEqual(moving.active.count, 3)
+    XCTAssertEqual(moving.active[1].label.alpha, 0)
+    XCTAssertEqual(moving.active[2].label.alpha, 1)
+    XCTAssertEqual(field.textColor, .clear)
+    field.cancelDigits()
+    field.text = "12"
+    let delete = try XCTUnwrap(DigitTransition.between("182", "12"))
+    field.animateDigits(from: moving, change: delete, sides: [])
+    let after = try XCTUnwrap(field.captureDigits(sides: []))
+    XCTAssertEqual(after.leaving.map { $0.label.text }, ["8"])
+    XCTAssertEqual(after.active.map { $0.label.text }, ["1", "2"])
+    field.removeFromSuperview()
+    XCTAssertEqual(field.textColor, .blue)
+    XCTAssertTrue(window.subviews.isEmpty)
+  }
+
+  func testKeypadSuppressesKeyboardUntilDisabled() {
+    let field = KeypadTextField()
+    field.setKeypadMode(true)
+    XCTAssertEqual(field.inputView?.bounds.height, 0)
+    XCTAssertTrue(field.inputAssistantItem.leadingBarButtonGroups.isEmpty)
+    XCTAssertTrue(field.inputAssistantItem.trailingBarButtonGroups.isEmpty)
+    field.setKeypadMode(false)
+    XCTAssertNil(field.inputView)
+  }
+}

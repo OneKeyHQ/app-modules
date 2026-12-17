@@ -6,13 +6,14 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   // MARK: - Subviews
   private let prefixLabel = UILabel()
   private let suffixLabel = UILabel()
-  private let singleLineInput = UITextField()
+  private let singleLineInput = KeypadTextField()
   private let multiLineInput = UITextView()
 
   // MARK: - State
   private var isUpdatingFromJS = false
   private var isRecalculating = false
   private var currentFontSize: CGFloat = 48
+  private var hasAppliedFont = false
   private var inputDelegate: InputDelegate?
   private var containerTapGesture: UITapGestureRecognizer?
 
@@ -139,6 +140,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   var textColor: String? {
     didSet {
       let color = colorFromHex(textColor) ?? .label
+      singleLineInput.cancelDigits()
       singleLineInput.textColor = color
       multiLineInput.textColor = color
       // Update prefix/suffix if they don't have custom colors
@@ -190,7 +192,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   var editable: Bool? {
     didSet {
       let isEditable = editable ?? true
-      singleLineInput.isEnabled = isEditable
+      singleLineInput.isEnabled = isEditable || appliedKeypad != nil
       multiLineInput.isEditable = isEditable
     }
   }
@@ -279,6 +281,72 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
     }
   }
 
+  var keypadState: KeypadState?
+  var onKeypadSelection: ((String, Double, Double) -> Void)?
+  var onKeypadInput: ((String, Bool) -> Void)?
+  private var appliedKeypad: KeypadState?
+
+  func afterUpdate() {
+    let next = multiline == true ? nil : keypadState
+    let old = appliedKeypad
+    guard old?.revision != next?.revision || old?.value != next?.value ||
+          old?.caret != next?.caret else {
+      if next?.animated != true { singleLineInput.cancelDigits() }
+      appliedKeypad = next
+      return
+    }
+
+    let change: DigitTransition?
+    if let old, let next, old.animated, next.animated {
+      change = DigitTransition.between(
+        DigitTransition.displayText(old.value, placeholder: placeholder),
+        DigitTransition.displayText(next.value, placeholder: placeholder)
+      )
+    } else {
+      change = nil
+    }
+    let sides = [prefixLabel, suffixLabel]
+    let before = change == nil ? nil : singleLineInput.captureDigits(sides: sides)
+    singleLineInput.cancelDigits()
+    isUpdatingFromJS = true
+    defer { isUpdatingFromJS = false }
+    appliedKeypad = next
+    guard let next else {
+      singleLineInput.keypadInput = nil
+      singleLineInput.setKeypadMode(false)
+      singleLineInput.isEnabled = editable ?? true
+      return
+    }
+    if old == nil {
+      singleLineInput.isEnabled = true
+      singleLineInput.keypadInput = { [weak self] text, paste in self?.onKeypadInput?(text, paste) }
+      singleLineInput.setKeypadMode(true)
+      view.setNeedsLayout()
+    }
+    if singleLineInput.text != next.value {
+      singleLineInput.text = next.value
+      performLayout()
+    }
+    let offset = keypadOffset(next.caret, length: next.value.utf16.count)
+    if let position = singleLineInput.position(from: singleLineInput.beginningOfDocument, offset: offset) {
+      singleLineInput.selectedTextRange = singleLineInput.textRange(from: position, to: position)
+    }
+    if let before, let change { singleLineInput.animateDigits(from: before, change: change, sides: sides) }
+  }
+
+  func onDropView() {
+    singleLineInput.cancelDigits()
+    singleLineInput.keypadInput = nil
+  }
+
+  fileprivate func reportSelection(_ field: UITextField) {
+    guard !isUpdatingFromJS, let current = appliedKeypad, field.text == current.value,
+          let range = field.selectedTextRange else { return }
+    let start = field.offset(from: field.beginningOfDocument, to: range.start)
+    let end = field.offset(from: field.beginningOfDocument, to: range.end)
+    onKeypadSelection?(current.value, Double(start), Double(end))
+  }
+
   var onChangeText: ((String) -> Void)?
   var onFocus: (() -> Void)?
   var onBlur: (() -> Void)?
@@ -350,22 +418,25 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
     let bounds = view.bounds
     guard bounds.width > 0 && bounds.height > 0 else { return }
 
+    singleLineInput.cancelDigitsIfResized(to: bounds.size)
     // First, calculate font size (this updates prefix/suffix fonts too)
     recalculateFontSize()
 
+    let metrics = singleLineInput.metrics
+    if metrics != nil { singleLineInput.alignAdvances() }
     // Now measure prefix/suffix with the correct font applied
     let prefixW: CGFloat
     if prefixLabel.isHidden {
       prefixW = 0
     } else {
-      prefixW = prefixLabel.sizeThatFits(bounds.size).width
+      prefixW = metrics?.width(prefix ?? "", at: currentFontSize) ?? prefixLabel.sizeThatFits(bounds.size).width
     }
 
     let suffixW: CGFloat
     if suffixLabel.isHidden {
       suffixW = 0
     } else {
-      suffixW = suffixLabel.sizeThatFits(bounds.size).width
+      suffixW = metrics?.width(suffix ?? "", at: currentFontSize) ?? suffixLabel.sizeThatFits(bounds.size).width
     }
 
     let prefixGap = prefixLabel.isHidden ? 0 : CGFloat(prefixMarginRight ?? 0)
@@ -381,9 +452,9 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
     if isContentAutoWidthEnabled {
       let typedText = singleLineInput.text ?? ""
       let displayText = typedText.isEmpty ? (placeholder ?? "") : typedText
-      let minInputWidth: CGFloat = 24
+      let minInputWidth: CGFloat = keypadState == nil ? 24 : 1
       let desiredInputWidth = max(
-        measuredSingleLineTextWidth(displayText, font: singleLineInput.font) + contentAutoWidthPadding(),
+        measuredSingleLineTextWidth(displayText, font: singleLineInput.font) + (keypadState == nil ? contentAutoWidthPadding() : 0),
         minInputWidth
       )
       inputW = min(desiredInputWidth, maxInputWidth)
@@ -391,6 +462,9 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       inputW = maxInputWidth
     }
 
+    // UIKit scrolls a tight field by the caret width when editing at the end.
+    // Keep that space out of both the centered group and the suffix gap.
+    let caretSpace: CGFloat = metrics != nil && singleLineInput.textAlignment == .left ? 2 : 0
     let groupWidth = prefixSegment + inputW + suffixSegment
     let groupStartX = isContentCenteredEnabled
       ? max((bounds.width - groupWidth) / 2, 0)
@@ -399,11 +473,17 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
     let inputX = prefixX + prefixSegment
     let suffixX = inputX + inputW + (suffixLabel.isHidden ? 0 : suffixGap)
 
-    prefixLabel.frame = CGRect(x: prefixX, y: 0, width: prefixW, height: bounds.height)
-    suffixLabel.frame = CGRect(x: suffixX, y: 0, width: suffixW, height: bounds.height)
+    // Setting frame on a translated label would incorporate its current
+    // animation offset into the destination on a subsequent layout pass.
+    func place(_ label: UILabel, at x: CGFloat, width: CGFloat) {
+      label.bounds = CGRect(x: 0, y: 0, width: width, height: bounds.height)
+      label.center = CGPoint(x: x + width / 2, y: bounds.midY)
+    }
+    place(prefixLabel, at: prefixX, width: prefixW)
+    place(suffixLabel, at: suffixX, width: suffixW)
 
     let activeInput: UIView = (multiline == true) ? multiLineInput : singleLineInput
-    activeInput.frame = CGRect(x: inputX, y: 0, width: inputW, height: bounds.height)
+    activeInput.frame = CGRect(x: inputX, y: 0, width: inputW + caretSpace, height: bounds.height)
   }
 
   private func updateInputMode() {
@@ -442,6 +522,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       inputText = singleLineInput.text ?? ""
     }
 
+    singleLineInput.metrics = nil
     // If no text, use max font size
     let displayText = inputText.isEmpty ? (placeholder ?? "") : inputText
     let fullText = prefixText + displayText + suffixText
@@ -457,7 +538,13 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
     let availableWidth = bounds.width - totalGap
 
     let optimalSize: CGFloat
-    if multiline == true {
+    if keypadState != nil, contentAutoWidth == true, multiline != true {
+      let metrics = KeypadMetrics(maximum: makeFont(size: maxSize), scale: max(view.traitCollection.displayScale, 1))
+      singleLineInput.metrics = metrics
+      let natural = metrics.width(fullText, at: maxSize)
+      let fit = floor(maxSize * max(availableWidth - 2, 0) / max(natural, 1))
+      optimalSize = max(minSize, min(maxSize, fit))
+    } else if multiline == true {
       let maxLines = Int(maxNumberOfLines ?? 1)
       optimalSize = findOptimalFontSizeMultiline(
         fullText: fullText,
@@ -537,7 +624,8 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   }
 
   private func applyFontSize(_ size: CGFloat) {
-    guard abs(currentFontSize - size) > 0.25 else { return }
+    guard !hasAppliedFont || abs(currentFontSize - size) > 0.25 else { return }
+    hasAppliedFont = true
     currentFontSize = size
     let font = makeFont(size: size)
     singleLineInput.font = font
@@ -633,7 +721,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   }
 
   @objc private func handleContainerTap() {
-    guard editable != false else { return }
+    guard editable != false || appliedKeypad != nil else { return }
     if multiline == true {
       _ = multiLineInput.becomeFirstResponder()
     } else {
@@ -685,6 +773,9 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   private func measuredSingleLineTextWidth(_ text: String, font: UIFont?) -> CGFloat {
     guard !text.isEmpty else { return 0 }
     let effectiveFont = font ?? makeFont(size: currentFontSize)
+    if let metrics = singleLineInput.metrics {
+      return metrics.width(text, at: effectiveFont.pointSize)
+    }
     return (text as NSString).size(withAttributes: [.font: effectiveFont]).width
   }
 
@@ -767,6 +858,17 @@ private class InputDelegate: NSObject, UITextFieldDelegate, UITextViewDelegate {
 
   @objc func textFieldDidChange(_ textField: UITextField) {
     owner?.handleTextFieldChange(textField)
+  }
+
+  func textFieldDidChangeSelection(_ textField: UITextField) {
+    owner?.reportSelection(textField)
+  }
+
+  func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange,
+                 replacementString string: String) -> Bool {
+    guard let input = (textField as? KeypadTextField)?.keypadInput else { return true }
+    input(string, string.utf16.count > 1)
+    return false
   }
 
   func textFieldDidBeginEditing(_ textField: UITextField) {

@@ -115,6 +115,18 @@ interface and [`src/index.tsx`](src/index.tsx) for the exported component.
 | Prefix/suffix, width modes | ✅ | ✅ | — |
 | `focus()` / `blur()` | ✅ | ✅ | — |
 
+## Custom keypad
+
+Mount a separate single-line view for a custom keypad. Keep the amount in
+`keypadState.value`, update `caret` and increment `revision` together for each
+accepted edit. Set `animated` for typed changes and clear it for instant updates.
+The first state with `animated` enabled establishes the starting text. Subsequent
+changes animate independently for 200 ms per character.
+Use `onKeypadSelection` to remember the range for the next edit. Replaying a
+selection as a new revision would collapse it while a handle is moving.
+`onKeypadInput` sends hardware input and paste requests to the same validator
+as the custom keys. The component keeps the system keyboard hidden.
+
 ## Caveats
 
 > [!IMPORTANT]
@@ -129,6 +141,7 @@ interface and [`src/index.tsx`](src/index.tsx) for the exported component.
 
 ## References
 
+- [Native behavior and keypad contract](docs/SPEC.md)
 - [Public interface](src/AutoSizeInput.nitro.ts)
 - [Example page](../../example/react-native/pages/AutoSizeInputTestPage.tsx)
 - [Changelog](../../CHANGELOG.md)

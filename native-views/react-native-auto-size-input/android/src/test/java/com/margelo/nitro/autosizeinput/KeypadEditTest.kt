@@ -1,0 +1,201 @@
+package com.margelo.nitro.autosizeinput
+
+import android.app.Activity
+import android.content.ClipboardManager
+import android.graphics.Color
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.textclassifier.TextClassifier
+import android.widget.EditText
+import com.facebook.react.bridge.BridgeReactContext
+import com.facebook.react.internal.featureflags.ReactNativeFeatureFlags
+import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
+import com.facebook.react.uimanager.ThemedReactContext
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class KeypadEditTest {
+  private val controller = Robolectric.buildActivity(Activity::class.java)
+  private lateinit var input: HybridAutoSizeInput
+  private lateinit var field: EditText
+
+  @Before
+  fun setUp() {
+    ReactNativeFeatureFlagsForTests.setUp()
+    val activity = controller.setup().visible().get()
+    val context = ThemedReactContext(BridgeReactContext(activity.application), activity, "test", 1)
+    input = HybridAutoSizeInput(context)
+    activity.setContentView(input.view)
+    field = (input.view as ViewGroup).getChildAt(1) as EditText
+    field.setTextColor(Color.BLACK)
+  }
+
+  @After
+  fun tearDown() {
+    controller.pause().stop().destroy()
+    ReactNativeFeatureFlags.dangerouslyReset()
+  }
+
+  private fun assertClipboardText(expected: String) {
+    val clipboard = requireNotNull(field.context.getSystemService(ClipboardManager::class.java))
+    val clip = requireNotNull(clipboard.primaryClip)
+    assertEquals(expected, clip.getItemAt(0).text.toString())
+  }
+
+  private fun update(value: String, animated: Boolean = true) {
+    input.keypadState = KeypadState(value, value.length.toDouble(), 0.0, animated)
+    input.afterUpdate()
+  }
+
+  @Test
+  fun cutRequestsDeletionOfTheOriginalRangeWithoutEditingTheField() {
+    update("1234")
+    input.view.layout(0, 0, 600, 120)
+    assertTrue(field.requestFocus())
+    var selection = 0 to 0
+    val deletions = mutableListOf<Pair<Int, Int>>()
+    input.onKeypadSelection = { _, start, end -> selection = start.toInt() to end.toInt() }
+    input.onKeypadInput = { text, paste -> if (text.isEmpty() && !paste) deletions.add(selection) }
+    // Start the selection toolbar as well as selecting text. Copy closes it.
+    field.setTextClassifier(TextClassifier.NO_OP)
+    val range = Bundle().apply {
+      putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 1)
+      putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, 3)
+    }
+    assertTrue(field.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, range))
+    assertEquals(1 to 3, selection)
+    assertTrue(field.onTextContextMenuItem(android.R.id.cut))
+    assertClipboardText("23")
+    assertEquals(listOf(1 to 3), deletions)
+    assertEquals("1234", field.text.toString())
+    assertEquals(1 to 3, field.selectionStart to field.selectionEnd)
+    val (start, end) = deletions.single()
+    update(field.text.toString().removeRange(start, end), animated = false)
+    assertEquals("14", field.text.toString())
+  }
+
+  @Test
+  fun cutIgnoresACaretAndCopiesReversedSelectionsInTextOrder() {
+    update("1234")
+    var deletions = 0
+    var range = 0 to 0
+    input.onKeypadSelection = { _, start, end -> range = start.toInt() to end.toInt() }
+    input.onKeypadInput = { _, _ -> deletions++ }
+    field.onTextContextMenuItem(android.R.id.cut)
+    assertEquals(0, deletions)
+    field.setSelection(3, 1)
+    field.onTextContextMenuItem(android.R.id.cut)
+    assertClipboardText("23")
+    assertEquals(1, deletions)
+    assertEquals(1 to 3, range)
+  }
+
+  @Test
+  fun defaultWidthStartsAnOverlayAfterReplacingText() = checkOverlay()
+
+  @Test
+  fun autoWidthStillStartsAnOverlayAfterReplacingText() {
+    input.contentAutoWidth = true
+    checkOverlay()
+  }
+
+  private fun setAccessibleText(value: String) {
+    val args = Bundle().apply {
+      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+    }
+    assertTrue(field.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
+  }
+
+  @Test
+  fun accessibilityReplacementWaitsForAcceptance() {
+    update("1234")
+    field.setSelection(2)
+    val edits = mutableListOf<Pair<String, Boolean>>()
+    val ordinary = mutableListOf<String>()
+    input.onKeypadInput = { text, paste -> edits.add(text to paste) }
+    input.onChangeText = { ordinary.add(it) }
+    setAccessibleText("invalid")
+    assertEquals("1234", field.text.toString())
+    assertEquals(2, field.selectionStart)
+    setAccessibleText("7")
+    assertEquals(listOf("invalid" to true, "7" to true), edits)
+    update("7")
+    assertEquals("7", field.text.toString())
+    assertTrue(ordinary.isEmpty())
+  }
+
+  @Test
+  fun ordinaryAccessibilityEditStillSetsText() {
+    setAccessibleText("123")
+    assertEquals("123", field.text.toString())
+  }
+
+  @Test
+  fun forwardDeleteAndAccessibilityClearTargetTheRightRanges() {
+    update("1234")
+    assertTrue(field.requestFocus())
+    var range = 0 to 0
+    val deletions = mutableListOf<Pair<Int, Int>>()
+    input.onKeypadSelection = { _, start, end -> range = start.toInt() to end.toInt() }
+    input.onKeypadInput = { text, paste -> if (text.isEmpty() && !paste) deletions.add(range) }
+    val key = KeyEvent.KEYCODE_FORWARD_DEL
+    fun delete() = field.onKeyDown(key, KeyEvent(KeyEvent.ACTION_DOWN, key))
+    field.setSelection(2)
+    delete()
+    field.setSelection(1, 3)
+    delete()
+    field.setSelection(4)
+    delete()
+    setAccessibleText("")
+    assertEquals(listOf(2 to 3, 1 to 3, 0 to 4), deletions)
+    assertEquals("1234", field.text.toString())
+  }
+
+  @Test
+  fun missingSelectionListenerCannotTurnAClearIntoBackspace() {
+    update("1234")
+    val requests = mutableListOf<String>()
+    input.onKeypadInput = { text, _ -> requests.add(text) }
+    setAccessibleText("")
+    assertTrue(requests.isEmpty())
+    assertEquals("1234", field.text.toString())
+  }
+
+  @Test
+  @GraphicsMode(GraphicsMode.Mode.NATIVE)
+  fun shortAmountFitsTheHeightEvenWithWidthToSpare() {
+    input.contentAutoWidth = true
+    input.fontSize = 64.0
+    input.minFontSize = 10.0
+    input.view.layout(0, 0, 600, 32)
+    update("1.2")
+    assertTrue("Line height ${field.lineHeight}", field.lineHeight <= 32)
+    val density = field.resources.displayMetrics.density
+    assertTrue(field.textSize >= 10 * density)
+    input.view.layout(0, 0, 600, 180)
+    update("1.3")
+    assertEquals(64 * density, field.textSize, 0.01f)
+  }
+
+  private fun checkOverlay() {
+    update("12")
+    input.view.layout(0, 0, 600, 120)
+    assertEquals(Color.BLACK, field.currentTextColor)
+    update("123")
+    assertEquals(Color.TRANSPARENT, field.currentTextColor)
+    update("123", animated = false)
+    assertEquals(Color.BLACK, field.currentTextColor)
+  }
+}
