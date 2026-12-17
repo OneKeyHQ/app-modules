@@ -95,6 +95,10 @@ android {
     }
   }
 
+  testOptions {
+    unitTests.includeAndroidResources = true
+  }
+
   lintOptions {
     disable "GradleCompatible"
   }
@@ -126,4 +130,5 @@ dependencies {
   implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
   implementation project(":react-native-nitro-modules")
   testImplementation "junit:junit:4.13.2"
+  testImplementation "org.robolectric:robolectric:4.17"
 }

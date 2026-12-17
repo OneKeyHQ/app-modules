@@ -1030,6 +1030,9 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
       if (previous?.value != state.value) recalculateFontSize()
       inputView.setSelection(keypadOffset(state.caret, inputView.length()))
       if (change != null && before != null) {
+        // setText invalidates the EditText layout. Auto-width already measured
+        // the new text in applyFontSize, but the default width would wait a frame.
+        if (!keypadAutoWidth) performLayout(view.width, view.height)
         val after = DigitLayout.capture(inputView, prefixView, suffixView) ?: return
         digits = DigitOverlay(
           view as ViewGroup, inputView, prefixView, suffixView, before, after, change

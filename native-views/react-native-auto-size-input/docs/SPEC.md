@@ -27,6 +27,9 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   `onKeypadInput(text, paste)` reports external edits for acceptance by the
   caller. Empty text denotes deletion. A paste can be one digit. A rejected key
   leaves the displayed value unchanged. Missing listeners ignore requests.
+  On Android, Cut copies the selected plain text and requests deletion while
+  the original range is still selected. An empty selection or a clipboard
+  write failure does not request deletion. Only the caller can accept the edit.
 - Use the ordinary input for normal typing. Keypad state and ordinary text
   must not be supplied together. Older native binaries require a caller fallback.
 
@@ -35,7 +38,8 @@ text, precision, validation and paste policy. The view knows no asset or currenc
 iOS uses UITextField and Android uses EditText. The native control supplies the
 cursor, selection, edit menu and glyph positions. JS does not drive animation frames.
 Animate a change of up to 64 ASCII digits and decimal points over 200 ms when
-both the previous and current states request animation. Enabling animation
+both the previous and current states request animation. This applies to
+both the default width and content auto-width. Enabling animation
 mounts the current characters at rest. A mode-only change preserves the
 selection. Match the reference typing animation with cubic Bézier control
 points (0.215, 0.61) and (0.355, 1). Preserve the common prefix and suffix.
@@ -83,6 +87,9 @@ in an iOS XCTest target with AutoSizeInput and Reduce Motion off to check
 glyph origins, scaled text, selection, interruption, detach and input views.
 On the simulator, tap inside `0.5029` after the second zero. Inserting `8`
 must give `0.50829`. Backspace must restore the original text and caret.
+
+Run the Android `KeypadEditTest` with Robolectric to check Cut with the
+selection toolbar open, reversed ranges, and animation at both widths.
 
 Verify the Nitro contract against both AutoSizeInput implementations. Test the
 digit mapping and offset bounds. Exercise focus, long press, middle insertion,

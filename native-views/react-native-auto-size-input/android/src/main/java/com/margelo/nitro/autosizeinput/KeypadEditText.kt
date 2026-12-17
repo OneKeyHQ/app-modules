@@ -1,5 +1,6 @@
 package com.margelo.nitro.autosizeinput
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
@@ -139,7 +140,20 @@ internal class KeypadEditText(context: Context) : EditText(context) {
         if (clip.itemCount > 0) clip.getItemAt(0).text?.let { input(it.toString(), true) }
       }
       android.R.id.cut -> {
-        if (hasSelection() && super.onTextContextMenuItem(android.R.id.copy)) input("", false)
+        // Android's Copy closes the selection toolbar and collapses the range
+        // before the caller can apply the deletion.
+        if (!hasSelection()) return true
+        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return true
+        val start = minOf(selectionStart, selectionEnd)
+        val end = maxOf(selectionStart, selectionEnd)
+        val selected = text.substring(start, end)
+        try {
+          clipboard.setPrimaryClip(ClipData.newPlainText(null, selected))
+        } catch (_: RuntimeException) {
+          // A failed copy must never delete the selection.
+          return true
+        }
+        input("", false)
       }
       else -> return super.onTextContextMenuItem(id)
     }

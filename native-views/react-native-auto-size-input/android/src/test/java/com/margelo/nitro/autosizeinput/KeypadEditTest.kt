@@ -1,0 +1,114 @@
+package com.margelo.nitro.autosizeinput
+
+import android.app.Activity
+import android.content.ClipboardManager
+import android.graphics.Color
+import android.os.Bundle
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.textclassifier.TextClassifier
+import android.widget.EditText
+import com.facebook.react.bridge.BridgeReactContext
+import com.facebook.react.internal.featureflags.ReactNativeFeatureFlags
+import com.facebook.react.internal.featureflags.ReactNativeFeatureFlagsForTests
+import com.facebook.react.uimanager.ThemedReactContext
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class KeypadEditTest {
+  private val controller = Robolectric.buildActivity(Activity::class.java)
+  private lateinit var input: HybridAutoSizeInput
+  private lateinit var field: EditText
+
+  @Before
+  fun setUp() {
+    ReactNativeFeatureFlagsForTests.setUp()
+    val activity = controller.setup().visible().get()
+    val context = ThemedReactContext(BridgeReactContext(activity.application), activity, "test", 1)
+    input = HybridAutoSizeInput(context)
+    activity.setContentView(input.view)
+    field = (input.view as ViewGroup).getChildAt(1) as EditText
+    field.setTextColor(Color.BLACK)
+  }
+
+  @After
+  fun tearDown() {
+    controller.pause().stop().destroy()
+    ReactNativeFeatureFlags.dangerouslyReset()
+  }
+
+  private fun update(value: String, animated: Boolean = true) {
+    input.keypadState = KeypadState(value, value.length.toDouble(), 0.0, animated)
+    input.afterUpdate()
+  }
+
+  @Test
+  fun cutRequestsDeletionOfTheOriginalRangeWithoutEditingTheField() {
+    update("1234")
+    input.view.layout(0, 0, 600, 120)
+    assertTrue(field.requestFocus())
+    var selection = 0 to 0
+    val deletions = mutableListOf<Pair<Int, Int>>()
+    input.onKeypadSelection = { _, start, end -> selection = start.toInt() to end.toInt() }
+    input.onKeypadInput = { text, paste -> if (text.isEmpty() && !paste) deletions.add(selection) }
+    // Start the selection toolbar as well as selecting text. Copy closes it.
+    field.setTextClassifier(TextClassifier.NO_OP)
+    val range = Bundle().apply {
+      putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 1)
+      putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, 3)
+    }
+    assertTrue(field.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, range))
+    assertEquals(1 to 3, selection)
+    assertTrue(field.onTextContextMenuItem(android.R.id.cut))
+    val clipboard = field.context.getSystemService(ClipboardManager::class.java)
+    assertEquals("23", clipboard.primaryClip?.getItemAt(0)?.text.toString())
+    assertEquals(listOf(1 to 3), deletions)
+    assertEquals("1234", field.text.toString())
+    assertEquals(1 to 3, field.selectionStart to field.selectionEnd)
+    val (start, end) = deletions.single()
+    update(field.text.toString().removeRange(start, end), animated = false)
+    assertEquals("14", field.text.toString())
+  }
+
+  @Test
+  fun cutIgnoresACaretAndCopiesReversedSelectionsInTextOrder() {
+    update("1234")
+    var deletions = 0
+    input.onKeypadInput = { _, _ -> deletions++ }
+    field.onTextContextMenuItem(android.R.id.cut)
+    assertEquals(0, deletions)
+    field.setSelection(3, 1)
+    field.onTextContextMenuItem(android.R.id.cut)
+    val clipboard = field.context.getSystemService(ClipboardManager::class.java)
+    assertEquals("23", clipboard.primaryClip?.getItemAt(0)?.text.toString())
+    assertEquals(1, deletions)
+  }
+
+  @Test
+  fun defaultWidthStartsAnOverlayAfterReplacingText() = checkOverlay()
+
+  @Test
+  fun autoWidthStillStartsAnOverlayAfterReplacingText() {
+    input.contentAutoWidth = true
+    checkOverlay()
+  }
+
+  private fun checkOverlay() {
+    update("12")
+    input.view.layout(0, 0, 600, 120)
+    assertEquals(Color.BLACK, field.currentTextColor)
+    update("123")
+    assertEquals(Color.TRANSPARENT, field.currentTextColor)
+    update("123", animated = false)
+    assertEquals(Color.BLACK, field.currentTextColor)
+  }
+}
