@@ -1251,7 +1251,7 @@ An empty adapter MUST reject transition starts and transition completion without
 
 ## Web parent-scroll owner identity
 
-Web Header and sticky overlays use the named scroll timeline only when the
+In the default Web overlay mode, Header and sticky overlays use the named scroll timeline only when the
 browser supports every CSS property needed for that linkage. Otherwise, the
 active scroll owner's offset drives the same clamped Header collapse in JS:
 `C = min(max(scrollTop, 0), max(headerHeight, 0))`. The fallback keeps the
@@ -1272,13 +1272,61 @@ Identity notifications and DOM owner listeners are internal implementation detai
 
 ### Web overlay input and keyed-page updates
 
-- Header and sticky slots remain overlays: overflow outside the sticky slot may remain visible without adding its portal height to page insets twice.
+- In overlay mode, overflow outside the sticky slot may remain visible without adding its portal height to page insets twice.
 - Vertical wheel or touch input over those overlays transfers only to the active page scroll owner when no nested scrollable consumes it. Horizontal controls, editable inputs, and ordinary button/tap behavior retain their own events. Input originating inside the page owner follows native scrolling once.
 - Reordering or removing keyed pages must save the previously configured key and owner, rather than resolving the old selected index against new children. Caller index synchronization preserves keyed body offsets and shared header collapse.
 - For an explicit NativeScroller, Pager chrome insets apply to the existing ScrollView content element, not its viewport. Insets taller than the available window cannot enlarge the scroll viewport. Existing owner/content padding is preserved and restored separately from Pager insets; direct NativeList/page-host fallback retains its prior layout path.
 - The Pager root clips without becoming a programmatically scrollable overflow box. Browser focus and descendant scrollIntoView cannot add a second horizontal page offset outside the selected-page transform.
 
-## First paint of a Web collapsible pager
+### Web sticky header in the scroll owner
+
+`stickyHeaderInScroll` is an optional Web-only boolean, read at mount and
+defaulting to false. It applies to the self-scrolling pager. An explicitly
+supplied `externalScrollHost`, including null, takes precedence.
+
+The pager renders one shared Header and sticky slot into a stable DOM host.
+The host follows the active vertical scroll owner on selection without
+remounting its React children. Scroll containers inside the shared chrome are
+excluded from page-owner discovery. A focused control inside the shared chrome
+retains focus without scrolling the destination, including when the browser
+cannot move the host atomically. Before an owner is available the host is
+placed at the pager root. After unmount it is detached, and lifecycle
+reconnection attaches it again. The existing insets reserve space once,
+using inner-content padding with an explicit NativeScroller or the chrome
+host's normal flow height when the owner has no separate inset target.
+
+The host moves with the scroll owner until the Header has scrolled out. CSS
+sticky positioning then holds the sticky slot at the owner's top boundary.
+Vertical input over either slot goes to the enclosing scroll owner through
+normal browser scrolling. On buttons and inputs of type `button`, `submit`,
+`reset`, or `image`, Space remains available for activation and preserves
+saved body offsets. Other uncanceled vertical scroll keys on those controls
+take over the scroll position. Keys handled by text fields, other form input
+controls, or editable content preserve saved body offsets. Ctrl+wheel zoom,
+wheel events with no vertical delta, and already canceled key or wheel events
+also preserve them.
+A vertical touch drag over the chrome takes over the owner's restored offset
+only when the owner can scroll in the drag's direction, even when horizontal
+paging is disabled. A nested scroller that
+can consume the drag retains its input. A stationary or outward drag at a
+scroll boundary preserves suspended body memory. The same touch can take over
+if it reverses into the scrollable range. Current-page top commands, shared
+collapse, per-page body offsets, and route restoration retain their existing
+semantics. The minimum scroll range allows a short page to collapse the
+Header fully.
+
+Programmatic page changes and horizontal swipe completion switch the body
+immediately in sticky mode, keeping the shared chrome stationary at the
+selection boundary. The overlay mode keeps its animated page transitions.
+
+Conformance covers host identity and focus across page changes, nested
+scroll containers, content registration and insets, input takeover and offset
+restoration, transition timing, external owner precedence, and unmount cleanup.
+Browser acceptance checks the interval between the sticky slot and the page
+body during partial collapse, pinning at the collapse boundary, and subsequent
+page-body scrolling while the slot is pinned.
+
+### First paint of a Web collapsible pager
 
 At mount measure the connected header and sticky content before paint. A
 self-scrolling page must receive its current insets when its owner connects or
@@ -1286,7 +1334,10 @@ the measured heights change. On selection restore its saved offset in the
 same commit and retry on the next frame under the existing cancellation and
 identity checks. Keep resize observation, untransformed measurements, explicit
 height precedence and external scroll ownership intact. Test before flushing
-animation frames and after a selection. Native scroll behavior is unchanged.
+animation frames and after a selection. When a nested owner installs after
+the layout commit, recheck the provisional owner on the next frame. In sticky
+mode, measure the connected chrome again after its portal mounts. Native
+scroll behavior is unchanged.
 
 ## Web page geometry and route restoration
 
@@ -1301,6 +1352,10 @@ Each page has one SDK-discovered vertical owner: explicit `NativeScroller`, then
 On active-to-inactive transition, the Web pager freezes the selected logical React page key, `pagerScrollKey` identity, actual owner generation, and last valid raw DOM top. Inactive scroll/geometry changes cannot replace the snapshot. A second blur of the same pending identity preserves the original target. On focus, owner, content, chrome, or inset changes, the pager retries without a timer only when the route is active, that exact key/identity/owner remains selected and connected, the viewport has positive height, the pager has configured the expected insets, and real `scrollHeight - clientHeight` reaches the target. Short content keeps the target pending. Restoration clears pending before one instant scroll and synchronizes the existing shared Header C and per-page body B memory. An idempotent Web `restoreScrollPosition()` returns false while inactive or not ready and true when no target remains or it applies; normal callers need no polling.
 
 Valid vertical wheel, scroll keys, scrollbar drag, overlay-forwarded input, accepted NativeList commands, and explicit page-top/sticky-top commands cancel pending route intent through the existing SDK takeover path. As in the prior Web app adapter, any owner `pointerdown` or `touchstart`, including a child target, cancels only route pending; this does not newly commit or clear SDK C+B memory. Geometry-only scroll/resize/scrollend cannot cancel intent. Valid same-offset commands cancel it; invalid or stale commands do not. A matching route target takes priority over automatic tab C+B restoration. Selection of a different key, owner identity reset (including A→B→A), genuine DOM owner replacement, or removal cancels pending; a same-key index reorder preserves it. A same-commit blur and Activity/Offscreen effect disconnect captures the current route target before releasing the owner; repeated disconnects preserve an existing pending target. A temporary React ref null or Activity/Offscreen effect disconnect followed by the identical connected owner preserves the logical route target and owner generation while releasing all observers, listeners, frames, and DOM configuration during disconnect. Restoration is unavailable while disconnected; reconnect remeasures automatic chrome before applying pending. A truly removed pager instance cannot transfer its pending target to a new instance. Older queued tab/top callbacks must validate generation before writing after route restoration or cancellation. The app owns navigation focus and business tab names; the SDK never infers them from escaped React child keys.
+
+The same key and wheel exclusions used for sticky body offsets apply to
+pending route restoration. Ignored inputs retain their normal control or
+browser behavior.
 
 Platform matrix: Web owns this DOM geometry, registration, route pending, and explicit Web export. iOS and Android keep native scrolling, restoration, and page coordination documented above, with no new prop, native bridge call, JS heap sharing, or process resource. The UI main runtime owns Web state; background runtimes do not deserialize it. Source/type tests establish only Web contract implementation, not browser rendering or native device behavior. Acceptance requires real Web/Desktop route blur, short content then growth, user takeover, dynamic chrome, key reset, and Home/Market scroll regressions.
 

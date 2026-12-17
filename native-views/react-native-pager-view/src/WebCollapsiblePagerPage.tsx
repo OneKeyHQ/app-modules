@@ -1,4 +1,5 @@
 import React from "react";
+import { isVerticalScrollKey } from "./webScrollInput";
 
 export type WebCollapsiblePagerPageState = Readonly<{
   isFocused: boolean;
@@ -23,6 +24,13 @@ const PageContext = React.createContext<WebCollapsiblePagerPageState | null>(nul
 
 export function useWebCollapsiblePagerPage() {
   return React.useContext(PageContext);
+}
+
+export function getPagerScrollContent(owner: HTMLElement) {
+  const firstChild = owner.firstElementChild;
+  return firstChild?.hasAttribute("data-collapsible-pager-scroll-chrome")
+    ? firstChild.nextElementSibling
+    : firstChild;
 }
 
 export function WebCollapsiblePagerPage({
@@ -101,7 +109,7 @@ export function WebCollapsiblePagerPage({
     const inputs = inputsRef.current;
     const external = inputs.getExternalViewport?.(inputs.pageKey);
     const contentRect = content?.getBoundingClientRect() ??
-      (external ? external.page : current.firstElementChild?.getBoundingClientRect());
+      (external ? external.page : getPagerScrollContent(current)?.getBoundingClientRect());
     const pinnedBottom = external
       ? Math.max(ownerRect.top, external.stickyBottom ?? ownerRect.top)
       : ownerRect.top +
@@ -139,7 +147,7 @@ export function WebCollapsiblePagerPage({
     const candidate = registeredRef.current?.element;
     const content = candidate?.isConnected && current.contains(candidate)
       ? candidate
-      : current.firstElementChild;
+      : getPagerScrollContent(current);
     const next =
       typeof HTMLElement !== "undefined" && content instanceof HTMLElement
         ? content
@@ -216,11 +224,7 @@ export function WebCollapsiblePagerPage({
       requestMeasure();
     };
     const handleKey = (event: KeyboardEvent) => {
-      if (
-        ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(
-          event.key,
-        )
-      )
+      if (isVerticalScrollKey(event))
         inputsRef.current.onUserInput(inputsRef.current.pageKey);
     };
     const handleUserInput = () =>

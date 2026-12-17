@@ -83,4 +83,101 @@ describe("WebCollapsiblePagerPage", () => {
     expect(widths.at(-1)).toBe(390);
     owner.remove();
   });
+
+  it.each<[string, string, string, boolean, boolean]>([
+    [
+      "button activation",
+      "<button><span data-target></span></button>",
+      " ",
+      false,
+      false,
+    ],
+    ["text input", "<input data-target />", "Home", false, false],
+    [
+      "range input",
+      '<input type="range" data-target />',
+      "ArrowDown",
+      false,
+      false,
+    ],
+    ...["button", "submit", "reset", "image"].flatMap<
+      [string, string, string, boolean, boolean]
+    >((type) => {
+      const markup = `<input type="${type}" data-target />`;
+      return [
+        [`scroll key on input type ${type}`, markup, "PageDown", false, true],
+        [`activation on input type ${type}`, markup, " ", false, false],
+        [`canceled key on input type ${type}`, markup, "PageDown", true, false],
+      ];
+    }),
+    [
+      "editable descendant",
+      "<div contenteditable><span data-target></span></div>",
+      " ",
+      false,
+      false,
+    ],
+    [
+      "plaintext editor",
+      '<div contenteditable="plaintext-only" data-target></div>',
+      "End",
+      false,
+      false,
+    ],
+    ["canceled key", "<div data-target></div>", "PageDown", true, false],
+    ["ordinary scroll key", "<div data-target></div>", "PageDown", false, true],
+    [
+      "scroll key on a button",
+      "<button data-target></button>",
+      "PageDown",
+      false,
+      true,
+    ],
+    [
+      "noneditable island",
+      '<div contenteditable><div contenteditable="false" data-target></div></div>',
+      "PageDown",
+      false,
+      true,
+    ],
+  ])(
+    "filters %s before notifying route restoration",
+    (_name, markup, key, canceled, takesOver) => {
+      const owner = document.createElement("div");
+      owner.innerHTML = markup;
+      const onUserInput = jest.fn();
+      let bridge: WebCollapsiblePagerPageBridge | null = null;
+      act(() => {
+        root?.render(
+          <WebCollapsiblePagerPage
+            pageKey="page"
+            isFocused
+            isRouteActive
+            headerHeight={0}
+            stickyHeaderHeight={0}
+            onBridge={(_key, next) => {
+              bridge = next;
+            }}
+            onGeometryChange={() => {}}
+            onScroll={() => {}}
+            onUserInput={onUserInput}
+          />,
+        );
+      });
+      container?.appendChild(owner);
+      act(() => bridge?.setOwner(owner));
+
+      const target = owner.querySelector("[data-target]")!;
+      if (canceled)
+        target.addEventListener("keydown", (event) => event.preventDefault());
+      const keyDown = new window.KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+      });
+      target.dispatchEvent(keyDown);
+      expect(keyDown.defaultPrevented).toBe(canceled);
+      expect(onUserInput.mock.calls).toEqual(takesOver ? [["page"]] : []);
+    },
+  );
 });
