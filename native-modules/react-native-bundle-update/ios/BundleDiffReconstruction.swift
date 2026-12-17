@@ -89,6 +89,14 @@ enum BundleDiffReconstruction {
         }
         defer { closedir(directory) }
 
+#if os(Linux)
+        let fileTypeMask = mode_t(Glibc.S_IFMT)
+        let regularFileType = mode_t(Glibc.S_IFREG)
+#else
+        let fileTypeMask = mode_t(Darwin.S_IFMT)
+        let regularFileType = mode_t(Darwin.S_IFREG)
+#endif
+
         // Inspect and unlink relative to the opened directory even if its path is replaced.
         while let entry = readdir(directory) {
             let name = withUnsafeBytes(of: &entry.pointee.d_name) {
@@ -100,7 +108,7 @@ enum BundleDiffReconstruction {
                   !protectedStems.contains(stem) else { continue }
             var attributes = stat()
             guard fstatat(fd, name, &attributes, AT_SYMLINK_NOFOLLOW) == 0,
-                  attributes.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { continue }
+                  attributes.st_mode & fileTypeMask == regularFileType else { continue }
             _ = unlinkat(fd, name, 0)
         }
     }
