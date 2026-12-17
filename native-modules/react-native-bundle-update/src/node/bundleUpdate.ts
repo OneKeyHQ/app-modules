@@ -242,8 +242,14 @@ function planFallbackBundles(
   const retained = candidates.slice(-3);
 
   // Case-insensitive file systems and Windows trailing-dot handling can alias names.
-  const directoryKey = (entry: IBundleUpdateIdentity) =>
-    bundleDirectoryName(entry).toLowerCase().replace(/\.+$/, '');
+  const directoryKey = (entry: IBundleUpdateIdentity) => {
+    const name = bundleDirectoryName(entry).toLowerCase();
+    let end = name.length;
+    while (end > 0 && name[end - 1] === '.') {
+      end -= 1;
+    }
+    return name.slice(0, end);
+  };
   const nameCounts = new Map<string, number>();
   const knownEntries: IBundleUpdateIdentity[] = [active, ...candidates];
   if (

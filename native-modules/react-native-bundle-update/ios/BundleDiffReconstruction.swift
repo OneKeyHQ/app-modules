@@ -1,5 +1,9 @@
 import CoreFoundation
+#if os(Linux)
+import Glibc
+#else
 import Darwin
+#endif
 import Foundation
 
 enum BundleDiffReconstructionError: Error, Equatable {
@@ -87,9 +91,8 @@ enum BundleDiffReconstruction {
 
         // Inspect and unlink relative to the opened directory even if its path is replaced.
         while let entry = readdir(directory) {
-            let length = Int(entry.pointee.d_namlen)
             let name = withUnsafeBytes(of: &entry.pointee.d_name) {
-                String(bytes: $0.prefix(length), encoding: .utf8)
+                String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8)
             }
             guard let name,
                   let stem = managedDownloadStem(name, isDiff: isDiff),

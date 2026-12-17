@@ -69,17 +69,6 @@ using namespace facebook::react;
 
 @implementation RNCCollapsiblePagerHitTestTests
 
-- (UIScrollView *)tabScrollViewInTabBar:(UIView *)tabBar
-{
-  for (UIView *subview in tabBar.subviews) {
-    if ([subview isKindOfClass:UIScrollView.class]) {
-      return (UIScrollView *)subview;
-    }
-  }
-  XCTFail(@"Native tab bar has no scroll view");
-  return nil;
-}
-
 - (void)setPointerEvents:(PointerEventsMode)mode
 {
   auto props = std::make_shared<RNCCollapsiblePagerViewProps>();
@@ -147,7 +136,7 @@ using namespace facebook::react;
   XCTAssertTrue([tabBar pointInside:CGPointMake(250, 22) withEvent:nil]);
   [tabBar layoutIfNeeded];
   [tabBar setProgress:3];
-  UIScrollView *tabScroll = [self tabScrollViewInTabBar:tabBar];
+  UIScrollView *tabScroll = [tabBar valueForKey:@"scrollView"];
   NSArray<UIButton *> *buttons = [tabScroll.subviews filteredArrayUsingPredicate:
     [NSPredicate predicateWithBlock:^BOOL(UIView *view, NSDictionary *bindings) {
       return [view isKindOfClass:UIButton.class];
@@ -207,7 +196,7 @@ using namespace facebook::react;
     indicatorColor:UIColor.whiteColor indicatorHeight:2 indicatorBottom:0];
   tabBar.frame = CGRectMake(0, 0, 320, 56);
   [tabBar layoutIfNeeded];
-  UIScrollView *scroll = [self tabScrollViewInTabBar:tabBar];
+  UIScrollView *scroll = [tabBar valueForKey:@"scrollView"];
   UIView *track = scroll.subviews.firstObject;
   UIView *thumb = [tabBar valueForKey:@"indicatorView"];
   NSArray<UIButton *> *buttons = [scroll.subviews filteredArrayUsingPredicate:
@@ -283,7 +272,7 @@ using namespace facebook::react;
     activeTextColor:UIColor.blackColor inactiveTextColor:UIColor.grayColor
     indicatorColor:UIColor.blackColor indicatorHeight:2 indicatorBottom:0];
   tabBar.frame = CGRectMake(0, 0, 320, 28);
-  UIScrollView *scroll = [self tabScrollViewInTabBar:tabBar];
+  UIScrollView *scroll = [tabBar valueForKey:@"scrollView"];
   NSArray<UIButton *> *(^tabButtons)(void) = ^NSArray<UIButton *> *{
     return [scroll.subviews filteredArrayUsingPredicate:
       [NSPredicate predicateWithBlock:^BOOL(UIView *view, NSDictionary *bindings) {
