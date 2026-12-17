@@ -21,6 +21,8 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   user selection alone. Clamp offsets to the string and default invalid offsets
   to the end. An empty value displays the placeholder.
 - The field gains focus on entry and suppresses the software keyboard.
+  A single tap within an iOS keypad field places the caret at the nearest
+  insertion point. Long press and range selection stay under UIKit control.
   `onKeypadSelection(value, start, end)` reports native selection changes.
   `onKeypadInput(text, paste)` reports external edits for acceptance by the
   caller. Empty text denotes deletion. A paste can be one digit. A rejected key
@@ -51,7 +53,12 @@ units. Keep within the configured limits. Use the actual field layout for
 the final positions so that the caret follows native font metrics. Android
 reserves a separate advance for each numeric character in the editable text,
 matching the reference's per-character pixel rounding. The string and UTF-16
-selection indices remain unchanged.
+selection indices remain unchanged. On iOS, match React Native text measurement
+by rounding each maximum-size advance up to a display pixel after adding
+0.001 pt, then scaling the result by the fitted-to-maximum size ratio.
+Apply the same advances to fitted numeric input and its overlay. Leave
+room for the trailing caret outside the measured group, so UIKit does not
+scroll the last glyph under the cursor. Position the overlay at glyph origins.
 Keep the native selection at the accepted offset throughout. For a fitted
 line, anchor the overlay to the final alignment within the input slot. It
 must hand off to native text without a horizontal jump.
@@ -66,6 +73,13 @@ All state is per view. No disk, network, global caches or background work.
 No performance guarantee is inferred from simulator runs.
 
 ## Acceptance
+
+Run `tests/DigitTransitionTests.swift` with `ios/DigitTransition.swift` for
+character mapping, timing and retargeting. Run `tests/KeypadTextFieldTests.swift`
+in an iOS XCTest target with AutoSizeInput and Reduce Motion off to check
+glyph origins, scaled text, selection, interruption, detach and input views.
+On the simulator, tap inside `0.5029` after the second zero. Inserting `8`
+must give `0.50829`. Backspace must restore the original text and caret.
 
 Verify the Nitro contract against both AutoSizeInput implementations. Test the
 digit mapping and offset bounds. Exercise focus, long press, middle insertion,

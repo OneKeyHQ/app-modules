@@ -1,6 +1,77 @@
 import UIKit
 
-final class KeypadTextField: UITextField {
+// AnimatedAmountText measures each character once at the maximum size.
+// React Native rounds the measurement up with a small pixel-boundary epsilon.
+struct KeypadMetrics {
+  let maximum: UIFont
+  let scale: CGFloat
+
+  func advance(_ char: Character, at size: CGFloat) -> CGFloat {
+    let raw = (String(char) as NSString).size(withAttributes: [.font: maximum]).width
+    return ceil((raw + 0.001) * scale) / scale * size / maximum.pointSize
+  }
+
+  func width(_ value: String, at size: CGFloat) -> CGFloat {
+    value.reduce(CGFloat.zero) { $0 + advance($1, at: size) }
+  }
+}
+
+final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
+  private lazy var caretTap: UITapGestureRecognizer = {
+    let tap = UITapGestureRecognizer(target: self, action: #selector(placeCaret(_:)))
+    tap.cancelsTouchesInView = false
+    tap.delegate = self
+    return tap
+  }()
+
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                         shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+    gestureRecognizer === caretTap
+  }
+
+  @objc private func placeCaret(_ tap: UITapGestureRecognizer) {
+    cancelDigits()
+    let point = tap.location(in: self)
+    // UITextField snaps a tap to the beginning/end of a whole number.
+    // Let UIKit finish recognizing the tap first, preserving double-tap selections.
+    DispatchQueue.main.async { [weak self, text] in
+      guard let self, self.keypadInput != nil, self.isFirstResponder, self.text == text,
+            self.selectedTextRange?.isEmpty == true,
+            let position = self.closestPosition(to: point) else { return }
+      self.selectedTextRange = self.textRange(from: position, to: position)
+    }
+  }
+
+  var metrics: KeypadMetrics?
+
+  // Pair kerning would make the field and the separate labels disagree.
+  // Only change attributes when the measured advances actually changed:
+  // assigning attributedText resets the live selection.
+  func alignAdvances() {
+    guard let metrics, let font, let text, !text.isEmpty, text.utf8.count <= 64,
+          text.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }),
+          let current = attributedText else { return }
+    // A nonzero kern is added to the shaped run, including font-specific
+    // pairs such as "24". Subtract its actual advance, not the isolated width.
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+    var updated: NSMutableAttributedString?
+    var start: CGFloat = 0
+    for (i, char) in text.enumerated() {
+      let end = CTLineGetOffsetForStringIndex(line, i + 1, nil)
+      let kern = metrics.advance(char, at: font.pointSize) - (end - start)
+      start = end
+      let previous = current.attribute(.kern, at: i, effectiveRange: nil) as? NSNumber
+      if let previous, abs(previous.doubleValue - kern) < 0.0001 { continue }
+      if updated == nil { updated = NSMutableAttributedString(attributedString: current) }
+      updated?.addAttribute(.kern, value: kern, range: NSRange(location: i, length: 1))
+    }
+    if let updated {
+      let selection = selectedTextRange
+      attributedText = updated
+      selectedTextRange = selection
+    }
+  }
+
   var keypadInput: ((String, Bool) -> Void)?
   private var displayLink: CADisplayLink?
   private var started = 0.0
@@ -11,6 +82,12 @@ final class KeypadTextField: UITextField {
   private var movingSides: [UILabel] = []
 
   func setKeypadMode(_ enabled: Bool) {
+    if enabled {
+      addGestureRecognizer(caretTap)
+    } else {
+      removeGestureRecognizer(caretTap)
+    }
+    defaultTextAttributes[.kern] = enabled ? 0 : nil
     inputView = enabled ? UIView(frame: .zero) : nil
     if enabled {
       inputAssistantItem.leadingBarButtonGroups = []
@@ -71,26 +148,23 @@ final class KeypadTextField: UITextField {
       let point = convert(CGPoint(x: left, y: centerY), to: host)
       glyphs.append(Glyph(label: label, centerY: point.y, motion: DigitMotion(Double(point.x))))
     }
-    if empty {
-      let rect = placeholderRect(forBounds: bounds)
-      let width = (value as NSString).size(withAttributes: [.font: font]).width
-      guard value.count == 1, width <= rect.width else { return nil }
-      let x: CGFloat
-      switch textAlignment {
-      case .center: x = rect.midX - width / 2
-      case .right: x = rect.maxX - width
-      default: x = rect.minX
-      }
-      append(value, left: x, centerY: rect.midY)
-    } else {
-      var left = caretRect(for: beginningOfDocument)
-      for (index, char) in value.enumerated() {
-        guard let position = position(from: beginningOfDocument, offset: index + 1) else { return nil }
-        let right = caretRect(for: position)
-        guard right.minX > left.minX, left.minX >= -1, right.minX <= bounds.width + 1 else { return nil }
-        append(String(char), left: left.minX, centerY: bounds.midY)
-        left = right
-      }
+    let rect = empty ? placeholderRect(forBounds: bounds) : editingRect(forBounds: bounds)
+    let advances = value.map {
+      metrics?.advance($0, at: font.pointSize) ?? (String($0) as NSString).size(withAttributes: [.font: font]).width
+    }
+    let width = advances.reduce(0, +)
+    guard (!empty || value.count == 1), width <= rect.width + 0.01 else { return nil }
+    // A caret is centered on the insertion point and clamped at the ends.
+    // Its left edge is not the origin of the next glyph.
+    var x: CGFloat
+    switch textAlignment {
+    case .center: x = rect.midX - width / 2
+    case .right: x = rect.maxX - width
+    default: x = rect.minX
+    }
+    for (char, advance) in zip(value, advances) {
+      append(String(char), left: x, centerY: rect.midY)
+      x += advance
     }
     return Digits(active: glyphs, sides: sides.map { DigitMotion(Double($0.frame.minX)) })
   }

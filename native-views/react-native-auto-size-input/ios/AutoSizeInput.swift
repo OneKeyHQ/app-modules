@@ -321,6 +321,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       singleLineInput.isEnabled = true
       singleLineInput.keypadInput = { [weak self] text, paste in self?.onKeypadInput?(text, paste) }
       singleLineInput.setKeypadMode(true)
+      view.setNeedsLayout()
     }
     if singleLineInput.text != next.value {
       singleLineInput.text = next.value
@@ -421,19 +422,21 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
     // First, calculate font size (this updates prefix/suffix fonts too)
     recalculateFontSize()
 
+    let metrics = singleLineInput.metrics
+    if metrics != nil { singleLineInput.alignAdvances() }
     // Now measure prefix/suffix with the correct font applied
     let prefixW: CGFloat
     if prefixLabel.isHidden {
       prefixW = 0
     } else {
-      prefixW = prefixLabel.sizeThatFits(bounds.size).width
+      prefixW = metrics?.width(prefix ?? "", at: currentFontSize) ?? prefixLabel.sizeThatFits(bounds.size).width
     }
 
     let suffixW: CGFloat
     if suffixLabel.isHidden {
       suffixW = 0
     } else {
-      suffixW = suffixLabel.sizeThatFits(bounds.size).width
+      suffixW = metrics?.width(suffix ?? "", at: currentFontSize) ?? suffixLabel.sizeThatFits(bounds.size).width
     }
 
     let prefixGap = prefixLabel.isHidden ? 0 : CGFloat(prefixMarginRight ?? 0)
@@ -459,6 +462,9 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       inputW = maxInputWidth
     }
 
+    // UIKit scrolls a tight field by the caret width when editing at the end.
+    // Keep that space out of both the centered group and the suffix gap.
+    let caretSpace: CGFloat = metrics != nil && singleLineInput.textAlignment == .left ? 2 : 0
     let groupWidth = prefixSegment + inputW + suffixSegment
     let groupStartX = isContentCenteredEnabled
       ? max((bounds.width - groupWidth) / 2, 0)
@@ -477,7 +483,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
     place(suffixLabel, at: suffixX, width: suffixW)
 
     let activeInput: UIView = (multiline == true) ? multiLineInput : singleLineInput
-    activeInput.frame = CGRect(x: inputX, y: 0, width: inputW, height: bounds.height)
+    activeInput.frame = CGRect(x: inputX, y: 0, width: inputW + caretSpace, height: bounds.height)
   }
 
   private func updateInputMode() {
@@ -516,6 +522,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       inputText = singleLineInput.text ?? ""
     }
 
+    singleLineInput.metrics = nil
     // If no text, use max font size
     let displayText = inputText.isEmpty ? (placeholder ?? "") : inputText
     let fullText = prefixText + displayText + suffixText
@@ -532,10 +539,9 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
 
     let optimalSize: CGFloat
     if keypadState != nil, contentAutoWidth == true, multiline != true {
-      let font = makeFont(size: maxSize)
-      let natural = fullText.reduce(CGFloat.zero) { width, char in
-        width + (String(char) as NSString).size(withAttributes: [.font: font]).width
-      }
+      let metrics = KeypadMetrics(maximum: makeFont(size: maxSize), scale: max(view.traitCollection.displayScale, 1))
+      singleLineInput.metrics = metrics
+      let natural = metrics.width(fullText, at: maxSize)
       let fit = floor(maxSize * max(availableWidth - 2, 0) / max(natural, 1))
       optimalSize = max(minSize, min(maxSize, fit))
     } else if multiline == true {
@@ -767,6 +773,9 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   private func measuredSingleLineTextWidth(_ text: String, font: UIFont?) -> CGFloat {
     guard !text.isEmpty else { return 0 }
     let effectiveFont = font ?? makeFont(size: currentFontSize)
+    if let metrics = singleLineInput.metrics {
+      return metrics.width(text, at: effectiveFont.pointSize)
+    }
     return (text as NSString).size(withAttributes: [.font: effectiveFont]).width
   }
 
