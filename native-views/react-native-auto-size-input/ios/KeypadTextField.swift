@@ -92,7 +92,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     if enabled {
       inputAssistantItem.leadingBarButtonGroups = []
       inputAssistantItem.trailingBarButtonGroups = []
-      if window != nil { becomeFirstResponder() }
+      if isEnabled && window != nil { becomeFirstResponder() }
     }
     if isFirstResponder { reloadInputViews() }
   }
@@ -101,13 +101,46 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     super.didMoveToWindow()
     if window == nil {
       cancelDigits()
-    } else if keypadInput != nil {
+    } else if isEnabled && keypadInput != nil {
       becomeFirstResponder()
     }
   }
 
+  func applyKeypadCaret(_ caret: Double, onSelection: ((String, Double, Double) -> Void)?) {
+    guard let value = text else { return }
+    let offset = keypadOffset(caret, length: value.utf16.count)
+    guard let position = position(from: beginningOfDocument, offset: offset) else { return }
+    selectedTextRange = textRange(from: position, to: position)
+    onSelection?(value, Double(offset), Double(offset))
+  }
+
+  func shouldChangeKeypadText(in range: NSRange, replacement string: String,
+                              onSelection: ((String, Double, Double) -> Void)?) -> Bool {
+    guard let input = keypadInput else { return true }
+    guard isEnabled else { return false }
+    if string.isEmpty {
+      // The live caret alone cannot distinguish Backspace from forward Delete.
+      guard let onSelection, let value = text, range.length > 0,
+            range.location >= 0, range.location <= value.utf16.count,
+            range.length <= value.utf16.count - range.location else { return false }
+      onSelection(value, Double(range.location), Double(NSMaxRange(range)))
+      input("", false)
+      // The range above belongs only to this request. Until the caller
+      // accepts it the field still owns the original caret or selection.
+      if text == value, let live = selectedTextRange {
+        let start = offset(from: beginningOfDocument, to: live.start)
+        let end = offset(from: beginningOfDocument, to: live.end)
+        onSelection(value, Double(start), Double(end))
+      }
+    } else {
+      input(string, string.utf16.count > 1)
+    }
+    return false
+  }
+
   override func paste(_ sender: Any?) {
     guard let input = keypadInput else { return super.paste(sender) }
+    guard isEnabled else { return }
     if let text = UIPasteboard.general.string { input(text, true) }
   }
 

@@ -83,12 +83,12 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     showSoftInputOnFocus = !enabled
     filters = if (enabled) arrayOf(rejectEdit) else emptyArray()
     refocus = false
-    if (enabled && isAttachedToWindow) requestFocus()
+    if (enabled && isFocusable && isAttachedToWindow) requestFocus()
   }
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
-    if (externalInput != null) requestFocus()
+    if (externalInput != null && isFocusable) requestFocus()
   }
 
   override fun onDetachedFromWindow() {
@@ -120,23 +120,25 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     if (isFocused && start >= 0 && end >= 0) selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
   }
 
-  // A delete request normally means backspace. Give the caller the exact
-  // target range first without mutating the accepted text or moving the caret.
-  private fun deleteRange(start: Int, end: Int) {
-    if (start < 0 || start >= end || end > length()) return
-    externalInput?.invoke("", false, start to end)
+  // Scope a temporary edit range to one request. If JS rejects it, the next
+  // key must still target the selection the user sees.
+  private fun requestRangeEdit(start: Int, end: Int, replacement: String = "") {
+    if (start < 0 || start > end || end > length() || (start == end && replacement.isEmpty())) return
+    externalInput?.invoke(replacement, replacement.isNotEmpty(), start to end)
+    val from = selectionStart
+    val to = selectionEnd
+    if (from >= 0 && to >= 0) selectionChanged?.invoke(minOf(from, to), maxOf(from, to))
   }
 
   override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
-    val input = externalInput
-    if (input == null || action != AccessibilityNodeInfo.ACTION_SET_TEXT) {
+    if (externalInput == null || action != AccessibilityNodeInfo.ACTION_SET_TEXT) {
       return super.performAccessibilityAction(action, arguments)
     }
-    if (!isEnabled) return false
+    if (!isEnabled || !isFocusable) return false
     // TextView.setText filters against an empty destination, so rejectEdit
     // cannot preserve the current value for a whole-field replacement.
     val value = arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)
-    if (value.isNullOrEmpty()) deleteRange(0, length()) else input(value.toString(), true, null)
+    requestRangeEdit(0, length(), value?.toString().orEmpty())
     return true
   }
 
@@ -148,7 +150,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
         keyCode == KeyEvent.KEYCODE_FORWARD_DEL -> {
           val start = minOf(selectionStart, selectionEnd)
           val end = maxOf(selectionStart, selectionEnd)
-          deleteRange(start, if (start == end) start + 1 else end)
+          requestRangeEdit(start, if (start == end) start + 1 else end)
         }
         event.isPrintingKey -> input(event.unicodeChar.toChar().toString(), false, null)
         else -> return super.onKeyDown(keyCode, event)
@@ -160,6 +162,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
 
   override fun onTextContextMenuItem(id: Int): Boolean {
     val input = externalInput ?: return super.onTextContextMenuItem(id)
+    if (!isFocusable) return false
     when (id) {
       android.R.id.paste, android.R.id.pasteAsPlainText -> {
         val clipboard = context.getSystemService(ClipboardManager::class.java)
@@ -180,7 +183,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
           // A failed copy must never delete the selection.
           return true
         }
-        deleteRange(start, end)
+        requestRangeEdit(start, end)
       }
       else -> return super.onTextContextMenuItem(id)
     }

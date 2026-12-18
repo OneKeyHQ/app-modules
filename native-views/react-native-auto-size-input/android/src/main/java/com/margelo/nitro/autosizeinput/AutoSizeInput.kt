@@ -235,7 +235,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     set(value) {
       if (isDisposed) return
       field = value
-      val isEditable = value != false || appliedKeypad != null
+      val isEditable = value != false
       inputView.isFocusable = isEditable
       inputView.isFocusableInTouchMode = isEditable
       inputView.isCursorVisible = isEditable
@@ -437,7 +437,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
 
     // Make the whole composed area (prefix + input + suffix) tappable for focus.
     val focusFromContainer = View.OnClickListener {
-      if (isDisposed || (editable == false && appliedKeypad == null)) return@OnClickListener
+      if (isDisposed || editable == false) return@OnClickListener
       requestInputFocus()
     }
     view.isClickable = true
@@ -989,14 +989,16 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     digits = null
   }
 
-  private fun requestKeypadEdit(text: String, paste: Boolean, deletion: Pair<Int, Int>?) {
-    if (isDisposed || isUpdatingFromJS) return
+  private fun requestKeypadEdit(text: String, paste: Boolean, range: Pair<Int, Int>?) {
+    if (isDisposed || isUpdatingFromJS || editable == false) return
     val input = onKeypadInput ?: return
-    if (deletion != null) {
-      // Do not turn a range deletion into a backspace if selection is unavailable.
-      val select = onKeypadSelection ?: return
+    if (range != null) {
+      // Paste-only consumers replace the full value. A deletion without a
+      // selection listener would instead become an unintended backspace.
+      val select = onKeypadSelection
+      if (select == null && !paste) return
       val value = appliedKeypad?.value ?: return
-      select(value, deletion.first.toDouble(), deletion.second.toDouble())
+      select?.invoke(value, range.first.toDouble(), range.second.toDouble())
     }
     input(text, paste)
   }
@@ -1010,10 +1012,6 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     }
     inputView.externalInput = if (enabled) ::requestKeypadEdit else null
     inputView.cancelTransition = if (enabled) ::cancelDigits else null
-    val focusable = enabled || editable != false
-    inputView.isFocusable = focusable
-    inputView.isFocusableInTouchMode = focusable
-    inputView.isCursorVisible = focusable
     inputView.setKeypadMode(enabled)
   }
 
@@ -1047,7 +1045,12 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
         inputView.applyAcceptedText(state.value)
       }
       if (previous?.value != state.value) recalculateFontSize()
-      inputView.setSelection(keypadOffset(state.caret, inputView.length()))
+      val offset = keypadOffset(state.caret, inputView.length())
+      inputView.setSelection(offset)
+      // A same-value commit supersedes the live range restored after a request.
+      if (previous?.value == state.value) {
+        onKeypadSelection?.invoke(state.value, offset.toDouble(), offset.toDouble())
+      }
       if (change != null && before != null) {
         // setText invalidates the EditText layout. Auto-width already measured
         // the new text in applyFontSize, but the default width would wait a frame.

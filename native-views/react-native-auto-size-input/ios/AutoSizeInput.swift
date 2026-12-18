@@ -192,7 +192,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   var editable: Bool? {
     didSet {
       let isEditable = editable ?? true
-      singleLineInput.isEnabled = isEditable || appliedKeypad != nil
+      singleLineInput.isEnabled = isEditable
       multiLineInput.isEditable = isEditable
     }
   }
@@ -318,7 +318,6 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       return
     }
     if old == nil {
-      singleLineInput.isEnabled = true
       singleLineInput.keypadInput = { [weak self] text, paste in self?.onKeypadInput?(text, paste) }
       singleLineInput.setKeypadMode(true)
       view.setNeedsLayout()
@@ -327,10 +326,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       singleLineInput.text = next.value
       performLayout()
     }
-    let offset = keypadOffset(next.caret, length: next.value.utf16.count)
-    if let position = singleLineInput.position(from: singleLineInput.beginningOfDocument, offset: offset) {
-      singleLineInput.selectedTextRange = singleLineInput.textRange(from: position, to: position)
-    }
+    singleLineInput.applyKeypadCaret(next.caret, onSelection: old?.value == next.value ? onKeypadSelection : nil)
     if let before, let change { singleLineInput.animateDigits(from: before, change: change, sides: sides) }
   }
 
@@ -721,7 +717,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   }
 
   @objc private func handleContainerTap() {
-    guard editable != false || appliedKeypad != nil else { return }
+    guard editable != false else { return }
     if multiline == true {
       _ = multiLineInput.becomeFirstResponder()
     } else {
@@ -866,9 +862,8 @@ private class InputDelegate: NSObject, UITextFieldDelegate, UITextViewDelegate {
 
   func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange,
                  replacementString string: String) -> Bool {
-    guard let input = (textField as? KeypadTextField)?.keypadInput else { return true }
-    input(string, string.utf16.count > 1)
-    return false
+    guard let field = textField as? KeypadTextField else { return true }
+    return field.shouldChangeKeypadText(in: range, replacement: string, onSelection: owner?.onKeypadSelection)
   }
 
   func textFieldDidBeginEditing(_ textField: UITextField) {

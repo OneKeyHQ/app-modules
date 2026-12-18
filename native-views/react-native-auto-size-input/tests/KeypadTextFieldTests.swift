@@ -4,6 +4,63 @@ import XCTest
 
 @MainActor
 final class KeypadTextFieldTests: XCTestCase {
+  func testDisplayOnlyKeypadIgnoresEditsAndKeepsItsText() {
+    let field = KeypadTextField()
+    field.isEnabled = false
+    field.text = "12"
+    field.keypadInput = { _, _ in XCTFail("A display cannot request edits") }
+    field.setKeypadMode(true)
+    XCTAssertFalse(field.shouldChangeKeypadText(
+      in: NSRange(location: 2, length: 0), replacement: "3", onSelection: nil))
+    XCTAssertEqual(field.text, "12")
+    XCTAssertFalse(field.isFirstResponder)
+  }
+
+  func testSameValueCommitReportsTheAppliedCaret() throws {
+    let field = KeypadTextField()
+    field.text = "1234"
+    var ranges: [NSRange] = []
+    field.applyKeypadCaret(9) { value, start, end in
+      XCTAssertEqual(value, "1234")
+      ranges.append(NSRange(location: Int(start), length: Int(end - start)))
+    }
+    XCTAssertEqual(ranges, [NSRange(location: 4, length: 0)])
+    let live = try XCTUnwrap(field.selectedTextRange)
+    XCTAssertEqual(field.offset(from: field.beginningOfDocument, to: live.start), 4)
+  }
+
+  func testDeletionReportsUIKitRangeBeforeRequestingAnEdit() throws {
+    let field = KeypadTextField()
+    field.text = "1234"
+    let caret = try XCTUnwrap(field.position(from: field.beginningOfDocument, offset: 2))
+    field.selectedTextRange = field.textRange(from: caret, to: caret)
+    var range: NSRange?
+    var deletions: [NSRange?] = []
+    field.keypadInput = { text, paste in
+      XCTAssertEqual(text, "")
+      XCTAssertFalse(paste)
+      deletions.append(range)
+    }
+    let targets = [NSRange(location: 2, length: 1), NSRange(location: 1, length: 1),
+                   NSRange(location: 1, length: 2)]
+    for target in targets + [NSRange(location: 4, length: 0), NSRange(location: NSNotFound, length: 1)] {
+      XCTAssertFalse(field.shouldChangeKeypadText(in: target, replacement: "") { value, start, end in
+        XCTAssertEqual(value, "1234")
+        range = NSRange(location: Int(start), length: Int(end - start))
+      })
+      // Reject the request. The next typed digit still belongs at 12|34.
+      let live = try XCTUnwrap(range)
+      XCTAssertEqual(("1234" as NSString).replacingCharacters(in: live, with: "7"), "12734")
+    }
+    XCTAssertFalse(field.shouldChangeKeypadText(in: targets[0], replacement: "", onSelection: nil))
+    XCTAssertEqual(deletions, targets)
+    XCTAssertEqual(field.text, "1234")
+    let selection = try XCTUnwrap(field.selectedTextRange)
+    XCTAssertEqual(field.offset(from: field.beginningOfDocument, to: selection.start), 2)
+    field.keypadInput = nil
+    XCTAssertTrue(field.shouldChangeKeypadText(in: targets[0], replacement: "", onSelection: nil))
+  }
+
   func testOverlayStartsAtGlyphOriginsRatherThanCaretEdges() throws {
     let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
     let field = KeypadTextField(frame: CGRect(x: 30, y: 80, width: 320, height: 64))

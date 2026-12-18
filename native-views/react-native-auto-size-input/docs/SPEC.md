@@ -14,14 +14,19 @@ text, precision, validation and paste policy. The view knows no asset or currenc
 
 - Omit `keypadState` for the ordinary `text`, `editable`, `onChangeText` and
   `mostRecentEventCount` flow. Mount a separate single-line view for keypad mode.
-  Multiline takes precedence. Keep `editable` false for older binaries.
+  Multiline takes precedence. An editable keypad takes focus on entry and
+  suppresses the software keyboard. With `editable={false}`, render the same
+  fitted digits and transitions as a display only. Do not focus the field,
+  show a caret or forward external edits. Mount a separate view when switching
+  between display and interactive keypad roles.
 - `keypadState: {value, caret, revision, animated}` supplies the accepted string
   and collapsed UTF-16 offset together. The caller increments revision for a new
   edit that preserves the string. A repeated value, revision and caret leaves a
-  user selection alone. Clamp offsets to the string and default invalid offsets
+  user selection alone. When a new revision or caret preserves the value,
+  report the applied collapsed caret so a temporary range from a request
+  cannot outlive acceptance. Clamp offsets to the string and default invalid offsets
   to the end. An empty value displays the placeholder.
-- The field gains focus on entry and suppresses the software keyboard.
-  A single tap within an iOS keypad field places the caret at the nearest
+- On iOS, a single tap in an interactive keypad places the caret at the nearest
   insertion point. Long press and range selection stay under UIKit control.
   `onKeypadSelection(value, start, end)` reports native selection changes.
   `onKeypadInput(text, paste)` reports external edits for acceptance by the
@@ -31,12 +36,19 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   the original range is still selected. An empty selection or a clipboard
   write failure does not request deletion. Only the caller can accept the edit.
   Android accessibility Set Text requests whole-amount validation through
-  the paste callback. Clearing requests deletion of the full range. Forward
+  the paste callback. Replacement and clear both target the full range.
+  Re-report the live selection after any explicit Android range request
+  so a rejected edit leaves the next input at its original target. Forward
   Delete targets the selection or the character after the caret and does
   nothing at the end. Report the target range before requesting deletion.
+  On iOS, report UIKit's UTF-16 deletion range before the empty input
+  callback for Backspace, forward Delete and selection deletion. Ignore
+  empty or invalid deletion ranges. Leave the native text and caret intact
+  until the caller accepts the edit. After the request, report the live
+  selection again so a rejected deletion cannot retarget the next key.
   Range deletions require both the selection and input listeners.
 - Use the ordinary input for normal typing. Keypad state and ordinary text
-  must not be supplied together. Older native binaries require a caller fallback.
+  must not be supplied together. Ship the keypad with its matching native build.
 
 ## Lifecycle, limits and failure handling
 

@@ -60,6 +60,22 @@ class KeypadEditTest {
   }
 
   @Test
+  fun displayOnlyKeypadKeepsRenderingWithoutFocusOrExternalEdits() {
+    input.editable = false
+    var requests = 0
+    input.onKeypadInput = { _, _ -> requests++ }
+    update("12")
+    input.view.performClick()
+    assertTrue(!field.requestFocus())
+    assertTrue(!field.isCursorVisible)
+    field.onKeyDown(KeyEvent.KEYCODE_3, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_3))
+    assertEquals(0, requests)
+    update("123")
+    assertEquals("123", field.text.toString())
+    assertTrue(!field.isFocused)
+  }
+
+  @Test
   fun cutRequestsDeletionOfTheOriginalRangeWithoutEditingTheField() {
     update("1234")
     input.view.layout(0, 0, 600, 120)
@@ -137,6 +153,46 @@ class KeypadEditTest {
   }
 
   @Test
+  fun accessibilityPasteTargetsTheWholeFieldWithoutChangingTheLiveSelection() {
+    update("1234")
+    assertTrue(field.requestFocus())
+    var range = 0 to 0
+    val replacements = mutableListOf<String>()
+    input.onKeypadSelection = { _, start, end -> range = start.toInt() to end.toInt() }
+    input.onKeypadInput = { text, paste ->
+      assertTrue(paste)
+      replacements.add(field.text.toString().replaceRange(range.first, range.second, text))
+    }
+    field.setSelection(1, 3)
+    setAccessibleText("7")
+    assertEquals(listOf("7"), replacements)
+    // A rejected replacement must leave the next key targeting the original range.
+    assertEquals(1 to 3, range)
+    assertEquals("1234", field.text.toString())
+    assertEquals(1, field.selectionStart)
+    assertEquals(3, field.selectionEnd)
+  }
+
+  @Test
+  fun acceptingTheSameAmountPublishesTheCommittedCaret() {
+    update("1234")
+    assertTrue(field.requestFocus())
+    val ranges = mutableListOf<Pair<Int, Int>>()
+    input.onKeypadSelection = { _, start, end -> ranges.add(start.toInt() to end.toInt()) }
+    input.onKeypadInput = { _, _ -> }
+    field.setSelection(1, 3)
+    setAccessibleText("1234")
+    assertEquals(1 to 3, ranges.last())
+    input.keypadState = KeypadState("1234", 4.0, 1.0, false)
+    input.afterUpdate()
+    assertEquals(4 to 4, ranges.last())
+    assertEquals(4, field.selectionStart)
+    ranges.clear()
+    input.afterUpdate()
+    assertTrue(ranges.isEmpty())
+  }
+
+  @Test
   fun ordinaryAccessibilityEditStillSetsText() {
     setAccessibleText("123")
     assertEquals("123", field.text.toString())
@@ -154,11 +210,15 @@ class KeypadEditTest {
     fun delete() = field.onKeyDown(key, KeyEvent(KeyEvent.ACTION_DOWN, key))
     field.setSelection(2)
     delete()
+    assertEquals(2 to 2, range)
     field.setSelection(1, 3)
     delete()
     field.setSelection(4)
     delete()
+    field.setSelection(2)
     setAccessibleText("")
+    assertEquals(2 to 2, range)
+    assertEquals("12734", field.text.toString().replaceRange(range.first, range.second, "7"))
     assertEquals(listOf(2 to 3, 1 to 3, 0 to 4), deletions)
     assertEquals("1234", field.text.toString())
   }
