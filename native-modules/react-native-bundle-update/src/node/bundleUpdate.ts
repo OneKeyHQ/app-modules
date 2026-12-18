@@ -2669,6 +2669,20 @@ export class BundleUpdateNode {
         )?.signature;
       }
     }
+    if (!effectiveSignature) {
+      const diffZipPath = resolveBundlePath(
+        path.join(this.getDownloadDirPath(), DIFF_DOWNLOAD_DIR_NAME),
+        `${appVersion}-${bundleVersion}.diff.zip`
+      );
+      const descriptor = this.readDiffDescriptor(diffZipPath);
+      if (
+        descriptor?.appVersion === appVersion &&
+        descriptor.bundleVersion === bundleVersion &&
+        descriptor.signature
+      ) {
+        effectiveSignature = descriptor.signature;
+      }
+    }
     if (!this.isSkipGPGAllowed()) {
       if (!effectiveSignature) {
         this.options.logger?.error(

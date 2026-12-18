@@ -2080,3 +2080,26 @@ test('verifyExtractedBundle requires a trusted signature and accepts a caller-pr
     hasCode('INTEGRITY_FAILED', 'verifyPackage')
   );
 });
+
+test('verifyExtractedBundle re-verifies a reconstructed diff bundle after restart using its persisted descriptor signature', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const result = await client.downloadBundle(f.params);
+  await client.verifyBundleASC(result);
+
+  // Fresh instance before installBundle: recovers verified signature from .diff.zip.meta.json.
+  const restarted = f.makeClient();
+  await restarted.verifyExtractedBundle(appVersion, bundleVersion);
+
+  // Tampering with the persisted signature in .diff.zip.meta.json still fails closed.
+  const descriptorPath = join(f.diffDir, `${outputName}.diff.zip.meta.json`);
+  const descriptor = JSON.parse(readFileSync(descriptorPath, 'utf8'));
+  writeFileSync(
+    descriptorPath,
+    JSON.stringify({ ...descriptor, signature: f.params.diffSignature })
+  );
+  await assert.rejects(
+    f.makeClient().verifyExtractedBundle(appVersion, bundleVersion),
+    hasCode('INTEGRITY_FAILED', 'verifyPackage')
+  );
+});
