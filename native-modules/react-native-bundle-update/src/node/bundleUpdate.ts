@@ -321,6 +321,8 @@ const diffGpgErrors = new WeakSet<object>();
 export class BundleUpdateNode {
   private diffFallbackTargets = new Set<string>();
 
+  private verifiedBundleSignatures = new Map<string, string>();
+
   private activeVerifications = new Map<
     string,
     {
@@ -1993,6 +1995,12 @@ export class BundleUpdateNode {
             );
           }
           if (shouldPromote) this.promoteBundle(stagingDir, extractDir);
+          if (!allowSkipGPG && signature) {
+            this.verifiedBundleSignatures.set(
+              this.getBundleSignatureCacheKey(appVersion, bundleVersion),
+              signature
+            );
+          }
           return;
         } catch (error) {
           throwIfCancelled(signal, step);
@@ -2106,6 +2114,12 @@ export class BundleUpdateNode {
     if (isInstalled && exists) {
       verifyMetadata(extractDir);
       this.verifyExtractedFiles(extractDir, step);
+      if (!allowSkipGPG && signature) {
+        this.verifiedBundleSignatures.set(
+          this.getBundleSignatureCacheKey(appVersion, bundleVersion),
+          signature
+        );
+      }
       return;
     }
 
@@ -2143,6 +2157,12 @@ export class BundleUpdateNode {
       this.verifyExtractedFiles(stagingDir, step);
       throwIfCancelled(signal, step);
       this.promoteBundle(stagingDir, extractDir);
+      if (!allowSkipGPG && signature) {
+        this.verifiedBundleSignatures.set(
+          this.getBundleSignatureCacheKey(appVersion, bundleVersion),
+          signature
+        );
+      }
     } catch (error) {
       this.options.logger?.error('Failed to verify extracted bundle:', error);
       throw error;
@@ -2568,12 +2588,24 @@ export class BundleUpdateNode {
     return deletedDirCount;
   }
 
-  async verifyExtractedBundle(
+  private getBundleSignatureCacheKey(
     appVersion: string,
     bundleVersion: string
+  ) {
+    return `${appVersion}\0${bundleVersion}`;
+  }
+
+  async verifyExtractedBundle(
+    appVersion: string,
+    bundleVersion: string,
+    signature?: string
   ): Promise<void> {
     try {
-      await this.verifyExtractedBundleInternal(appVersion, bundleVersion);
+      await this.verifyExtractedBundleInternal(
+        appVersion,
+        bundleVersion,
+        signature
+      );
     } catch (error) {
       throw wrapBundleError(error, 'verifyPackage');
     }
@@ -2581,10 +2613,20 @@ export class BundleUpdateNode {
 
   private async verifyExtractedBundleInternal(
     appVersion: string,
-    bundleVersion: string
+    bundleVersion: string,
+    signature?: string
   ): Promise<void> {
+    assertUpdateBundleVersion(appVersion, 'verifyPackage');
+    assertUpdateBundleVersion(bundleVersion, 'verifyPackage');
     const extractDir = this.getBundleExtractDir({ appVersion, bundleVersion });
-    if (!fs.existsSync(extractDir)) {
+    const dirStat = fs.lstatSync(extractDir, { throwIfNoEntry: false });
+    if (dirStat?.isSymbolicLink()) {
+      throw createUpdateError({
+        code: EUpdateErrorCode.securityRejected,
+        step: 'verifyPackage',
+      });
+    }
+    if (!dirStat) {
       this.options.logger?.error(
         'bundle-verify',
         `verifyExtractedBundle: directory not found: ${extractDir}`
@@ -2593,6 +2635,55 @@ export class BundleUpdateNode {
         code: EUpdateErrorCode.packageMissing,
         step: 'verifyPackage',
       });
+    }
+    const metadataFilePath = path.join(extractDir, 'metadata.json');
+    if (!fs.existsSync(metadataFilePath)) {
+      this.options.logger?.error(
+        'bundle-verify',
+        `verifyExtractedBundle: metadata.json not found in ${extractDir}`
+      );
+      throw createUpdateError({
+        code: EUpdateErrorCode.packageMissing,
+        step: 'verifyPackage',
+      });
+    }
+    this.assertExtractedMetadataPath(metadataFilePath, 'verifyPackage');
+    const activeBundle = this.options.store.getUpdateBundleData();
+    const fallbackBundles = this.options.store.getFallbackUpdateBundleData();
+    let effectiveSignature =
+      signature ||
+      this.verifiedBundleSignatures.get(
+        this.getBundleSignatureCacheKey(appVersion, bundleVersion)
+      );
+    if (!effectiveSignature) {
+      if (
+        activeBundle?.appVersion === appVersion &&
+        activeBundle.bundleVersion === bundleVersion
+      ) {
+        effectiveSignature = activeBundle.signature;
+      } else if (Array.isArray(fallbackBundles)) {
+        effectiveSignature = fallbackBundles.find(
+          (entry) =>
+            entry?.appVersion === appVersion &&
+            entry.bundleVersion === bundleVersion
+        )?.signature;
+      }
+    }
+    if (!this.isSkipGPGAllowed()) {
+      if (!effectiveSignature) {
+        this.options.logger?.error(
+          'bundle-verify',
+          `verifyExtractedBundle: missing GPG signature for ${appVersion}-${bundleVersion}`
+        );
+        throw createUpdateError({
+          code: EUpdateErrorCode.integrityFailed,
+          step: 'verifyPackage',
+        });
+      }
+      await this.verifySignedMetadata(
+        { appVersion, bundleVersion, signature: effectiveSignature },
+        'verifyPackage'
+      );
     }
     this.verifyExtractedFiles(extractDir, 'verifyPackage');
   }
@@ -2801,6 +2892,7 @@ export class BundleUpdateNode {
         }
         if (extracted) {
           this.removeBundleExtract();
+          this.verifiedBundleSignatures.clear();
         } else {
           this.cleanupDiffStagingDirs();
         }

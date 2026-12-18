@@ -1376,11 +1376,13 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         }
     }
 
-    private fun cleanupDownloadArtifacts(filePath: String) {
+    private fun cleanupDownloadArtifacts(filePath: String, keepDescriptor: Boolean = false) {
         val file = File(filePath)
         if (file.exists()) file.delete()
-        val metaFile = File("$filePath.meta.json")
-        if (metaFile.exists()) metaFile.delete()
+        if (!keepDescriptor) {
+            val metaFile = File("$filePath.meta.json")
+            if (metaFile.exists()) metaFile.delete()
+        }
         val partialPath = "$filePath.partial"
         val partialFile = File(partialPath)
         if (partialFile.exists()) partialFile.delete()
@@ -1764,10 +1766,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                             diffMetaFile,
                             AndroidBundleFileSystem,
                         )
-                        cleanupDownloadArtifacts(diffFilePath)
-                        if (!persistedFallback) {
-                            diffMetaFile.delete()
-                        }
+                        cleanupDownloadArtifacts(diffFilePath, keepDescriptor = persistedFallback)
                     }
                 }
 

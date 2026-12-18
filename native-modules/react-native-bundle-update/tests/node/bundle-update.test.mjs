@@ -2048,3 +2048,35 @@ test('verifyBundleASC resumes persisted full fallback even if params.diffSha256 
     f.asset
   );
 });
+
+test('verifyExtractedBundle requires a trusted signature and accepts a caller-provided signature after restart', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const { diffDownloadUrl: _diffUrl, ...fullParams } = f.params;
+  const result = await client.downloadBundle(fullParams);
+  await client.verifyBundleASC(result);
+
+  // Same instance has the verified signature cached from verifyBundleASC.
+  await client.verifyExtractedBundle(appVersion, bundleVersion);
+
+  // Fresh instance (simulating restart before install) has no cached/stored signature:
+  // fails closed without signature and succeeds when caller supplies the signature.
+  const restarted = f.makeClient();
+  await assert.rejects(
+    restarted.verifyExtractedBundle(appVersion, bundleVersion),
+    hasCode('INTEGRITY_FAILED', 'verifyPackage')
+  );
+  await restarted.verifyExtractedBundle(
+    appVersion,
+    bundleVersion,
+    f.params.signature
+  );
+  await assert.rejects(
+    restarted.verifyExtractedBundle(
+      appVersion,
+      bundleVersion,
+      f.params.diffSignature
+    ),
+    hasCode('INTEGRITY_FAILED', 'verifyPackage')
+  );
+});
