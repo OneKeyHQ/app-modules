@@ -20,6 +20,8 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   explicit focus still work. Changing the flag alone does not move focus.
   On Android, temporary focus changes to suppress the system keyboard on
   window resume preserve selection and do not emit form blur/focus events.
+  Restore focus after window focus dispatch, so Android's automatic IME
+  check sees no focused editor. Blur or detach cancels pending restoration.
   A focused single-line keypad keeps the accepted caret visible as the text
   overflows or shrinks. Equal fontSize and minFontSize fix the size while
   the field scrolls horizontally. Preserve the full text and selection.

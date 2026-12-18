@@ -96,6 +96,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
 
   override fun onDetachedFromWindow() {
     cancelTransition?.invoke()
+    removeCallbacks(restoreFocus)
     savedSelection = null
     super.onDetachedFromWindow()
   }
@@ -112,8 +113,14 @@ internal class KeypadEditText(context: Context) : EditText(context) {
       }
     }
     super.onWindowFocusChanged(hasWindowFocus)
-    if (!hasWindowFocus) return
-    val (start, end) = savedSelection ?: return
+    // Android checks for an active text editor after window focus dispatch.
+    // Restore on the next turn so forward navigation cannot reopen the IME.
+    removeCallbacks(restoreFocus)
+    if (hasWindowFocus && savedSelection != null) post(restoreFocus)
+  }
+
+  private val restoreFocus = Runnable {
+    val (start, end) = savedSelection ?: return@Runnable
     savedSelection = null
     restoringFocus = true
     try {

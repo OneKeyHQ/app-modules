@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
@@ -21,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -295,10 +297,23 @@ class KeypadEditTest {
     input.onBlur = { changes++ }
     field.onWindowFocusChanged(false)
     field.onWindowFocusChanged(true)
+    // InputMethodManager checks the focused editor before this dispatch ends.
+    assertTrue(!field.isFocused)
+    shadowOf(Looper.getMainLooper()).idle()
     assertTrue(field.isFocused)
     assertEquals(1, field.selectionStart)
     assertEquals(3, field.selectionEnd)
     assertEquals(0, changes)
+  }
+
+  @Test
+  fun explicitBlurBeforePostedRestoreWins() {
+    update("12345")
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    input.blur()
+    shadowOf(Looper.getMainLooper()).idle()
+    assertTrue(!field.isFocused)
   }
 
   @Test
