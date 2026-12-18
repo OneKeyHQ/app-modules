@@ -379,15 +379,15 @@ test('cancelling a single stream retains the bytes for a later Range request', a
   assert.deepEqual(readFileSync(targetPath), data);
 });
 
-test('single-stream HTTP 416 discards a rejected resume even when the validator matches', async (t) => {
-  const data = Buffer.from('resume rejected at the saved offset');
-  const targetPath = join(scratch(t), 'rejected-resume.bin');
+test('single-stream HTTP 416 retains partial bytes and resumes at offset when refreshed metadata matches', async (t) => {
+  const data = Buffer.from('resume preserved when validator matches');
+  const targetPath = join(scratch(t), 'preserved-resume.bin');
   const controller = new AbortController();
   const prefix = data.subarray(0, 8);
   const options = {
     url: binaryUrl,
     targetPath,
-    identity: 'rejected-resume',
+    identity: 'preserved-resume',
     expectedSha256: sha256(data),
     expectedBytes: data.length,
   };
@@ -403,21 +403,193 @@ test('single-stream HTTP 416 discards a rejected resume even when the validator 
     },
   }), { code: 'CANCELLED' });
 
+  let probes = 0;
+  let resumed = 0;
   const transfers = [];
   await downloadNodeFile({
     ...options,
     async transport(url, headers) {
-      if (headers.Range === 'bytes=0-0') return rangeResponse(url, data, 0, 0);
-      transfers.push(headers.Range);
-      if (headers.Range) {
-        assert.equal(headers['If-Range'], '"fixture"');
-        return response(url, 416, Buffer.alloc(0), { 'retry-after': '0' });
+      if (headers.Range === 'bytes=0-0') {
+        probes += 1;
+        assert.deepEqual(readFileSync(`${targetPath}.partial`), prefix);
+        return rangeResponse(url, data, 0, 0);
       }
-      return response(url, 200, data);
+      transfers.push(headers.Range);
+      resumed += 1;
+      assert.equal(headers['If-Range'], '"fixture"');
+      if (resumed === 1) {
+        return response(url, 416, Buffer.alloc(0), {
+          'content-range': `bytes */${data.length}`,
+          'retry-after': '0',
+        });
+      }
+      return rangeResponse(url, data, prefix.length, data.length - 1);
     },
   });
-  assert.deepEqual(transfers, [`bytes=${prefix.length}-`, undefined]);
+  assert.equal(probes, 2);
+  assert.deepEqual(transfers, [`bytes=${prefix.length}-`, `bytes=${prefix.length}-`]);
   assert.deepEqual(readFileSync(targetPath), data);
+});
+
+for (const change of ['etag', 'size']) {
+  test(`single-stream HTTP 416 resets from byte zero only after a confirmed ${change} change`, async (t) => {
+    const data = Buffer.from('updated artifact payload after change');
+    const oldData = Buffer.alloc(change === 'size' ? 64 : data.length, 65);
+    const offset = change === 'size' ? 48 : 12;
+    const targetPath = join(scratch(t), `reset-${change}.bin`);
+    const partialPath = `${targetPath}.partial`;
+    const manifestPath = `${partialPath}.progress.json`;
+    const options = {
+      url: binaryUrl,
+      targetPath,
+      identity: `reset-${change}`,
+      expectedSha256: sha256(data),
+    };
+    writeFileSync(partialPath, oldData.subarray(0, offset));
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        identity: options.identity,
+        url: options.url,
+        size: oldData.length,
+        etag: '"v1"',
+        checksum: `:${options.expectedSha256}`,
+        mode: 'single',
+        parts: [{ start: 0, end: oldData.length - 1, done: offset }],
+      })
+    );
+
+    let probes = 0;
+    const transfers = [];
+    await downloadNodeFile({
+      ...options,
+      async transport(url, headers) {
+        if (headers.Range === 'bytes=0-0') {
+          probes += 1;
+          const size = probes === 1 ? oldData.length : data.length;
+          const etag = change === 'etag' && probes > 1 ? '"v2"' : '"v1"';
+          return response(url, 206, Buffer.of(0), {
+            'content-range': `bytes 0-0/${size}`,
+            etag,
+          });
+        }
+        transfers.push(headers.Range);
+        if (headers.Range) {
+          return response(url, 416, Buffer.alloc(0), { 'retry-after': '0' });
+        }
+        return response(url, 200, data, {
+          etag: change === 'etag' ? '"v2"' : '"v1"',
+        });
+      },
+    });
+    assert.equal(probes, 2);
+    assert.deepEqual(transfers, [`bytes=${offset}-`, undefined]);
+    assert.deepEqual(readFileSync(targetPath), data);
+  });
+}
+
+test('bounded repeated single-stream HTTP 416 failures retain partial and manifest on disk', async (t) => {
+  const data = Buffer.from('bounded 416 keeps partial bytes');
+  const targetPath = join(scratch(t), 'bounded-416.bin');
+  const partialPath = `${targetPath}.partial`;
+  const manifestPath = `${partialPath}.progress.json`;
+  const offset = 10;
+  const options = {
+    url: binaryUrl,
+    targetPath,
+    identity: 'bounded-416',
+    expectedSha256: sha256(data),
+  };
+  const manifestRaw = JSON.stringify({
+    identity: options.identity,
+    url: options.url,
+    size: data.length,
+    etag: '"v1"',
+    checksum: `:${options.expectedSha256}`,
+    mode: 'single',
+    parts: [{ start: 0, end: data.length - 1, done: offset }],
+  });
+  writeFileSync(partialPath, data.subarray(0, offset));
+  writeFileSync(manifestPath, manifestRaw);
+
+  let resumed = 0;
+  await assert.rejects(
+    downloadNodeFile({
+      ...options,
+      async transport(url, headers) {
+        if (headers.Range === 'bytes=0-0') {
+          return response(url, 206, Buffer.of(0), {
+            'content-range': `bytes 0-0/${data.length}`,
+            etag: '"v1"',
+          });
+        }
+        resumed += 1;
+        return response(url, 416, Buffer.alloc(0), { 'retry-after': '0' });
+      },
+    }),
+    (error) =>
+      error instanceof NodeRangeDownloadError &&
+      error.code === NodeRangeDownloadCode.httpError &&
+      error.httpStatus === 416
+  );
+  assert.equal(resumed, 4);
+  assert.deepEqual(readFileSync(partialPath), data.subarray(0, offset));
+  assert.equal(readFileSync(manifestPath, 'utf8'), manifestRaw);
+  assert.equal(existsSync(targetPath), false);
+});
+
+test('single-stream HTTP 416 with failed metadata refresh retains partial and manifest on disk', async (t) => {
+  const data = Buffer.from('failed probe after 416 keeps bytes');
+  const targetPath = join(scratch(t), 'failed-probe-416.bin');
+  const partialPath = `${targetPath}.partial`;
+  const manifestPath = `${partialPath}.progress.json`;
+  const offset = 10;
+  const options = {
+    url: binaryUrl,
+    targetPath,
+    identity: 'failed-probe-416',
+    expectedSha256: sha256(data),
+  };
+  writeFileSync(partialPath, data.subarray(0, offset));
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      identity: options.identity,
+      url: options.url,
+      size: data.length,
+      etag: '"v1"',
+      checksum: `:${options.expectedSha256}`,
+      mode: 'single',
+      parts: [{ start: 0, end: data.length - 1, done: offset }],
+    })
+  );
+
+  let probes = 0;
+  await assert.rejects(
+    downloadNodeFile({
+      ...options,
+      async transport(url, headers) {
+        if (headers.Range === 'bytes=0-0') {
+          probes += 1;
+          if (probes === 1) {
+            return response(url, 206, Buffer.of(0), {
+              'content-range': `bytes 0-0/${data.length}`,
+              etag: '"v1"',
+            });
+          }
+          return response(url, 404, Buffer.alloc(0));
+        }
+        return response(url, 416, Buffer.alloc(0), { 'retry-after': '0' });
+      },
+    }),
+    (error) =>
+      error instanceof NodeRangeDownloadError &&
+      error.code === NodeRangeDownloadCode.httpError &&
+      error.httpStatus === 404
+  );
+  assert.equal(probes, 2);
+  assert.deepEqual(readFileSync(partialPath), data.subarray(0, offset));
+  assert.equal(existsSync(manifestPath), true);
 });
 
 test('the firmware store retains its download constraints and reader/cache lifecycle', async (t) => {

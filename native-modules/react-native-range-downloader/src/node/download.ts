@@ -844,18 +844,15 @@ async function single(
     ...(offset ? { Range: `bytes=${offset}-` } : {}),
     ...(offset && isStrongEtag(knownEtag) ? { 'If-Range': knownEtag } : {}),
   };
-  let response: IResponse['response'];
-  try {
-    ({ response } = await get(opts.url, headers, opts.signal, 0, opts.transport));
-    const status = response.statusCode ?? 0;
-    if (status !== 200 && status !== 206) throw rejectedResponse(response);
-  } catch (error) {
-    if (offset && classifyNodeError(error).httpStatus === 416) {
-      discard(partial, manifestPath);
-    }
-    throw error;
-  }
-  const status = response.statusCode;
+  const { response } = await get(
+    opts.url,
+    headers,
+    opts.signal,
+    0,
+    opts.transport
+  );
+  const status = response.statusCode ?? 0;
+  if (status !== 200 && status !== 206) throw rejectedResponse(response);
   const responseEtag = response.headers.etag;
   const contentLength = Number(response.headers['content-length'] ?? 0);
   if (status === 206) {

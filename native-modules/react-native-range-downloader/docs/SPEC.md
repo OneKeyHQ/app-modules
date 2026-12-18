@@ -40,12 +40,15 @@ publication. Its default transport uses Node HTTPS. Callers may inject a
 transport, which can report structured `NodeRangeDownloadError` failures.
 Known download error codes and integer HTTP statuses from 100 through 599
 retain their meaning across ESM and CommonJS. An HTTP status is accepted only
-for `HTTP_ERROR` and feeds the same bounded retry policy. In a segmented
-transfer, a returned or thrown HTTP 416 triggers a bounded metadata re-probe.
+for `HTTP_ERROR` and feeds the same bounded retry policy. In both segmented and
+single-stream transfers, a returned or thrown HTTP 416 triggers a bounded
+metadata re-probe without prematurely discarding the partial file or manifest.
 The refreshed URL, size, and validator govern the next transfer and resume
-decision. A resumed single-stream request rejected with HTTP 416 discards
-its partial and manifest before retrying from byte zero. The bundle updater
-keeps its existing public download entry and translates errors at its boundary.
+decision: matching metadata preserves already-downloaded bytes at the saved
+offset, a confirmed size or validator change resets from byte zero, and bounded
+416 exhaustion or a failed metadata refresh retains the partial and manifest on
+disk. The bundle updater keeps its existing public download entry and translates
+errors at its boundary.
 The range package does not depend on the bundle updater.
 Both segmented and single-stream transfers report and checkpoint only bytes
 successfully written. Short writes continue at the next unwritten position.
