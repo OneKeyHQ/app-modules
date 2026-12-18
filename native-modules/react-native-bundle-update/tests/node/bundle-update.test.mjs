@@ -1980,3 +1980,71 @@ test('download deadline covers stalled transport, response body and final digest
     });
   }
 });
+
+test('downloadBundle persists fallbackRequired across restarts when diff fails and full download is interrupted', async (t) => {
+  let canDownloadFull = false;
+  const f = await fixture(t, {
+    transport: async (url, _headers, _signal, data) => {
+      if (url === diffDownloadUrl) {
+        return fixtureResponse(url, 404, data);
+      }
+      if (url === downloadUrl && !canDownloadFull) {
+        return fixtureResponse(url, 403, data);
+      }
+      return fixtureResponse(url, 200, data);
+    },
+  });
+
+  await assert.rejects(
+    f.makeClient().downloadBundle(f.params),
+    hasCode('HTTP_ERROR', 'download')
+  );
+  const descriptorPath = join(f.diffDir, `${outputName}.diff.zip.meta.json`);
+  assert.equal(existsSync(descriptorPath), true);
+  assert.equal(
+    JSON.parse(readFileSync(descriptorPath, 'utf8')).fallbackRequired,
+    true
+  );
+  const diffCallsBeforeRestart = f.calls.filter(
+    (url) => url === diffDownloadUrl
+  ).length;
+  assert.ok(diffCallsBeforeRestart > 0);
+
+  canDownloadFull = true;
+  const resumed = await f.makeClient().downloadBundle(f.params);
+  assert.equal(resumed.diffDownloadUrl, undefined);
+  assert.equal(
+    f.calls.filter((url) => url === diffDownloadUrl).length,
+    diffCallsBeforeRestart
+  );
+});
+
+test('verifyBundleASC resumes persisted full fallback even if params.diffSha256 changed on retry', async (t) => {
+  let canDownloadFull = false;
+  const f = await fixture(t, {
+    base: false,
+    transport: async (url, _headers, _signal, data) => {
+      if (url === downloadUrl && !canDownloadFull) {
+        return fixtureResponse(url, 503, data);
+      }
+      return fixtureResponse(url, 200, data);
+    },
+  });
+
+  const client = f.makeClient();
+  const result = await client.downloadBundle(f.params);
+  await assert.rejects(
+    client.verifyBundleASC(result),
+    hasCode('HTTP_ERROR', 'verifyASC')
+  );
+
+  canDownloadFull = true;
+  await f.makeClient().verifyBundleASC({
+    ...result,
+    diffSha256: 'f'.repeat(64),
+  });
+  assert.equal(
+    readFileSync(join(f.bundleDir, 'build/assets/reused.txt'), 'utf8'),
+    f.asset
+  );
+});

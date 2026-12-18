@@ -468,7 +468,7 @@ internal object BundleDiffReconstruction {
         if (descriptor != null &&
             descriptor.downloadUrl.startsWith("https://") &&
             constantTimeEqualHex(descriptor.sha256, normFull) &&
-            (normDiff == null || constantTimeEqualHex(descriptor.diffSha256, normDiff))
+            (descriptor.fallbackRequired || normDiff == null || constantTimeEqualHex(descriptor.diffSha256, normDiff))
         ) {
             return descriptor.downloadUrl to descriptor.fileSize
         }

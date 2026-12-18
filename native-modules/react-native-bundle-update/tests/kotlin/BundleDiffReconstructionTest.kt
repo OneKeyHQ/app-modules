@@ -603,6 +603,18 @@ fun main() {
             fallback == ("https://cdn.onekey.so/full.zip" to 4096.0),
             "fallback download params recovered from persisted descriptor on verifyBundleASC retry",
         )
+        val fallbackWithChangedDiff = BundleDiffReconstruction.resolveFallbackDownloadParams(
+            expectedFullSha256 = fullSha,
+            expectedDiffSha256 = wrongSha,
+            explicitDownloadUrl = null,
+            explicitFileSize = null,
+            inMemoryFullParams = null,
+            descriptor = reloadedSigned,
+        )
+        expect(
+            fallbackWithChangedDiff == ("https://cdn.onekey.so/full.zip" to 4096.0),
+            "persisted fallbackRequired descriptor recovers full fallback even if expectedDiffSha256 changed",
+        )
 
         val diffTask42 = BundleDiffReconstruction.rangeTaskId("6.8.0-42", isDiff = true)
         val fullTask42Diff = BundleDiffReconstruction.rangeTaskId("6.8.0-42.diff", isDiff = false)

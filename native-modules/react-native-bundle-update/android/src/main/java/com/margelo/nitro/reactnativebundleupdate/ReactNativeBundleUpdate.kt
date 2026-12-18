@@ -1759,7 +1759,15 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         }
                         OneKeyLog.warn("BundleUpdate", "downloadBundle: diff download failed for $bundleKey, falling back to full bundle: ${e.message}")
                         diffFallbackDigests[release] = sha256
+                        val persistedFallback = BundleDiffReconstruction.writeDescriptor(
+                            diffDescriptor.copy(fallbackRequired = true),
+                            diffMetaFile,
+                            AndroidBundleFileSystem,
+                        )
                         cleanupDownloadArtifacts(diffFilePath)
+                        if (!persistedFallback) {
+                            diffMetaFile.delete()
+                        }
                     }
                 }
 
@@ -2300,6 +2308,13 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                     verifyFullZip(downloadedFallback = true)
                 }
 
+                if (diffFallbackDigests[release] == sha256 ||
+                    (descriptor?.fallbackRequired == true && descriptor.sha256 == sha256)
+                ) {
+                    downloadAndVerifyFullFallback()
+                    return@updatePromise
+                }
+
                 val diffAvailable = File(resolvedDiffPath).isFile
                 if (diffAvailable && normalizedDiffSha != null && (skipGPG || !params.diffSignature.isNullOrEmpty())) {
                     val matchingDescriptor = descriptor?.takeIf {
@@ -2351,9 +2366,19 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         return@updatePromise
                     } catch (e: BundleDiffReconstructionException.IntegrityFailed) {
                         OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff integrity failed: ${e.message}")
+                        val currentDesc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
+                        if (currentDesc == null || (currentDesc.sha256 == matchingDescriptor.sha256 && currentDesc.diffSha256 == matchingDescriptor.diffSha256)) {
+                            cleanupDownloadArtifacts(diffFile.absolutePath)
+                            diffMetaFile.delete()
+                        }
                         throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
                     } catch (e: BundleDiffReconstructionException.SecurityRejected) {
                         OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff security rejected: ${e.message}")
+                        val currentDesc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
+                        if (currentDesc == null || (currentDesc.sha256 == matchingDescriptor.sha256 && currentDesc.diffSha256 == matchingDescriptor.diffSha256)) {
+                            cleanupDownloadArtifacts(diffFile.absolutePath)
+                            diffMetaFile.delete()
+                        }
                         throw BundleUpdateError("SECURITY_REJECTED", "verifyASC")
                     } catch (e: BundleDiffReconstructionException.FallbackRequired) {
                         OneKeyLog.warn("BundleUpdate", "verifyBundleASC: diff reconstruction failed (${e.message}), falling back to full bundle")
@@ -2362,12 +2387,6 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                     }
                 }
 
-                if (diffFallbackDigests[release] == sha256 ||
-                    (descriptor?.fallbackRequired == true && descriptor.sha256 == sha256)
-                ) {
-                    downloadAndVerifyFullFallback()
-                    return@updatePromise
-                }
                 throw BundleUpdateError("PACKAGE_MISSING", "verifyASC")
             } catch (e: Exception) {
                 operation.ensureActive()

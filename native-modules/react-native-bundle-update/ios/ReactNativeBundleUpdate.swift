@@ -2140,9 +2140,24 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                     }
                     OneKeyLog.warn("BundleUpdate", "downloadBundle: diff download failed for \(bundleKey), falling back to full bundle: \(error)")
                     self.markDiffFallback(bundleKey, sha256: sha256)
+                    let persistedFallback = BundleDiffReconstruction.writeDescriptor(
+                        BundleDiffReconstruction.DiffArchiveDescriptor(
+                            appVersion: appVersion,
+                            bundleVersion: bundleVersion,
+                            downloadUrl: downloadUrl,
+                            fileSize: params.fileSize,
+                            sha256: sha256,
+                            diffSha256: diffSha256,
+                            signature: existingDesc?.signature,
+                            fallbackRequired: true
+                        ),
+                        toPath: diffMetaPath
+                    )
                     try? FileManager.default.removeItem(atPath: diffFilePath)
                     try? FileManager.default.removeItem(atPath: diffResumeDataPath)
-                    try? FileManager.default.removeItem(atPath: diffMetaPath)
+                    if !persistedFallback {
+                        try? FileManager.default.removeItem(atPath: diffMetaPath)
+                    }
                     RangeDownloader.shared.discardArtifacts(filePath: diffFilePath)
                     runDelegate.resetForAttempt()
                 }
@@ -2862,8 +2877,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
 
             if persistedDesc?.fallbackRequired == true || self.isDiffFallbackMarked(folderName, sha256: sha256) {
                 if let persistedDesc {
-                    guard persistedDesc.sha256 == sha256,
-                          params.diffSha256 == nil || normalizedDiffSha256 == persistedDesc.diffSha256 else {
+                    guard persistedDesc.sha256 == sha256 else {
                         throw BundleUpdateError(.integrity, .verifyASC)
                     }
                 }
@@ -2906,9 +2920,31 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                     switch error {
                     case .integrityFailed(let reason):
                         OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff integrity failed (\(reason))")
+                        let currentDesc = BundleDiffReconstruction.readDescriptor(
+                            fromPath: diffMetaPath,
+                            expectedAppVersion: appVersion,
+                            expectedBundleVersion: bundleVersion
+                        )
+                        if currentDesc == nil || (currentDesc?.sha256 == persistedDesc.sha256 && currentDesc?.diffSha256 == persistedDesc.diffSha256) {
+                            try? fm.removeItem(atPath: diffFilePath)
+                            try? fm.removeItem(atPath: "\(diffFilePath).resume")
+                            try? fm.removeItem(atPath: diffMetaPath)
+                            RangeDownloader.shared.discardArtifacts(filePath: diffFilePath)
+                        }
                         throw BundleUpdateError(.integrity, .verifyASC)
                     case .securityRejected(let reason):
                         OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff security rejected (\(reason))")
+                        let currentDesc = BundleDiffReconstruction.readDescriptor(
+                            fromPath: diffMetaPath,
+                            expectedAppVersion: appVersion,
+                            expectedBundleVersion: bundleVersion
+                        )
+                        if currentDesc == nil || (currentDesc?.sha256 == persistedDesc.sha256 && currentDesc?.diffSha256 == persistedDesc.diffSha256) {
+                            try? fm.removeItem(atPath: diffFilePath)
+                            try? fm.removeItem(atPath: "\(diffFilePath).resume")
+                            try? fm.removeItem(atPath: diffMetaPath)
+                            RangeDownloader.shared.discardArtifacts(filePath: diffFilePath)
+                        }
                         throw BundleUpdateError(.security, .verifyASC)
                     case .fallbackRequired(let reason):
                         OneKeyLog.warn("BundleUpdate", "verifyBundleASC: diff reconstruction failed (\(reason)), falling back to full bundle")

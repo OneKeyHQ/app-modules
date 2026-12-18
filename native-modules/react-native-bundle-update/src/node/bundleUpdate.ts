@@ -911,7 +911,25 @@ export class BundleUpdateNode {
           }
         );
         this.diffFallbackTargets.add(releaseKey);
-        this.cleanupDiffArtifacts(diffZipPath);
+        try {
+          this.writeDiffDescriptor(
+            diffZipPath,
+            {
+              appVersion: latestVersion,
+              bundleVersion,
+              downloadUrl,
+              fileSize: normalizePositiveInt(fileSize),
+              sha256: normalizedSha256,
+              diffSha256: normalizedDiffSha256,
+              signature: existingDescriptor?.signature,
+              fallbackRequired: true,
+            },
+            'download'
+          );
+          this.cleanupDiffArtifacts(diffZipPath, true);
+        } catch {
+          this.cleanupDiffArtifacts(diffZipPath);
+        }
       }
     }
 
@@ -1911,19 +1929,19 @@ export class BundleUpdateNode {
       );
       const hasDiffZip = fs.lstatSync(diffZipPath, { throwIfNoEntry: false });
       if (hasDiffZip) this.assertManagedArchive(diffZipPath, step);
+      const fallbackRequired =
+        descriptor?.fallbackRequired ||
+        this.diffFallbackTargets.has(releaseKey);
       if (
-        (hasDiffZip && !descriptor) ||
-        (descriptor && !this.matchesDiffDigest(descriptor, diffSha256))
+        !fallbackRequired &&
+        ((hasDiffZip && !descriptor) ||
+          (descriptor && !this.matchesDiffDigest(descriptor, diffSha256)))
       ) {
         throw createUpdateError({
           code: EUpdateErrorCode.integrityFailed,
           step,
         });
       }
-
-      const fallbackRequired =
-        descriptor?.fallbackRequired ||
-        this.diffFallbackTargets.has(releaseKey);
       if (hasDiffZip && descriptor && !fallbackRequired) {
         if (!allowSkipGPG && !diffSignature) {
           throw createUpdateError({

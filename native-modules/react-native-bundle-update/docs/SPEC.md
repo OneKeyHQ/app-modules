@@ -196,7 +196,9 @@ lifecycle acceptance remain pending.
      retryable status (408, 416, 429, or 5xx except 501 and 505).
    - If the diff download fails with a non-retryable archive or HTTP error
      (such as HTTP 404 or SHA-256 mismatch), the module marks the target
-     identity for session fallback, deletes partial diff artifacts, and
+     identity for session fallback, persists `fallbackRequired: true` in
+     `.diff.zip.meta.json` (best-effort so an interrupted full download does not
+     retry the broken diff after restart), deletes partial diff artifacts, and
      immediately downloads the full `<latestVersion>-<bundleVersion>.zip`.
 2. **Dual GPG verification and local reconstruction (`verifyBundleASC`)**:
    - `verifyBundleASC` coordinates per-target single-flight execution and

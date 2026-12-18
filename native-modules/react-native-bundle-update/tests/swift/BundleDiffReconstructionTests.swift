@@ -888,6 +888,28 @@ final class BundleDiffReconstructionTests: XCTestCase {
             XCTAssertEqual(resolvedFallback?.downloadUrl, "https://cdn.onekey.so/full.zip")
             XCTAssertEqual(resolvedFallback?.fileSize, 4096)
 
+            // Once fallbackRequired is true, a changed diffSha256 does not block resuming full fallback for the same fullSha
+            let fallbackRequiredDesc = BundleDiffReconstruction.DiffArchiveDescriptor(
+                appVersion: "6.8.0",
+                bundleVersion: "20260103",
+                downloadUrl: "https://cdn.onekey.so/full.zip",
+                fileSize: 4096,
+                sha256: fullSha,
+                diffSha256: diffSha,
+                signature: "VALID_PGP_SIGNATURE",
+                fallbackRequired: true
+            )
+            let resolvedWithChangedDiff = BundleDiffReconstruction.resolveFallbackDownloadParams(
+                expectedFullSha256: fullSha,
+                expectedDiffSha256: wrongSha,
+                explicitDownloadUrl: nil,
+                explicitFileSize: nil,
+                inMemoryFullParams: nil,
+                descriptor: fallbackRequiredDesc
+            )
+            XCTAssertEqual(resolvedWithChangedDiff?.downloadUrl, "https://cdn.onekey.so/full.zip")
+            XCTAssertEqual(resolvedWithChangedDiff?.fileSize, 4096)
+
             // 5. Disjoint RangeDownloader task IDs for diff vs full (even when bundleVersion ends in ".diff")
             let diffTask42 = BundleDiffReconstruction.rangeTaskId(bundleKey: "6.8.0-42", isDiff: true)
             let fullTask42Diff = BundleDiffReconstruction.rangeTaskId(bundleKey: "6.8.0-42.diff", isDiff: false)

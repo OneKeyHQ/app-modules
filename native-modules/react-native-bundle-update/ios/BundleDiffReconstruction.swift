@@ -474,7 +474,7 @@ enum BundleDiffReconstruction {
         if let desc = descriptor,
            desc.downloadUrl.hasPrefix("https://"),
            constantTimeEqualHex(desc.sha256, normFull),
-           (normDiff == nil || constantTimeEqualHex(desc.diffSha256, normDiff!)) {
+           (desc.fallbackRequired || normDiff == nil || constantTimeEqualHex(desc.diffSha256, normDiff!)) {
             return (downloadUrl: desc.downloadUrl, fileSize: desc.fileSize)
         }
         return nil
