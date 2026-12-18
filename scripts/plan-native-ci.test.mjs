@@ -239,9 +239,10 @@ test("full CI retains the registered native suites and Android test reports", ()
   }));
   assert.equal(full.mode, "full");
   assert.deepEqual(scheduledJobs(full), ["native-overlay-package", "ios-native", "device-utils-store", "android-unit", "native-linux"]);
-  assert.equal(full.ios.ui.testSchemes.length + full.ios.services.testSchemes.length, 13);
+  assert.equal(full.ios.ui.testSchemes.length + full.ios.services.testSchemes.length, 14);
   assert.deepEqual(full.ios.services.buildTargets, [
     "ReactNativeLiteCard", "NativeOverlay", "AutoSizeInput", "ReactNativeNetworkThrottle",
+    "ReactNativeBundleUpdate", "ReactNativeRangeDownloader",
   ]);
   assert.deepEqual(full.ios.host, [
     "react-native-device-utils", "react-native-lite-card", "react-native-jpush", "react-native-sni-connect",

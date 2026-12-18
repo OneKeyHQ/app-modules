@@ -19,7 +19,7 @@ const groups = { "ios-native": "ui", "device-utils-store": "services" };
 const expectedSchemes = [
   "react-native-pager-view-Unit-Tests", "OneKeyTextInput-Unit-Tests", "OneKeyImage-Unit-Tests",
   "react-native-native-list-Unit-Tests", "PerpDepthBar-Unit-Tests", "ReactNativeBundleCrypto-Unit-Tests",
-  "ReactNativeImageCropPicker-Unit-Tests", "ReactNativeCaptureProtection-Unit-Tests",
+  "ReactNativeBundleUpdate-Unit-Tests", "ReactNativeImageCropPicker-Unit-Tests", "ReactNativeCaptureProtection-Unit-Tests",
   "ReactNativeDeviceUtils-Unit-Tests",
   "ReactNativePhotoLibrary-Unit-Tests", "ReactNativeJpush-Unit-Tests", "QrScanner-Unit-Tests",
   "react-native-bottom-tabs-Unit-Tests",
@@ -48,6 +48,7 @@ test("two independent macOS jobs run every iOS suite and registered pod build", 
   assert.equal(new Set(schemes).size, schemes.length);
   assert.deepEqual(plans.flatMap((plan) => plan.buildTargets), [
     "ReactNativeLiteCard", "NativeOverlay", "AutoSizeInput", "ReactNativeNetworkThrottle",
+    "ReactNativeBundleUpdate", "ReactNativeRangeDownloader",
   ]);
   assert.deepEqual(getIosNativePlan("ui").testSchemes, [
     "react-native-pager-view-Unit-Tests", "react-native-native-list-Unit-Tests", "OneKeyImage-Unit-Tests",
