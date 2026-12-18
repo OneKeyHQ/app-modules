@@ -63,6 +63,8 @@ export interface AutoSizeInputProps extends HybridViewProps {
 
   // Single-line external keypad. Supply this instead of text.
   keypadState?: KeypadState;
+  // Defaults to true on keypad entry and attachment. Manual focus is always available.
+  keypadAutoFocus?: boolean;
   onKeypadSelection?: (value: string, start: number, end: number) => void;
   onKeypadInput?: (text: string, paste: boolean) => void;
 

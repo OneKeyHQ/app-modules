@@ -249,6 +249,70 @@ class KeypadEditTest {
     assertEquals(64 * density, field.textSize, 0.01f)
   }
 
+  @Test
+  @GraphicsMode(GraphicsMode.Mode.NATIVE)
+  fun fixedSizeFollowsTheAcceptedCaretAcrossOverflow() {
+    input.fontSize = 28.0
+    input.minFontSize = 28.0
+    input.view.layout(0, 0, 140, 80)
+    val value = "123456789012345699"
+    update(value, animated = false)
+    assertTrue(field.isFocused)
+    assertTrue("Reveal end", field.scrollX > 0)
+    assertTrue(field.layout.getPrimaryHorizontal(value.length) - field.scrollX <= field.width)
+    assertEquals(value, field.text.toString())
+    input.keypadState = KeypadState(value, 0.0, 1.0, false)
+    input.afterUpdate()
+    assertEquals(0, field.scrollX)
+    update(value, animated = false)
+    update("12", animated = false)
+    assertEquals(0, field.scrollX)
+  }
+
+  @Test
+  fun manualFocusDoesNotOpenTheKeypadOnEntryOrReattachment() {
+    field.clearFocus()
+    input.keypadAutoFocus = false
+    update("12")
+    assertTrue(!field.isFocused)
+    val parent = input.view.parent as ViewGroup
+    parent.removeView(input.view)
+    parent.addView(input.view)
+    assertTrue(!field.isFocused)
+    input.view.performClick()
+    assertTrue(field.isFocused)
+    assertTrue(!field.showSoftInputOnFocus)
+    input.keypadAutoFocus = true
+    assertTrue(field.isFocused)
+  }
+
+  @Test
+  fun windowResumePreservesSelectionWithoutDismissingTheForm() {
+    update("12345")
+    field.setSelection(1, 3)
+    var changes = 0
+    input.onFocus = { changes++ }
+    input.onBlur = { changes++ }
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    assertTrue(field.isFocused)
+    assertEquals(1, field.selectionStart)
+    assertEquals(3, field.selectionEnd)
+    assertEquals(0, changes)
+  }
+
+  @Test
+  fun explicitBlurWhileAwayCancelsFocusRestoration() {
+    update("12345")
+    var blurs = 0
+    input.onBlur = { blurs++ }
+    field.onWindowFocusChanged(false)
+    input.blur()
+    field.onWindowFocusChanged(true)
+    assertTrue(!field.isFocused)
+    assertEquals(1, blurs)
+  }
+
   private fun checkOverlay() {
     update("12")
     input.view.layout(0, 0, 600, 120)

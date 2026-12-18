@@ -14,8 +14,16 @@ text, precision, validation and paste policy. The view knows no asset or currenc
 
 - Omit `keypadState` for the ordinary `text`, `editable`, `onChangeText` and
   `mostRecentEventCount` flow. Mount a separate single-line view for keypad mode.
-  Multiline takes precedence. An editable keypad takes focus on entry and
-  suppresses the software keyboard. With `editable={false}`, render the same
+  Multiline takes precedence. An editable keypad suppresses the software
+  keyboard. Optional `keypadAutoFocus` defaults to true. When false, entering
+  keypad mode and attaching to a window must not request focus. Taps and
+  explicit focus still work. Changing the flag alone does not move focus.
+  On Android, temporary focus changes to suppress the system keyboard on
+  window resume preserve selection and do not emit form blur/focus events.
+  A focused single-line keypad keeps the accepted caret visible as the text
+  overflows or shrinks. Equal fontSize and minFontSize fix the size while
+  the field scrolls horizontally. Preserve the full text and selection.
+  With `editable={false}`, render the same
   fitted digits and transitions as a display only. Do not focus the field,
   show a caret or forward external edits. Mount a separate view when switching
   between display and interactive keypad roles.
@@ -109,6 +117,10 @@ must give `0.50829`. Backspace must restore the original text and caret.
 Run the Android `KeypadEditTest` with Robolectric to check Cut with the
 selection toolbar open, reversed ranges, forward deletion, accessibility
 edits, short containers and animation at both widths.
+
+Check manual focus on entry and reattachment, then focus explicitly.
+At equal font bounds, enter a value wider than the field, move the caret
+back to the start and shorten the value. Verify both ends remain reachable.
 
 Verify the Nitro contract against both AutoSizeInput implementations. Test the
 digit mapping and offset bounds. Exercise focus, long press, middle insertion,

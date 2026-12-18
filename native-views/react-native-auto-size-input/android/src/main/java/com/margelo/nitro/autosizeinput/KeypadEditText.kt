@@ -19,7 +19,10 @@ internal class KeypadEditText(context: Context) : EditText(context) {
   var selectionChanged: ((Int, Int) -> Unit)? = null
   var externalInput: ((String, Boolean, Pair<Int, Int>?) -> Unit)? = null
   var cancelTransition: (() -> Unit)? = null
-  private var refocus = false
+  var keypadAutoFocus = true
+  var restoringFocus = false
+    private set
+  private var savedSelection: Pair<Int, Int>? = null
 
   // Only accepted JS values can mutate the backing text. Block unhandled
   // edits (e.g. autofill) without interfering with selection or copy.
@@ -82,32 +85,53 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     }
     showSoftInputOnFocus = !enabled
     filters = if (enabled) arrayOf(rejectEdit) else emptyArray()
-    refocus = false
-    if (enabled && isFocusable && isAttachedToWindow) requestFocus()
+    savedSelection = null
+    if (enabled && keypadAutoFocus && isFocusable && isAttachedToWindow) requestFocus()
   }
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
-    if (externalInput != null && isFocusable) requestFocus()
+    if (externalInput != null && keypadAutoFocus && isFocusable) requestFocus()
   }
 
   override fun onDetachedFromWindow() {
     cancelTransition?.invoke()
-    refocus = false
+    savedSelection = null
     super.onDetachedFromWindow()
   }
 
   override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
     // Android may reopen the IME for an already focused editor on resume.
     if (!hasWindowFocus && externalInput != null && isFocused) {
-      refocus = true
-      clearFocus()
+      savedSelection = selectionStart to selectionEnd
+      restoringFocus = true
+      try {
+        clearFocus()
+      } finally {
+        restoringFocus = false
+      }
     }
     super.onWindowFocusChanged(hasWindowFocus)
-    if (hasWindowFocus && refocus) {
-      refocus = false
-      requestFocus()
+    if (!hasWindowFocus) return
+    val (start, end) = savedSelection ?: return
+    savedSelection = null
+    restoringFocus = true
+    try {
+      if (requestFocus() && start in 0..length() && end in 0..length()) setSelection(start, end)
+    } finally {
+      restoringFocus = false
     }
+  }
+
+  fun applyAcceptedCaret(offset: Int) {
+    if (savedSelection != null) savedSelection = offset to offset
+    setSelection(offset)
+  }
+
+  fun cancelFocusRestore(): Boolean {
+    if (savedSelection == null) return false
+    savedSelection = null
+    return true
   }
 
   override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -117,7 +141,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
 
   override fun onSelectionChanged(start: Int, end: Int) {
     super.onSelectionChanged(start, end)
-    if (isFocused && start >= 0 && end >= 0) selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
+    if (!restoringFocus && isFocused && start >= 0 && end >= 0) selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
   }
 
   // Scope a temporary edit range to one request. If JS rejects it, the next
