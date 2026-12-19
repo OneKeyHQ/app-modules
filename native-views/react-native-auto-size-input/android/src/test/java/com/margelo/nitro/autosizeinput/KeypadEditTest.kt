@@ -297,17 +297,75 @@ class KeypadEditTest {
     input.onBlur = { changes++ }
     field.onWindowFocusChanged(false)
     field.onWindowFocusChanged(true)
-    // InputMethodManager checks the focused editor before this dispatch ends.
-    assertTrue(!field.isFocused)
+    // InputMethodManager must see no IME editor, even on explicit focus.
+    assertTrue(field.isFocused)
+    assertTrue(!field.onCheckIsTextEditor())
     shadowOf(Looper.getMainLooper()).idle()
     assertTrue(field.isFocused)
+    assertTrue(field.onCheckIsTextEditor())
     assertEquals(1, field.selectionStart)
     assertEquals(3, field.selectionEnd)
     assertEquals(0, changes)
   }
 
   @Test
-  fun explicitBlurBeforePostedRestoreWins() {
+  fun ordinaryEditorKeepsItsImeAndKeypadDetachCancelsTheSuppression() {
+    field.onWindowFocusChanged(true)
+    assertTrue(field.onCheckIsTextEditor())
+    update("12345")
+    field.onWindowFocusChanged(true)
+    assertTrue(!field.onCheckIsTextEditor())
+    (input.view.parent as ViewGroup).removeView(input.view)
+    assertTrue(field.onCheckIsTextEditor())
+  }
+
+  @Test
+  fun newFocusTargetDuringWindowFocusDispatchWins() {
+    update("12345")
+    val other = EditText(field.context)
+    controller.get().addContentView(other, ViewGroup.LayoutParams(200, 100))
+    var blurs = 0
+    input.onBlur = { blurs++ }
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    assertTrue(other.requestFocus())
+    shadowOf(Looper.getMainLooper()).idle()
+    assertTrue(other.isFocused)
+    assertEquals(1, blurs)
+  }
+
+  @Test
+  fun refocusThenBlurDuringWindowFocusDispatchReportsOneBlur() {
+    update("12345")
+    val events = mutableListOf<String>()
+    input.onFocus = { events.add("focus") }
+    input.onBlur = { events.add("blur") }
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    input.focus()
+    assertTrue(field.isFocused)
+    input.blur()
+    shadowOf(Looper.getMainLooper()).idle()
+    assertTrue(!field.isFocused)
+    assertEquals(listOf("blur"), events)
+  }
+
+  @Test
+  fun refocusDuringWindowFocusDispatchKeepsTheNewSelection() {
+    update("12345")
+    field.setSelection(1, 3)
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    input.focus()
+    assertTrue(!field.onCheckIsTextEditor())
+    field.setSelection(4)
+    shadowOf(Looper.getMainLooper()).idle()
+    assertEquals(4, field.selectionStart)
+    assertEquals(4, field.selectionEnd)
+  }
+
+  @Test
+  fun explicitBlurDuringWindowFocusDispatchWins() {
     update("12345")
     field.onWindowFocusChanged(false)
     field.onWindowFocusChanged(true)
@@ -317,7 +375,7 @@ class KeypadEditTest {
   }
 
   @Test
-  fun explicitBlurWhileAwayCancelsFocusRestoration() {
+  fun explicitBlurWhileAwayStaysBlurred() {
     update("12345")
     var blurs = 0
     input.onBlur = { blurs++ }

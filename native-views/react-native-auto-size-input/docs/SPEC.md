@@ -18,10 +18,11 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   keyboard. Optional `keypadAutoFocus` defaults to true. When false, entering
   keypad mode and attaching to a window must not request focus. Taps and
   explicit focus still work. Changing the flag alone does not move focus.
-  On Android, temporary focus changes to suppress the system keyboard on
-  window resume preserve selection and do not emit form blur/focus events.
-  Restore focus after window focus dispatch, so Android's automatic IME
-  check sees no focused editor. Blur or detach cancels pending restoration.
+  On Android, suppress automatic IME activation during window focus
+  dispatch for keypad fields only. Preserve the actual focus and selection
+  without synthetic blur or focus events. The newest focus target and
+  selection win, and a real blur fires once. Restore normal editor queries
+  on the next UI turn and cancel pending work on window loss or detach.
   A focused single-line keypad keeps the accepted caret visible as the text
   overflows or shrinks. Equal fontSize and minFontSize fix the size while
   the field scrolls horizontally. Preserve the full text and selection.
@@ -118,7 +119,9 @@ must give `0.50829`. Backspace must restore the original text and caret.
 
 Run the Android `KeypadEditTest` with Robolectric to check Cut with the
 selection toolbar open, reversed ranges, forward deletion, accessibility
-edits, short containers and animation at both widths.
+edits, short containers and animation at both widths. On Android, background
+and resume a keypad with a range selected. Verify that the IME stays hidden,
+including when refocusing or switching fields during window focus dispatch.
 
 Check manual focus on entry and reattachment, then focus explicitly.
 At equal font bounds, enter a value wider than the field, move the caret

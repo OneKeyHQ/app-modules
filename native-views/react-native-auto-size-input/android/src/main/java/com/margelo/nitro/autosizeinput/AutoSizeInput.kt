@@ -431,7 +431,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     inputView.addTextChangedListener(textWatcher)
 
     inputView.setOnFocusChangeListener { _, hasFocus ->
-      if (isDisposed || inputView.restoringFocus) return@setOnFocusChangeListener
+      if (isDisposed) return@setOnFocusChangeListener
       if (hasFocus) onFocus?.invoke() else onBlur?.invoke()
     }
 
@@ -862,7 +862,6 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
   override fun blur() {
     if (isDisposed) return
     runOnViewThread {
-      if (inputView.cancelFocusRestore()) onBlur?.invoke()
       inputView.clearFocus()
       if (appliedKeypad != null) return@runOnViewThread
       val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
@@ -1061,7 +1060,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
       }
       if (previous?.value != state.value) recalculateFontSize()
       val offset = keypadOffset(state.caret, inputView.length())
-      inputView.applyAcceptedCaret(offset)
+      inputView.setSelection(offset)
       // Fabric can keep the same frame after setText. Resolve the new glyph
       // positions before asking EditText to reveal the accepted caret.
       if (!keypadAutoWidth) performLayout(view.width, view.height)

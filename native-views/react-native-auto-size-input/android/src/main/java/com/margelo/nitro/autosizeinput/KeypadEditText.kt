@@ -20,9 +20,8 @@ internal class KeypadEditText(context: Context) : EditText(context) {
   var externalInput: ((String, Boolean, Pair<Int, Int>?) -> Unit)? = null
   var cancelTransition: (() -> Unit)? = null
   var keypadAutoFocus = true
-  var restoringFocus = false
-    private set
-  private var savedSelection: Pair<Int, Int>? = null
+  private var dispatchingWindowFocus = false
+  private val finishWindowFocus = Runnable { dispatchingWindowFocus = false }
 
   // Only accepted JS values can mutate the backing text. Block unhandled
   // edits (e.g. autofill) without interfering with selection or copy.
@@ -85,7 +84,6 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     }
     showSoftInputOnFocus = !enabled
     filters = if (enabled) arrayOf(rejectEdit) else emptyArray()
-    savedSelection = null
     if (enabled && keypadAutoFocus && isFocusable && isAttachedToWindow) requestFocus()
   }
 
@@ -96,50 +94,27 @@ internal class KeypadEditText(context: Context) : EditText(context) {
 
   override fun onDetachedFromWindow() {
     cancelTransition?.invoke()
-    removeCallbacks(restoreFocus)
-    savedSelection = null
+    endWindowFocusDispatch()
     super.onDetachedFromWindow()
   }
 
+  private fun endWindowFocusDispatch() {
+    removeCallbacks(finishWindowFocus)
+    dispatchingWindowFocus = false
+  }
+
   override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-    // Android may reopen the IME for an already focused editor on resume.
-    if (!hasWindowFocus && externalInput != null && isFocused) {
-      savedSelection = selectionStart to selectionEnd
-      restoringFocus = true
-      try {
-        clearFocus()
-      } finally {
-        restoringFocus = false
-      }
-    }
+    endWindowFocusDispatch()
     super.onWindowFocusChanged(hasWindowFocus)
-    // Android checks for an active text editor after window focus dispatch.
-    // Restore on the next turn so forward navigation cannot reopen the IME.
-    removeCallbacks(restoreFocus)
-    if (hasWindowFocus && savedSelection != null) post(restoreFocus)
-  }
-
-  private val restoreFocus = Runnable {
-    val (start, end) = savedSelection ?: return@Runnable
-    savedSelection = null
-    restoringFocus = true
-    try {
-      if (requestFocus() && start in 0..length() && end in 0..length()) setSelection(start, end)
-    } finally {
-      restoringFocus = false
+    // Android queries the focused view after window callbacks to decide
+    // whether to open the IME. Keep real focus and selection on the view.
+    if (hasWindowFocus && externalInput != null) {
+      dispatchingWindowFocus = post(finishWindowFocus)
     }
   }
 
-  fun applyAcceptedCaret(offset: Int) {
-    if (savedSelection != null) savedSelection = offset to offset
-    setSelection(offset)
-  }
-
-  fun cancelFocusRestore(): Boolean {
-    if (savedSelection == null) return false
-    savedSelection = null
-    return true
-  }
+  override fun onCheckIsTextEditor(): Boolean =
+    !(dispatchingWindowFocus && externalInput != null) && super.onCheckIsTextEditor()
 
   override fun onTouchEvent(event: MotionEvent): Boolean {
     if (event.actionMasked == MotionEvent.ACTION_DOWN) cancelTransition?.invoke()
@@ -148,7 +123,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
 
   override fun onSelectionChanged(start: Int, end: Int) {
     super.onSelectionChanged(start, end)
-    if (!restoringFocus && isFocused && start >= 0 && end >= 0) selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
+    if (isFocused && start >= 0 && end >= 0) selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
   }
 
   // Scope a temporary edit range to one request. If JS rejects it, the next
