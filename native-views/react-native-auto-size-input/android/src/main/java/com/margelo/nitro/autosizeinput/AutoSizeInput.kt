@@ -560,6 +560,7 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     }
     inputView.layout(inputX, inputTop, inputX + inputW, inputTop + inputH)
     resetSingleLineVerticalOffset()
+    if (appliedKeypad != null) revealCaret()
 
     val prefixTop = if (multiline == true) {
       ((height - prefixView.measuredHeight) / 2).coerceAtLeast(0)
@@ -941,6 +942,14 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     return maxOf(paintWidth, desiredWidth)
   }
 
+  private fun revealCaret() {
+    val line = inputView.layout ?: return
+    if (inputView.isFocused && inputView.selectionEnd >= 0 &&
+      (inputView.scrollX != 0 || line.getLineWidth(0) > inputView.width)) {
+      inputView.bringPointIntoView(inputView.selectionEnd)
+    }
+  }
+
   private fun requestInputFocus() {
     inputView.requestFocus()
     if (appliedKeypad != null) return
@@ -978,6 +987,11 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
     return rawTop.coerceIn(0, maxTop)
   }
 
+  override var keypadAutoFocus: Boolean? = null
+    set(value) {
+      field = value
+      inputView.keypadAutoFocus = value != false
+    }
   override var keypadState: KeypadState? = null
   override var onKeypadSelection: ((String, Double, Double) -> Unit)? = null
   override var onKeypadInput: ((String, Boolean) -> Unit)? = null
@@ -1047,14 +1061,15 @@ class HybridAutoSizeInput(val context: ThemedReactContext) : HybridAutoSizeInput
       if (previous?.value != state.value) recalculateFontSize()
       val offset = keypadOffset(state.caret, inputView.length())
       inputView.setSelection(offset)
+      // Fabric can keep the same frame after setText. Resolve the new glyph
+      // positions before asking EditText to reveal the accepted caret.
+      if (!keypadAutoWidth) performLayout(view.width, view.height)
+      else revealCaret()
       // A same-value commit supersedes the live range restored after a request.
       if (previous?.value == state.value) {
         onKeypadSelection?.invoke(state.value, offset.toDouble(), offset.toDouble())
       }
       if (change != null && before != null) {
-        // setText invalidates the EditText layout. Auto-width already measured
-        // the new text in applyFontSize, but the default width would wait a frame.
-        if (!keypadAutoWidth) performLayout(view.width, view.height)
         val after = DigitLayout.capture(inputView, prefixView, suffixView) ?: return
         digits = DigitOverlay(
           view as ViewGroup, inputView, prefixView, suffixView, before, after, change

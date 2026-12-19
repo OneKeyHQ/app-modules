@@ -72,6 +72,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     }
   }
 
+  var keypadAutoFocus = true
   var keypadInput: ((String, Bool) -> Void)?
   private var displayLink: CADisplayLink?
   private var started = 0.0
@@ -92,7 +93,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     if enabled {
       inputAssistantItem.leadingBarButtonGroups = []
       inputAssistantItem.trailingBarButtonGroups = []
-      if isEnabled && window != nil { becomeFirstResponder() }
+      if keypadAutoFocus && isEnabled && window != nil { becomeFirstResponder() }
     }
     if isFirstResponder { reloadInputViews() }
   }
@@ -101,7 +102,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     super.didMoveToWindow()
     if window == nil {
       cancelDigits()
-    } else if isEnabled && keypadInput != nil {
+    } else if keypadAutoFocus && isEnabled && keypadInput != nil {
       becomeFirstResponder()
     }
   }

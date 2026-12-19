@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
@@ -21,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -247,6 +249,141 @@ class KeypadEditTest {
     input.view.layout(0, 0, 600, 180)
     update("1.3")
     assertEquals(64 * density, field.textSize, 0.01f)
+  }
+
+  @Test
+  @GraphicsMode(GraphicsMode.Mode.NATIVE)
+  fun fixedSizeFollowsTheAcceptedCaretAcrossOverflow() {
+    input.fontSize = 28.0
+    input.minFontSize = 28.0
+    input.view.layout(0, 0, 140, 80)
+    val value = "123456789012345699"
+    update(value, animated = false)
+    assertTrue(field.isFocused)
+    assertTrue("Reveal end", field.scrollX > 0)
+    assertTrue(field.layout.getPrimaryHorizontal(value.length) - field.scrollX <= field.width)
+    assertEquals(value, field.text.toString())
+    input.keypadState = KeypadState(value, 0.0, 1.0, false)
+    input.afterUpdate()
+    assertEquals(0, field.scrollX)
+    update(value, animated = false)
+    update("12", animated = false)
+    assertEquals(0, field.scrollX)
+  }
+
+  @Test
+  fun manualFocusDoesNotOpenTheKeypadOnEntryOrReattachment() {
+    field.clearFocus()
+    input.keypadAutoFocus = false
+    update("12")
+    assertTrue(!field.isFocused)
+    val parent = input.view.parent as ViewGroup
+    parent.removeView(input.view)
+    parent.addView(input.view)
+    assertTrue(!field.isFocused)
+    input.view.performClick()
+    assertTrue(field.isFocused)
+    assertTrue(!field.showSoftInputOnFocus)
+    input.keypadAutoFocus = true
+    assertTrue(field.isFocused)
+  }
+
+  @Test
+  fun windowResumePreservesSelectionWithoutDismissingTheForm() {
+    update("12345")
+    field.setSelection(1, 3)
+    var changes = 0
+    input.onFocus = { changes++ }
+    input.onBlur = { changes++ }
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    // InputMethodManager must see no IME editor, even on explicit focus.
+    assertTrue(field.isFocused)
+    assertTrue(!field.onCheckIsTextEditor())
+    shadowOf(Looper.getMainLooper()).idle()
+    assertTrue(field.isFocused)
+    assertTrue(field.onCheckIsTextEditor())
+    assertEquals(1, field.selectionStart)
+    assertEquals(3, field.selectionEnd)
+    assertEquals(0, changes)
+  }
+
+  @Test
+  fun ordinaryEditorKeepsItsImeAndKeypadDetachCancelsTheSuppression() {
+    field.onWindowFocusChanged(true)
+    assertTrue(field.onCheckIsTextEditor())
+    update("12345")
+    field.onWindowFocusChanged(true)
+    assertTrue(!field.onCheckIsTextEditor())
+    (input.view.parent as ViewGroup).removeView(input.view)
+    assertTrue(field.onCheckIsTextEditor())
+  }
+
+  @Test
+  fun newFocusTargetDuringWindowFocusDispatchWins() {
+    update("12345")
+    val other = EditText(field.context)
+    controller.get().addContentView(other, ViewGroup.LayoutParams(200, 100))
+    var blurs = 0
+    input.onBlur = { blurs++ }
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    assertTrue(other.requestFocus())
+    shadowOf(Looper.getMainLooper()).idle()
+    assertTrue(other.isFocused)
+    assertEquals(1, blurs)
+  }
+
+  @Test
+  fun refocusThenBlurDuringWindowFocusDispatchReportsOneBlur() {
+    update("12345")
+    val events = mutableListOf<String>()
+    input.onFocus = { events.add("focus") }
+    input.onBlur = { events.add("blur") }
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    input.focus()
+    assertTrue(field.isFocused)
+    input.blur()
+    shadowOf(Looper.getMainLooper()).idle()
+    assertTrue(!field.isFocused)
+    assertEquals(listOf("blur"), events)
+  }
+
+  @Test
+  fun refocusDuringWindowFocusDispatchKeepsTheNewSelection() {
+    update("12345")
+    field.setSelection(1, 3)
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    input.focus()
+    assertTrue(!field.onCheckIsTextEditor())
+    field.setSelection(4)
+    shadowOf(Looper.getMainLooper()).idle()
+    assertEquals(4, field.selectionStart)
+    assertEquals(4, field.selectionEnd)
+  }
+
+  @Test
+  fun explicitBlurDuringWindowFocusDispatchWins() {
+    update("12345")
+    field.onWindowFocusChanged(false)
+    field.onWindowFocusChanged(true)
+    input.blur()
+    shadowOf(Looper.getMainLooper()).idle()
+    assertTrue(!field.isFocused)
+  }
+
+  @Test
+  fun explicitBlurWhileAwayStaysBlurred() {
+    update("12345")
+    var blurs = 0
+    input.onBlur = { blurs++ }
+    field.onWindowFocusChanged(false)
+    input.blur()
+    field.onWindowFocusChanged(true)
+    assertTrue(!field.isFocused)
+    assertEquals(1, blurs)
   }
 
   private fun checkOverlay() {

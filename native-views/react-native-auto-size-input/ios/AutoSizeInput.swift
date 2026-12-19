@@ -282,6 +282,9 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   }
 
   var keypadState: KeypadState?
+  var keypadAutoFocus: Bool? {
+    didSet { singleLineInput.keypadAutoFocus = keypadAutoFocus ?? true }
+  }
   var onKeypadSelection: ((String, Double, Double) -> Void)?
   var onKeypadInput: ((String, Bool) -> Void)?
   private var appliedKeypad: KeypadState?

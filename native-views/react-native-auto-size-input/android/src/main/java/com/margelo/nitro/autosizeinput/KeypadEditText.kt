@@ -19,7 +19,9 @@ internal class KeypadEditText(context: Context) : EditText(context) {
   var selectionChanged: ((Int, Int) -> Unit)? = null
   var externalInput: ((String, Boolean, Pair<Int, Int>?) -> Unit)? = null
   var cancelTransition: (() -> Unit)? = null
-  private var refocus = false
+  var keypadAutoFocus = true
+  private var dispatchingWindowFocus = false
+  private val finishWindowFocus = Runnable { dispatchingWindowFocus = false }
 
   // Only accepted JS values can mutate the backing text. Block unhandled
   // edits (e.g. autofill) without interfering with selection or copy.
@@ -82,33 +84,37 @@ internal class KeypadEditText(context: Context) : EditText(context) {
     }
     showSoftInputOnFocus = !enabled
     filters = if (enabled) arrayOf(rejectEdit) else emptyArray()
-    refocus = false
-    if (enabled && isFocusable && isAttachedToWindow) requestFocus()
+    if (enabled && keypadAutoFocus && isFocusable && isAttachedToWindow) requestFocus()
   }
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
-    if (externalInput != null && isFocusable) requestFocus()
+    if (externalInput != null && keypadAutoFocus && isFocusable) requestFocus()
   }
 
   override fun onDetachedFromWindow() {
     cancelTransition?.invoke()
-    refocus = false
+    endWindowFocusDispatch()
     super.onDetachedFromWindow()
   }
 
+  private fun endWindowFocusDispatch() {
+    removeCallbacks(finishWindowFocus)
+    dispatchingWindowFocus = false
+  }
+
   override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-    // Android may reopen the IME for an already focused editor on resume.
-    if (!hasWindowFocus && externalInput != null && isFocused) {
-      refocus = true
-      clearFocus()
-    }
+    endWindowFocusDispatch()
     super.onWindowFocusChanged(hasWindowFocus)
-    if (hasWindowFocus && refocus) {
-      refocus = false
-      requestFocus()
+    // Android queries the focused view after window callbacks to decide
+    // whether to open the IME. Keep real focus and selection on the view.
+    if (hasWindowFocus && externalInput != null) {
+      dispatchingWindowFocus = post(finishWindowFocus)
     }
   }
+
+  override fun onCheckIsTextEditor(): Boolean =
+    !(dispatchingWindowFocus && externalInput != null) && super.onCheckIsTextEditor()
 
   override fun onTouchEvent(event: MotionEvent): Boolean {
     if (event.actionMasked == MotionEvent.ACTION_DOWN) cancelTransition?.invoke()

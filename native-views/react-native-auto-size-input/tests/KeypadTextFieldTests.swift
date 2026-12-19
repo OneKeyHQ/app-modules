@@ -4,6 +4,27 @@ import XCTest
 
 @MainActor
 final class KeypadTextFieldTests: XCTestCase {
+  func testManualFocusSurvivesKeypadEntryAndReattachment() {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
+    let field = KeypadTextField(frame: CGRect(x: 0, y: 0, width: 140, height: 40))
+    field.keypadAutoFocus = false
+    field.keypadInput = { _, _ in }
+    window.addSubview(field)
+    field.setKeypadMode(true)
+    XCTAssertFalse(field.isFirstResponder)
+    field.removeFromSuperview()
+    window.addSubview(field)
+    XCTAssertFalse(field.isFirstResponder)
+    XCTAssertTrue(field.becomeFirstResponder())
+    XCTAssertEqual(field.inputView?.bounds.height, 0)
+    field.resignFirstResponder()
+    field.keypadAutoFocus = true
+    XCTAssertFalse(field.isFirstResponder)
+    field.removeFromSuperview()
+    window.addSubview(field)
+    XCTAssertTrue(field.isFirstResponder)
+  }
+
   func testDisplayOnlyKeypadIgnoresEditsAndKeepsItsText() {
     let field = KeypadTextField()
     field.isEnabled = false
