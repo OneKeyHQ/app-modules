@@ -152,7 +152,7 @@ function inflateBoundedExact(
   let result: { buffer: Buffer; engine: { bytesWritten: number } };
   try {
     result = inflateSync(compressed, {
-      maxOutputLength,
+      maxOutputLength: Math.max(1, maxOutputLength),
       info: true,
     }) as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
   } catch (error) {
@@ -168,6 +168,12 @@ function inflateBoundedExact(
       `Failed to inflate ${label} stream: ${
         error instanceof Error ? error.message : String(error)
       }`
+    );
+  }
+  if (result.buffer.length > maxOutputLength) {
+    throw new BsPatchError(
+      'security',
+      `Inflated ${label} stream exceeds limit (${maxOutputLength} bytes)`
     );
   }
   if (result.engine.bytesWritten !== compressed.length) {

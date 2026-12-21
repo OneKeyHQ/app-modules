@@ -845,6 +845,23 @@ fun main() {
             "zlib bomb rejected as SecurityRejected",
         )
 
+        val emptyTargetPatch = buildPatch(emptyList(), ByteArray(0), ByteArray(0), 0L)
+        expect(
+            BundleBsPatch.apply(oldBin, emptyTargetPatch, expectedNewSize = 0).isEmpty(),
+            "empty target (newSize=0) in-memory roundtrip",
+        )
+        val emptyPatchFile = File(tempRoot, "empty-target.bsdiff").apply { writeBytes(emptyTargetPatch) }
+        val emptyOutFile = File(tempRoot, "empty-target.bin")
+        expect(
+            BundleBsPatch.applyToFile(oldFile, emptyPatchFile, emptyOutFile, expectedNewSize = 0) == 0 && emptyOutFile.length() == 0L,
+            "empty target (newSize=0) applyToFile roundtrip",
+        )
+        val emptyTargetBomb = buildPatch(emptyList(), byteArrayOf(1), ByteArray(0), 0L)
+        expect(
+            runCatching { BundleBsPatch.apply(oldBin, emptyTargetBomb, expectedNewSize = 0) }.exceptionOrNull() is BundleDiffReconstructionException.SecurityRejected,
+            "empty target bomb rejected as SecurityRejected",
+        )
+
         // ApkAssetIndex: renamed AAPT2 resource (res/VT.mp4) + split APK + BSDiff patched PNG from APK
         val renamedRawBytes = "renamed-aapt2-mp4-bytes".toByteArray()
         val renamedRawHash = sha256Hex(renamedRawBytes)

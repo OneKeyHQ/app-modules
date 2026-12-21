@@ -1102,6 +1102,33 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 }
             }
 
+            // 5b. Empty target (newSize == 0) roundtrip and bomb rejection
+            let emptyTargetPatch = buildPatch(ctrlTriples: [], diffBytes: [], extraBytes: [], newSize: 0)
+            XCTAssertEqual(
+                try BundleBsPatch.apply(oldData: Data(oldBytes), patchData: emptyTargetPatch, expectedNewSize: 0),
+                Data()
+            )
+            let emptyPatchFile = root.appendingPathComponent("empty-target.bsdiff")
+            let emptyOutFile = root.appendingPathComponent("empty-target.bin")
+            try emptyTargetPatch.write(to: emptyPatchFile)
+            XCTAssertEqual(
+                try BundleBsPatch.applyToFile(
+                    oldFilePath: oldFile.path,
+                    patchFilePath: emptyPatchFile.path,
+                    destinationPath: emptyOutFile.path,
+                    expectedNewSize: 0
+                ),
+                0
+            )
+            XCTAssertEqual(try Data(contentsOf: emptyOutFile), Data())
+            let emptyTargetBomb = buildPatch(ctrlTriples: [], diffBytes: [1], extraBytes: [], newSize: 0)
+            XCTAssertThrowsError(try BundleBsPatch.apply(oldData: Data(oldBytes), patchData: emptyTargetBomb, expectedNewSize: 0)) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for empty-target bomb, got \(error)")
+                    return
+                }
+            }
+
             // 6. Full manifest + patchedFiles + reuseSources + .patches cleanup end-to-end
             let staging = root.appendingPathComponent("staging-patch", isDirectory: true)
             let builtin = root.appendingPathComponent("builtin-patch", isDirectory: true)

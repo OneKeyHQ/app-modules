@@ -2259,6 +2259,39 @@ test('BSDIFFZ1 decoder streams files, enforces header newSize upfront, and rejec
     () => applyBsdiffZ1Patch(Buffer.from([42]), bombPatch),
     (err) => err instanceof BsPatchError && err.kind === 'security'
   );
+
+  // 5. Empty target (newSize === 0) and empty source (oldSize === 0) roundtrips
+  const emptyTargetPatch = buildTestBsdiffZ1({
+    triples: [],
+    diffBytes: Buffer.alloc(0),
+    extraBytes: Buffer.alloc(0),
+    newSize: 0,
+  });
+  assert.deepEqual(
+    applyBsdiffZ1Patch(oldBytes, emptyTargetPatch, { expectedNewSize: 0 }),
+    Buffer.alloc(0)
+  );
+  const emptyPatchPath = join(dir, 'empty-target.bsdiff');
+  const emptyOutPath = join(dir, 'empty-target.bin');
+  writeFileSync(emptyPatchPath, emptyTargetPatch);
+  assert.equal(
+    await applyBsdiffZ1PatchToFile(oldPath, emptyPatchPath, emptyOutPath, {
+      expectedNewSize: 0,
+    }),
+    0
+  );
+  assert.equal(readFileSync(emptyOutPath).length, 0);
+
+  const emptyTargetBomb = buildTestBsdiffZ1({
+    triples: [],
+    diffBytes: Buffer.from([1]),
+    extraBytes: Buffer.alloc(0),
+    newSize: 0,
+  });
+  assert.throws(
+    () => applyBsdiffZ1Patch(oldBytes, emptyTargetBomb, { expectedNewSize: 0 }),
+    (err) => err instanceof BsPatchError && err.kind === 'security'
+  );
 });
 
 test('BundleUpdateNode reconstructs BSDIFFZ1 patchedFiles and cleans .patches before verification', async (t) => {
