@@ -2827,3 +2827,147 @@ test('Electron diff verifyBundleASC emits structured [ota-diff-perf] telemetry o
   assert.equal(fallbackPerf.errorCode, 'package_missing');
   assert.equal(fallbackPerfLines[0].includes(root), false);
 });
+
+test('Desktop diff case-sensitivity probe uses updater-owned file (not archive METADATA.JSON) and fails closed when probe is inconclusive', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-diff-case-probe-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { publicKey } = await keys;
+  const baseBundleVersion = '30382010';
+  const targetBundleVersion = '30382011';
+  const payloadLower = Buffer.from('lower-case-asset-v1', 'utf8');
+  const payloadUpper = Buffer.from('UPPER-CASE-ASSET-V1', 'utf8');
+  const targetMetaObj = {
+    'asset.js': hash('sha512', payloadLower),
+    'ASSET.js': hash('sha512', payloadUpper),
+  };
+  const targetMetaStr = JSON.stringify(targetMetaObj);
+  const diffManifestObj = {
+    schemaVersion: 1,
+    patchAlgorithm: 'bsdiff-zlib-1',
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion,
+    targetMetadataSha256: hash('sha256', Buffer.from(targetMetaStr, 'utf8')),
+    hashAlgorithm: 'sha512',
+    changedFiles: {
+      'asset.js': targetMetaObj['asset.js'],
+      'ASSET.js': targetMetaObj['ASSET.js'],
+    },
+    reusedFiles: {},
+    patchedFiles: {},
+    deletedFiles: [],
+  };
+  const diffManifestStr = JSON.stringify(diffManifestObj);
+  // Include an extra METADATA.JSON entry to verify the probe never relies on archive-controlled filenames.
+  const diffZip = zip({
+    'metadata.json': targetMetaStr,
+    'METADATA.JSON': targetMetaStr,
+    'diff-manifest.json': diffManifestStr,
+    'build/asset.js': payloadLower,
+    'build/ASSET.js': payloadUpper,
+  });
+  const fullZip = zip({
+    'metadata.json': targetMetaStr,
+    'build/asset.js': payloadLower,
+    'build/ASSET.js': payloadUpper,
+  });
+
+  const metaSig = await signDigest('metadata.json', targetMetaStr, targetBundleVersion);
+  const diffSig = await signDigest('diff-manifest.json', diffManifestStr, targetBundleVersion);
+
+  const makeClient = (subDir) =>
+    new BundleUpdateNode({
+      userDataDir: () => join(root, subDir),
+      appVersion: () => appVersion,
+      buildNumber: () => baseBundleVersion,
+      publicKey,
+      restart: () => {},
+      store: {
+        getUpdateBundleData: () => undefined,
+        getFallbackUpdateBundleData: () => [],
+        setUpdateBundleData: () => {},
+        setFallbackUpdateBundleData: () => {},
+        setNativeBuildNumber: () => {},
+        setNativeVersion: () => {},
+        clearUpdateBundleData: () => {},
+      },
+      download: (request) =>
+        downloadNodeFile({
+          ...request,
+          transport: async (url) =>
+            fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+        }),
+    });
+
+  // Detect host FS case sensitivity independently with our own temp probe.
+  const hostProbeLower = join(root, 'host-case-probe-a');
+  writeFileSync(hostProbeLower, '1');
+  const hostIsCaseInsensitive = existsSync(join(root, 'host-case-probe-A'));
+
+  const client1 = makeClient('ud-normal');
+  const dl1 = await client1.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  if (hostIsCaseInsensitive) {
+    await assert.rejects(
+      () => client1.verifyBundleASC(dl1),
+      hasCode('SECURITY_REJECTED', 'verifyASC')
+    );
+  } else {
+    await client1.verifyBundleASC(dl1);
+    assert.deepEqual(
+      readFileSync(join(root, 'ud-normal', 'onekey-bundle', `${appVersion}-${targetBundleVersion}`, 'build/asset.js')),
+      payloadLower
+    );
+    assert.deepEqual(
+      readFileSync(join(root, 'ud-normal', 'onekey-bundle', `${appVersion}-${targetBundleVersion}`, 'build/ASSET.js')),
+      payloadUpper
+    );
+  }
+
+  // When the updater-owned probe cannot be created (inconclusive), case folding must stay enabled fail-safe.
+  const origOpenSync = fs.openSync;
+  t.after(() => {
+    fs.openSync = origOpenSync;
+  });
+  let probeAttempted = false;
+  fs.openSync = (filePath, flags, mode) => {
+    if (typeof filePath === 'string' && basename(filePath).startsWith('.ota-case-probe-')) {
+      probeAttempted = true;
+      const err = new Error('EACCES: probe blocked');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return origOpenSync(filePath, flags, mode);
+  };
+
+  const client2 = makeClient('ud-inconclusive');
+  const dl2 = await client2.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await assert.rejects(
+    () => client2.verifyBundleASC(dl2),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+  assert.equal(probeAttempted, true);
+});

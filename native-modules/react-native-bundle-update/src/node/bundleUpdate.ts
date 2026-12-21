@@ -240,13 +240,35 @@ function normalizePositiveInt(value: unknown): number | undefined {
 }
 
 function isCaseInsensitiveStagingDir(stagingDir: string): boolean {
+  const token = crypto.randomBytes(12).toString('hex');
+  const lowerProbe = path.join(stagingDir, `.ota-case-probe-${token}-a`);
+  const upperProbe = path.join(stagingDir, `.ota-case-probe-${token}-A`);
+  let created = false;
   try {
-    if (!fs.existsSync(path.join(stagingDir, 'METADATA.JSON'))) {
+    const fd = fs.openSync(lowerProbe, 'wx');
+    created = true;
+    let lowerStat: fs.Stats;
+    try {
+      lowerStat = fs.fstatSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const upperStat = fs.lstatSync(upperProbe, { throwIfNoEntry: false });
+    if (!upperStat) {
       return false;
     }
-    return !fs.readdirSync(stagingDir).includes('METADATA.JSON');
+    return upperStat.dev === lowerStat.dev && upperStat.ino === lowerStat.ino;
   } catch {
-    return process.platform === 'win32' || process.platform === 'darwin';
+    // Keep case folding enabled when the filesystem probe is inconclusive.
+    return true;
+  } finally {
+    if (created) {
+      try {
+        fs.rmSync(lowerProbe, { force: true });
+      } catch {
+        // Ignore best-effort probe cleanup failure.
+      }
+    }
   }
 }
 
