@@ -4,6 +4,52 @@ import XCTest
 
 @MainActor
 final class KeypadTextFieldTests: XCTestCase {
+  func testInitialSelectionSurvivesAutoFocusOnlyUntilTheUserEdits() throws {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
+    let input = HybridAutoSizeInput()
+    input.view.frame = CGRect(x: 0, y: 0, width: 140, height: 40)
+    var reported: [NSRange] = []
+    input.onKeypadSelection = { _, start, end in
+      reported.append(NSRange(location: Int(start), length: Int(end - start)))
+    }
+    input.keypadSelectAllOnEntry = true
+    input.keypadState = KeypadState(value: "87,5", caret: 4, revision: 0, animated: false)
+    input.afterUpdate()
+    window.addSubview(input.view)
+    let field = try XCTUnwrap(input.view.subviews.compactMap { $0 as? KeypadTextField }.first)
+    func selection() throws -> NSRange {
+      let range = try XCTUnwrap(field.selectedTextRange)
+      return NSRange(location: field.offset(from: field.beginningOfDocument, to: range.start),
+                     length: field.offset(from: range.start, to: range.end))
+    }
+    XCTAssertTrue(field.isFirstResponder)
+    XCTAssertEqual(try selection(), NSRange(location: 0, length: 4))
+    XCTAssertTrue(reported.allSatisfy { $0 == NSRange(location: 0, length: 4) })
+    field.applyKeypadCaret(2, onSelection: nil)
+    input.afterUpdate()
+    XCTAssertEqual(try selection(), NSRange(location: 2, length: 0))
+    field.resignFirstResponder()
+    field.becomeFirstResponder()
+    XCTAssertEqual(try selection().length, 0)
+    input.keypadState = KeypadState(value: "9", caret: 1, revision: 1, animated: false)
+    input.afterUpdate()
+    XCTAssertEqual(try selection(), NSRange(location: 1, length: 0))
+  }
+
+  func testNewRevisionCancelsSelectionBeforeFirstFocus() throws {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
+    let input = HybridAutoSizeInput()
+    input.keypadSelectAllOnEntry = true
+    input.keypadState = KeypadState(value: "87", caret: 2, revision: 0, animated: false)
+    input.afterUpdate()
+    input.keypadState = KeypadState(value: "87", caret: 2, revision: 1, animated: false)
+    input.afterUpdate()
+    window.addSubview(input.view)
+    let field = try XCTUnwrap(input.view.subviews.compactMap { $0 as? KeypadTextField }.first)
+    XCTAssertTrue(field.isFirstResponder)
+    XCTAssertTrue(try XCTUnwrap(field.selectedTextRange).isEmpty)
+  }
+
   func testManualFocusSurvivesKeypadEntryAndReattachment() {
     let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
     let field = KeypadTextField(frame: CGRect(x: 0, y: 0, width: 140, height: 40))

@@ -281,6 +281,7 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
     }
   }
 
+  var keypadSelectAllOnEntry: Bool?
   var keypadState: KeypadState?
   var keypadAutoFocus: Bool? {
     didSet { singleLineInput.keypadAutoFocus = keypadAutoFocus ?? true }
@@ -329,7 +330,11 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
       singleLineInput.text = next.value
       performLayout()
     }
-    singleLineInput.applyKeypadCaret(next.caret, onSelection: old?.value == next.value ? onKeypadSelection : nil)
+    if old == nil, keypadSelectAllOnEntry == true, editable != false, !next.value.isEmpty {
+      singleLineInput.selectInitialValue()
+    } else {
+      singleLineInput.applyKeypadCaret(next.caret, onSelection: old?.value == next.value ? onKeypadSelection : nil)
+    }
     if let before, let change { singleLineInput.animateDigits(from: before, change: change, sides: sides) }
   }
 
@@ -339,7 +344,8 @@ class HybridAutoSizeInput: HybridAutoSizeInputSpec {
   }
 
   fileprivate func reportSelection(_ field: UITextField) {
-    guard !isUpdatingFromJS, let current = appliedKeypad, field.text == current.value,
+    guard !isUpdatingFromJS, !singleLineInput.pendingSelectAll,
+          let current = appliedKeypad, field.text == current.value,
           let range = field.selectedTextRange else { return }
     let start = field.offset(from: field.beginningOfDocument, to: range.start)
     let end = field.offset(from: field.beginningOfDocument, to: range.end)

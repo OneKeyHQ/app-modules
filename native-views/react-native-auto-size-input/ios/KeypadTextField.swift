@@ -72,6 +72,20 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     }
   }
 
+  // UIKit collapses a pre-attachment range when the field first gains focus.
+  private(set) var pendingSelectAll = false
+
+  func selectInitialValue() {
+    pendingSelectAll = !isFirstResponder
+    selectedTextRange = textRange(from: beginningOfDocument, to: endOfDocument)
+  }
+
+  override func becomeFirstResponder() -> Bool {
+    let focused = super.becomeFirstResponder()
+    if focused && pendingSelectAll { selectInitialValue() }
+    return focused
+  }
+
   var keypadAutoFocus = true
   var keypadInput: ((String, Bool) -> Void)?
   private var displayLink: CADisplayLink?
@@ -86,6 +100,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     if enabled {
       addGestureRecognizer(caretTap)
     } else {
+      pendingSelectAll = false
       removeGestureRecognizer(caretTap)
     }
     defaultTextAttributes[.kern] = enabled ? 0 : nil
@@ -108,6 +123,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
   }
 
   func applyKeypadCaret(_ caret: Double, onSelection: ((String, Double, Double) -> Void)?) {
+    pendingSelectAll = false
     guard let value = text else { return }
     let offset = keypadOffset(caret, length: value.utf16.count)
     guard let position = position(from: beginningOfDocument, offset: offset) else { return }

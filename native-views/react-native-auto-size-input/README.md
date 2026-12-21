@@ -122,6 +122,9 @@ Mount a separate single-line view for a custom keypad. Keep the amount in
 accepted edit. Set `animated` for typed changes and clear it for instant updates.
 The first state with `animated` enabled establishes the starting text. Subsequent
 changes animate independently for 200 ms per character.
+To replace a prefilled value on the first edit, set `keypadSelectAllOnEntry`
+and initialize the caller's selection to the full range. This option defaults
+to false. Refocusing the field does not repeat the select-all request.
 Use `onKeypadSelection` to remember the range for the next edit. Replaying a
 selection as a new revision would collapse it while a handle is moving.
 `onKeypadInput` sends hardware input and paste requests to the same validator

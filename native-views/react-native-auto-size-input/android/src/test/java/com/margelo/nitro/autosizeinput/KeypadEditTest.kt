@@ -62,6 +62,58 @@ class KeypadEditTest {
   }
 
   @Test
+  fun selectsOnlyOnKeypadEntryAndPreservesTheNextUserCaret() {
+    input.keypadSelectAllOnEntry = true
+    update("87,5", false)
+    assertTrue(field.isFocused)
+    assertEquals(0 to 4, field.selectionStart to field.selectionEnd)
+    field.setSelection(2)
+    update("87,5", false)
+    assertEquals(2 to 2, field.selectionStart to field.selectionEnd)
+    field.clearFocus()
+    field.requestFocus()
+    assertTrue(!field.hasSelection())
+    update("9", false)
+    assertEquals(1 to 1, field.selectionStart to field.selectionEnd)
+  }
+
+  @Test
+  fun selectsOnFirstAttachmentButNotOnReattachment() {
+    val parent = input.view.parent as ViewGroup
+    parent.removeView(input.view)
+    input.keypadSelectAllOnEntry = true
+    val reported = mutableListOf<Pair<Int, Int>>()
+    input.onKeypadSelection = { _, start, end -> reported.add(start.toInt() to end.toInt()) }
+    update("87", false)
+    parent.addView(input.view)
+    assertTrue(field.isFocused)
+    assertEquals(0 to 2, field.selectionStart to field.selectionEnd)
+    assertTrue(reported.all { it == (0 to 2) })
+    field.setSelection(1)
+    parent.removeView(input.view)
+    parent.addView(input.view)
+    assertTrue(!field.hasSelection())
+  }
+
+  @Test
+  fun newValueCancelsPendingSelectionBeforeFocus() {
+    input.keypadAutoFocus = false
+    input.keypadSelectAllOnEntry = true
+    update("87", false)
+    update("91", false)
+    assertTrue(field.requestFocus())
+    assertTrue(!field.hasSelection())
+  }
+
+  @Test
+  fun emptyKeypadEntryDoesNotSelectALaterAmount() {
+    input.keypadSelectAllOnEntry = true
+    update("", false)
+    update("87", false)
+    assertEquals(2 to 2, field.selectionStart to field.selectionEnd)
+  }
+
+  @Test
   fun displayOnlyKeypadKeepsRenderingWithoutFocusOrExternalEdits() {
     input.editable = false
     var requests = 0
