@@ -1260,12 +1260,19 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 patchedFiles: [:],
                 deletedFiles: []
             )
+            // Case-sensitive mode allows distinct-case paths without false collision
+            XCTAssertNoThrow(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+                manifest: caseManifest,
+                caseInsensitive: false
+            ))
+            // Case-insensitive mode rejects distinct-case collisions
             XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
                 stagingDir: tempDir.appendingPathComponent("case-collision").path,
                 manifest: caseManifest,
                 candidateBundleDirs: [],
                 sha256OfFile: sha256OfFile,
-                builtinCopy: { _, _, _, _ in false }
+                builtinCopy: { _, _, _, _ in false },
+                caseInsensitivePaths: true
             )) { error in
                 guard case .securityRejected = error as? BundleDiffReconstructionError else {
                     XCTFail("Expected securityRejected for case collision, got \(error)")
@@ -1413,6 +1420,42 @@ final class BundleDiffReconstructionTests: XCTestCase {
                     return
                 }
             }
+
+            // 2b. Pre-write built-in budget reservation prevents writing > maxTotalBytes to disk
+            let preWriteStaging = tempDir.appendingPathComponent("staging-prewrite-builtin", isDirectory: true)
+            try fm.createDirectory(at: preWriteStaging, withIntermediateDirectories: true)
+            let bytesLock = NSLock()
+            var totalBytesWritten: UInt64 = 0
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: preWriteStaging.path,
+                manifest: manifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false },
+                maxTotalBytes: 600,
+                reuseConcurrency: 2,
+                builtinCopyWithBudget: { rel, _, dest, _, reserveBytes, _ in
+                    guard let data = payloads[rel] else { return nil }
+                    let sz = UInt64(data.count)
+                    guard reserveBytes(sz) else {
+                        throw BundleDiffReconstructionError.securityRejected("pre-write budget exceeded")
+                    }
+                    try data.write(to: URL(fileURLWithPath: dest))
+                    bytesLock.lock()
+                    totalBytesWritten += sz
+                    bytesLock.unlock()
+                    return sz
+                }
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for pre-write builtin budget overflow, got \(error)")
+                    return
+                }
+            }
+            bytesLock.lock()
+            let writtenSnapshot = totalBytesWritten
+            bytesLock.unlock()
+            XCTAssertLessThanOrEqual(writtenSnapshot, 600, "pre-write reservation must prevent writing more than maxTotalBytes")
 
             // 3. Fail-fast cancellation waits for ALL active workers to finish before returning
             let cancelLock = NSLock()

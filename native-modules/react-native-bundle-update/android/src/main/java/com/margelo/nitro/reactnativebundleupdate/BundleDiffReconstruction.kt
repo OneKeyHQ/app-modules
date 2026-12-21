@@ -967,6 +967,8 @@ internal object BundleDiffReconstruction {
             sha256OfFile: (String) -> String?,
             allowHashScan: Boolean = true,
             maxBytes: Long = MAX_BUNDLE_UNCOMPRESSED_BYTES,
+            reserveBytes: ((Long) -> Boolean)? = null,
+            releaseBytes: ((Long) -> Unit)? = null,
         ): Boolean {
             if (apkPaths.isEmpty()) return false
             val normHash = normalizeSha256(expectedHash) ?: return false
@@ -980,6 +982,8 @@ internal object BundleDiffReconstruction {
                     expectedSize = expectedSize,
                     sha256OfFile = sha256OfFile,
                     maxBytes = maxBytes,
+                    reserveBytes = reserveBytes,
+                    releaseBytes = releaseBytes,
                 )
             ) {
                 return true
@@ -999,6 +1003,8 @@ internal object BundleDiffReconstruction {
                         expectedSize = expectedSize,
                         sha256OfFile = sha256OfFile,
                         maxBytes = maxBytes,
+                        reserveBytes = reserveBytes,
+                        releaseBytes = releaseBytes,
                     )
                 ) {
                     return true
@@ -1035,6 +1041,8 @@ internal object BundleDiffReconstruction {
         sha256OfFile: (String) -> String?,
         expectedSize: Long? = null,
         maxBytes: Long = MAX_BUNDLE_UNCOMPRESSED_BYTES,
+        reserveBytes: ((Long) -> Boolean)? = null,
+        releaseBytes: ((Long) -> Unit)? = null,
     ): Boolean {
         if (apkPaths.isEmpty() || candidateEntryNames.isEmpty()) return false
         if (maxBytes < 0L) return false
@@ -1049,7 +1057,16 @@ internal object BundleDiffReconstruction {
                         val entry = zipFile.getEntry(entryName) ?: continue
                         if (entry.isDirectory) continue
                         if (entry.size >= 0L && entry.size > maxAllowedBytes) continue
+                        var reserved = 0L
                         val ok = try {
+                            if (reserveBytes != null && entry.size > 0L) {
+                                if (!reserveBytes(entry.size)) {
+                                    throw BundleDiffReconstructionException.SecurityRejected(
+                                        "reconstructed bundle size exceeds maximum allowed",
+                                    )
+                                }
+                                reserved = entry.size
+                            }
                             var written = 0L
                             var exceeded = false
                             zipFile.getInputStream(entry).use { input ->
@@ -1057,34 +1074,69 @@ internal object BundleDiffReconstruction {
                                     while (true) {
                                         val count = input.read(buffer)
                                         if (count <= 0) break
-                                        written += count.toLong()
-                                        if (written > maxAllowedBytes) {
+                                        val nextWritten = written + count.toLong()
+                                        if (nextWritten > maxAllowedBytes) {
                                             exceeded = true
                                             break
                                         }
+                                        if (reserveBytes != null && nextWritten > reserved) {
+                                            val delta = nextWritten - reserved
+                                            if (!reserveBytes(delta)) {
+                                                throw BundleDiffReconstructionException.SecurityRejected(
+                                                    "reconstructed bundle size exceeds maximum allowed",
+                                                )
+                                            }
+                                            reserved += delta
+                                        }
                                         output.write(buffer, 0, count)
+                                        written = nextWritten
                                     }
                                 }
                             }
                             if (exceeded || (expectedSize != null && written != expectedSize)) {
                                 if (destinationFile.exists()) destinationFile.delete()
+                                if (reserved > 0L) {
+                                    releaseBytes?.invoke(reserved)
+                                    reserved = 0L
+                                }
                                 false
                             } else {
+                                if (reserved > written) {
+                                    releaseBytes?.invoke(reserved - written)
+                                    reserved = written
+                                }
                                 val hash = sha256OfFile(destinationFile.absolutePath)
                                 if (hash != null && constantTimeEqualHex(hash, expectedHash)) {
                                     true
                                 } else {
                                     if (destinationFile.exists()) destinationFile.delete()
+                                    if (reserved > 0L) {
+                                        releaseBytes?.invoke(reserved)
+                                        reserved = 0L
+                                    }
                                     false
                                 }
                             }
+                        } catch (e: BundleDiffReconstructionException.SecurityRejected) {
+                            if (destinationFile.exists()) destinationFile.delete()
+                            if (reserved > 0L) {
+                                releaseBytes?.invoke(reserved)
+                                reserved = 0L
+                            }
+                            throw e
                         } catch (_: Exception) {
                             if (destinationFile.exists()) destinationFile.delete()
+                            if (reserved > 0L) {
+                                releaseBytes?.invoke(reserved)
+                                reserved = 0L
+                            }
                             false
                         }
                         if (ok) return true
                     }
                 }
+            } catch (e: BundleDiffReconstructionException.SecurityRejected) {
+                throw e
             } catch (_: Exception) {
                 if (destinationFile.exists()) destinationFile.delete()
             }
@@ -1401,7 +1453,10 @@ internal object BundleDiffReconstruction {
      * is safe, case-insensitively unique, and free of file-vs-directory prefix collisions
      * before any concurrent worker writes begin.
      */
-    fun validateDestinationPathsDisjoint(manifest: BundleDiffManifest) {
+    fun validateDestinationPathsDisjoint(
+        manifest: BundleDiffManifest,
+        caseInsensitive: Boolean = false,
+    ) {
         val total = manifest.changedFiles.size + manifest.reusedFiles.size + manifest.patchedFiles.size
         val normalizedPaths = HashSet<String>(total * 2)
         val parentDirectories = HashSet<String>()
@@ -1414,11 +1469,11 @@ internal object BundleDiffReconstruction {
             if (!isSafeRelativeBundlePath(relPath)) {
                 throw BundleDiffReconstructionException.SecurityRejected("unsafe destination path in manifest: $relPath")
             }
-            val lower = relPath.lowercase()
-            if (!normalizedPaths.add(lower)) {
+            val key = if (caseInsensitive) relPath.lowercase() else relPath
+            if (!normalizedPaths.add(key)) {
                 throw BundleDiffReconstructionException.SecurityRejected("destination path collision in manifest: $relPath")
             }
-            val parts = lower.split('/')
+            val parts = key.split('/')
             if (parts.size > 1) {
                 val prefix = StringBuilder()
                 for (idx in 0 until parts.lastIndex) {
@@ -1511,6 +1566,8 @@ internal object BundleDiffReconstruction {
         reuseConcurrency: Int = defaultReuseConcurrency(manifest.reusedFiles.size),
         telemetry: BundleDiffPerfTelemetry? = null,
         isCancelled: (() -> Boolean)? = null,
+        caseInsensitivePaths: Boolean = false,
+        builtinCopyWithBudget: ((relativePath: String, sourceHints: List<String>, destinationFile: File, expectedHash: String, reserveBytes: (Long) -> Boolean, releaseBytes: (Long) -> Unit) -> Boolean)? = null,
     ) {
         val totalDeclaredEntries = manifest.changedFiles.size + manifest.reusedFiles.size + manifest.patchedFiles.size
         if (totalDeclaredEntries > maxEntries) {
@@ -1518,7 +1575,7 @@ internal object BundleDiffReconstruction {
                 "reconstructed entry count exceeds maximum allowed ($maxEntries)",
             )
         }
-        validateDestinationPathsDisjoint(manifest)
+        validateDestinationPathsDisjoint(manifest, caseInsensitive = caseInsensitivePaths)
 
         val orderedReused = manifest.reusedFiles.entries.toList()
         val effectiveWorkers = if (orderedReused.size >= 4) {
@@ -1696,6 +1753,69 @@ internal object BundleDiffReconstruction {
 
         fun tryBuiltinReuse(item: PlannedReuseItem): Long? {
             if (coordinator.shouldStop()) return null
+            if (builtinCopyWithBudget != null) {
+                var reservedForItem = 0L
+                val reserveForItem: (Long) -> Boolean = { bytes ->
+                    val ok = coordinator.reserveBytes(bytes)
+                    if (ok) reservedForItem += bytes
+                    ok
+                }
+                val releaseForItem: (Long) -> Unit = { bytes ->
+                    val toRelease = minOf(bytes, reservedForItem)
+                    if (toRelease > 0L) {
+                        reservedForItem -= toRelease
+                        coordinator.releaseBytes(toRelease)
+                    }
+                }
+                try {
+                    val copyT0 = BundleDiffPerfTelemetry.nowNs()
+                    val ok = builtinCopyWithBudget(
+                        item.relPath,
+                        item.sourceHints,
+                        item.destFile,
+                        item.expectedHash,
+                        reserveForItem,
+                        releaseForItem,
+                    )
+                    telemetry?.addCopy(copyT0)
+                    if (ok) {
+                        val copiedSize = exactRegularFileSize(item.destFile)
+                        if (copiedSize == null) {
+                            if (item.destFile.exists()) item.destFile.delete()
+                            releaseForItem(reservedForItem)
+                            return null
+                        }
+                        if (copiedSize > reservedForItem) {
+                            if (!reserveForItem(copiedSize - reservedForItem)) {
+                                item.destFile.delete()
+                                releaseForItem(reservedForItem)
+                                coordinator.recordError(
+                                    BundleDiffReconstructionException.SecurityRejected(
+                                        "reconstructed bundle size exceeds maximum allowed ($maxTotalBytes)",
+                                    ),
+                                )
+                                return null
+                            }
+                        } else if (copiedSize < reservedForItem) {
+                            releaseForItem(reservedForItem - copiedSize)
+                        }
+                        val copiedHash = timedSha256(item.destFile.absolutePath)
+                        if (copiedHash != null && constantTimeEqualHex(copiedHash, item.expectedHash)) {
+                            return copiedSize
+                        }
+                        item.destFile.delete()
+                        releaseForItem(reservedForItem)
+                    } else {
+                        if (item.destFile.exists()) item.destFile.delete()
+                        releaseForItem(reservedForItem)
+                    }
+                } catch (t: Throwable) {
+                    if (item.destFile.exists()) item.destFile.delete()
+                    releaseForItem(reservedForItem)
+                    throw t
+                }
+                return null
+            }
             try {
                 val copyT0 = BundleDiffPerfTelemetry.nowNs()
                 val ok = builtinCopy(item.relPath, item.sourceHints, item.destFile, item.expectedHash)

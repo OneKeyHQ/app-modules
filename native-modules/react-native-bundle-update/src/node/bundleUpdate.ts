@@ -239,9 +239,21 @@ function normalizePositiveInt(value: unknown): number | undefined {
     : undefined;
 }
 
+function isCaseInsensitiveStagingDir(stagingDir: string): boolean {
+  try {
+    if (!fs.existsSync(path.join(stagingDir, 'METADATA.JSON'))) {
+      return false;
+    }
+    return !fs.readdirSync(stagingDir).includes('METADATA.JSON');
+  } catch {
+    return process.platform === 'win32' || process.platform === 'darwin';
+  }
+}
+
 function validateDestinationPathsDisjoint(
   allPaths: string[],
-  step: TUpdateErrorStep
+  step: TUpdateErrorStep,
+  caseInsensitive: boolean
 ) {
   const normalizedPaths = new Set<string>();
   const parentDirectories = new Set<string>();
@@ -252,15 +264,15 @@ function validateDestinationPathsDisjoint(
         step,
       });
     }
-    const lower = relPath.toLowerCase();
-    if (normalizedPaths.has(lower)) {
+    const key = caseInsensitive ? relPath.toLowerCase() : relPath;
+    if (normalizedPaths.has(key)) {
       throw createUpdateError({
         code: EUpdateErrorCode.securityRejected,
         step,
       });
     }
-    normalizedPaths.add(lower);
-    const parts = lower.split('/');
+    normalizedPaths.add(key);
+    const parts = key.split('/');
     if (parts.length > 1) {
       let prefix = '';
       for (let i = 0; i < parts.length - 1; i += 1) {
@@ -2326,7 +2338,8 @@ export class BundleUpdateNode {
         ...reusedEntries.map(([p]) => p),
         ...patchedEntries.map(([p]) => p),
       ],
-      'verifyASC'
+      'verifyASC',
+      isCaseInsensitiveStagingDir(stagingDir)
     );
     telemetry?.addManifest(manifestT0);
 

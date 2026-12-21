@@ -1048,6 +1048,9 @@ fun main() {
             patchedFiles = emptyMap(),
             deletedFiles = emptyList(),
         )
+        // Android default (case-sensitive FS): distinct-case files are valid (not rejected as collision)
+        BundleDiffReconstruction.validateDestinationPathsDisjoint(caseCollisionManifest)
+        // Case-insensitive FS mode: distinct-case files collide -> SecurityRejected
         var caseCollisionCaught = false
         try {
             BundleDiffReconstruction.reconstruct(
@@ -1057,11 +1060,12 @@ fun main() {
                 sha256OfFile = ::sha256OfFile,
                 fileSystem = JvmBundleFileSystem,
                 builtinCopy = { _, _, _, _ -> false },
+                caseInsensitivePaths = true,
             )
         } catch (_: BundleDiffReconstructionException.SecurityRejected) {
             caseCollisionCaught = true
         }
-        expect(caseCollisionCaught, "case-insensitive destination path collision throws SecurityRejected")
+        expect(caseCollisionCaught, "case-insensitive destination path collision throws SecurityRejected when enabled")
 
         val prefixCollisionManifest = caseCollisionManifest.copy(
             reusedFiles = linkedMapOf("assets/sub" to dummyHash, "assets/sub/file.png" to dummyHash),
@@ -1238,6 +1242,40 @@ fun main() {
             builtinBudgetRejected = true
         }
         expect(builtinBudgetRejected, "dual-worker atomic byte budget rejects oversized builtin reuse")
+
+        // Pre-write built-in reservation: stops BEFORE writing file bytes when budget is exceeded,
+        // and releases reservation when candidate is discarded.
+        val preWriteStaging = File(tempRoot, "prewrite-builtin-budget").apply { mkdirs() }
+        val preWriteBytesWritten = java.util.concurrent.atomic.AtomicInteger(0)
+        var preWriteRejected = false
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = preWriteStaging,
+                manifest = dualManifest,
+                candidateBundleDirs = emptyList(),
+                sha256OfFile = ::sha256OfFile,
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ -> false },
+                maxTotalBytes = 600L, // fits at most 2 * 256 = 512 bytes
+                reuseConcurrency = 2,
+                builtinCopyWithBudget = { relPath, _, dest, _, reserveBytes, _ ->
+                    val payload = multiPayloads[relPath] ?: return@reconstruct false
+                    if (!reserveBytes(payload.size.toLong())) {
+                        throw BundleDiffReconstructionException.SecurityRejected("pre-write budget exceeded")
+                    }
+                    dest.writeBytes(payload)
+                    preWriteBytesWritten.addAndGet(payload.size)
+                    true
+                },
+            )
+        } catch (_: BundleDiffReconstructionException.SecurityRejected) {
+            preWriteRejected = true
+        }
+        expect(preWriteRejected, "pre-write built-in budget rejects oversized write before touching disk")
+        expect(
+            preWriteBytesWritten.get() <= 600,
+            "pre-write built-in reservation never writes more than maxTotalBytes (${preWriteBytesWritten.get()} <= 600)",
+        )
 
         // =========================================================================
         // 11. Regression: Dual-worker callback exceptions caught, joined, propagated

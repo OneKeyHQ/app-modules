@@ -2493,37 +2493,45 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         return nil
     }
 
-    private func copyBuiltinBundleFile(
+    private func copyBuiltinBundleFileWithBudget(
         relativePath: String,
         sourceHints: [String],
         destinationPath: String,
         expectedHash: String,
+        reserveBytes: (UInt64) -> Bool,
+        releaseBytes: (UInt64) -> Void,
         maxBytes: UInt64 = BundleDiffReconstruction.maxBundleUncompressedBytes,
         telemetry: BundleDiffPerfTelemetry? = nil
-    ) -> Bool {
+    ) throws -> UInt64? {
         guard let sourcePath = locateBuiltinBundleFile(
             relativePath: relativePath,
             sourceHints: sourceHints,
             expectedHash: expectedHash,
             telemetry: telemetry
-        ) else { return false }
+        ) else { return nil }
         let fm = FileManager()
         guard let attrs = try? fm.attributesOfItem(atPath: sourcePath),
               let sourceSize = (attrs[.size] as? UInt64)
                 ?? (attrs[.size] as? Int64).flatMap({ $0 >= 0 ? UInt64($0) : nil })
                 ?? (attrs[.size] as? NSNumber).flatMap({ $0.int64Value >= 0 ? UInt64($0.int64Value) : nil }),
               sourceSize <= maxBytes else {
-            return false
+            return nil
+        }
+        guard reserveBytes(sourceSize) else {
+            throw BundleDiffReconstructionError.securityRejected(
+                "reconstructed bundle size exceeds maximum allowed"
+            )
         }
         do {
             if fm.fileExists(atPath: destinationPath) {
                 try fm.removeItem(atPath: destinationPath)
             }
             try fm.copyItem(atPath: sourcePath, toPath: destinationPath)
-            return true
+            return sourceSize
         } catch {
             try? fm.removeItem(atPath: destinationPath)
-            return false
+            releaseBytes(sourceSize)
+            return nil
         }
     }
 
@@ -2777,15 +2785,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 manifest: manifest,
                 candidateBundleDirs: candidateDirs,
                 sha256OfFile: { BundleUpdateStore.calculateSHA256($0) },
-                builtinCopy: { relPath, sourceHints, destPath, expectedHash in
-                    self.copyBuiltinBundleFile(
-                        relativePath: relPath,
-                        sourceHints: sourceHints,
-                        destinationPath: destPath,
-                        expectedHash: expectedHash,
-                        telemetry: telemetry
-                    )
-                },
+                builtinCopy: { _, _, _, _ in false },
                 builtinLocateBase: { basePath, targetRelPath, sourceHints, expectedBaseSha256, expectedBaseSize in
                     if let found = self.locateBuiltinBundleFile(
                         relativePath: basePath,
@@ -2808,7 +2808,18 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                     return nil
                 },
                 telemetry: telemetry,
-                isCancelled: { verificationContext.wasCancelledByClear }
+                isCancelled: { verificationContext.wasCancelledByClear },
+                builtinCopyWithBudget: { relPath, sourceHints, destPath, expectedHash, reserveBytes, releaseBytes in
+                    try self.copyBuiltinBundleFileWithBudget(
+                        relativePath: relPath,
+                        sourceHints: sourceHints,
+                        destinationPath: destPath,
+                        expectedHash: expectedHash,
+                        reserveBytes: reserveBytes,
+                        releaseBytes: releaseBytes,
+                        telemetry: telemetry
+                    )
+                }
             )
 
             if verificationContext.wasCancelledByClear {

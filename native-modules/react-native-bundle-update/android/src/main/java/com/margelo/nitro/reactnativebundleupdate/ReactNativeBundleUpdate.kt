@@ -1961,6 +1961,8 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         expectedHash: String,
         expectedSize: Long? = null,
         telemetry: BundleDiffPerfTelemetry? = null,
+        reserveBytes: ((Long) -> Boolean)? = null,
+        releaseBytes: ((Long) -> Unit)? = null,
     ): Boolean {
         val hashFile: (String) -> String? = { path ->
             val t0 = BundleDiffPerfTelemetry.nowNs()
@@ -1980,6 +1982,8 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 expectedSize = expectedSize,
                 sha256OfFile = hashFile,
                 allowHashScan = false,
+                reserveBytes = reserveBytes,
+                releaseBytes = releaseBytes,
             )
         ) {
             return true
@@ -2000,6 +2004,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         val maxAllowedBytes = expectedSize ?: BundleDiffReconstruction.MAX_BUNDLE_UNCOMPRESSED_BYTES
         var assetCopyBuffer: ByteArray? = null
         for (assetPath in candidateAssetPaths) {
+            var reserved = 0L
             val ok = try {
                 var written = 0L
                 var exceeded = false
@@ -2009,17 +2014,30 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         while (true) {
                             val count = input.read(buffer)
                             if (count <= 0) break
-                            written += count.toLong()
-                            if (written > maxAllowedBytes) {
+                            val nextWritten = written + count.toLong()
+                            if (nextWritten > maxAllowedBytes) {
                                 exceeded = true
                                 break
                             }
+                            if (reserveBytes != null) {
+                                if (!reserveBytes(count.toLong())) {
+                                    throw BundleDiffReconstructionException.SecurityRejected(
+                                        "reconstructed bundle size exceeds maximum allowed",
+                                    )
+                                }
+                                reserved += count.toLong()
+                            }
                             output.write(buffer, 0, count)
+                            written = nextWritten
                         }
                     }
                 }
                 if (exceeded || (expectedSize != null && written != expectedSize)) {
                     if (destinationFile.exists()) destinationFile.delete()
+                    if (reserved > 0L) {
+                        releaseBytes?.invoke(reserved)
+                        reserved = 0L
+                    }
                     false
                 } else {
                     val hash = hashFile(destinationFile.absolutePath)
@@ -2027,11 +2045,26 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         true
                     } else {
                         if (destinationFile.exists()) destinationFile.delete()
+                        if (reserved > 0L) {
+                            releaseBytes?.invoke(reserved)
+                            reserved = 0L
+                        }
                         false
                     }
                 }
+            } catch (e: BundleDiffReconstructionException.SecurityRejected) {
+                if (destinationFile.exists()) destinationFile.delete()
+                if (reserved > 0L) {
+                    releaseBytes?.invoke(reserved)
+                    reserved = 0L
+                }
+                throw e
             } catch (_: Exception) {
                 if (destinationFile.exists()) destinationFile.delete()
+                if (reserved > 0L) {
+                    releaseBytes?.invoke(reserved)
+                    reserved = 0L
+                }
                 false
             }
             if (ok) return true
@@ -2051,6 +2084,8 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             expectedSize = expectedSize,
             sha256OfFile = hashFile,
             allowHashScan = true,
+            reserveBytes = reserveBytes,
+            releaseBytes = releaseBytes,
         )
     }
 
@@ -2240,9 +2275,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             candidateBundleDirs = candidateDirs,
             sha256OfFile = { BundleUpdateStoreAndroid.calculateSHA256(it) },
             fileSystem = AndroidBundleFileSystem,
-            builtinCopy = { relPath, sourceHints, destFile, expectedHash ->
-                copyBuiltinAssetFile(context, apkAssetIndex, relPath, sourceHints, destFile, expectedHash, telemetry = telemetry)
-            },
+            builtinCopy = { _, _, _, _ -> false },
             builtinExtractBase = { basePath, targetRelPath, sourceHints, destFile, expectedBaseSha256, expectedBaseSize ->
                 copyBuiltinAssetFile(
                     context,
@@ -2274,6 +2307,19 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 } catch (_: Exception) {
                     true
                 }
+            },
+            builtinCopyWithBudget = { relPath, sourceHints, destFile, expectedHash, reserveBytes, releaseBytes ->
+                copyBuiltinAssetFile(
+                    context = context,
+                    apkAssetIndex = apkAssetIndex,
+                    relativePath = relPath,
+                    sourceHints = sourceHints,
+                    destinationFile = destFile,
+                    expectedHash = expectedHash,
+                    telemetry = telemetry,
+                    reserveBytes = reserveBytes,
+                    releaseBytes = releaseBytes,
+                )
             },
         )
 

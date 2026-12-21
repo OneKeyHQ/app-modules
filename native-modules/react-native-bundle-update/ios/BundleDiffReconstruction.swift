@@ -67,7 +67,12 @@ final class BundleDiffPerfTelemetry {
         var cpuUserMs: Double = -1
         var cpuSysMs: Double = -1
         var rssPeakKb: Int64 = -1
-        if getrusage(RUSAGE_SELF, &usage) == 0 {
+        #if os(Linux)
+        let rusageWho = __rusage_who_t(RUSAGE_SELF.rawValue)
+        #else
+        let rusageWho = RUSAGE_SELF
+        #endif
+        if getrusage(rusageWho, &usage) == 0 {
             cpuUserMs = Double(usage.ru_utime.tv_sec) * 1000.0 + Double(usage.ru_utime.tv_usec) / 1000.0
             cpuSysMs = Double(usage.ru_stime.tv_sec) * 1000.0 + Double(usage.ru_stime.tv_usec) / 1000.0
             #if os(Linux)
@@ -1124,10 +1129,35 @@ enum BundleDiffReconstruction {
         }
     }
 
+    /// Detects whether the filesystem backing `dirPath` treats filenames case-insensitively.
+    /// Defaults to case-sensitive on Linux and case-insensitive on Darwin when volume metadata is unavailable.
+    static func isCaseInsensitiveDirectory(_ dirPath: String) -> Bool {
+        #if os(Linux)
+        return false
+        #else
+        let fm = FileManager.default
+        var probe = dirPath
+        while !probe.isEmpty && probe != "/" && !fm.fileExists(atPath: probe) {
+            let parent = (probe as NSString).deletingLastPathComponent
+            if parent == probe { break }
+            probe = parent
+        }
+        let url = URL(fileURLWithPath: probe.isEmpty ? "/" : probe)
+        if let values = try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]),
+           let caseSensitive = values.volumeSupportsCaseSensitiveNames {
+            return !caseSensitive
+        }
+        return true
+        #endif
+    }
+
     /// Validates that every destination path across changedFiles, reusedFiles, and patchedFiles
-    /// is safe, case-insensitively unique (protecting case-insensitive APFS volumes), and free
+    /// is safe, unique (case-insensitively only on case-insensitive volumes), and free
     /// of file-vs-directory prefix collisions (e.g. `a` vs `a/b`) before any concurrent writes.
-    static func validateDestinationPathsDisjoint(manifest: BundleDiffManifest) throws {
+    static func validateDestinationPathsDisjoint(
+        manifest: BundleDiffManifest,
+        caseInsensitive: Bool = true
+    ) throws {
         var normalizedPaths = Set<String>()
         var parentDirectories = Set<String>()
         let allPaths: [String] =
@@ -1140,11 +1170,11 @@ enum BundleDiffReconstruction {
             guard isSafeRelativeBundlePath(relPath) else {
                 throw BundleDiffReconstructionError.securityRejected("unsafe destination path in manifest: \(relPath)")
             }
-            let lower = relPath.lowercased()
-            guard normalizedPaths.insert(lower).inserted else {
+            let key = caseInsensitive ? relPath.lowercased() : relPath
+            guard normalizedPaths.insert(key).inserted else {
                 throw BundleDiffReconstructionError.securityRejected("destination path collision in manifest: \(relPath)")
             }
-            let parts = lower.split(separator: "/")
+            let parts = key.split(separator: "/")
             if parts.count > 1 {
                 var prefix = ""
                 for idx in 0..<(parts.count - 1) {
@@ -1264,7 +1294,9 @@ enum BundleDiffReconstruction {
         maxTotalBytes: UInt64 = maxBundleUncompressedBytes,
         reuseConcurrency: Int = 2,
         telemetry: BundleDiffPerfTelemetry? = nil,
-        isCancelled: (() -> Bool)? = nil
+        isCancelled: (() -> Bool)? = nil,
+        caseInsensitivePaths: Bool? = nil,
+        builtinCopyWithBudget: ((_ relativePath: String, _ sourceHints: [String], _ destinationPath: String, _ expectedHash: String, _ reserveBytes: (UInt64) -> Bool, _ releaseBytes: (UInt64) -> Void) throws -> UInt64?)? = nil
     ) throws {
         let fm = FileManager.default
         let totalDeclaredEntries = manifest.changedFiles.count + manifest.reusedFiles.count + manifest.patchedFiles.count
@@ -1273,7 +1305,10 @@ enum BundleDiffReconstruction {
                 "reconstructed entry count exceeds maximum allowed (\(maxEntries))"
             )
         }
-        try validateDestinationPathsDisjoint(manifest: manifest)
+        try validateDestinationPathsDisjoint(
+            manifest: manifest,
+            caseInsensitive: caseInsensitivePaths ?? isCaseInsensitiveDirectory(stagingDir)
+        )
 
         let sortedReused = manifest.reusedFiles.sorted { $0.key < $1.key }
         let effectiveWorkers = sortedReused.count >= 4
@@ -1464,38 +1499,104 @@ enum BundleDiffReconstruction {
 
                 if !copied && !coordinator.shouldStop() {
                     let copyT0 = BundleDiffPerfTelemetry.nowNs()
-                    let ok = builtinCopy(item.relPath, item.sourceHints, item.destPath, item.expectedHash)
-                    telemetry?.addCopy(since: copyT0)
-                    if ok {
-                        guard let copiedSize = exactRegularFileSize(atPath: item.destPath, fm: workerFm) else {
+                    if let budgetedCopy = builtinCopyWithBudget {
+                        var reserved: UInt64?
+                        do {
+                            reserved = try budgetedCopy(
+                                item.relPath,
+                                item.sourceHints,
+                                item.destPath,
+                                item.expectedHash,
+                                { coordinator.reserveBytes($0) },
+                                { coordinator.releaseBytes($0) }
+                            )
+                        } catch let err as BundleDiffReconstructionError {
+                            telemetry?.addCopy(since: copyT0)
+                            try? workerFm.removeItem(atPath: item.destPath)
+                            coordinator.recordError(err)
+                            return
+                        } catch {
+                            telemetry?.addCopy(since: copyT0)
                             try? workerFm.removeItem(atPath: item.destPath)
                             coordinator.recordError(
                                 BundleDiffReconstructionError.fallbackRequired(
-                                    "failed to read built-in reused file size: \(item.relPath)"
+                                    "built-in reused file copy failed: \(item.relPath)"
                                 )
                             )
                             return
                         }
-                        guard coordinator.reserveBytes(copiedSize) else {
-                            try? workerFm.removeItem(atPath: item.destPath)
-                            coordinator.recordError(
-                                BundleDiffReconstructionError.securityRejected(
-                                    "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                        telemetry?.addCopy(since: copyT0)
+                        if let reservedBytes = reserved {
+                            guard let copiedSize = exactRegularFileSize(atPath: item.destPath, fm: workerFm) else {
+                                try? workerFm.removeItem(atPath: item.destPath)
+                                coordinator.releaseBytes(reservedBytes)
+                                coordinator.recordError(
+                                    BundleDiffReconstructionError.fallbackRequired(
+                                        "failed to read built-in reused file size: \(item.relPath)"
+                                    )
                                 )
-                            )
-                            return
-                        }
-                        if let copiedHash = timedSha256(item.destPath),
-                           constantTimeEqualHex(copiedHash, item.expectedHash) {
-                            committedBytes = copiedSize
-                            copied = true
-                            fromBuiltin = true
+                                return
+                            }
+                            if copiedSize > reservedBytes {
+                                guard coordinator.reserveBytes(copiedSize - reservedBytes) else {
+                                    try? workerFm.removeItem(atPath: item.destPath)
+                                    coordinator.releaseBytes(reservedBytes)
+                                    coordinator.recordError(
+                                        BundleDiffReconstructionError.securityRejected(
+                                            "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                                        )
+                                    )
+                                    return
+                                }
+                            } else if copiedSize < reservedBytes {
+                                coordinator.releaseBytes(reservedBytes - copiedSize)
+                            }
+                            if let copiedHash = timedSha256(item.destPath),
+                               constantTimeEqualHex(copiedHash, item.expectedHash) {
+                                committedBytes = copiedSize
+                                copied = true
+                                fromBuiltin = true
+                            } else {
+                                try? workerFm.removeItem(atPath: item.destPath)
+                                coordinator.releaseBytes(copiedSize)
+                            }
                         } else {
                             try? workerFm.removeItem(atPath: item.destPath)
-                            coordinator.releaseBytes(copiedSize)
                         }
                     } else {
-                        try? workerFm.removeItem(atPath: item.destPath)
+                        let ok = builtinCopy(item.relPath, item.sourceHints, item.destPath, item.expectedHash)
+                        telemetry?.addCopy(since: copyT0)
+                        if ok {
+                            guard let copiedSize = exactRegularFileSize(atPath: item.destPath, fm: workerFm) else {
+                                try? workerFm.removeItem(atPath: item.destPath)
+                                coordinator.recordError(
+                                    BundleDiffReconstructionError.fallbackRequired(
+                                        "failed to read built-in reused file size: \(item.relPath)"
+                                    )
+                                )
+                                return
+                            }
+                            guard coordinator.reserveBytes(copiedSize) else {
+                                try? workerFm.removeItem(atPath: item.destPath)
+                                coordinator.recordError(
+                                    BundleDiffReconstructionError.securityRejected(
+                                        "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                                    )
+                                )
+                                return
+                            }
+                            if let copiedHash = timedSha256(item.destPath),
+                               constantTimeEqualHex(copiedHash, item.expectedHash) {
+                                committedBytes = copiedSize
+                                copied = true
+                                fromBuiltin = true
+                            } else {
+                                try? workerFm.removeItem(atPath: item.destPath)
+                                coordinator.releaseBytes(copiedSize)
+                            }
+                        } else {
+                            try? workerFm.removeItem(atPath: item.destPath)
+                        }
                     }
                 }
 
