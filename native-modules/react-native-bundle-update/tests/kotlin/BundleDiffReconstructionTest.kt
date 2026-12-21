@@ -967,6 +967,65 @@ fun main() {
             ) && sha256OfFile(hashFallbackDest.absolutePath) == renamedRawHash,
             "lazy APK content-hash index finds renamed AAPT2 resource without explicit hint",
         )
+
+        // Regression: patchPath literally named .patches/.base.tmp must NOT collide with APK base temp extraction
+        val collisionStaging = File(tempRoot, "patch-collision-staging").apply { mkdirs() }
+        File(collisionStaging, ".patches").mkdirs()
+        File(collisionStaging, ".patches/.base.tmp").writeBytes(validPatch)
+        val collisionManifestJson = """
+            {
+              "schemaVersion": 1,
+              "patchAlgorithm": "${BundleBsPatch.PATCH_ALGORITHM}",
+              "appType": "android",
+              "appVersion": "6.9.0",
+              "targetBundleVersion": "30382002",
+              "targetMetadataSha256": "$targetMainHash",
+              "hashAlgorithm": "sha256",
+              "changedFiles": {},
+              "reusedFiles": {},
+              "patchedFiles": {
+                "main.jsbundle.hbc": {
+                  "hash": "$targetMainHash",
+                  "basePath": "main.jsbundle.hbc",
+                  "baseSha256": "$baseMainHash",
+                  "baseSize": ${oldBin.size},
+                  "baseSourcePaths": ["assets/index.android.bundle"],
+                  "patchPath": ".patches/.base.tmp",
+                  "patchSha256": "$patchMainHash",
+                  "patchSize": ${validPatch.size},
+                  "targetSize": ${expectedNew.size}
+                }
+              },
+              "deletedFiles": []
+            }
+        """.trimIndent()
+        val parsedCollision = BundleDiffReconstruction.parseAndValidateManifest(
+            collisionManifestJson,
+            "android",
+            "6.9.0",
+            "30382002",
+        )
+        BundleDiffReconstruction.reconstruct(
+            stagingDir = collisionStaging,
+            manifest = parsedCollision,
+            candidateBundleDirs = emptyList(),
+            sha256OfFile = ::sha256OfFile,
+            fileSystem = JvmBundleFileSystem,
+            builtinCopy = { _, _, _, _ -> false },
+            builtinExtractBase = { basePath, _, hints, dest, expectedSha, expectedSize ->
+                apkIndex.copyMatchingEntry(
+                    candidateEntryNames = hints + BundleDiffReconstruction.builtinCandidateApkResZipEntries(basePath),
+                    destinationFile = dest,
+                    expectedHash = expectedSha,
+                    expectedSize = expectedSize.toLong(),
+                    sha256OfFile = ::sha256OfFile,
+                )
+            },
+        )
+        expect(
+            sha256OfFile(File(collisionStaging, "main.jsbundle.hbc").absolutePath) == targetMainHash,
+            "patchPath .patches/.base.tmp does not collide with unique APK base temp file",
+        )
     } finally {
         tempRoot.deleteRecursively()
     }

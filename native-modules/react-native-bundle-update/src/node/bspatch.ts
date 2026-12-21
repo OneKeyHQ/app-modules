@@ -475,6 +475,17 @@ export function applyBsdiffZ1Patch(
  * source and destination files in 64 KiB chunks so full buffers never reside
  * simultaneously in memory.
  */
+function writeAllSync(fd: number, buffer: Buffer, length: number): void {
+  let offset = 0;
+  while (offset < length) {
+    const written = fs.writeSync(fd, buffer, offset, length - offset);
+    if (written <= 0) {
+      throw new BsPatchError('corrupt', 'Short write while writing patched output');
+    }
+    offset += written;
+  }
+}
+
 export async function applyBsdiffZ1PatchToFile(
   oldFilePath: string,
   patchFilePath: string,
@@ -602,7 +613,7 @@ export async function applyBsdiffZ1PatchToFile(
           for (let i = 0; i < step; i += 1) {
             diffChunk[i] = (diffChunk[i]! + oldChunk[i]!) & 0xff;
           }
-          fs.writeSync(destFd, diffChunk, 0, step);
+          writeAllSync(destFd, diffChunk, step);
           oldPos += BigInt(step);
           newPos += step;
           remainingAdd -= step;
@@ -616,7 +627,7 @@ export async function applyBsdiffZ1PatchToFile(
       while (remainingCopy > 0) {
         const step = Math.min(remainingCopy, STREAM_CHUNK_BYTES);
         await extraReader.readExact(extraChunk, 0, step);
-        fs.writeSync(destFd, extraChunk, 0, step);
+        writeAllSync(destFd, extraChunk, step);
         newPos += step;
         remainingCopy -= step;
       }

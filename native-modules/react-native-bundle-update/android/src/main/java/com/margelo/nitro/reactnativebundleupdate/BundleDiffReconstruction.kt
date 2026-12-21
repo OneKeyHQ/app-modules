@@ -1237,7 +1237,7 @@ internal object BundleDiffReconstruction {
         }
 
         // 3. Reconstruct every patchedFile via streaming BSDIFFZ1 from verified local/built-in base.
-        val tempBaseFile = File(File(stagingDir, PATCHES_DIR_NAME), ".base.tmp")
+        val patchesDir = File(stagingDir, PATCHES_DIR_NAME)
         for ((relPath, entry) in manifest.patchedFiles) {
             cumulativeEntries += 1
             if (cumulativeEntries > maxEntries) {
@@ -1270,7 +1270,7 @@ internal object BundleDiffReconstruction {
             }
 
             var resolvedBaseFile: File? = null
-            var usedTempBase = false
+            var createdTempBaseFile: File? = null
             val baseRelCandidates = if (entry.basePath == relPath) listOf(entry.basePath) else listOf(entry.basePath, relPath)
             outer@ for (candidateDir in candidateBundleDirs) {
                 for (candidateRel in baseRelCandidates) {
@@ -1286,25 +1286,36 @@ internal object BundleDiffReconstruction {
 
             try {
                 if (resolvedBaseFile == null) {
-                    tempBaseFile.parentFile?.mkdirs()
-                    if (tempBaseFile.exists()) tempBaseFile.delete()
+                    val patchesType = fileSystem.lstat(patchesDir)?.type
+                    if (patchesType == BundleFileType.SYMLINK) {
+                        throw BundleDiffReconstructionException.SecurityRejected(
+                            "symlink detected at .patches directory",
+                        )
+                    }
+                    if (patchesType == null && !patchesDir.mkdirs()) {
+                        throw BundleDiffReconstructionException.FallbackRequired(
+                            "failed to create .patches scratch directory",
+                        )
+                    }
+                    val uniqueTempBase = File.createTempFile("apk-base-", ".tmp", patchesDir)
+                    createdTempBaseFile = uniqueTempBase
                     val extracted = builtinExtractBase(
                         entry.basePath,
                         relPath,
                         entry.baseSourcePaths,
-                        tempBaseFile,
+                        uniqueTempBase,
                         entry.baseSha256,
                         entry.baseSize,
                     )
                     if (extracted &&
-                        tempBaseFile.isFile &&
-                        tempBaseFile.length() == entry.baseSize.toLong() &&
-                        sha256OfFile(tempBaseFile.absolutePath)?.let { constantTimeEqualHex(it, entry.baseSha256) } == true
+                        uniqueTempBase.isFile &&
+                        uniqueTempBase.length() == entry.baseSize.toLong() &&
+                        sha256OfFile(uniqueTempBase.absolutePath)?.let { constantTimeEqualHex(it, entry.baseSha256) } == true
                     ) {
-                        resolvedBaseFile = tempBaseFile
-                        usedTempBase = true
+                        resolvedBaseFile = uniqueTempBase
                     } else {
-                        if (tempBaseFile.exists()) tempBaseFile.delete()
+                        uniqueTempBase.delete()
+                        createdTempBaseFile = null
                     }
                 }
 
@@ -1341,9 +1352,7 @@ internal object BundleDiffReconstruction {
                 }
                 cumulativeBytes += writtenBytes.toLong()
             } finally {
-                if (usedTempBase && tempBaseFile.exists()) {
-                    tempBaseFile.delete()
-                }
+                createdTempBaseFile?.delete()
             }
         }
     }

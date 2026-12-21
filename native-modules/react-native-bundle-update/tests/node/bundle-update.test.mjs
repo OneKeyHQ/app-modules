@@ -2524,4 +2524,107 @@ test('BundleUpdateNode reconstructs BSDIFFZ1 patchedFiles and cleans .patches be
     readFileSync(join(fallbackRoot, 'onekey-bundle', outputName, 'build/app.newhash.js')),
     newChunk
   );
+
+  // Signed full bundle containing build/metadata.json must NOT be rejected as an archive-root control file
+  const buildMetadataRoot = mkdtempSync(join(tmpdir(), 'bundle-build-meta-'));
+  t.after(() => rmSync(buildMetadataRoot, { recursive: true, force: true }));
+  const nestedPayloadMeta = JSON.stringify({ app: 'payload-metadata' });
+  const rootMetaWithBuildMeta = JSON.stringify({
+    'index.html': hash('sha512', html),
+    'metadata.json': hash('sha512', nestedPayloadMeta),
+  });
+  const fullWithBuildMeta = zip({
+    'metadata.json': rootMetaWithBuildMeta,
+    'build/index.html': html,
+    'build/metadata.json': nestedPayloadMeta,
+  });
+  const buildMetaClient = new BundleUpdateNode({
+    userDataDir: () => buildMetadataRoot,
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => builtInBuildDir,
+    publicKey,
+    logger: testLogger,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) => fixtureResponse(url, 200, fullWithBuildMeta),
+      }),
+  });
+  const buildMetaDl = await buildMetaClient.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullWithBuildMeta),
+    fileSize: fullWithBuildMeta.length,
+    signature: await signDigest('metadata.json', rootMetaWithBuildMeta, bundleVersion),
+  });
+  await buildMetaClient.verifyBundleASC(buildMetaDl);
+  assert.equal(
+    readFileSync(join(buildMetadataRoot, 'onekey-bundle', outputName, 'build/metadata.json'), 'utf8'),
+    nestedPayloadMeta
+  );
+});
+
+test('applyBsdiffZ1PatchToFile loops on partial fs.writeSync and fails cleanly on zero-progress write', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bspatch-partial-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const oldBytes = Buffer.from('0123456789abcdef'.repeat(40), 'utf8');
+  const newBytes = Buffer.from('0123456789ABCDEF'.repeat(40) + '--EXTRA-TAIL--', 'utf8');
+  const diffBytes = Buffer.alloc(oldBytes.length);
+  for (let i = 0; i < oldBytes.length; i += 1) {
+    diffBytes[i] = (newBytes[i] - oldBytes[i]) & 0xff;
+  }
+  const extraBytes = newBytes.subarray(oldBytes.length);
+  const patchBytes = buildTestBsdiffZ1({
+    triples: [[oldBytes.length, extraBytes.length, 0]],
+    diffBytes,
+    extraBytes,
+    newSize: newBytes.length,
+  });
+  const oldPath = join(dir, 'old.bin');
+  const patchPath = join(dir, 'p.bsdiff');
+  const outPath = join(dir, 'out.bin');
+  writeFileSync(oldPath, oldBytes);
+  writeFileSync(patchPath, patchBytes);
+
+  const origWriteSync = fs.writeSync;
+  t.after(() => {
+    fs.writeSync = origWriteSync;
+  });
+
+  // 1. Partial writes (max 7 bytes per writeSync call) must still write complete output
+  let partialCalls = 0;
+  fs.writeSync = (fd, buf, offset = 0, length = buf.length) => {
+    partialCalls += 1;
+    return origWriteSync(fd, buf, offset, Math.min(7, length));
+  };
+  const written = await applyBsdiffZ1PatchToFile(oldPath, patchPath, outPath, {
+    expectedNewSize: newBytes.length,
+  });
+  assert.equal(written, newBytes.length);
+  assert.ok(partialCalls > 20);
+  assert.deepEqual(readFileSync(outPath), newBytes);
+
+  // 2. Zero-progress writeSync throws BsPatchError('corrupt') and cleans up output file
+  const failOutPath = join(dir, 'fail-out.bin');
+  fs.writeSync = () => 0;
+  await assert.rejects(
+    () =>
+      applyBsdiffZ1PatchToFile(oldPath, patchPath, failOutPath, {
+        expectedNewSize: newBytes.length,
+      }),
+    (err) => err instanceof BsPatchError && err.kind === 'corrupt'
+  );
+  assert.equal(existsSync(failOutPath), false);
 });

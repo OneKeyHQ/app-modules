@@ -134,14 +134,6 @@ function isSafeRelativeManifestPath(relPath: unknown): relPath is string {
   ) {
     return false;
   }
-  if (
-    relPath === 'metadata.json' ||
-    relPath === 'diff-manifest.json' ||
-    relPath === PATCHES_DIR_NAME ||
-    relPath.startsWith(`${PATCHES_DIR_NAME}/`)
-  ) {
-    return false;
-  }
   const segments = relPath.split('/');
   return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
 }
