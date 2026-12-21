@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Bundle
 import android.text.InputFilter
 import android.text.Spanned
@@ -20,6 +21,22 @@ internal class KeypadEditText(context: Context) : EditText(context) {
   var externalInput: ((String, Boolean, Pair<Int, Int>?) -> Unit)? = null
   var cancelTransition: (() -> Unit)? = null
   var keypadAutoFocus = true
+  private var pendingSelectAll = false
+
+  fun applyKeypadSelection(caret: Int, selectInitialValue: Boolean) {
+    pendingSelectAll = selectInitialValue && !isFocused
+    if (selectInitialValue) selectAll() else setSelection(caret)
+  }
+
+  override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+    // EditText can briefly collapse a range while acquiring focus.
+    super.onFocusChanged(focused, direction, previouslyFocusedRect)
+    if (focused && pendingSelectAll) {
+      pendingSelectAll = false
+      selectAll()
+    }
+  }
+
   private var dispatchingWindowFocus = false
   private val finishWindowFocus = Runnable { dispatchingWindowFocus = false }
 
@@ -77,6 +94,7 @@ internal class KeypadEditText(context: Context) : EditText(context) {
 
   fun setKeypadMode(enabled: Boolean) {
     if (!enabled) {
+      pendingSelectAll = false
       digitWidth = null
       text?.let { value ->
         value.getSpans(0, value.length, DigitSpan::class.java).forEach(value::removeSpan)
@@ -123,7 +141,9 @@ internal class KeypadEditText(context: Context) : EditText(context) {
 
   override fun onSelectionChanged(start: Int, end: Int) {
     super.onSelectionChanged(start, end)
-    if (isFocused && start >= 0 && end >= 0) selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
+    if (isFocused && !pendingSelectAll && start >= 0 && end >= 0) {
+      selectionChanged?.invoke(minOf(start, end), maxOf(start, end))
+    }
   }
 
   // Scope a temporary edit range to one request. If JS rejects it, the next

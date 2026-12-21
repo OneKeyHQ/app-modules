@@ -65,6 +65,8 @@ export interface AutoSizeInputProps extends HybridViewProps {
   keypadState?: KeypadState;
   // Defaults to true on keypad entry and attachment. Manual focus is always available.
   keypadAutoFocus?: boolean;
+  // Select the initial editable value once when entering keypad mode.
+  keypadSelectAllOnEntry?: boolean;
   onKeypadSelection?: (value: string, start: number, end: number) => void;
   onKeypadInput?: (text: string, paste: boolean) => void;
 

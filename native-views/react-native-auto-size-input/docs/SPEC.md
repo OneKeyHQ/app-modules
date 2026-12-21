@@ -37,6 +37,16 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   report the applied collapsed caret so a temporary range from a request
   cannot outlive acceptance. Clamp offsets to the string and default invalid offsets
   to the end. An empty value displays the placeholder.
+- Optional `keypadSelectAllOnEntry` defaults to false. When true, select
+  the full UTF-16 range of a nonempty editable value on entry to single-line
+  keypad mode. The initial range takes precedence over the caret. Preserve
+  it through first focus without reporting an intermediate collapsed caret.
+  Empty or display-only fields use the ordinary caret. A later commit,
+  including a new revision of the same value, cancels pending selection
+  even before focus. Repeated renders and flag changes alone leave the live
+  range untouched. Refocus and reattachment follow platform caret behavior
+  without selecting again. Exiting keypad mode clears the request.
+  The caller initializes its own matching selection before native events.
 - On iOS, a single tap in an interactive keypad places the caret at the nearest
   insertion point. Long press and range selection stay under UIKit control.
   `onKeypadSelection(value, start, end)` reports native selection changes.
@@ -123,6 +133,9 @@ edits, short containers and animation at both widths. On Android, background
 and resume a keypad with a range selected. Verify that the IME stays hidden,
 including when refocusing or switching fields during window focus dispatch.
 
+Check initial selection with a localized value, both before and after
+attachment. Confirm first focus preserves the range, a repeated render
+keeps a user caret, refocus does not reselect, and a commit collapses the range.
 Check manual focus on entry and reattachment, then focus explicitly.
 At equal font bounds, enter a value wider than the field, move the caret
 back to the start and shorten the value. Verify both ends remain reachable.
