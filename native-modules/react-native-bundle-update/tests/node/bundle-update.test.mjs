@@ -2628,3 +2628,202 @@ test('applyBsdiffZ1PatchToFile loops on partial fs.writeSync and fails cleanly o
   );
   assert.equal(existsSync(failOutPath), false);
 });
+
+test('Electron diff verifyBundleASC emits structured [ota-diff-perf] telemetry on success and fallback without leaking paths or hashes', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-diff-perf-telemetry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { publicKey } = await keys;
+  const baseBundleVersion = '30382001';
+  const targetBundleVersion = '30382002';
+  const builtInDir = join(root, 'builtin-build');
+  mkdirSync(builtInDir, { recursive: true });
+  const reusedPayload = Buffer.from('reused-desktop-asset-content-v1'.repeat(32), 'utf8');
+  const oldChunk = Buffer.from('desktop-main-chunk-old-'.repeat(64), 'utf8');
+  const newChunk = Buffer.from('desktop-main-chunk-new-'.repeat(64) + '-tail', 'utf8');
+  const changedPayload = Buffer.from('console.log("changed-v2");', 'utf8');
+  writeFileSync(join(builtInDir, 'asset.js'), reusedPayload);
+  writeFileSync(join(builtInDir, 'main.bundle.js'), oldChunk);
+
+  const diffBytes = Buffer.alloc(oldChunk.length);
+  for (let i = 0; i < oldChunk.length; i += 1) {
+    diffBytes[i] = (newChunk[i] - oldChunk[i]) & 0xff;
+  }
+  const extraBytes = newChunk.subarray(oldChunk.length);
+  const patchBytes = buildTestBsdiffZ1({
+    triples: [[oldChunk.length, extraBytes.length, 0]],
+    diffBytes,
+    extraBytes,
+    newSize: newChunk.length,
+  });
+
+  const targetMetaObj = {
+    'asset.js': hash('sha512', reusedPayload),
+    'main.bundle.js': hash('sha512', newChunk),
+    'changed.js': hash('sha512', changedPayload),
+  };
+  const targetMetaStr = JSON.stringify(targetMetaObj);
+  const diffManifestObj = {
+    schemaVersion: 1,
+    patchAlgorithm: 'bsdiff-zlib-1',
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion,
+    targetMetadataSha256: hash('sha256', Buffer.from(targetMetaStr, 'utf8')),
+    hashAlgorithm: 'sha512',
+    changedFiles: { 'changed.js': targetMetaObj['changed.js'] },
+    reusedFiles: { 'asset.js': targetMetaObj['asset.js'] },
+    patchedFiles: {
+      'main.bundle.js': {
+        hash: targetMetaObj['main.bundle.js'],
+        basePath: 'main.bundle.js',
+        baseSha256: hash('sha256', oldChunk),
+        baseSize: oldChunk.length,
+        patchPath: '.patches/p0000.bsdiff',
+        patchSha256: hash('sha256', patchBytes),
+        patchSize: patchBytes.length,
+        targetSize: newChunk.length,
+      },
+    },
+    deletedFiles: [],
+  };
+  const diffManifestStr = JSON.stringify(diffManifestObj);
+  const diffZip = zip({
+    'metadata.json': targetMetaStr,
+    'diff-manifest.json': diffManifestStr,
+    'build/changed.js': changedPayload,
+    '.patches/p0000.bsdiff': patchBytes,
+  });
+  const fullZip = zip({
+    'metadata.json': targetMetaStr,
+    'build/asset.js': reusedPayload,
+    'build/main.bundle.js': newChunk,
+    'build/changed.js': changedPayload,
+  });
+
+  const infoLogs = [];
+  const logger = {
+    info: (...args) => infoLogs.push(args.map(String).join(' ')),
+    warn: () => {},
+    error: () => {},
+  };
+  const metaSig = await signDigest('metadata.json', targetMetaStr, targetBundleVersion);
+  const diffSig = await signDigest('diff-manifest.json', diffManifestStr, targetBundleVersion);
+
+  const client = new BundleUpdateNode({
+    userDataDir: () => join(root, 'userData-ok'),
+    appVersion: () => appVersion,
+    buildNumber: () => baseBundleVersion,
+    publicKey,
+    builtInBuildDir: () => builtInDir,
+    logger,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+      }),
+  });
+
+  const dl = await client.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await client.verifyBundleASC(dl);
+
+  const perfLines = infoLogs.filter((line) => line.startsWith('[ota-diff-perf] '));
+  assert.equal(perfLines.length, 1);
+  const perfLine = perfLines[0];
+  assert.equal(perfLine.includes(root), false, 'perf log must not contain filesystem path');
+  assert.equal(perfLine.includes(targetMetaObj['asset.js']), false, 'perf log must not contain sha512 hash');
+  assert.equal(perfLine.includes(hash('sha256', oldChunk)), false, 'perf log must not contain sha256 hash');
+  const perf = JSON.parse(perfLine.slice('[ota-diff-perf] '.length));
+  assert.equal(perf.platform, 'electron');
+  assert.equal(perf.outcome, 'success');
+  assert.equal(perf.fallback, false);
+  assert.equal(perf.errorCode, 'none');
+  assert.equal(perf.workers, 1);
+  assert.ok(perf.totalMs >= 0);
+  assert.equal(perf.counts.changed, 1);
+  assert.equal(perf.counts.reused, 1);
+  assert.equal(perf.counts.patched, 1);
+  assert.equal(perf.counts.reuseHitBuiltin, 1);
+  assert.equal(perf.counts.patchBaseHitBuiltin, 1);
+  assert.ok(perf.counts.digestCalls >= 4);
+  assert.ok(perf.resources.cpuUserMs >= 0);
+  assert.ok(perf.resources.rssEndKb > 0);
+
+  // Fallback path: empty builtInDir causes diff reuse miss -> falls back to full bundle and logs fallback=true
+  const emptyBuiltinDir = join(root, 'empty-builtin');
+  mkdirSync(emptyBuiltinDir, { recursive: true });
+  const fallbackLogs = [];
+  const fallbackClient = new BundleUpdateNode({
+    userDataDir: () => join(root, 'userData-fallback'),
+    appVersion: () => appVersion,
+    buildNumber: () => baseBundleVersion,
+    publicKey,
+    builtInBuildDir: () => emptyBuiltinDir,
+    logger: {
+      info: (...args) => fallbackLogs.push(args.map(String).join(' ')),
+      warn: () => {},
+      error: () => {},
+    },
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+      }),
+  });
+  const dlFallback = await fallbackClient.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await fallbackClient.verifyBundleASC(dlFallback);
+
+  const fallbackPerfLines = fallbackLogs.filter((line) => line.startsWith('[ota-diff-perf] '));
+  assert.equal(fallbackPerfLines.length, 1);
+  const fallbackPerf = JSON.parse(fallbackPerfLines[0].slice('[ota-diff-perf] '.length));
+  assert.equal(fallbackPerf.platform, 'electron');
+  assert.equal(fallbackPerf.outcome, 'fallback');
+  assert.equal(fallbackPerf.fallback, true);
+  assert.equal(fallbackPerf.errorCode, 'package_missing');
+  assert.equal(fallbackPerfLines[0].includes(root), false);
+});

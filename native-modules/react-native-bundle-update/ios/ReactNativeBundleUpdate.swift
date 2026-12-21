@@ -2434,10 +2434,17 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         relativePath: String,
         sourceHints: [String],
         expectedHash: String,
-        expectedSize: Int? = nil
+        expectedSize: Int? = nil,
+        telemetry: BundleDiffPerfTelemetry? = nil
     ) -> String? {
         guard let resourcePath = Bundle.main.resourcePath else { return nil }
-        let fm = FileManager.default
+        let fm = FileManager()
+        let hashFile: (String) -> String? = { path in
+            let t0 = BundleDiffPerfTelemetry.nowNs()
+            let res = BundleUpdateStore.calculateSHA256(path)
+            telemetry?.addDigest(since: t0)
+            return res
+        }
         var candidateRelativePaths = sourceHints
         for candidate in BundleDiffReconstruction.builtinCandidateRelativePaths(for: relativePath) {
             if !candidateRelativePaths.contains(candidate) {
@@ -2456,7 +2463,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                     continue
                 }
             }
-            guard let actualHash = BundleUpdateStore.calculateSHA256(sourcePath),
+            guard let actualHash = hashFile(sourcePath),
                   BundleCryptoCore.secureEqualHex(actualHash, expectedHash) else {
                 continue
             }
@@ -2477,7 +2484,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                         return nil
                     }
                 }
-                if let actualHash = BundleUpdateStore.calculateSHA256(sourcePath),
+                if let actualHash = hashFile(sourcePath),
                    BundleCryptoCore.secureEqualHex(actualHash, expectedHash) {
                     return sourcePath
                 }
@@ -2490,14 +2497,24 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         relativePath: String,
         sourceHints: [String],
         destinationPath: String,
-        expectedHash: String
+        expectedHash: String,
+        maxBytes: UInt64 = BundleDiffReconstruction.maxBundleUncompressedBytes,
+        telemetry: BundleDiffPerfTelemetry? = nil
     ) -> Bool {
         guard let sourcePath = locateBuiltinBundleFile(
             relativePath: relativePath,
             sourceHints: sourceHints,
-            expectedHash: expectedHash
+            expectedHash: expectedHash,
+            telemetry: telemetry
         ) else { return false }
-        let fm = FileManager.default
+        let fm = FileManager()
+        guard let attrs = try? fm.attributesOfItem(atPath: sourcePath),
+              let sourceSize = (attrs[.size] as? UInt64)
+                ?? (attrs[.size] as? Int64).flatMap({ $0 >= 0 ? UInt64($0) : nil })
+                ?? (attrs[.size] as? NSNumber).flatMap({ $0.int64Value >= 0 ? UInt64($0.int64Value) : nil }),
+              sourceSize <= maxBytes else {
+            return false
+        }
         do {
             if fm.fileExists(atPath: destinationPath) {
                 try fm.removeItem(atPath: destinationPath)
@@ -2527,251 +2544,336 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         let fm = FileManager.default
         let folderName = "\(appVersion)-\(bundleVersion)"
         let diffSha256 = descriptor.diffSha256
-
-        if verificationContext.wasCancelledByClear {
-            throw BundleUpdateError(.cancelled, .verifyASC)
-        }
-
-        var expectedDiffManifestSha256: String?
-        var expectedMetadataSha256: String?
-        if !skipGPG {
-            guard let diffSha = BundleUpdateStore.readMetadataFileSha256(
-                diffSignature,
-                expectedAppVersion: appVersion,
-                expectedBundleVersion: bundleVersion,
-                expectedAppType: "ios",
-                expectedFileName: "diff-manifest.json"
-            ), !diffSha.isEmpty else {
-                OneKeyLog.error("BundleUpdate", "verifyBundleASC: diffSignature GPG verification failed")
-                throw BundleUpdateError(.integrity, .verifyASC)
-            }
-            guard let metaSha = BundleUpdateStore.readMetadataFileSha256(
-                signature,
-                expectedAppVersion: appVersion,
-                expectedBundleVersion: bundleVersion,
-                expectedAppType: "ios",
-                expectedFileName: "metadata.json"
-            ), !metaSha.isEmpty else {
-                OneKeyLog.error("BundleUpdate", "verifyBundleASC: metadata signature GPG verification failed")
-                throw BundleUpdateError(.integrity, .verifyASC)
-            }
-            expectedDiffManifestSha256 = diffSha.lowercased()
-            expectedMetadataSha256 = metaSha.lowercased()
-        }
-
-        try validateManagedArchive(diffFilePath, step: .verifyASC)
-        // a. Verify .diff.zip SHA-256 before checking isInstalled so a corrupted
-        // managed diff archive cannot pass ASC verification.
-        guard let actualDiffZipSha = BundleUpdateStore.calculateSHA256(diffFilePath),
-              BundleCryptoCore.secureEqualHex(actualDiffZipSha, diffSha256) else {
-            throw BundleDiffReconstructionError.integrityFailed("diff zip sha256 mismatch")
-        }
-
-        func publishVerifiedDiff(metadataSha: String, promote: Bool) throws {
-            let verifiedDescriptor = BundleDiffReconstruction.DiffArchiveDescriptor(
-                appVersion: appVersion,
-                bundleVersion: bundleVersion,
-                downloadUrl: descriptor.downloadUrl,
-                fileSize: descriptor.fileSize,
-                sha256: descriptor.sha256,
-                diffSha256: diffSha256,
-                signature: signature
+        let telemetry = BundleDiffPerfTelemetry()
+        var perfOutcome = "error"
+        var perfFallback = false
+        var perfErrorCode = "unknown"
+        defer {
+            OneKeyLog.info(
+                "BundleUpdate",
+                telemetry.formatLogLine(
+                    platform: "ios",
+                    appVersion: appVersion,
+                    bundleVersion: bundleVersion,
+                    outcome: perfOutcome,
+                    fallback: perfFallback,
+                    errorCode: perfErrorCode
+                )
             )
-            try publishASC(verificationContext, appVersion: appVersion, bundleVersion: bundleVersion, promote: promote) {
-                guard BundleDiffReconstruction.writeDescriptor(verifiedDescriptor, toPath: diffMetaPath) else {
-                    throw BundleUpdateError(.storage, .verifyASC)
-                }
-                if promote {
-                    do {
-                        try BundleCryptoCore.safeRename(fromPath: stagingDir, toPath: destination)
-                    } catch {
-                        BundleDiffReconstruction.writeDescriptor(descriptor, toPath: diffMetaPath)
-                        throw BundleDiffReconstructionError.fallbackRequired("failed to promote diff staging: \(error)")
-                    }
-                }
-                let release = BundleDiffReconstruction.ReleaseIdentity(appVersion: appVersion, bundleVersion: bundleVersion)
-                process.verifiedDiffRecords[release] = .init(
-                    fullSha256: descriptor.sha256,
-                    diffSha256: diffSha256,
-                    metadataSha256: metadataSha
-                )
-            }
         }
 
-        if isInstalled {
-            if !skipGPG && !BundleUpdateStore.validateMetadataFileSha256(folderName, signature: signature, expectedAppVersion: appVersion, expectedBundleVersion: bundleVersion) {
-                throw BundleUpdateError(.integrity, .verifyASC)
-            }
-            let installedMetaPath = (destination as NSString).appendingPathComponent("metadata.json")
-            guard let installedMetaSha = BundleUpdateStore.calculateSHA256(installedMetaPath),
-                  let metadata = BundleUpdateStore.getMetadataFileContent(folderName),
-                  BundleCryptoCore.validateExtractedPathSafety(destination),
-                  BundleUpdateStore.validateAllFilesInDir(destination, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion),
-                  BundleUpdateStore.validateBundlePairCompatibility(bundleDirPath: destination, metadata: metadata) else {
-                throw BundleUpdateError(.integrity, .verifyASC)
-            }
-            try publishVerifiedDiff(metadataSha: installedMetaSha, promote: false)
-            return
-        }
-
-        BundleDiffReconstruction.retainStagingDirectory(stagingDir)
-        defer { BundleDiffReconstruction.releaseStagingDirectory(stagingDir) }
-
-        // b. Bound decompressed output while extracting into the per-run staging directory.
-        let stagingParent = (stagingDir as NSString).deletingLastPathComponent
         do {
-            try fm.createDirectory(atPath: stagingParent, withIntermediateDirectories: true)
-        } catch {
-            throw BundleUpdateError(.storage, .verifyASC)
-        }
-        let extraction = BundleDiffZipExtractor.extract(
-            archivePath: diffFilePath,
-            destination: stagingDir,
-            maxBytes: BundleDiffReconstruction.maxBundleUncompressedBytes,
-            maxEntries: UInt(BundleDiffReconstruction.maxBundleEntries)
-        )
-        switch extraction {
-        case .success:
-            guard BundleCryptoCore.validateExtractedPathSafety(stagingDir) else {
-                try? fm.removeItem(atPath: stagingDir)
-                throw BundleDiffReconstructionError.securityRejected("unsafe diff staging path")
+            if verificationContext.wasCancelledByClear {
+                throw BundleUpdateError(.cancelled, .verifyASC)
             }
-        case .securityRejected:
-            throw BundleDiffReconstructionError.securityRejected("diff ZIP exceeds extraction limits or contains an unsafe path")
-        case .storageError:
-            throw BundleUpdateError(.storage, .verifyASC)
-        default:
-            throw BundleDiffReconstructionError.fallbackRequired("diff ZIP extraction failed (\(extraction.rawValue))")
-        }
 
-        if verificationContext.wasCancelledByClear {
-            throw BundleUpdateError(.cancelled, .verifyASC)
-        }
-
-        // c. Verify diff-manifest.json byte cap and streaming SHA-256 BEFORE reading into memory
-        let diffManifestPath = (stagingDir as NSString).appendingPathComponent("diff-manifest.json")
-        var isManifestDir: ObjCBool = false
-        guard fm.fileExists(atPath: diffManifestPath, isDirectory: &isManifestDir),
-              !isManifestDir.boolValue,
-              let manifestAttrs = try? fm.attributesOfItem(atPath: diffManifestPath),
-              let manifestSize = manifestAttrs[.size] as? UInt64 else {
-            throw BundleDiffReconstructionError.fallbackRequired("diff-manifest.json missing")
-        }
-        guard manifestSize <= BundleDiffReconstruction.maxControlJsonBytes else {
-            throw BundleDiffReconstructionError.securityRejected("diff-manifest.json exceeds size cap (\(manifestSize))")
-        }
-        if !skipGPG, let expectedDiffManifestSha256 {
-            guard let actualManifestSha = BundleUpdateStore.calculateSHA256(diffManifestPath),
-                  BundleCryptoCore.secureEqualHex(actualManifestSha.lowercased(), expectedDiffManifestSha256) else {
-                throw BundleDiffReconstructionError.integrityFailed("diff-manifest.json sha256 mismatch")
-            }
-        }
-        guard let diffManifestData = fm.contents(atPath: diffManifestPath) else {
-            throw BundleDiffReconstructionError.fallbackRequired("diff-manifest.json unreadable")
-        }
-
-        // d & e. Parse & validate diff-manifest.json and verify metadata.json streaming SHA-256 BEFORE reading into memory
-        let manifest = try BundleDiffReconstruction.parseAndValidateManifest(
-            jsonData: diffManifestData,
-            expectedAppType: "ios",
-            expectedAppVersion: appVersion,
-            expectedBundleVersion: bundleVersion
-        )
-
-        let stagedMetadataPath = (stagingDir as NSString).appendingPathComponent("metadata.json")
-        var isMetaDir: ObjCBool = false
-        guard fm.fileExists(atPath: stagedMetadataPath, isDirectory: &isMetaDir),
-              !isMetaDir.boolValue,
-              let metaAttrs = try? fm.attributesOfItem(atPath: stagedMetadataPath),
-              let metaSize = metaAttrs[.size] as? UInt64 else {
-            throw BundleDiffReconstructionError.fallbackRequired("staged metadata.json missing")
-        }
-        guard metaSize <= BundleDiffReconstruction.maxControlJsonBytes else {
-            throw BundleDiffReconstructionError.securityRejected("staged metadata.json exceeds size cap (\(metaSize))")
-        }
-        guard let actualMetadataSha = BundleUpdateStore.calculateSHA256(stagedMetadataPath)?.lowercased() else {
-            throw BundleDiffReconstructionError.fallbackRequired("failed to hash staged metadata.json")
-        }
-        if !skipGPG, let expectedMetadataSha256 {
-            guard BundleCryptoCore.secureEqualHex(actualMetadataSha, expectedMetadataSha256) else {
-                throw BundleDiffReconstructionError.integrityFailed("metadata.json gpg sha256 mismatch")
-            }
-        }
-        guard BundleCryptoCore.secureEqualHex(actualMetadataSha, manifest.targetMetadataSha256) else {
-            throw BundleDiffReconstructionError.integrityFailed("metadata.json targetMetadataSha256 mismatch")
-        }
-        guard let metadataData = fm.contents(atPath: stagedMetadataPath),
-              let targetMetadata = try? JSONSerialization.jsonObject(with: metadataData) as? [String: Any] else {
-            throw BundleDiffReconstructionError.fallbackRequired("staged metadata.json invalid JSON")
-        }
-
-        let targetFileEntries = BundleUpdateStore.fileMetadataEntries(from: targetMetadata)
-        try BundleDiffReconstruction.validateManifestAgainstTargetMetadata(
-            manifest: manifest,
-            targetFileEntries: targetFileEntries
-        )
-
-        if verificationContext.wasCancelledByClear {
-            throw BundleUpdateError(.cancelled, .verifyASC)
-        }
-
-        // f & g. Verify changedFiles, reconstruct reusedFiles, and apply patchedFiles
-        let candidateDirs = collectCandidateOtaDirs(appVersion: appVersion, excludingFolder: folderName)
-        try BundleDiffReconstruction.reconstruct(
-            stagingDir: stagingDir,
-            manifest: manifest,
-            candidateBundleDirs: candidateDirs,
-            sha256OfFile: { BundleUpdateStore.calculateSHA256($0) },
-            builtinCopy: { relPath, sourceHints, destPath, expectedHash in
-                self.copyBuiltinBundleFile(
-                    relativePath: relPath,
-                    sourceHints: sourceHints,
-                    destinationPath: destPath,
-                    expectedHash: expectedHash
-                )
-            },
-            builtinLocateBase: { basePath, targetRelPath, sourceHints, expectedBaseSha256, expectedBaseSize in
-                if let found = self.locateBuiltinBundleFile(
-                    relativePath: basePath,
-                    sourceHints: sourceHints,
-                    expectedHash: expectedBaseSha256,
-                    expectedSize: expectedBaseSize
-                ) {
-                    return found
+            var expectedDiffManifestSha256: String?
+            var expectedMetadataSha256: String?
+            if !skipGPG {
+                let gpgT0 = BundleDiffPerfTelemetry.nowNs()
+                defer { telemetry.addGpg(since: gpgT0) }
+                guard let diffSha = BundleUpdateStore.readMetadataFileSha256(
+                    diffSignature,
+                    expectedAppVersion: appVersion,
+                    expectedBundleVersion: bundleVersion,
+                    expectedAppType: "ios",
+                    expectedFileName: "diff-manifest.json"
+                ), !diffSha.isEmpty else {
+                    OneKeyLog.error("BundleUpdate", "verifyBundleASC: diffSignature GPG verification failed")
+                    throw BundleUpdateError(.integrity, .verifyASC)
                 }
-                if targetRelPath != basePath {
-                    return self.locateBuiltinBundleFile(
-                        relativePath: targetRelPath,
-                        sourceHints: sourceHints,
-                        expectedHash: expectedBaseSha256,
-                        expectedSize: expectedBaseSize
+                guard let metaSha = BundleUpdateStore.readMetadataFileSha256(
+                    signature,
+                    expectedAppVersion: appVersion,
+                    expectedBundleVersion: bundleVersion,
+                    expectedAppType: "ios",
+                    expectedFileName: "metadata.json"
+                ), !metaSha.isEmpty else {
+                    OneKeyLog.error("BundleUpdate", "verifyBundleASC: metadata signature GPG verification failed")
+                    throw BundleUpdateError(.integrity, .verifyASC)
+                }
+                expectedDiffManifestSha256 = diffSha.lowercased()
+                expectedMetadataSha256 = metaSha.lowercased()
+            }
+
+            try validateManagedArchive(diffFilePath, step: .verifyASC)
+            // a. Verify .diff.zip SHA-256 before checking isInstalled so a corrupted
+            // managed diff archive cannot pass ASC verification.
+            let zipVerifyT0 = BundleDiffPerfTelemetry.nowNs()
+            let actualDiffZipSha = BundleUpdateStore.calculateSHA256(diffFilePath)
+            telemetry.addZipVerify(since: zipVerifyT0)
+            guard let actualDiffZipSha,
+                  BundleCryptoCore.secureEqualHex(actualDiffZipSha, diffSha256) else {
+                throw BundleDiffReconstructionError.integrityFailed("diff zip sha256 mismatch")
+            }
+
+            func publishVerifiedDiff(metadataSha: String, promote: Bool) throws {
+                let verifiedDescriptor = BundleDiffReconstruction.DiffArchiveDescriptor(
+                    appVersion: appVersion,
+                    bundleVersion: bundleVersion,
+                    downloadUrl: descriptor.downloadUrl,
+                    fileSize: descriptor.fileSize,
+                    sha256: descriptor.sha256,
+                    diffSha256: diffSha256,
+                    signature: signature
+                )
+                let promoteT0 = BundleDiffPerfTelemetry.nowNs()
+                defer { telemetry.addPromote(since: promoteT0) }
+                try publishASC(verificationContext, appVersion: appVersion, bundleVersion: bundleVersion, promote: promote) {
+                    guard BundleDiffReconstruction.writeDescriptor(verifiedDescriptor, toPath: diffMetaPath) else {
+                        throw BundleUpdateError(.storage, .verifyASC)
+                    }
+                    if promote {
+                        do {
+                            try BundleCryptoCore.safeRename(fromPath: stagingDir, toPath: destination)
+                        } catch {
+                            BundleDiffReconstruction.writeDescriptor(descriptor, toPath: diffMetaPath)
+                            throw BundleDiffReconstructionError.fallbackRequired("failed to promote diff staging: \(error)")
+                        }
+                    }
+                    let release = BundleDiffReconstruction.ReleaseIdentity(appVersion: appVersion, bundleVersion: bundleVersion)
+                    process.verifiedDiffRecords[release] = .init(
+                        fullSha256: descriptor.sha256,
+                        diffSha256: diffSha256,
+                        metadataSha256: metadataSha
                     )
                 }
-                return nil
             }
-        )
 
-        if verificationContext.wasCancelledByClear {
-            throw BundleUpdateError(.cancelled, .verifyASC)
-        }
+            if isInstalled {
+                let finalT0 = BundleDiffPerfTelemetry.nowNs()
+                if !skipGPG && !BundleUpdateStore.validateMetadataFileSha256(folderName, signature: signature, expectedAppVersion: appVersion, expectedBundleVersion: bundleVersion) {
+                    throw BundleUpdateError(.integrity, .verifyASC)
+                }
+                let installedMetaPath = (destination as NSString).appendingPathComponent("metadata.json")
+                guard let installedMetaSha = BundleUpdateStore.calculateSHA256(installedMetaPath),
+                      let metadata = BundleUpdateStore.getMetadataFileContent(folderName),
+                      BundleCryptoCore.validateExtractedPathSafety(destination),
+                      BundleUpdateStore.validateAllFilesInDir(destination, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion),
+                      BundleUpdateStore.validateBundlePairCompatibility(bundleDirPath: destination, metadata: metadata) else {
+                    throw BundleUpdateError(.integrity, .verifyASC)
+                }
+                telemetry.addFinalVerify(since: finalT0)
+                try publishVerifiedDiff(metadataSha: installedMetaSha, promote: false)
+                perfOutcome = "already_installed"
+                perfErrorCode = "none"
+                return
+            }
 
-        // h. Delete diff-manifest.json and .patches/ before full directory validation
-        try? fm.removeItem(atPath: diffManifestPath)
-        try BundleDiffReconstruction.removePatchesDirectory(in: stagingDir)
+            BundleDiffReconstruction.retainStagingDirectory(stagingDir)
+            defer { BundleDiffReconstruction.releaseStagingDirectory(stagingDir) }
 
-        // i. Validate all files in .diff-staging and bundle compatibility
-        guard BundleCryptoCore.validateExtractedPathSafety(stagingDir) else {
-            throw BundleUpdateError(.security, .verifyASC)
-        }
-        guard BundleUpdateStore.validateAllFilesInDir(stagingDir, metadata: targetMetadata, appVersion: appVersion, bundleVersion: bundleVersion) else {
-            throw BundleDiffReconstructionError.fallbackRequired("final diff-staging file verification failed")
-        }
-        guard BundleUpdateStore.validateBundlePairCompatibility(bundleDirPath: stagingDir, metadata: targetMetadata) else {
-            throw BundleUpdateError(.incompatible, .verifyASC)
-        }
+            // b. Bound decompressed output while extracting into the per-run staging directory.
+            let unzipT0 = BundleDiffPerfTelemetry.nowNs()
+            let stagingParent = (stagingDir as NSString).deletingLastPathComponent
+            do {
+                try fm.createDirectory(atPath: stagingParent, withIntermediateDirectories: true)
+            } catch {
+                throw BundleUpdateError(.storage, .verifyASC)
+            }
+            let extraction = BundleDiffZipExtractor.extract(
+                archivePath: diffFilePath,
+                destination: stagingDir,
+                maxBytes: BundleDiffReconstruction.maxBundleUncompressedBytes,
+                maxEntries: UInt(BundleDiffReconstruction.maxBundleEntries)
+            )
+            switch extraction {
+            case .success:
+                guard BundleCryptoCore.validateExtractedPathSafety(stagingDir) else {
+                    try? fm.removeItem(atPath: stagingDir)
+                    throw BundleDiffReconstructionError.securityRejected("unsafe diff staging path")
+                }
+            case .securityRejected:
+                throw BundleDiffReconstructionError.securityRejected("diff ZIP exceeds extraction limits or contains an unsafe path")
+            case .storageError:
+                throw BundleUpdateError(.storage, .verifyASC)
+            default:
+                throw BundleDiffReconstructionError.fallbackRequired("diff ZIP extraction failed (\(extraction.rawValue))")
+            }
+            telemetry.addUnzip(since: unzipT0)
 
-        try publishVerifiedDiff(metadataSha: actualMetadataSha, promote: true)
-        OneKeyLog.info("BundleUpdate", "verifyBundleASC: diff reconstruction succeeded for \(folderName)")
+            if verificationContext.wasCancelledByClear {
+                throw BundleUpdateError(.cancelled, .verifyASC)
+            }
+
+            // c, d & e. Verify & parse diff-manifest.json and metadata.json
+            let manifestT0 = BundleDiffPerfTelemetry.nowNs()
+            let diffManifestPath = (stagingDir as NSString).appendingPathComponent("diff-manifest.json")
+            var isManifestDir: ObjCBool = false
+            guard fm.fileExists(atPath: diffManifestPath, isDirectory: &isManifestDir),
+                  !isManifestDir.boolValue,
+                  let manifestAttrs = try? fm.attributesOfItem(atPath: diffManifestPath),
+                  let manifestSize = manifestAttrs[.size] as? UInt64 else {
+                throw BundleDiffReconstructionError.fallbackRequired("diff-manifest.json missing")
+            }
+            guard manifestSize <= BundleDiffReconstruction.maxControlJsonBytes else {
+                throw BundleDiffReconstructionError.securityRejected("diff-manifest.json exceeds size cap (\(manifestSize))")
+            }
+            if !skipGPG, let expectedDiffManifestSha256 {
+                let d0 = BundleDiffPerfTelemetry.nowNs()
+                let actualManifestSha = BundleUpdateStore.calculateSHA256(diffManifestPath)
+                telemetry.addDigest(since: d0)
+                guard let actualManifestSha,
+                      BundleCryptoCore.secureEqualHex(actualManifestSha.lowercased(), expectedDiffManifestSha256) else {
+                    throw BundleDiffReconstructionError.integrityFailed("diff-manifest.json sha256 mismatch")
+                }
+            }
+            guard let diffManifestData = fm.contents(atPath: diffManifestPath) else {
+                throw BundleDiffReconstructionError.fallbackRequired("diff-manifest.json unreadable")
+            }
+
+            let manifest = try BundleDiffReconstruction.parseAndValidateManifest(
+                jsonData: diffManifestData,
+                expectedAppType: "ios",
+                expectedAppVersion: appVersion,
+                expectedBundleVersion: bundleVersion
+            )
+
+            let stagedMetadataPath = (stagingDir as NSString).appendingPathComponent("metadata.json")
+            var isMetaDir: ObjCBool = false
+            guard fm.fileExists(atPath: stagedMetadataPath, isDirectory: &isMetaDir),
+                  !isMetaDir.boolValue,
+                  let metaAttrs = try? fm.attributesOfItem(atPath: stagedMetadataPath),
+                  let metaSize = metaAttrs[.size] as? UInt64 else {
+                throw BundleDiffReconstructionError.fallbackRequired("staged metadata.json missing")
+            }
+            guard metaSize <= BundleDiffReconstruction.maxControlJsonBytes else {
+                throw BundleDiffReconstructionError.securityRejected("staged metadata.json exceeds size cap (\(metaSize))")
+            }
+            let d1 = BundleDiffPerfTelemetry.nowNs()
+            let actualMetadataShaOpt = BundleUpdateStore.calculateSHA256(stagedMetadataPath)?.lowercased()
+            telemetry.addDigest(since: d1)
+            guard let actualMetadataSha = actualMetadataShaOpt else {
+                throw BundleDiffReconstructionError.fallbackRequired("failed to hash staged metadata.json")
+            }
+            if !skipGPG, let expectedMetadataSha256 {
+                guard BundleCryptoCore.secureEqualHex(actualMetadataSha, expectedMetadataSha256) else {
+                    throw BundleDiffReconstructionError.integrityFailed("metadata.json gpg sha256 mismatch")
+                }
+            }
+            guard BundleCryptoCore.secureEqualHex(actualMetadataSha, manifest.targetMetadataSha256) else {
+                throw BundleDiffReconstructionError.integrityFailed("metadata.json targetMetadataSha256 mismatch")
+            }
+            guard let metadataData = fm.contents(atPath: stagedMetadataPath),
+                  let targetMetadata = try? JSONSerialization.jsonObject(with: metadataData) as? [String: Any] else {
+                throw BundleDiffReconstructionError.fallbackRequired("staged metadata.json invalid JSON")
+            }
+
+            let targetFileEntries = BundleUpdateStore.fileMetadataEntries(from: targetMetadata)
+            try BundleDiffReconstruction.validateManifestAgainstTargetMetadata(
+                manifest: manifest,
+                targetFileEntries: targetFileEntries
+            )
+            telemetry.addManifest(since: manifestT0)
+
+            if verificationContext.wasCancelledByClear {
+                throw BundleUpdateError(.cancelled, .verifyASC)
+            }
+
+            // f & g. Verify changedFiles, reconstruct reusedFiles, and apply patchedFiles
+            let candidateDirs = collectCandidateOtaDirs(appVersion: appVersion, excludingFolder: folderName)
+            try BundleDiffReconstruction.reconstruct(
+                stagingDir: stagingDir,
+                manifest: manifest,
+                candidateBundleDirs: candidateDirs,
+                sha256OfFile: { BundleUpdateStore.calculateSHA256($0) },
+                builtinCopy: { relPath, sourceHints, destPath, expectedHash in
+                    self.copyBuiltinBundleFile(
+                        relativePath: relPath,
+                        sourceHints: sourceHints,
+                        destinationPath: destPath,
+                        expectedHash: expectedHash,
+                        telemetry: telemetry
+                    )
+                },
+                builtinLocateBase: { basePath, targetRelPath, sourceHints, expectedBaseSha256, expectedBaseSize in
+                    if let found = self.locateBuiltinBundleFile(
+                        relativePath: basePath,
+                        sourceHints: sourceHints,
+                        expectedHash: expectedBaseSha256,
+                        expectedSize: expectedBaseSize,
+                        telemetry: telemetry
+                    ) {
+                        return found
+                    }
+                    if targetRelPath != basePath {
+                        return self.locateBuiltinBundleFile(
+                            relativePath: targetRelPath,
+                            sourceHints: sourceHints,
+                            expectedHash: expectedBaseSha256,
+                            expectedSize: expectedBaseSize,
+                            telemetry: telemetry
+                        )
+                    }
+                    return nil
+                },
+                telemetry: telemetry,
+                isCancelled: { verificationContext.wasCancelledByClear }
+            )
+
+            if verificationContext.wasCancelledByClear {
+                throw BundleUpdateError(.cancelled, .verifyASC)
+            }
+
+            // h. Delete diff-manifest.json and .patches/ before full directory validation
+            let cleanupT0 = BundleDiffPerfTelemetry.nowNs()
+            try? fm.removeItem(atPath: diffManifestPath)
+            try BundleDiffReconstruction.removePatchesDirectory(in: stagingDir)
+            guard BundleCryptoCore.validateExtractedPathSafety(stagingDir) else {
+                telemetry.addCleanup(since: cleanupT0)
+                throw BundleUpdateError(.security, .verifyASC)
+            }
+            telemetry.addCleanup(since: cleanupT0)
+
+            // i. Validate all files in .diff-staging and bundle compatibility
+            let finalT0 = BundleDiffPerfTelemetry.nowNs()
+            guard BundleUpdateStore.validateAllFilesInDir(stagingDir, metadata: targetMetadata, appVersion: appVersion, bundleVersion: bundleVersion) else {
+                telemetry.addFinalVerify(since: finalT0)
+                throw BundleDiffReconstructionError.fallbackRequired("final diff-staging file verification failed")
+            }
+            guard BundleUpdateStore.validateBundlePairCompatibility(bundleDirPath: stagingDir, metadata: targetMetadata) else {
+                telemetry.addFinalVerify(since: finalT0)
+                throw BundleUpdateError(.incompatible, .verifyASC)
+            }
+            telemetry.addFinalVerify(since: finalT0)
+
+            try publishVerifiedDiff(metadataSha: actualMetadataSha, promote: true)
+            perfOutcome = "success"
+            perfErrorCode = "none"
+            OneKeyLog.info("BundleUpdate", "verifyBundleASC: diff reconstruction succeeded for \(folderName)")
+        } catch let error as BundleUpdateError {
+            perfOutcome = error.code == .cancelled ? "cancelled" : "error"
+            perfFallback = false
+            perfErrorCode = error.code.rawValue.lowercased()
+            throw error
+        } catch let error as BundleDiffReconstructionError {
+            if verificationContext.wasCancelledByClear {
+                perfOutcome = "cancelled"
+                perfFallback = false
+                perfErrorCode = "cancelled"
+                throw BundleUpdateError(.cancelled, .verifyASC)
+            }
+            switch error {
+            case .fallbackRequired:
+                perfOutcome = "fallback"
+                perfFallback = true
+                perfErrorCode = "fallback_required"
+            case .integrityFailed:
+                perfOutcome = "integrity_failed"
+                perfFallback = false
+                perfErrorCode = "integrity_failed"
+            case .securityRejected:
+                perfOutcome = "security_rejected"
+                perfFallback = false
+                perfErrorCode = "security_rejected"
+            }
+            throw error
+        } catch {
+            perfOutcome = "error"
+            perfFallback = false
+            perfErrorCode = "unknown"
+            throw error
+        }
     }
 
     func verifyBundleASC(params: BundleVerifyASCParams) throws -> Promise<Void> {

@@ -311,4 +311,30 @@ XHxbRRW2slQi8HEQtq1BY3MPmO0G9Q==
     Files.createSymbolicLink(File(bundle, "escape").toPath(), outside.toPath())
     assertFalse(BundleCryptoCore.validateExtractedPathSafety(bundle.absolutePath, JvmBundleFileSystem))
   }
+
+  @Test
+  fun sha256OfFileMatchesKnownVectorsAndMultiChunkFiles() {
+    val emptyFile = temporaryFolder.newFile("empty.bin")
+    assertEquals(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      BundleCryptoCore.sha256OfFile(emptyFile.absolutePath).sha256,
+    )
+
+    val abcFile = temporaryFolder.newFile("abc.txt").apply { writeText("abc") }
+    assertEquals(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      BundleCryptoCore.sha256OfFile(abcFile.absolutePath).sha256,
+    )
+
+    // Multi-chunk (> 64 KiB) binary payload exercising buffer reuse & hex lookup table (incl. 0x00..0x0f nibbles)
+    val largeFile = temporaryFolder.newFile("large.bin")
+    val payload = ByteArray(150_000) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+    largeFile.writeBytes(payload)
+    val expected = java.security.MessageDigest.getInstance("SHA-256")
+      .digest(payload)
+      .joinToString("") { "%02x".format(it) }
+    val actual = BundleCryptoCore.sha256OfFile(largeFile.absolutePath)
+    assertNull(actual.failureReason)
+    assertEquals(expected, actual.sha256)
+  }
 }

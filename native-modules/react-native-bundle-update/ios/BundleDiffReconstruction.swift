@@ -12,6 +12,204 @@ enum BundleDiffReconstructionError: Error, Equatable {
     case fallbackRequired(String)
 }
 
+final class BundleDiffPerfTelemetry {
+    struct ResourceSample {
+        let cpuUserMs: Double
+        let cpuSysMs: Double
+        let rssPeakKb: Int64
+        let rssEndKb: Int64
+    }
+
+    private let lock = NSLock()
+    let startMonotonicNs: UInt64
+    private let startResources: ResourceSample
+
+    private var gpgNs: UInt64 = 0
+    private var zipVerifyNs: UInt64 = 0
+    private var unzipNs: UInt64 = 0
+    private var manifestNs: UInt64 = 0
+    private var changedNs: UInt64 = 0
+    private var reuseNs: UInt64 = 0
+    private var patchNs: UInt64 = 0
+    private var bspatchNs: UInt64 = 0
+    private var digestNs: UInt64 = 0
+    private var copyNs: UInt64 = 0
+    private var cleanupNs: UInt64 = 0
+    private var finalVerifyNs: UInt64 = 0
+    private var promoteNs: UInt64 = 0
+
+    private var changedCount: Int = 0
+    private var reusedCount: Int = 0
+    private var patchedCount: Int = 0
+    private var reuseHitHistory: Int = 0
+    private var reuseHitBuiltin: Int = 0
+    private var reuseHitHintFirst: Int = 0
+    private var patchBaseHitHistory: Int = 0
+    private var patchBaseHitBuiltin: Int = 0
+    private var digestCalls: Int = 0
+    private var changedBytes: UInt64 = 0
+    private var reusedBytes: UInt64 = 0
+    private var patchedBytes: UInt64 = 0
+    private var workers: Int = 1
+    private var candidateDirs: Int = 0
+
+    init() {
+        self.startMonotonicNs = Self.nowNs()
+        self.startResources = Self.sampleResources()
+    }
+
+    static func nowNs() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds
+    }
+
+    static func sampleResources() -> ResourceSample {
+        var usage = rusage()
+        var cpuUserMs: Double = -1
+        var cpuSysMs: Double = -1
+        var rssPeakKb: Int64 = -1
+        if getrusage(RUSAGE_SELF, &usage) == 0 {
+            cpuUserMs = Double(usage.ru_utime.tv_sec) * 1000.0 + Double(usage.ru_utime.tv_usec) / 1000.0
+            cpuSysMs = Double(usage.ru_stime.tv_sec) * 1000.0 + Double(usage.ru_stime.tv_usec) / 1000.0
+            #if os(Linux)
+            rssPeakKb = Int64(usage.ru_maxrss)
+            #else
+            rssPeakKb = Int64(usage.ru_maxrss / 1024)
+            #endif
+        }
+        var rssEndKb: Int64 = -1
+        #if !os(Linux)
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), intPtr, &count)
+            }
+        }
+        if kr == KERN_SUCCESS {
+            rssEndKb = Int64(info.resident_size / 1024)
+        }
+        #endif
+        return ResourceSample(cpuUserMs: cpuUserMs, cpuSysMs: cpuSysMs, rssPeakKb: rssPeakKb, rssEndKb: rssEndKb)
+    }
+
+    func addGpg(since startNs: UInt64) { lock.lock(); gpgNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addZipVerify(since startNs: UInt64) { lock.lock(); zipVerifyNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addUnzip(since startNs: UInt64) { lock.lock(); unzipNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addManifest(since startNs: UInt64) { lock.lock(); manifestNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addChanged(since startNs: UInt64) { lock.lock(); changedNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addReuse(since startNs: UInt64) { lock.lock(); reuseNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addPatch(since startNs: UInt64) { lock.lock(); patchNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addBsPatch(since startNs: UInt64) { lock.lock(); bspatchNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addDigest(since startNs: UInt64) { lock.lock(); digestNs &+= Self.nowNs() &- startNs; digestCalls += 1; lock.unlock() }
+    func addCopy(since startNs: UInt64) { lock.lock(); copyNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addCleanup(since startNs: UInt64) { lock.lock(); cleanupNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addFinalVerify(since startNs: UInt64) { lock.lock(); finalVerifyNs &+= Self.nowNs() &- startNs; lock.unlock() }
+    func addPromote(since startNs: UInt64) { lock.lock(); promoteNs &+= Self.nowNs() &- startNs; lock.unlock() }
+
+    func setPlan(changed: Int, reused: Int, patched: Int, workers: Int, candidateDirs: Int) {
+        lock.lock()
+        self.changedCount = changed
+        self.reusedCount = reused
+        self.patchedCount = patched
+        self.workers = workers
+        self.candidateDirs = candidateDirs
+        lock.unlock()
+    }
+
+    func recordChangedBytes(_ bytes: UInt64) { lock.lock(); changedBytes &+= bytes; lock.unlock() }
+    func recordReuseHit(fromBuiltin: Bool, bytes: UInt64, hintFirst: Bool = false) {
+        lock.lock()
+        if fromBuiltin { reuseHitBuiltin += 1 } else { reuseHitHistory += 1 }
+        if hintFirst { reuseHitHintFirst += 1 }
+        reusedBytes &+= bytes
+        lock.unlock()
+    }
+    func recordPatchBaseHit(fromBuiltin: Bool) {
+        lock.lock()
+        if fromBuiltin { patchBaseHitBuiltin += 1 } else { patchBaseHitHistory += 1 }
+        lock.unlock()
+    }
+    func recordPatchedBytes(_ bytes: UInt64) { lock.lock(); patchedBytes &+= bytes; lock.unlock() }
+
+    private static func nsToMs(_ ns: UInt64) -> Double {
+        (Double(ns) / 100_000.0).rounded() / 10.0
+    }
+
+    private static func round1(_ val: Double) -> Double {
+        (val * 10.0).rounded() / 10.0
+    }
+
+    func formatLogLine(
+        platform: String,
+        appVersion: String,
+        bundleVersion: String,
+        outcome: String,
+        fallback: Bool,
+        errorCode: String = "none"
+    ) -> String {
+        let totalNs = Self.nowNs() &- startMonotonicNs
+        let endRes = Self.sampleResources()
+        let cpuUserDelta = (startResources.cpuUserMs >= 0 && endRes.cpuUserMs >= 0)
+            ? max(0.0, endRes.cpuUserMs - startResources.cpuUserMs) : -1.0
+        let cpuSysDelta = (startResources.cpuSysMs >= 0 && endRes.cpuSysMs >= 0)
+            ? max(0.0, endRes.cpuSysMs - startResources.cpuSysMs) : -1.0
+
+        lock.lock()
+        let payload: [String: Any] = [
+            "platform": platform,
+            "appVersion": appVersion,
+            "bundleVersion": bundleVersion,
+            "outcome": outcome,
+            "fallback": fallback,
+            "errorCode": errorCode,
+            "workers": workers,
+            "candidateDirs": candidateDirs,
+            "totalMs": Self.nsToMs(totalNs),
+            "gpgMs": Self.nsToMs(gpgNs),
+            "zipVerifyMs": Self.nsToMs(zipVerifyNs),
+            "unzipMs": Self.nsToMs(unzipNs),
+            "manifestMs": Self.nsToMs(manifestNs),
+            "changedMs": Self.nsToMs(changedNs),
+            "reuseMs": Self.nsToMs(reuseNs),
+            "patchMs": Self.nsToMs(patchNs),
+            "bspatchMs": Self.nsToMs(bspatchNs),
+            "digestMs": Self.nsToMs(digestNs),
+            "copyMs": Self.nsToMs(copyNs),
+            "cleanupMs": Self.nsToMs(cleanupNs),
+            "finalVerifyMs": Self.nsToMs(finalVerifyNs),
+            "promoteMs": Self.nsToMs(promoteNs),
+            "counts": [
+                "changed": changedCount,
+                "reused": reusedCount,
+                "patched": patchedCount,
+                "reuseHitHistory": reuseHitHistory,
+                "reuseHitBuiltin": reuseHitBuiltin,
+                "reuseHitHintFirst": reuseHitHintFirst,
+                "patchBaseHitHistory": patchBaseHitHistory,
+                "patchBaseHitBuiltin": patchBaseHitBuiltin,
+                "digestCalls": digestCalls,
+                "changedBytes": changedBytes,
+                "reusedBytes": reusedBytes,
+                "patchedBytes": patchedBytes,
+            ] as [String: Any],
+            "resources": [
+                "cpuUserMs": cpuUserDelta >= 0 ? Self.round1(cpuUserDelta) : -1,
+                "cpuSysMs": cpuSysDelta >= 0 ? Self.round1(cpuSysDelta) : -1,
+                "rssPeakKb": endRes.rssPeakKb,
+                "rssEndKb": endRes.rssEndKb,
+            ] as [String: Any],
+        ]
+        lock.unlock()
+
+        let options: JSONSerialization.WritingOptions = [.sortedKeys]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: options),
+           let json = String(data: data, encoding: .utf8) {
+            return "[ota-diff-perf] \(json)"
+        }
+        return "[ota-diff-perf] {\"platform\":\"\(platform)\",\"outcome\":\"\(outcome)\",\"fallback\":\(fallback),\"totalMs\":\(Self.nsToMs(totalNs))}"
+    }
+}
+
 struct BundlePatchedFileEntry: Equatable {
     let hash: String
     let basePath: String
@@ -926,15 +1124,147 @@ enum BundleDiffReconstruction {
         }
     }
 
+    /// Validates that every destination path across changedFiles, reusedFiles, and patchedFiles
+    /// is safe, case-insensitively unique (protecting case-insensitive APFS volumes), and free
+    /// of file-vs-directory prefix collisions (e.g. `a` vs `a/b`) before any concurrent writes.
+    static func validateDestinationPathsDisjoint(manifest: BundleDiffManifest) throws {
+        var normalizedPaths = Set<String>()
+        var parentDirectories = Set<String>()
+        let allPaths: [String] =
+            Array(manifest.changedFiles.keys) +
+            Array(manifest.reusedFiles.keys) +
+            Array(manifest.patchedFiles.keys)
+        normalizedPaths.reserveCapacity(allPaths.count)
+
+        for relPath in allPaths {
+            guard isSafeRelativeBundlePath(relPath) else {
+                throw BundleDiffReconstructionError.securityRejected("unsafe destination path in manifest: \(relPath)")
+            }
+            let lower = relPath.lowercased()
+            guard normalizedPaths.insert(lower).inserted else {
+                throw BundleDiffReconstructionError.securityRejected("destination path collision in manifest: \(relPath)")
+            }
+            let parts = lower.split(separator: "/")
+            if parts.count > 1 {
+                var prefix = ""
+                for idx in 0..<(parts.count - 1) {
+                    prefix = prefix.isEmpty ? String(parts[idx]) : "\(prefix)/\(parts[idx])"
+                    parentDirectories.insert(prefix)
+                }
+            }
+        }
+        for filePath in normalizedPaths {
+            if parentDirectories.contains(filePath) {
+                throw BundleDiffReconstructionError.securityRejected("destination file/directory path conflict in manifest")
+            }
+        }
+    }
+
+    private final class AtomicReuseCoordinator {
+        private let lock = NSLock()
+        private var usedBytes: UInt64
+        private let maxTotalBytes: UInt64
+        private var nextIndex: Int = 0
+        private var recordedError: Error?
+        private let isCancelled: (() -> Bool)?
+
+        init(initialBytes: UInt64, maxTotalBytes: UInt64, isCancelled: (() -> Bool)?) {
+            self.usedBytes = initialBytes
+            self.maxTotalBytes = maxTotalBytes
+            self.isCancelled = isCancelled
+        }
+
+        func nextWorkIndex(limit: Int) -> Int? {
+            lock.lock()
+            defer { lock.unlock() }
+            if recordedError != nil || (isCancelled?() == true) || nextIndex >= limit {
+                return nil
+            }
+            let idx = nextIndex
+            nextIndex += 1
+            return idx
+        }
+
+        func shouldStop() -> Bool {
+            lock.lock()
+            let hasErr = recordedError != nil
+            lock.unlock()
+            return hasErr || (isCancelled?() == true)
+        }
+
+        func reserveBytes(_ bytes: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let (next, overflow) = usedBytes.addingReportingOverflow(bytes)
+            if overflow || next > maxTotalBytes {
+                return false
+            }
+            usedBytes = next
+            return true
+        }
+
+        func releaseBytes(_ bytes: UInt64) {
+            lock.lock()
+            usedBytes = usedBytes >= bytes ? (usedBytes - bytes) : 0
+            lock.unlock()
+        }
+
+        func recordError(_ error: Error) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = recordedError {
+                // Preserve securityRejected over fallbackRequired if concurrent errors occur.
+                if case BundleDiffReconstructionError.securityRejected = error,
+                   case BundleDiffReconstructionError.securityRejected = existing {
+                    return
+                }
+                if case BundleDiffReconstructionError.securityRejected = error {
+                    recordedError = error
+                }
+                return
+            }
+            recordedError = error
+        }
+
+        func currentUsedBytes() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return usedBytes
+        }
+
+        func firstError() -> Error? {
+            lock.lock()
+            defer { lock.unlock() }
+            return recordedError
+        }
+    }
+
+    private static func exactRegularFileSize(atPath path: String, fm: FileManager) -> UInt64? {
+        guard let attrs = try? fm.attributesOfItem(atPath: path) else { return nil }
+        if let type = attrs[.type] as? FileAttributeType, type != .typeRegular {
+            return nil
+        }
+        if let value = attrs[.size] as? UInt64 { return value }
+        if let value = attrs[.size] as? Int64, value >= 0 { return UInt64(value) }
+        if let value = attrs[.size] as? NSNumber {
+            let signed = value.int64Value
+            return signed >= 0 ? UInt64(signed) : nil
+        }
+        return nil
+    }
+
     static func reconstruct(
         stagingDir: String,
         manifest: BundleDiffManifest,
         candidateBundleDirs: [String],
-        sha256OfFile: (String) -> String?,
-        builtinCopy: (_ relativePath: String, _ sourceHints: [String], _ destinationPath: String, _ expectedHash: String) -> Bool,
+        sha256OfFile: @escaping (String) -> String?,
+        builtinCopy: @escaping (_ relativePath: String, _ sourceHints: [String], _ destinationPath: String, _ expectedHash: String) -> Bool,
         builtinLocateBase: (_ basePath: String, _ targetRelativePath: String, _ sourceHints: [String], _ expectedBaseSha256: String, _ expectedBaseSize: Int) -> String? = { _, _, _, _, _ in nil },
         maxEntries: Int = maxBundleEntries,
-        maxTotalBytes: UInt64 = maxBundleUncompressedBytes
+        maxTotalBytes: UInt64 = maxBundleUncompressedBytes,
+        reuseConcurrency: Int = 2,
+        telemetry: BundleDiffPerfTelemetry? = nil,
+        isCancelled: (() -> Bool)? = nil
     ) throws {
         let fm = FileManager.default
         let totalDeclaredEntries = manifest.changedFiles.count + manifest.reusedFiles.count + manifest.patchedFiles.count
@@ -943,19 +1273,40 @@ enum BundleDiffReconstruction {
                 "reconstructed entry count exceeds maximum allowed (\(maxEntries))"
             )
         }
+        try validateDestinationPathsDisjoint(manifest: manifest)
+
+        let sortedReused = manifest.reusedFiles.sorted { $0.key < $1.key }
+        let effectiveWorkers = sortedReused.count >= 4
+            ? max(1, min(reuseConcurrency, sortedReused.count))
+            : 1
+        telemetry?.setPlan(
+            changed: manifest.changedFiles.count,
+            reused: manifest.reusedFiles.count,
+            patched: manifest.patchedFiles.count,
+            workers: effectiveWorkers,
+            candidateDirs: candidateBundleDirs.count
+        )
+
+        let timedSha256: (String) -> String? = { path in
+            let t0 = BundleDiffPerfTelemetry.nowNs()
+            let res = sha256OfFile(path)
+            telemetry?.addDigest(since: t0)
+            return res
+        }
 
         var cumulativeEntries = 0
         var cumulativeBytes: UInt64 = 0
 
         let metadataPath = (stagingDir as NSString).appendingPathComponent("metadata.json")
-        if fm.fileExists(atPath: metadataPath),
-           let attrs = try? fm.attributesOfItem(atPath: metadataPath),
-           let metaSize = attrs[.size] as? UInt64 {
+        if fm.fileExists(atPath: metadataPath) {
             cumulativeEntries += 1
             if cumulativeEntries > maxEntries {
                 throw BundleDiffReconstructionError.securityRejected(
                     "reconstructed entry count exceeds maximum allowed (\(maxEntries))"
                 )
+            }
+            guard let metaSize = exactRegularFileSize(atPath: metadataPath, fm: fm) else {
+                throw BundleDiffReconstructionError.fallbackRequired("failed to read metadata size")
             }
             let (nextBytes, overflow) = cumulativeBytes.addingReportingOverflow(metaSize)
             if overflow || nextBytes > maxTotalBytes {
@@ -967,7 +1318,11 @@ enum BundleDiffReconstruction {
         }
 
         // 1. Verify every changedFile exists in stagingDir and matches expected sha256.
+        let changedStart = BundleDiffPerfTelemetry.nowNs()
         for (relPath, expectedHash) in manifest.changedFiles {
+            if isCancelled?() == true {
+                throw BundleDiffReconstructionError.fallbackRequired("reconstruction cancelled")
+            }
             cumulativeEntries += 1
             if cumulativeEntries > maxEntries {
                 throw BundleDiffReconstructionError.securityRejected(
@@ -977,30 +1332,36 @@ enum BundleDiffReconstruction {
             guard let stagedPath = confinedExistingFilePath(baseDir: stagingDir, relativePath: relPath) else {
                 throw BundleDiffReconstructionError.fallbackRequired("changed file missing or unsafe: \(relPath)")
             }
-            if let attrs = try? fm.attributesOfItem(atPath: stagedPath),
-               let fileSize = attrs[.size] as? UInt64 {
-                let (nextBytes, overflow) = cumulativeBytes.addingReportingOverflow(fileSize)
-                if overflow || nextBytes > maxTotalBytes {
-                    throw BundleDiffReconstructionError.securityRejected(
-                        "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
-                    )
-                }
-                cumulativeBytes = nextBytes
+            guard let fileSize = exactRegularFileSize(atPath: stagedPath, fm: fm) else {
+                throw BundleDiffReconstructionError.fallbackRequired("failed to read changed file size: \(relPath)")
             }
-            guard let actualHash = sha256OfFile(stagedPath),
+            let (nextBytes, overflow) = cumulativeBytes.addingReportingOverflow(fileSize)
+            if overflow || nextBytes > maxTotalBytes {
+                throw BundleDiffReconstructionError.securityRejected(
+                    "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                )
+            }
+            cumulativeBytes = nextBytes
+            telemetry?.recordChangedBytes(fileSize)
+            guard let actualHash = timedSha256(stagedPath),
                   constantTimeEqualHex(actualHash, expectedHash) else {
                 throw BundleDiffReconstructionError.fallbackRequired("changed file sha256 mismatch: \(relPath)")
             }
         }
+        telemetry?.addChanged(since: changedStart)
 
         // 2. Reconstruct every reusedFile from local OTA dirs or built-in app bundle.
-        for (relPath, expectedHash) in manifest.reusedFiles {
-            cumulativeEntries += 1
-            if cumulativeEntries > maxEntries {
-                throw BundleDiffReconstructionError.securityRejected(
-                    "reconstructed entry count exceeds maximum allowed (\(maxEntries))"
-                )
-            }
+        // Pre-validate destinations and pre-create parent directories serially before spawning workers.
+        let reuseStart = BundleDiffPerfTelemetry.nowNs()
+        if cumulativeEntries + sortedReused.count > maxEntries {
+            throw BundleDiffReconstructionError.securityRejected(
+                "reconstructed entry count exceeds maximum allowed (\(maxEntries))"
+            )
+        }
+        var plannedReused: [(relPath: String, expectedHash: String, destPath: String, sourceHints: [String])] = []
+        plannedReused.reserveCapacity(sortedReused.count)
+        var createdParents = Set<String>()
+        for (relPath, expectedHash) in sortedReused {
             guard let destPath = confinedDestinationFilePath(baseDir: stagingDir, relativePath: relPath) else {
                 throw BundleDiffReconstructionError.securityRejected("unsafe destination path for reused file: \(relPath)")
             }
@@ -1008,73 +1369,186 @@ enum BundleDiffReconstruction {
                 try? fm.removeItem(atPath: destPath)
             }
             let destParent = (destPath as NSString).deletingLastPathComponent
-            do {
-                try fm.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-            } catch {
-                throw BundleDiffReconstructionError.fallbackRequired("failed to create staging dir for \(relPath)")
-            }
-
-            var copied = false
-            for candidateDir in candidateBundleDirs {
-                guard let sourcePath = confinedExistingFilePath(baseDir: candidateDir, relativePath: relPath) else {
-                    continue
-                }
-                guard let sourceHash = sha256OfFile(sourcePath),
-                      constantTimeEqualHex(sourceHash, expectedHash) else {
-                    continue
-                }
-                if let attrs = try? fm.attributesOfItem(atPath: sourcePath),
-                   let sourceSize = attrs[.size] as? UInt64 {
-                    let (projectedBytes, overflow) = cumulativeBytes.addingReportingOverflow(sourceSize)
-                    if overflow || projectedBytes > maxTotalBytes {
-                        throw BundleDiffReconstructionError.securityRejected(
-                            "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
-                        )
-                    }
-                }
+            if createdParents.insert(destParent).inserted {
                 do {
-                    try fm.copyItem(atPath: sourcePath, toPath: destPath)
-                    if let copiedHash = sha256OfFile(destPath),
-                       constantTimeEqualHex(copiedHash, expectedHash) {
-                        copied = true
-                        break
-                    }
-                    try? fm.removeItem(atPath: destPath)
+                    try fm.createDirectory(atPath: destParent, withIntermediateDirectories: true)
                 } catch {
-                    try? fm.removeItem(atPath: destPath)
+                    throw BundleDiffReconstructionError.fallbackRequired("failed to create staging dir for \(relPath)")
                 }
             }
+            guard confinedDestinationFilePath(baseDir: stagingDir, relativePath: relPath) != nil else {
+                throw BundleDiffReconstructionError.securityRejected("symlink appeared along destination path: \(relPath)")
+            }
+            plannedReused.append((relPath, expectedHash, destPath, manifest.reuseSources[relPath] ?? []))
+        }
+        cumulativeEntries += plannedReused.count
 
-            if !copied {
-                let sourceHints = manifest.reuseSources[relPath] ?? []
-                if builtinCopy(relPath, sourceHints, destPath, expectedHash),
-                   let copiedHash = sha256OfFile(destPath),
-                   constantTimeEqualHex(copiedHash, expectedHash) {
-                    copied = true
-                } else {
-                    try? fm.removeItem(atPath: destPath)
+        let coordinator = AtomicReuseCoordinator(
+            initialBytes: cumulativeBytes,
+            maxTotalBytes: maxTotalBytes,
+            isCancelled: isCancelled
+        )
+
+        let runReuseWorker: () -> Void = {
+            let workerFm = FileManager()
+            while let idx = coordinator.nextWorkIndex(limit: plannedReused.count) {
+                let item = plannedReused[idx]
+                var copied = false
+                var fromBuiltin = false
+                var committedBytes: UInt64 = 0
+
+                for candidateDir in candidateBundleDirs {
+                    if coordinator.shouldStop() {
+                        return
+                    }
+                    guard let sourcePath = confinedExistingFilePath(baseDir: candidateDir, relativePath: item.relPath) else {
+                        continue
+                    }
+                    guard let sourceHash = timedSha256(sourcePath),
+                          constantTimeEqualHex(sourceHash, item.expectedHash) else {
+                        continue
+                    }
+                    guard let sourceSize = exactRegularFileSize(atPath: sourcePath, fm: workerFm) else {
+                        continue
+                    }
+                    guard coordinator.reserveBytes(sourceSize) else {
+                        coordinator.recordError(
+                            BundleDiffReconstructionError.securityRejected(
+                                "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                            )
+                        )
+                        return
+                    }
+                    if coordinator.shouldStop() {
+                        coordinator.releaseBytes(sourceSize)
+                        return
+                    }
+                    let copyT0 = BundleDiffPerfTelemetry.nowNs()
+                    do {
+                        try workerFm.copyItem(atPath: sourcePath, toPath: item.destPath)
+                        telemetry?.addCopy(since: copyT0)
+                        if let copiedHash = timedSha256(item.destPath),
+                           constantTimeEqualHex(copiedHash, item.expectedHash) {
+                            guard let destSize = exactRegularFileSize(atPath: item.destPath, fm: workerFm) else {
+                                try? workerFm.removeItem(atPath: item.destPath)
+                                coordinator.releaseBytes(sourceSize)
+                                continue
+                            }
+                            if destSize > sourceSize {
+                                let delta = destSize - sourceSize
+                                guard coordinator.reserveBytes(delta) else {
+                                    try? workerFm.removeItem(atPath: item.destPath)
+                                    coordinator.releaseBytes(sourceSize)
+                                    coordinator.recordError(
+                                        BundleDiffReconstructionError.securityRejected(
+                                            "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                                        )
+                                    )
+                                    return
+                                }
+                            } else if destSize < sourceSize {
+                                coordinator.releaseBytes(sourceSize - destSize)
+                            }
+                            committedBytes = destSize
+                            copied = true
+                            break
+                        }
+                        try? workerFm.removeItem(atPath: item.destPath)
+                        coordinator.releaseBytes(sourceSize)
+                    } catch {
+                        telemetry?.addCopy(since: copyT0)
+                        try? workerFm.removeItem(atPath: item.destPath)
+                        coordinator.releaseBytes(sourceSize)
+                    }
                 }
-            }
 
-            if !copied {
-                throw BundleDiffReconstructionError.fallbackRequired("reused file unavailable or hash mismatch: \(relPath)")
-            }
+                if !copied && !coordinator.shouldStop() {
+                    let copyT0 = BundleDiffPerfTelemetry.nowNs()
+                    let ok = builtinCopy(item.relPath, item.sourceHints, item.destPath, item.expectedHash)
+                    telemetry?.addCopy(since: copyT0)
+                    if ok {
+                        guard let copiedSize = exactRegularFileSize(atPath: item.destPath, fm: workerFm) else {
+                            try? workerFm.removeItem(atPath: item.destPath)
+                            coordinator.recordError(
+                                BundleDiffReconstructionError.fallbackRequired(
+                                    "failed to read built-in reused file size: \(item.relPath)"
+                                )
+                            )
+                            return
+                        }
+                        guard coordinator.reserveBytes(copiedSize) else {
+                            try? workerFm.removeItem(atPath: item.destPath)
+                            coordinator.recordError(
+                                BundleDiffReconstructionError.securityRejected(
+                                    "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                                )
+                            )
+                            return
+                        }
+                        if let copiedHash = timedSha256(item.destPath),
+                           constantTimeEqualHex(copiedHash, item.expectedHash) {
+                            committedBytes = copiedSize
+                            copied = true
+                            fromBuiltin = true
+                        } else {
+                            try? workerFm.removeItem(atPath: item.destPath)
+                            coordinator.releaseBytes(copiedSize)
+                        }
+                    } else {
+                        try? workerFm.removeItem(atPath: item.destPath)
+                    }
+                }
 
-            if let attrs = try? fm.attributesOfItem(atPath: destPath),
-               let copiedSize = attrs[.size] as? UInt64 {
-                let (nextBytes, overflow) = cumulativeBytes.addingReportingOverflow(copiedSize)
-                if overflow || nextBytes > maxTotalBytes {
-                    try? fm.removeItem(atPath: destPath)
-                    throw BundleDiffReconstructionError.securityRejected(
-                        "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                if coordinator.shouldStop() {
+                    if !copied {
+                        try? workerFm.removeItem(atPath: item.destPath)
+                    }
+                    return
+                }
+
+                if !copied {
+                    coordinator.recordError(
+                        BundleDiffReconstructionError.fallbackRequired(
+                            "reused file unavailable or hash mismatch: \(item.relPath)"
+                        )
                     )
+                    return
                 }
-                cumulativeBytes = nextBytes
+
+                telemetry?.recordReuseHit(fromBuiltin: fromBuiltin, bytes: committedBytes)
             }
         }
 
+        if effectiveWorkers > 1 {
+            let group = DispatchGroup()
+            let queue = DispatchQueue.global(qos: .userInitiated)
+            for _ in 0..<effectiveWorkers {
+                group.enter()
+                queue.async {
+                    defer { group.leave() }
+                    runReuseWorker()
+                }
+            }
+            group.wait()
+        } else {
+            runReuseWorker()
+        }
+        telemetry?.addReuse(since: reuseStart)
+
+        if let workerError = coordinator.firstError() {
+            throw workerError
+        }
+        if isCancelled?() == true {
+            throw BundleDiffReconstructionError.fallbackRequired("reconstruction cancelled")
+        }
+        cumulativeBytes = coordinator.currentUsedBytes()
+
         // 3. Reconstruct every patchedFile via streaming BSDIFFZ1 from verified local/built-in base.
+        let patchStart = BundleDiffPerfTelemetry.nowNs()
         for (relPath, entry) in manifest.patchedFiles {
+            if isCancelled?() == true {
+                throw BundleDiffReconstructionError.fallbackRequired("reconstruction cancelled")
+            }
             cumulativeEntries += 1
             if cumulativeEntries > maxEntries {
                 throw BundleDiffReconstructionError.securityRejected(
@@ -1095,7 +1569,7 @@ enum BundleDiffReconstruction {
                 throw BundleDiffReconstructionError.securityRejected("patch file exceeds limit: \(entry.patchPath)")
             }
             guard patchActualSize == UInt64(entry.patchSize),
-                  let actualPatchSha = sha256OfFile(stagedPatchPath),
+                  let actualPatchSha = timedSha256(stagedPatchPath),
                   constantTimeEqualHex(actualPatchSha, entry.patchSha256) else {
                 throw BundleDiffReconstructionError.fallbackRequired("patch file size or sha256 mismatch: \(entry.patchPath)")
             }
@@ -1110,6 +1584,7 @@ enum BundleDiffReconstruction {
             let remainingBudget = maxTotalBytes - cumulativeBytes
 
             var matchedBasePath: String?
+            var baseFromBuiltin = false
             let baseRelCandidates = entry.basePath == relPath ? [entry.basePath] : [entry.basePath, relPath]
             outerLoop: for candidateDir in candidateBundleDirs {
                 for candidateRel in baseRelCandidates {
@@ -1117,7 +1592,7 @@ enum BundleDiffReconstruction {
                           let baseAttrs = try? fm.attributesOfItem(atPath: candidatePath),
                           let baseSizeU64 = baseAttrs[.size] as? UInt64,
                           baseSizeU64 == UInt64(entry.baseSize),
-                          let actualBaseSha = sha256OfFile(candidatePath),
+                          let actualBaseSha = timedSha256(candidatePath),
                           constantTimeEqualHex(actualBaseSha, entry.baseSha256) else {
                         continue
                     }
@@ -1136,14 +1611,16 @@ enum BundleDiffReconstruction {
                    let baseAttrs = try? fm.attributesOfItem(atPath: builtInPath),
                    let baseSizeU64 = baseAttrs[.size] as? UInt64,
                    baseSizeU64 == UInt64(entry.baseSize),
-                   let actualBaseSha = sha256OfFile(builtInPath),
+                   let actualBaseSha = timedSha256(builtInPath),
                    constantTimeEqualHex(actualBaseSha, entry.baseSha256) {
                     matchedBasePath = builtInPath
+                    baseFromBuiltin = true
                 }
             }
             guard let resolvedBasePath = matchedBasePath else {
                 throw BundleDiffReconstructionError.fallbackRequired("patch base file unavailable or hash mismatch: \(entry.basePath)")
             }
+            telemetry?.recordPatchBaseHit(fromBuiltin: baseFromBuiltin)
 
             if fm.fileExists(atPath: destPath) {
                 try? fm.removeItem(atPath: destPath)
@@ -1158,6 +1635,7 @@ enum BundleDiffReconstruction {
                 throw BundleDiffReconstructionError.securityRejected("symlink appeared along destination path: \(relPath)")
             }
 
+            let bsStart = BundleDiffPerfTelemetry.nowNs()
             let writtenBytes = try BundleBsPatch.applyToFile(
                 oldFilePath: resolvedBasePath,
                 patchFilePath: stagedPatchPath,
@@ -1167,14 +1645,17 @@ enum BundleDiffReconstruction {
                 maxOutputBytes: Int(min(UInt64(BundleBsPatch.maxPatchOutputBytes), remainingBudget)),
                 expectedNewSize: entry.targetSize
             )
+            telemetry?.addBsPatch(since: bsStart)
             guard writtenBytes == entry.targetSize,
-                  let actualTargetHash = sha256OfFile(destPath),
+                  let actualTargetHash = timedSha256(destPath),
                   constantTimeEqualHex(actualTargetHash, entry.hash) else {
                 try? fm.removeItem(atPath: destPath)
                 throw BundleDiffReconstructionError.fallbackRequired("patched output size or sha256 mismatch: \(relPath)")
             }
             cumulativeBytes = projectedBytes
+            telemetry?.recordPatchedBytes(UInt64(writtenBytes))
         }
+        telemetry?.addPatch(since: patchStart)
     }
 
     static func removePatchesDirectory(in stagingDir: String) throws {

@@ -1,11 +1,11 @@
 package com.margelo.nitro.reactnativebundlecrypto
 
 import com.margelo.nitro.nativelogger.OneKeyLog
-import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.lang.ref.SoftReference
 import java.security.MessageDigest
 import org.bouncycastle.bcpg.HashAlgorithmTags
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -456,6 +456,18 @@ object BundleCryptoCore {
     return calculateSHA256(filePath)
   }
 
+  private const val HASH_READ_BUFFER_SIZE = 65536
+  private val HEX_CHARS = "0123456789abcdef".toCharArray()
+  private val hashBufferPool = ThreadLocal<SoftReference<ByteArray>>()
+
+  private fun acquireHashBuffer(): ByteArray {
+    val cached = hashBufferPool.get()?.get()
+    if (cached != null) return cached
+    val created = ByteArray(HASH_READ_BUFFER_SIZE)
+    hashBufferPool.set(SoftReference(created))
+    return created
+  }
+
   private fun calculateSHA256(filePath: String): Sha256ResultData {
     val file = File(filePath)
     if (!file.exists()) {
@@ -464,10 +476,10 @@ object BundleCryptoCore {
     }
     return try {
       val digest = MessageDigest.getInstance("SHA-256")
-      BufferedInputStream(FileInputStream(filePath)).use { bis ->
-        val buffer = ByteArray(8192)
+      val buffer = acquireHashBuffer()
+      FileInputStream(filePath).use { fis ->
         var count: Int
-        while (bis.read(buffer).also { count = it } > 0) {
+        while (fis.read(buffer).also { count = it } > 0) {
           digest.update(buffer, 0, count)
         }
       }
@@ -494,7 +506,14 @@ object BundleCryptoCore {
   }
 
   private fun bytesToHex(bytes: ByteArray): String {
-    return bytes.joinToString("") { "%02x".format(it) }
+    val chars = CharArray(bytes.size * 2)
+    var i = 0
+    for (b in bytes) {
+      val v = b.toInt() and 0xFF
+      chars[i++] = HEX_CHARS[v ushr 4]
+      chars[i++] = HEX_CHARS[v and 0x0F]
+    }
+    return String(chars)
   }
 
   // MARK: - Constant-time hex compare — ported from secureCompare.

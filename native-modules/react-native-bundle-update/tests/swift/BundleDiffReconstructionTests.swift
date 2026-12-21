@@ -1240,4 +1240,222 @@ final class BundleDiffReconstructionTests: XCTestCase {
             }
         }
     }
+
+    func testDestinationPathCollisionRejection() throws {
+        try withTempDir { tempDir in
+            let dummyHash = sha256Hex(data: Data("collision".utf8))
+            let caseManifest = BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: "",
+                targetBundleVersion: "30382003",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [:],
+                reusedFiles: ["assets/Icon.png": dummyHash, "assets/icon.png": dummyHash],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: tempDir.appendingPathComponent("case-collision").path,
+                manifest: caseManifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false }
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for case collision, got \(error)")
+                    return
+                }
+            }
+
+            let prefixManifest = BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: "",
+                targetBundleVersion: "30382003",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [:],
+                reusedFiles: ["assets/sub": dummyHash, "assets/sub/file.png": dummyHash],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: tempDir.appendingPathComponent("prefix-collision").path,
+                manifest: prefixManifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false }
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for prefix conflict, got \(error)")
+                    return
+                }
+            }
+        }
+    }
+
+    func testDualWorkerReuseAtomicBudgetBarrierAndTelemetry() throws {
+        try withTempDir { tempDir in
+            let fm = FileManager.default
+            let historyDir = tempDir.appendingPathComponent("history", isDirectory: true)
+            try fm.createDirectory(at: historyDir.appendingPathComponent("assets"), withIntermediateDirectories: true)
+
+            var reused: [String: String] = [:]
+            var payloads: [String: Data] = [:]
+            for i in 0..<8 {
+                let rel = "assets/item-\(i).bin"
+                let data = Data((0..<256).map { UInt8((i * 31 + $0) & 0xFF) })
+                payloads[rel] = data
+                reused[rel] = sha256Hex(data: data)
+                try data.write(to: historyDir.appendingPathComponent(rel))
+            }
+
+            let manifest = BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: "",
+                targetBundleVersion: "30382003",
+                targetMetadataSha256: reused["assets/item-0.bin"]!,
+                hashAlgorithm: "sha256",
+                changedFiles: [:],
+                reusedFiles: reused,
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+
+            // 1. Happy path dual-worker reuse + telemetry contract check
+            let staging = tempDir.appendingPathComponent("staging-ok", isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            let telemetry = BundleDiffPerfTelemetry()
+            try BundleDiffReconstruction.reconstruct(
+                stagingDir: staging.path,
+                manifest: manifest,
+                candidateBundleDirs: [historyDir.path],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false },
+                reuseConcurrency: 2,
+                telemetry: telemetry
+            )
+            for (rel, expectedHash) in reused {
+                XCTAssertEqual(sha256OfFile(staging.appendingPathComponent(rel).path), expectedHash)
+            }
+            let logLine = telemetry.formatLogLine(
+                platform: "ios",
+                appVersion: "6.9.0",
+                bundleVersion: "30382003",
+                outcome: "success",
+                fallback: false
+            )
+            XCTAssertTrue(logLine.hasPrefix("[ota-diff-perf] {"))
+            XCTAssertFalse(logLine.contains(tempDir.path), "telemetry must not leak filesystem paths")
+            for hashVal in reused.values {
+                XCTAssertFalse(logLine.contains(hashVal), "telemetry must not leak file hashes")
+            }
+            let jsonPart = String(logLine.dropFirst("[ota-diff-perf] ".count))
+            let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(jsonPart.utf8)) as? [String: Any])
+            XCTAssertEqual(obj["platform"] as? String, "ios")
+            XCTAssertEqual(obj["outcome"] as? String, "success")
+            XCTAssertEqual(obj["fallback"] as? Bool, false)
+            XCTAssertEqual(obj["workers"] as? Int, 2)
+            let counts = try XCTUnwrap(obj["counts"] as? [String: Any])
+            XCTAssertEqual(counts["reused"] as? Int, 8)
+            XCTAssertEqual(counts["reuseHitHistory"] as? Int, 8)
+            XCTAssertEqual(counts["reusedBytes"] as? Int, 2048)
+
+            // 2. Atomic byte budget rejected under dual-worker concurrency (history & builtin)
+            let budgetStaging = tempDir.appendingPathComponent("staging-budget-history", isDirectory: true)
+            try fm.createDirectory(at: budgetStaging, withIntermediateDirectories: true)
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: budgetStaging.path,
+                manifest: manifest,
+                candidateBundleDirs: [historyDir.path],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false },
+                maxTotalBytes: 1000,
+                reuseConcurrency: 2
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for history budget overflow, got \(error)")
+                    return
+                }
+            }
+
+            let builtinBudgetStaging = tempDir.appendingPathComponent("staging-budget-builtin", isDirectory: true)
+            try fm.createDirectory(at: builtinBudgetStaging, withIntermediateDirectories: true)
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: builtinBudgetStaging.path,
+                manifest: manifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { rel, _, dest, _ in
+                    guard let data = payloads[rel] else { return false }
+                    return (try? data.write(to: URL(fileURLWithPath: dest))) != nil
+                },
+                maxTotalBytes: 1000,
+                reuseConcurrency: 2
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for builtin budget overflow, got \(error)")
+                    return
+                }
+            }
+
+            // 3. Fail-fast cancellation waits for ALL active workers to finish before returning
+            let cancelLock = NSLock()
+            var activeWorkers = 0
+            var calls = 0
+            var cancelled = false
+            let cancelStaging = tempDir.appendingPathComponent("staging-cancel", isDirectory: true)
+            try fm.createDirectory(at: cancelStaging, withIntermediateDirectories: true)
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: cancelStaging.path,
+                manifest: manifest,
+                candidateBundleDirs: [historyDir.path],
+                sha256OfFile: { path in
+                    cancelLock.lock()
+                    activeWorkers += 1
+                    calls += 1
+                    if calls == 1 { cancelled = true }
+                    cancelLock.unlock()
+                    Thread.sleep(forTimeInterval: 0.03)
+                    let res = self.sha256OfFile(path)
+                    cancelLock.lock()
+                    activeWorkers -= 1
+                    cancelLock.unlock()
+                    return res
+                },
+                builtinCopy: { _, _, _, _ in false },
+                reuseConcurrency: 2,
+                isCancelled: {
+                    cancelLock.lock()
+                    let c = cancelled
+                    cancelLock.unlock()
+                    return c
+                }
+            )) { error in
+                guard case .fallbackRequired = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected fallbackRequired on cancel, got \(error)")
+                    return
+                }
+            }
+            cancelLock.lock()
+            let remainingActive = activeWorkers
+            cancelLock.unlock()
+            XCTAssertEqual(remainingActive, 0, "all dual workers must finish before reconstruct() returns")
+        }
+    }
 }
