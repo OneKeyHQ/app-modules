@@ -1501,4 +1501,123 @@ final class BundleDiffReconstructionTests: XCTestCase {
             XCTAssertEqual(remainingActive, 0, "all dual workers must finish before reconstruct() returns")
         }
     }
+
+    func testValidateDestinationPathsDisjointComponentOrderAndDeepPath() throws {
+        let dummyHash = String(repeating: "d", count: 64)
+        let makeManifest: ([String: String]) -> BundleDiffManifest = { changed in
+            BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleDiffReconstruction.expectedPatchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: dummyHash,
+                targetBundleVersion: "20260402",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: changed,
+                reusedFiles: [:],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+        }
+
+        // Plain ASCII sort puts "a-b" between "a" and "a/c" because '-' (45) < '/' (47);
+        // component-wise sort must still detect the "a" vs "a/c" conflict.
+        XCTAssertThrowsError(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: makeManifest([
+                "a": dummyHash,
+                "a-b": dummyHash,
+                "a/c": dummyHash,
+            ]),
+            caseInsensitive: false
+        )) { error in
+            guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                XCTFail("Expected securityRejected for a vs a/c with a-b present, got \(error)")
+                return
+            }
+        }
+
+        // Deep 2000-segment path must validate in O(N) memory without quadratic prefix sets.
+        let deepPrefix = Array(repeating: "d", count: 2000).joined(separator: "/")
+        XCTAssertNoThrow(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: makeManifest([
+                "\(deepPrefix)/leaf1.bin": dummyHash,
+                "\(deepPrefix)/leaf2.bin": dummyHash,
+            ]),
+            caseInsensitive: false
+        ))
+
+        XCTAssertThrowsError(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: makeManifest([
+                deepPrefix: dummyHash,
+                "\(deepPrefix)/leaf1.bin": dummyHash,
+            ]),
+            caseInsensitive: false
+        )) { error in
+            guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                XCTFail("Expected securityRejected for deep prefix conflict, got \(error)")
+                return
+            }
+        }
+
+        // Unicode canonical equivalence (NFC vs NFD) must be rejected on Darwin even when caseInsensitive is false.
+        XCTAssertThrowsError(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleDiffReconstruction.expectedPatchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: dummyHash,
+                targetBundleVersion: "20260402",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [:],
+                reusedFiles: [
+                    "assets/caf\u{00E9}": dummyHash,
+                    "assets/cafe\u{0301}/icon.png": dummyHash,
+                ],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            ),
+            caseInsensitive: false
+        )) { error in
+            guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                XCTFail("Expected securityRejected for NFC vs NFD file/directory conflict, got \(error)")
+                return
+            }
+        }
+
+        XCTAssertThrowsError(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleDiffReconstruction.expectedPatchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: dummyHash,
+                targetBundleVersion: "20260402",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [
+                    "assets/caf\u{00E9}": dummyHash,
+                ],
+                reusedFiles: [
+                    "assets/cafe\u{0301}": dummyHash,
+                ],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            ),
+            caseInsensitive: false
+        )) { error in
+            guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                XCTFail("Expected securityRejected for NFC vs NFD duplicate filename conflict, got \(error)")
+                return
+            }
+        }
+    }
 }

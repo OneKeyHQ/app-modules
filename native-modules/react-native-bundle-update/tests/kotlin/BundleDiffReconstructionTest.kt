@@ -1444,6 +1444,272 @@ fun main() {
         }
         expect(fsExceptionPropagated, "dual-worker fileSystem IOException surfaces as recoverable FallbackRequired")
         expect(activeWorkersC.get() == 0, "all dual workers joined before fileSystem exception returns")
+
+        // =========================================================================
+        // 12. Regression: Tentative built-in reservation must not cause false
+        //     SecurityRejected on concurrent history/built-in worker
+        // =========================================================================
+        run {
+            val tentHistory = File(tempRoot, "tent-history").apply { mkdirs() }
+            val p1 = ByteArray(100) { 0x11 }
+            val p2 = ByteArray(200) { 0x22 }
+            val p3 = ByteArray(200) { 0x33 }
+            val p4 = ByteArray(200) { 0x44 }
+            val h1 = sha256Hex(p1)
+            val h2 = sha256Hex(p2)
+            val h3 = sha256Hex(p3)
+            val h4 = sha256Hex(p4)
+            File(tentHistory, "h2.bin").writeBytes(p2)
+            File(tentHistory, "h3.bin").writeBytes(p3)
+            File(tentHistory, "h4.bin").writeBytes(p4)
+
+            val tentManifest = BundleDiffManifest(
+                schemaVersion = 1,
+                patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
+                appType = "android",
+                appVersion = "6.9.0",
+                baseAppVersion = "6.9.0",
+                baseMetadataSha256 = h1,
+                targetBundleVersion = "20260401",
+                targetMetadataSha256 = h1,
+                hashAlgorithm = "sha256",
+                changedFiles = emptyMap(),
+                reusedFiles = linkedMapOf(
+                    "hint.bin" to h1,
+                    "h2.bin" to h2,
+                    "h3.bin" to h3,
+                    "h4.bin" to h4,
+                ),
+                reuseSources = mapOf("hint.bin" to listOf("res/hint.bin")),
+                patchedFiles = emptyMap(),
+                deletedFiles = emptyList(),
+            )
+
+            // 12a. Worker A holds 900 tentative bytes (unmatched candidate) out of 1000 maxTotalBytes
+            //      while Worker B tries to reserve 200 bytes for a verified history file -> Worker B
+            //      waits until Worker A releases its tentative 900 bytes, and all 4 items succeed (700 <= 1000).
+            val tentativeHeldLatch = CountDownLatch(1)
+            val workerBReachedHistoryLatch = CountDownLatch(1)
+            val tentStagingA = File(tempRoot, "tent-staging-a").apply { mkdirs() }
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = tentStagingA,
+                manifest = tentManifest,
+                candidateBundleDirs = listOf(tentHistory),
+                sha256OfFile = { path ->
+                    if (path.startsWith(tentHistory.absolutePath)) {
+                        tentativeHeldLatch.await(3, TimeUnit.SECONDS)
+                        workerBReachedHistoryLatch.countDown()
+                    }
+                    sha256OfFile(path)
+                },
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ -> false },
+                maxTotalBytes = 1000L,
+                reuseConcurrency = 2,
+                builtinCopyWithBudget = { relPath, _, destFile, _, reserveBytes, releaseBytes ->
+                    if (relPath != "hint.bin") return@reconstruct false
+                    // First simulate an unverified 900-byte APK candidate holding tentative budget.
+                    check(reserveBytes(900L)) { "expected initial 900-byte tentative reservation to succeed" }
+                    tentativeHeldLatch.countDown()
+                    workerBReachedHistoryLatch.await(3, TimeUnit.SECONDS)
+                    // Give Worker B time to enter reserveTentative(200) and block on budgetLock.
+                    Thread.sleep(40)
+                    // Candidate hash mismatches -> release tentative 900 bytes.
+                    releaseBytes(900L)
+                    // Next candidate is the real 100-byte match.
+                    check(reserveBytes(100L)) { "expected 100-byte reservation to succeed" }
+                    destFile.writeBytes(p1)
+                    true
+                },
+            )
+            expect(
+                sha256OfFile(File(tentStagingA, "hint.bin").absolutePath) == h1 &&
+                    sha256OfFile(File(tentStagingA, "h2.bin").absolutePath) == h2 &&
+                    sha256OfFile(File(tentStagingA, "h3.bin").absolutePath) == h3 &&
+                    sha256OfFile(File(tentStagingA, "h4.bin").absolutePath) == h4,
+                "tentative unmatched reservation released cleanly without false SecurityRejected on peer worker",
+            )
+
+            // 12b. When Worker A's 900-byte candidate DOES match & commit, Worker B wakes up and
+            //      rejects with SecurityRejected because committed 900 + 200 > 1000.
+            val pBig = ByteArray(900) { 0x55 }
+            val hBig = sha256Hex(pBig)
+            val overflowManifest = tentManifest.copy(
+                reusedFiles = linkedMapOf(
+                    "hint.bin" to hBig,
+                    "h2.bin" to h2,
+                    "h3.bin" to h3,
+                    "h4.bin" to h4,
+                ),
+            )
+            val heldCommitLatch = CountDownLatch(1)
+            val peerWaitingLatch = CountDownLatch(1)
+            val tentStagingB = File(tempRoot, "tent-staging-b").apply { mkdirs() }
+            val commitOverflowErr = runCatching {
+                BundleDiffReconstruction.reconstruct(
+                    stagingDir = tentStagingB,
+                    manifest = overflowManifest,
+                    candidateBundleDirs = listOf(tentHistory),
+                    sha256OfFile = { path ->
+                        if (path.startsWith(tentHistory.absolutePath)) {
+                            heldCommitLatch.await(3, TimeUnit.SECONDS)
+                            peerWaitingLatch.countDown()
+                        }
+                        sha256OfFile(path)
+                    },
+                    fileSystem = JvmBundleFileSystem,
+                    builtinCopy = { _, _, _, _ -> false },
+                    maxTotalBytes = 1000L,
+                    reuseConcurrency = 2,
+                    builtinCopyWithBudget = { relPath, _, destFile, _, reserveBytes, _ ->
+                        if (relPath != "hint.bin") return@reconstruct false
+                        check(reserveBytes(900L)) { "expected 900-byte tentative reservation" }
+                        heldCommitLatch.countDown()
+                        peerWaitingLatch.await(3, TimeUnit.SECONDS)
+                        Thread.sleep(40)
+                        destFile.writeBytes(pBig)
+                        true
+                    },
+                )
+            }.exceptionOrNull()
+            expect(
+                commitOverflowErr is BundleDiffReconstructionException.SecurityRejected,
+                "committed 900-byte file + 200-byte peer still rejects with SecurityRejected",
+            )
+
+            // 12c. External cancellation while Worker B waits for tentative budget returns FallbackRequired,
+            //      never spurious SecurityRejected.
+            val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+            val heldCancelLatch = CountDownLatch(1)
+            val peerCancelLatch = CountDownLatch(1)
+            val tentStagingC = File(tempRoot, "tent-staging-c").apply { mkdirs() }
+            val cancelErr = runCatching {
+                BundleDiffReconstruction.reconstruct(
+                    stagingDir = tentStagingC,
+                    manifest = tentManifest,
+                    candidateBundleDirs = listOf(tentHistory),
+                    sha256OfFile = { path ->
+                        if (path.startsWith(tentHistory.absolutePath)) {
+                            heldCancelLatch.await(3, TimeUnit.SECONDS)
+                            peerCancelLatch.countDown()
+                        }
+                        sha256OfFile(path)
+                    },
+                    fileSystem = JvmBundleFileSystem,
+                    builtinCopy = { _, _, _, _ -> false },
+                    maxTotalBytes = 1000L,
+                    reuseConcurrency = 2,
+                    isCancelled = { cancelFlag.get() },
+                    builtinCopyWithBudget = { relPath, _, _, _, reserveBytes, releaseBytes ->
+                        if (relPath != "hint.bin") return@reconstruct false
+                        check(reserveBytes(900L))
+                        heldCancelLatch.countDown()
+                        peerCancelLatch.await(3, TimeUnit.SECONDS)
+                        Thread.sleep(40)
+                        cancelFlag.set(true)
+                        Thread.sleep(80)
+                        releaseBytes(900L)
+                        false
+                    },
+                )
+            }.exceptionOrNull()
+            expect(
+                cancelErr is BundleDiffReconstructionException.FallbackRequired,
+                "cancellation while waiting for tentative budget surfaces FallbackRequired (not SecurityRejected)",
+            )
+        }
+
+        // =========================================================================
+        // 13. Regression: O(N) validateDestinationPathsDisjoint handles '-' < '/'
+        //     component order and deep paths without quadratic prefix sets
+        // =========================================================================
+        run {
+            val dummyHash = "d".repeat(64)
+            val hyphenTrapManifest = BundleDiffManifest(
+                schemaVersion = 1,
+                patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
+                appType = "android",
+                appVersion = "6.9.0",
+                baseAppVersion = "6.9.0",
+                baseMetadataSha256 = dummyHash,
+                targetBundleVersion = "20260402",
+                targetMetadataSha256 = dummyHash,
+                hashAlgorithm = "sha256",
+                changedFiles = mapOf(
+                    "a" to dummyHash,
+                    "a-b" to dummyHash,
+                    "a/c" to dummyHash,
+                ),
+                reusedFiles = emptyMap(),
+                reuseSources = emptyMap(),
+                patchedFiles = emptyMap(),
+                deletedFiles = emptyList(),
+            )
+            val hyphenConflict = runCatching {
+                BundleDiffReconstruction.validateDestinationPathsDisjoint(hyphenTrapManifest)
+            }.exceptionOrNull()
+            expect(
+                hyphenConflict is BundleDiffReconstructionException.SecurityRejected,
+                "validateDestinationPathsDisjoint catches a vs a/c even when a-b sits between them in ASCII",
+            )
+
+            val deepPrefix = (1..2000).joinToString("/") { "d" }
+            val deepOkManifest = hyphenTrapManifest.copy(
+                changedFiles = mapOf(
+                    "$deepPrefix/leaf1.bin" to dummyHash,
+                    "$deepPrefix/leaf2.bin" to dummyHash,
+                ),
+            )
+            BundleDiffReconstruction.validateDestinationPathsDisjoint(deepOkManifest)
+            assertions += 1
+
+            val deepConflictManifest = hyphenTrapManifest.copy(
+                changedFiles = mapOf(
+                    deepPrefix to dummyHash,
+                    "$deepPrefix/leaf1.bin" to dummyHash,
+                ),
+            )
+            val deepConflict = runCatching {
+                BundleDiffReconstruction.validateDestinationPathsDisjoint(deepConflictManifest)
+            }.exceptionOrNull()
+            expect(
+                deepConflict is BundleDiffReconstructionException.SecurityRejected,
+                "validateDestinationPathsDisjoint catches 2000-level deep prefix collision in O(N) memory",
+            )
+
+            // Unicode canonical equivalence (NFC vs NFD) must be rejected even when caseInsensitive=false.
+            val nfcNfdDirConflict = runCatching {
+                BundleDiffReconstruction.validateDestinationPathsDisjoint(
+                    hyphenTrapManifest.copy(
+                        changedFiles = mapOf(
+                            "assets/caf\u00E9" to dummyHash,
+                            "assets/cafe\u0301/icon.png" to dummyHash,
+                        ),
+                    ),
+                    caseInsensitive = false,
+                )
+            }.exceptionOrNull()
+            expect(
+                nfcNfdDirConflict is BundleDiffReconstructionException.SecurityRejected,
+                "validateDestinationPathsDisjoint catches NFC vs NFD file/directory conflict",
+            )
+
+            val nfcNfdSameConflict = runCatching {
+                BundleDiffReconstruction.validateDestinationPathsDisjoint(
+                    hyphenTrapManifest.copy(
+                        changedFiles = mapOf(
+                            "assets/caf\u00E9" to dummyHash,
+                            "assets/cafe\u0301" to dummyHash,
+                        ),
+                    ),
+                    caseInsensitive = false,
+                )
+            }.exceptionOrNull()
+            expect(
+                nfcNfdSameConflict is BundleDiffReconstructionException.SecurityRejected,
+                "validateDestinationPathsDisjoint catches NFC vs NFD duplicate filename conflict",
+            )
+        }
     } finally {
         tempRoot.deleteRecursively()
     }

@@ -2971,3 +2971,179 @@ test('Desktop diff case-sensitivity probe uses updater-owned file (not archive M
   );
   assert.equal(probeAttempted, true);
 });
+
+test('desktop diff rejects file/directory prefix collision when a-b sorts between a and a/c', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-update-prefix-trap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { publicKey } = await keys;
+  const targetBundleVersion = '20260402';
+  const payloadA = Buffer.from('file-a');
+  const payloadAB = Buffer.from('file-a-b');
+  const payloadAC = Buffer.from('file-a-c');
+  const targetMetaObj = {
+    a: hash('sha512', payloadA),
+    'a-b': hash('sha512', payloadAB),
+    'a/c': hash('sha512', payloadAC),
+  };
+  const targetMetaStr = JSON.stringify(targetMetaObj);
+  const diffManifestObj = {
+    schemaVersion: 1,
+    patchAlgorithm: 'bsdiff-zlib-1',
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion,
+    targetMetadataSha256: hash('sha256', Buffer.from(targetMetaStr, 'utf8')),
+    hashAlgorithm: 'sha512',
+    changedFiles: {
+      a: targetMetaObj.a,
+      'a-b': targetMetaObj['a-b'],
+    },
+    reusedFiles: {
+      'a/c': targetMetaObj['a/c'],
+    },
+    patchedFiles: {},
+    deletedFiles: [],
+  };
+  const diffManifestStr = JSON.stringify(diffManifestObj);
+  const diffZip = zip({
+    'metadata.json': targetMetaStr,
+    'diff-manifest.json': diffManifestStr,
+    'build/a': payloadA,
+    'build/a-b': payloadAB,
+  });
+  const fullZip = zip({
+    'metadata.json': targetMetaStr,
+    'build/a': payloadA,
+  });
+  const metaSig = await signDigest('metadata.json', targetMetaStr, targetBundleVersion);
+  const diffSig = await signDigest('diff-manifest.json', diffManifestStr, targetBundleVersion);
+
+  const client = new BundleUpdateNode({
+    userDataDir: () => join(root, 'ud'),
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    publicKey,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+      }),
+  });
+
+  const dl = await client.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await assert.rejects(
+    () => client.verifyBundleASC(dl),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+});
+
+test('desktop diff rejects NFC vs NFD Unicode filename and directory collisions', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-update-nfc-nfd-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { publicKey } = await keys;
+  const targetBundleVersion = '20260403';
+  const payloadFile = Buffer.from('cafe-file');
+  const payloadChild = Buffer.from('cafe-icon');
+  const nfcPath = 'assets/caf\u00E9';
+  const nfdChildPath = 'assets/cafe\u0301/icon.png';
+  const targetMetaObj = {
+    [nfcPath]: hash('sha512', payloadFile),
+    [nfdChildPath]: hash('sha512', payloadChild),
+  };
+  const targetMetaStr = JSON.stringify(targetMetaObj);
+  const diffManifestObj = {
+    schemaVersion: 1,
+    patchAlgorithm: 'bsdiff-zlib-1',
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion,
+    targetMetadataSha256: hash('sha256', Buffer.from(targetMetaStr, 'utf8')),
+    hashAlgorithm: 'sha512',
+    changedFiles: {
+      [nfcPath]: targetMetaObj[nfcPath],
+    },
+    reusedFiles: {
+      [nfdChildPath]: targetMetaObj[nfdChildPath],
+    },
+    patchedFiles: {},
+    deletedFiles: [],
+  };
+  const diffManifestStr = JSON.stringify(diffManifestObj);
+  const diffZip = zip({
+    'metadata.json': targetMetaStr,
+    'diff-manifest.json': diffManifestStr,
+    [`build/${nfcPath}`]: payloadFile,
+  });
+  const fullZip = zip({
+    'metadata.json': targetMetaStr,
+    [`build/${nfcPath}`]: payloadFile,
+  });
+  const metaSig = await signDigest('metadata.json', targetMetaStr, targetBundleVersion);
+  const diffSig = await signDigest('diff-manifest.json', diffManifestStr, targetBundleVersion);
+
+  const client = new BundleUpdateNode({
+    userDataDir: () => join(root, 'ud'),
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    publicKey,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+      }),
+  });
+
+  const dl = await client.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await assert.rejects(
+    () => client.verifyBundleASC(dl),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+});

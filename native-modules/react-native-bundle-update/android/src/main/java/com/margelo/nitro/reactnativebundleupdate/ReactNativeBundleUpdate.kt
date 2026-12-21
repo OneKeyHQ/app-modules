@@ -2009,7 +2009,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 var written = 0L
                 var exceeded = false
                 var budgetDenied = false
-                var matchedWhenDenied = false
+                var matchedSizeWhenDenied: Long? = null
                 val streamDigest = if (reserveBytes != null) java.security.MessageDigest.getInstance("SHA-256") else null
                 context.assets.open(assetPath).use { input ->
                     val buffer = assetCopyBuffer ?: ByteArray(65536).also { assetCopyBuffer = it }
@@ -2034,7 +2034,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                                         reserved = 0L
                                     }
                                     streamDigest?.update(buffer, 0, count)
-                                    matchedWhenDenied = BundleDiffReconstruction.streamMatchesSha256(
+                                    matchedSizeWhenDenied = BundleDiffReconstruction.matchedStreamSizeForSha256(
                                         input = input,
                                         expectedHash = expectedHash,
                                         expectedSize = expectedSize,
@@ -2061,12 +2061,52 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         releaseBytes?.invoke(reserved)
                         reserved = 0L
                     }
-                    if (matchedWhenDenied) {
-                        throw BundleDiffReconstructionException.SecurityRejected(
-                            "reconstructed bundle size exceeds maximum allowed",
-                        )
+                    val matchedSize = matchedSizeWhenDenied
+                    if (matchedSize != null) {
+                        if (reserveBytes != null && reserveBytes(matchedSize)) {
+                            reserved = matchedSize
+                            val buffer = assetCopyBuffer ?: ByteArray(65536).also { assetCopyBuffer = it }
+                            var recopied = 0L
+                            var recopyExceeded = false
+                            context.assets.open(assetPath).use { retryInput ->
+                                FileOutputStream(destinationFile).use { retryOutput ->
+                                    while (true) {
+                                        val count = retryInput.read(buffer)
+                                        if (count <= 0) break
+                                        val next = recopied + count.toLong()
+                                        if (next > matchedSize) {
+                                            recopyExceeded = true
+                                            break
+                                        }
+                                        retryOutput.write(buffer, 0, count)
+                                        recopied = next
+                                    }
+                                }
+                            }
+                            if (!recopyExceeded && recopied == matchedSize) {
+                                val hash = hashFile(destinationFile.absolutePath)
+                                if (hash != null && BundleDiffReconstruction.constantTimeEqualHex(hash, expectedHash)) {
+                                    true
+                                } else {
+                                    if (destinationFile.exists()) destinationFile.delete()
+                                    releaseBytes?.invoke(reserved)
+                                    reserved = 0L
+                                    false
+                                }
+                            } else {
+                                if (destinationFile.exists()) destinationFile.delete()
+                                releaseBytes?.invoke(reserved)
+                                reserved = 0L
+                                false
+                            }
+                        } else {
+                            throw BundleDiffReconstructionException.SecurityRejected(
+                                "reconstructed bundle size exceeds maximum allowed",
+                            )
+                        }
+                    } else {
+                        false
                     }
-                    false
                 } else if (exceeded || (expectedSize != null && written != expectedSize)) {
                     if (destinationFile.exists()) destinationFile.delete()
                     if (reserved > 0L) {

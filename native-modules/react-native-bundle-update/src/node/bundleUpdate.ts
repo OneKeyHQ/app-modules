@@ -272,13 +272,32 @@ function isCaseInsensitiveStagingDir(stagingDir: string): boolean {
   }
 }
 
+function comparePathComponents(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const slashA = a.indexOf('/', i);
+    const slashB = b.indexOf('/', j);
+    const endA = slashA === -1 ? a.length : slashA;
+    const endB = slashB === -1 ? b.length : slashB;
+    const segA = a.slice(i, endA);
+    const segB = b.slice(j, endB);
+    if (segA !== segB) {
+      return segA < segB ? -1 : 1;
+    }
+    i = slashA === -1 ? a.length : slashA + 1;
+    j = slashB === -1 ? b.length : slashB + 1;
+  }
+  if (i === a.length && j === b.length) return 0;
+  return i === a.length ? -1 : 1;
+}
+
 function validateDestinationPathsDisjoint(
   allPaths: string[],
   step: TUpdateErrorStep,
   caseInsensitive: boolean
 ) {
-  const normalizedPaths = new Set<string>();
-  const parentDirectories = new Set<string>();
+  const normalized: string[] = [];
   for (const relPath of allPaths) {
     if (!isSafeRelativeManifestPath(relPath)) {
       throw createUpdateError({
@@ -286,25 +305,21 @@ function validateDestinationPathsDisjoint(
         step,
       });
     }
-    const key = caseInsensitive ? relPath.toLowerCase() : relPath;
-    if (normalizedPaths.has(key)) {
-      throw createUpdateError({
-        code: EUpdateErrorCode.securityRejected,
-        step,
-      });
-    }
-    normalizedPaths.add(key);
-    const parts = key.split('/');
-    if (parts.length > 1) {
-      let prefix = '';
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        prefix = i === 0 ? parts[i]! : `${prefix}/${parts[i]!}`;
-        parentDirectories.add(prefix);
-      }
-    }
+    const canonical = relPath.normalize('NFC');
+    normalized.push(
+      caseInsensitive ? canonical.toLowerCase().normalize('NFC') : canonical
+    );
   }
-  for (const filePath of normalizedPaths) {
-    if (parentDirectories.has(filePath)) {
+  normalized.sort(comparePathComponents);
+  for (let idx = 1; idx < normalized.length; idx += 1) {
+    const prev = normalized[idx - 1]!;
+    const curr = normalized[idx]!;
+    if (
+      curr === prev ||
+      (curr.length > prev.length &&
+        curr.startsWith(prev) &&
+        curr.charCodeAt(prev.length) === 47)
+    ) {
       throw createUpdateError({
         code: EUpdateErrorCode.securityRejected,
         step,

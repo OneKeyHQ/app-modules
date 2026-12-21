@@ -1151,40 +1151,63 @@ enum BundleDiffReconstruction {
         #endif
     }
 
+    private static func comparePathComponents(_ a: String, _ b: String) -> Bool {
+        let utf8A = a.utf8
+        let utf8B = b.utf8
+        var i = utf8A.startIndex
+        var j = utf8B.startIndex
+        let slash = UInt8(ascii: "/")
+        while i < utf8A.endIndex && j < utf8B.endIndex {
+            let nextSlashA = utf8A[i...].firstIndex(of: slash) ?? utf8A.endIndex
+            let nextSlashB = utf8B[j...].firstIndex(of: slash) ?? utf8B.endIndex
+            let segA = utf8A[i..<nextSlashA]
+            let segB = utf8B[j..<nextSlashB]
+            if !segA.elementsEqual(segB) {
+                return segA.lexicographicallyPrecedes(segB)
+            }
+            i = nextSlashA < utf8A.endIndex ? utf8A.index(after: nextSlashA) : utf8A.endIndex
+            j = nextSlashB < utf8B.endIndex ? utf8B.index(after: nextSlashB) : utf8B.endIndex
+        }
+        return i == utf8A.endIndex && j < utf8B.endIndex
+    }
+
     /// Validates that every destination path across changedFiles, reusedFiles, and patchedFiles
     /// is safe, unique (case-insensitively only on case-insensitive volumes), and free
-    /// of file-vs-directory prefix collisions (e.g. `a` vs `a/b`) before any concurrent writes.
+    /// of file-vs-directory prefix collisions (e.g. `a` vs `a/b`) using O(N) memory.
     static func validateDestinationPathsDisjoint(
         manifest: BundleDiffManifest,
         caseInsensitive: Bool = true
     ) throws {
-        var normalizedPaths = Set<String>()
-        var parentDirectories = Set<String>()
         let allPaths: [String] =
             Array(manifest.changedFiles.keys) +
             Array(manifest.reusedFiles.keys) +
             Array(manifest.patchedFiles.keys)
-        normalizedPaths.reserveCapacity(allPaths.count)
-
+        var normalized = [String]()
+        normalized.reserveCapacity(allPaths.count)
         for relPath in allPaths {
             guard isSafeRelativeBundlePath(relPath) else {
                 throw BundleDiffReconstructionError.securityRejected("unsafe destination path in manifest: \(relPath)")
             }
-            let key = caseInsensitive ? relPath.lowercased() : relPath
-            guard normalizedPaths.insert(key).inserted else {
-                throw BundleDiffReconstructionError.securityRejected("destination path collision in manifest: \(relPath)")
-            }
-            let parts = key.split(separator: "/")
-            if parts.count > 1 {
-                var prefix = ""
-                for idx in 0..<(parts.count - 1) {
-                    prefix = prefix.isEmpty ? String(parts[idx]) : "\(prefix)/\(parts[idx])"
-                    parentDirectories.insert(prefix)
-                }
-            }
+            let canonical = relPath.precomposedStringWithCanonicalMapping
+            let key = caseInsensitive
+                ? canonical.lowercased().precomposedStringWithCanonicalMapping
+                : canonical
+            normalized.append(key)
         }
-        for filePath in normalizedPaths {
-            if parentDirectories.contains(filePath) {
+        normalized.sort(by: comparePathComponents)
+        if normalized.count < 2 { return }
+        let slash = UInt8(ascii: "/")
+        for idx in 1..<normalized.count {
+            let prev = normalized[idx - 1]
+            let curr = normalized[idx]
+            if curr == prev {
+                throw BundleDiffReconstructionError.securityRejected("destination path collision in manifest: \(curr)")
+            }
+            let prevUtf8 = prev.utf8
+            let currUtf8 = curr.utf8
+            if currUtf8.count > prevUtf8.count &&
+               currUtf8.starts(with: prevUtf8) &&
+               currUtf8[currUtf8.index(currUtf8.startIndex, offsetBy: prevUtf8.count)] == slash {
                 throw BundleDiffReconstructionError.securityRejected("destination file/directory path conflict in manifest")
             }
         }
