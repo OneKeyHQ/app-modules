@@ -3954,7 +3954,7 @@ SPEC CHECKSUMS:
   ReactCommon: 145a14b942b19fc2fe38927f261955ada56978aa
   ReactNativeAppUpdate: af43b4205b627ed7c77866b53a69ed4b00c6ec41
   ReactNativeBundleCrypto: 027a93b29ccf35c70054d8f584d520bd1d135cc8
-  ReactNativeBundleUpdate: 7dcf73a3568640b05d1df66f473542a6e16ff9eb
+  ReactNativeBundleUpdate: 7ea2f4e399960162635c5836a10985104c78b25f
   ReactNativeCaptureProtection: 81ff6a3deff2b2535be1719da00323ed3e35d64d
   ReactNativeCheckBiometricAuthChanged: c1b0527f2c538984c9c1c15ce604b4be38c15e99
   ReactNativeDependencies: d3b7423ba1e52525e42085c8470109abde583d2e

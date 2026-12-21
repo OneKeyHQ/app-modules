@@ -1954,56 +1954,214 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
 
     private fun copyBuiltinAssetFile(
         context: Context,
+        apkAssetIndex: BundleDiffReconstruction.ApkAssetIndex,
         relativePath: String,
+        sourceHints: List<String>,
         destinationFile: File,
         expectedHash: String,
+        expectedSize: Long? = null,
+        telemetry: BundleDiffPerfTelemetry? = null,
+        reserveBytes: ((Long) -> Boolean)? = null,
+        releaseBytes: ((Long) -> Unit)? = null,
     ): Boolean {
-        val candidateAssetPaths = BundleDiffReconstruction.builtinCandidateAssetPaths(relativePath)
+        val hashFile: (String) -> String? = { path ->
+            val t0 = BundleDiffPerfTelemetry.nowNs()
+            val res = BundleUpdateStoreAndroid.calculateSHA256(path)
+            telemetry?.addDigest(t0)
+            res
+        }
+
+        // Prioritize explicit APK `res/...` hints via O(1) direct ZipEntry lookup BEFORE
+        // trying AssetManager (which always throws FileNotFoundException for res/ entries).
+        val explicitResHints = sourceHints.filter { it.startsWith("res/") }
+        if (explicitResHints.isNotEmpty() &&
+            apkAssetIndex.copyMatchingEntry(
+                candidateEntryNames = explicitResHints,
+                destinationFile = destinationFile,
+                expectedHash = expectedHash,
+                expectedSize = expectedSize,
+                sha256OfFile = hashFile,
+                allowHashScan = false,
+                reserveBytes = reserveBytes,
+                releaseBytes = releaseBytes,
+            )
+        ) {
+            return true
+        }
+
+        val candidateAssetPaths = LinkedHashSet<String>()
+        for (hint in sourceHints) {
+            if (hint.startsWith("assets/")) {
+                val stripped = hint.removePrefix("assets/")
+                if (stripped.isNotEmpty()) candidateAssetPaths.add(stripped)
+            }
+            if (!hint.startsWith("res/")) {
+                candidateAssetPaths.add(hint)
+            }
+        }
+        candidateAssetPaths.addAll(BundleDiffReconstruction.builtinCandidateAssetPaths(relativePath))
+
+        val maxAllowedBytes = expectedSize ?: BundleDiffReconstruction.MAX_BUNDLE_UNCOMPRESSED_BYTES
+        var assetCopyBuffer: ByteArray? = null
         for (assetPath in candidateAssetPaths) {
+            var reserved = 0L
             val ok = try {
+                var written = 0L
+                var exceeded = false
+                var budgetDenied = false
+                var matchedSizeWhenDenied: Long? = null
+                val streamDigest = if (reserveBytes != null) java.security.MessageDigest.getInstance("SHA-256") else null
                 context.assets.open(assetPath).use { input ->
-                    FileOutputStream(destinationFile).use { output ->
-                        val buffer = ByteArray(8192)
+                    val buffer = assetCopyBuffer ?: ByteArray(65536).also { assetCopyBuffer = it }
+                    var output: FileOutputStream? = FileOutputStream(destinationFile)
+                    try {
                         while (true) {
                             val count = input.read(buffer)
                             if (count <= 0) break
-                            output.write(buffer, 0, count)
+                            val nextWritten = written + count.toLong()
+                            if (nextWritten > maxAllowedBytes) {
+                                exceeded = true
+                                break
+                            }
+                            if (reserveBytes != null) {
+                                if (!reserveBytes(count.toLong())) {
+                                    budgetDenied = true
+                                    output?.close()
+                                    output = null
+                                    if (destinationFile.exists()) destinationFile.delete()
+                                    if (reserved > 0L) {
+                                        releaseBytes?.invoke(reserved)
+                                        reserved = 0L
+                                    }
+                                    streamDigest?.update(buffer, 0, count)
+                                    matchedSizeWhenDenied = BundleDiffReconstruction.matchedStreamSizeForSha256(
+                                        input = input,
+                                        expectedHash = expectedHash,
+                                        expectedSize = expectedSize,
+                                        maxBytes = maxAllowedBytes,
+                                        buffer = buffer,
+                                        initialDigest = streamDigest,
+                                        initialBytes = nextWritten,
+                                    )
+                                    break
+                                }
+                                reserved += count.toLong()
+                            }
+                            streamDigest?.update(buffer, 0, count)
+                            output?.write(buffer, 0, count)
+                            written = nextWritten
                         }
+                    } finally {
+                        output?.close()
                     }
                 }
-                val hash = BundleUpdateStoreAndroid.calculateSHA256(destinationFile.absolutePath)
-                if (hash != null && BundleDiffReconstruction.constantTimeEqualHex(hash, expectedHash)) {
-                    true
-                } else {
+                if (budgetDenied) {
                     if (destinationFile.exists()) destinationFile.delete()
+                    if (reserved > 0L) {
+                        releaseBytes?.invoke(reserved)
+                        reserved = 0L
+                    }
+                    val matchedSize = matchedSizeWhenDenied
+                    if (matchedSize != null) {
+                        if (reserveBytes != null && reserveBytes(matchedSize)) {
+                            reserved = matchedSize
+                            val buffer = assetCopyBuffer ?: ByteArray(65536).also { assetCopyBuffer = it }
+                            var recopied = 0L
+                            var recopyExceeded = false
+                            context.assets.open(assetPath).use { retryInput ->
+                                FileOutputStream(destinationFile).use { retryOutput ->
+                                    while (true) {
+                                        val count = retryInput.read(buffer)
+                                        if (count <= 0) break
+                                        val next = recopied + count.toLong()
+                                        if (next > matchedSize) {
+                                            recopyExceeded = true
+                                            break
+                                        }
+                                        retryOutput.write(buffer, 0, count)
+                                        recopied = next
+                                    }
+                                }
+                            }
+                            if (!recopyExceeded && recopied == matchedSize) {
+                                val hash = hashFile(destinationFile.absolutePath)
+                                if (hash != null && BundleDiffReconstruction.constantTimeEqualHex(hash, expectedHash)) {
+                                    true
+                                } else {
+                                    if (destinationFile.exists()) destinationFile.delete()
+                                    releaseBytes?.invoke(reserved)
+                                    reserved = 0L
+                                    false
+                                }
+                            } else {
+                                if (destinationFile.exists()) destinationFile.delete()
+                                releaseBytes?.invoke(reserved)
+                                reserved = 0L
+                                false
+                            }
+                        } else {
+                            throw BundleDiffReconstructionException.SecurityRejected(
+                                "reconstructed bundle size exceeds maximum allowed",
+                            )
+                        }
+                    } else {
+                        false
+                    }
+                } else if (exceeded || (expectedSize != null && written != expectedSize)) {
+                    if (destinationFile.exists()) destinationFile.delete()
+                    if (reserved > 0L) {
+                        releaseBytes?.invoke(reserved)
+                        reserved = 0L
+                    }
                     false
+                } else {
+                    val hash = hashFile(destinationFile.absolutePath)
+                    if (hash != null && BundleDiffReconstruction.constantTimeEqualHex(hash, expectedHash)) {
+                        true
+                    } else {
+                        if (destinationFile.exists()) destinationFile.delete()
+                        if (reserved > 0L) {
+                            releaseBytes?.invoke(reserved)
+                            reserved = 0L
+                        }
+                        false
+                    }
                 }
+            } catch (e: BundleDiffReconstructionException.SecurityRejected) {
+                if (destinationFile.exists()) destinationFile.delete()
+                if (reserved > 0L) {
+                    releaseBytes?.invoke(reserved)
+                    reserved = 0L
+                }
+                throw e
             } catch (_: Exception) {
                 if (destinationFile.exists()) destinationFile.delete()
+                if (reserved > 0L) {
+                    releaseBytes?.invoke(reserved)
+                    reserved = 0L
+                }
                 false
             }
             if (ok) return true
         }
 
-        val apkResEntries = BundleDiffReconstruction.builtinCandidateApkResZipEntries(relativePath)
-        if (apkResEntries.isNotEmpty()) {
-            val appInfo = try { context.applicationInfo } catch (_: Exception) { null }
-            val apkPaths = BundleDiffReconstruction.collectInstalledApkPaths(
-                sourceDir = appInfo?.sourceDir,
-                splitSourceDirs = appInfo?.splitSourceDirs,
-            )
-            if (BundleDiffReconstruction.copyMatchingZipEntryFromApks(
-                    apkPaths = apkPaths,
-                    candidateEntryNames = apkResEntries,
-                    destinationFile = destinationFile,
-                    expectedHash = expectedHash,
-                    sha256OfFile = { BundleUpdateStoreAndroid.calculateSHA256(it) },
-                )
-            ) {
-                return true
+        val apkCandidates = ArrayList<String>()
+        for (hint in sourceHints) {
+            if (hint.startsWith("res/") || hint.startsWith("assets/")) {
+                apkCandidates.add(hint)
             }
         }
-        return false
+        apkCandidates.addAll(BundleDiffReconstruction.builtinCandidateApkResZipEntries(relativePath))
+        return apkAssetIndex.copyMatchingEntry(
+            candidateEntryNames = apkCandidates,
+            destinationFile = destinationFile,
+            expectedHash = expectedHash,
+            expectedSize = expectedSize,
+            sha256OfFile = hashFile,
+            allowHashScan = true,
+            reserveBytes = reserveBytes,
+            releaseBytes = releaseBytes,
+        )
     }
 
     private fun reconstructAndVerifyDiffZip(
@@ -2019,6 +2177,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         isInstalled: Boolean,
         skipGPG: Boolean,
         operation: BundleUpdateOperations.Operation,
+        telemetry: BundleDiffPerfTelemetry,
     ): String {
         operation.ensureActive()
         val appVersion = release.appVersion
@@ -2028,27 +2187,32 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         var expectedMetadataSha256: String? = null
 
         if (!skipGPG) {
-            expectedDiffManifestSha256 = BundleUpdateStoreAndroid.readMetadataFileSha256(
-                diffSignature,
-                expectedAppVersion = appVersion,
-                expectedBundleVersion = bundleVersion,
-                expectedAppType = "android",
-                expectedFileName = "diff-manifest.json",
-            )?.lowercase()
-            if (expectedDiffManifestSha256.isNullOrEmpty()) {
-                OneKeyLog.error("BundleUpdate", "verifyBundleASC: diffSignature GPG verification failed")
-                throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
-            }
-            expectedMetadataSha256 = BundleUpdateStoreAndroid.readMetadataFileSha256(
-                signature,
-                expectedAppVersion = appVersion,
-                expectedBundleVersion = bundleVersion,
-                expectedAppType = "android",
-                expectedFileName = "metadata.json",
-            )?.lowercase()
-            if (expectedMetadataSha256.isNullOrEmpty()) {
-                OneKeyLog.error("BundleUpdate", "verifyBundleASC: metadata signature GPG verification failed")
-                throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
+            val gpgT0 = BundleDiffPerfTelemetry.nowNs()
+            try {
+                expectedDiffManifestSha256 = BundleUpdateStoreAndroid.readMetadataFileSha256(
+                    diffSignature,
+                    expectedAppVersion = appVersion,
+                    expectedBundleVersion = bundleVersion,
+                    expectedAppType = "android",
+                    expectedFileName = "diff-manifest.json",
+                )?.lowercase()
+                if (expectedDiffManifestSha256.isNullOrEmpty()) {
+                    OneKeyLog.error("BundleUpdate", "verifyBundleASC: diffSignature GPG verification failed")
+                    throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
+                }
+                expectedMetadataSha256 = BundleUpdateStoreAndroid.readMetadataFileSha256(
+                    signature,
+                    expectedAppVersion = appVersion,
+                    expectedBundleVersion = bundleVersion,
+                    expectedAppType = "android",
+                    expectedFileName = "metadata.json",
+                )?.lowercase()
+                if (expectedMetadataSha256.isNullOrEmpty()) {
+                    OneKeyLog.error("BundleUpdate", "verifyBundleASC: metadata signature GPG verification failed")
+                    throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
+                }
+            } finally {
+                telemetry.addGpg(gpgT0)
             }
         }
 
@@ -2058,14 +2222,18 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             throw BundleUpdateError("SECURITY_REJECTED", "verifyASC")
         }
         if (!skipGPG) {
+            val zipVerifyT0 = BundleDiffPerfTelemetry.nowNs()
             val actualDiffZipSha = BundleUpdateStoreAndroid.calculateSHA256(resolvedDiffZipPath)
+            telemetry.addZipVerify(zipVerifyT0)
             if (actualDiffZipSha == null || !BundleDiffReconstruction.constantTimeEqualHex(actualDiffZipSha, diffSha256)) {
                 throw BundleDiffReconstructionException.FallbackRequired("diff zip sha256 mismatch")
             }
         }
 
         if (isInstalled) {
+            val finalT0 = BundleDiffPerfTelemetry.nowNs()
             if (!skipGPG && !BundleUpdateStoreAndroid.validateMetadataFileSha256(context, folderName, signature, appVersion, bundleVersion)) {
+                telemetry.addFinalVerify(finalT0)
                 throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
             }
             val destination = destinationDir.canonicalPath
@@ -2078,28 +2246,36 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             if (!BundleUpdateStoreAndroid.validateAllFilesInDir(context, destination, metadata, appVersion, bundleVersion) ||
                 !BundleUpdateStoreAndroid.validateBundlePairCompatibility(context, destination, metadata)
             ) {
+                telemetry.addFinalVerify(finalT0)
                 throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
             }
+            telemetry.addFinalVerify(finalT0)
             return installedMetaSha.lowercase()
         }
 
         // b. Extract .diff.zip into isolated staging directory (enforces entry count, size, symlink, traversal checks)
+        val unzipT0 = BundleDiffPerfTelemetry.nowNs()
         stagingDir.parentFile?.mkdirs()
         try {
             BundleUpdateStoreAndroid.unzipFile(resolvedDiffZipPath, stagingPath)
         } catch (e: SecurityException) {
+            telemetry.addUnzip(unzipT0)
             throw BundleDiffReconstructionException.SecurityRejected(e.message ?: "diff zip security violation")
         } catch (e: Exception) {
+            telemetry.addUnzip(unzipT0)
             throw BundleDiffReconstructionException.FallbackRequired("diff zip extraction failed: ${e.message}")
         }
 
         operation.ensureActive()
 
         if (!BundleCryptoCore.validateExtractedPathSafety(stagingPath)) {
+            telemetry.addUnzip(unzipT0)
             throw BundleDiffReconstructionException.SecurityRejected("symlink or path traversal in diff staging")
         }
+        telemetry.addUnzip(unzipT0)
 
-        // c. Verify diff-manifest.json byte cap and streaming SHA-256 BEFORE reading into memory
+        // c, d & e. Verify & parse diff-manifest.json and metadata.json
+        val manifestT0 = BundleDiffPerfTelemetry.nowNs()
         val diffManifestFile = File(stagingDir, "diff-manifest.json")
         if (!diffManifestFile.exists() || !diffManifestFile.isFile) {
             throw BundleDiffReconstructionException.FallbackRequired("diff-manifest.json missing")
@@ -2108,13 +2284,14 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             throw BundleDiffReconstructionException.SecurityRejected("diff-manifest.json exceeds size cap")
         }
         if (!skipGPG && expectedDiffManifestSha256 != null) {
+            val d0 = BundleDiffPerfTelemetry.nowNs()
             val actualManifestSha = BundleUpdateStoreAndroid.calculateSHA256(diffManifestFile.absolutePath)
+            telemetry.addDigest(d0)
             if (actualManifestSha == null || !BundleDiffReconstruction.constantTimeEqualHex(actualManifestSha, expectedDiffManifestSha256)) {
                 throw BundleDiffReconstructionException.IntegrityFailed("diff-manifest.json sha256 mismatch")
             }
         }
 
-        // d & e. Parse & validate diff-manifest.json, verify metadata.json streaming SHA-256 BEFORE reading into memory
         val manifestContent = BundleUpdateStoreAndroid.readFileContent(diffManifestFile)
         val manifest = BundleDiffReconstruction.parseAndValidateManifest(
             jsonContent = manifestContent,
@@ -2130,8 +2307,12 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         if (stagedMetadataFile.length() > BundleDiffReconstruction.MAX_CONTROL_JSON_BYTES) {
             throw BundleDiffReconstructionException.SecurityRejected("staged metadata.json exceeds size cap")
         }
+        val d1 = BundleDiffPerfTelemetry.nowNs()
         val actualMetadataSha = BundleUpdateStoreAndroid.calculateSHA256(stagedMetadataFile.absolutePath)?.lowercase()
-            ?: throw BundleDiffReconstructionException.FallbackRequired("failed to hash staged metadata.json")
+        telemetry.addDigest(d1)
+        if (actualMetadataSha == null) {
+            throw BundleDiffReconstructionException.FallbackRequired("failed to hash staged metadata.json")
+        }
         if (!skipGPG && expectedMetadataSha256 != null) {
             if (!BundleDiffReconstruction.constantTimeEqualHex(actualMetadataSha, expectedMetadataSha256)) {
                 throw BundleDiffReconstructionException.IntegrityFailed("metadata.json gpg sha256 mismatch")
@@ -2150,37 +2331,96 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         }
         val targetFileEntries = BundleUpdateStoreAndroid.getFileMetadataEntries(targetMetadata)
         BundleDiffReconstruction.validateManifestAgainstTargetMetadata(manifest, targetFileEntries)
+        telemetry.addManifest(manifestT0)
 
         operation.ensureActive()
 
-        // f & g. Verify changedFiles and reconstruct reusedFiles
+        // f & g. Verify changedFiles, reconstruct reusedFiles, and apply patchedFiles
         val candidateDirs = collectCandidateOtaDirs(context, appVersion, folderName)
+        val appInfo = try { context.applicationInfo } catch (_: Exception) { null }
+        val apkAssetIndex = BundleDiffReconstruction.ApkAssetIndex(
+            BundleDiffReconstruction.collectInstalledApkPaths(
+                sourceDir = appInfo?.sourceDir,
+                splitSourceDirs = appInfo?.splitSourceDirs,
+            ),
+        )
         BundleDiffReconstruction.reconstruct(
             stagingDir = stagingDir,
             manifest = manifest,
             candidateBundleDirs = candidateDirs,
             sha256OfFile = { BundleUpdateStoreAndroid.calculateSHA256(it) },
             fileSystem = AndroidBundleFileSystem,
-            builtinCopy = { relPath, destFile, expectedHash ->
-                copyBuiltinAssetFile(context, relPath, destFile, expectedHash)
+            builtinCopy = { _, _, _, _ -> false },
+            builtinExtractBase = { basePath, targetRelPath, sourceHints, destFile, expectedBaseSha256, expectedBaseSize ->
+                copyBuiltinAssetFile(
+                    context,
+                    apkAssetIndex,
+                    basePath,
+                    sourceHints,
+                    destFile,
+                    expectedBaseSha256,
+                    expectedBaseSize.toLong(),
+                    telemetry = telemetry,
+                ) || (
+                    targetRelPath != basePath && copyBuiltinAssetFile(
+                        context,
+                        apkAssetIndex,
+                        targetRelPath,
+                        sourceHints,
+                        destFile,
+                        expectedBaseSha256,
+                        expectedBaseSize.toLong(),
+                        telemetry = telemetry,
+                    )
+                )
+            },
+            telemetry = telemetry,
+            isCancelled = {
+                try {
+                    operation.ensureActive()
+                    false
+                } catch (_: Exception) {
+                    true
+                }
+            },
+            builtinCopyWithBudget = { relPath, sourceHints, destFile, expectedHash, reserveBytes, releaseBytes ->
+                copyBuiltinAssetFile(
+                    context = context,
+                    apkAssetIndex = apkAssetIndex,
+                    relativePath = relPath,
+                    sourceHints = sourceHints,
+                    destinationFile = destFile,
+                    expectedHash = expectedHash,
+                    telemetry = telemetry,
+                    reserveBytes = reserveBytes,
+                    releaseBytes = releaseBytes,
+                )
             },
         )
 
         operation.ensureActive()
 
-        // h. Delete diff-manifest.json before full directory validation
+        // h. Delete diff-manifest.json and .patches/ before full directory validation
+        val cleanupT0 = BundleDiffPerfTelemetry.nowNs()
         diffManifestFile.delete()
-
-        // i. Validate all files in .diff-staging and bundle compatibility
+        BundleDiffReconstruction.removePatchesDirectory(stagingDir, AndroidBundleFileSystem)
         if (!BundleCryptoCore.validateExtractedPathSafety(stagingPath)) {
+            telemetry.addCleanup(cleanupT0)
             throw BundleDiffReconstructionException.SecurityRejected("path safety check failed after reconstruction")
         }
+        telemetry.addCleanup(cleanupT0)
+
+        // i. Validate all files in .diff-staging and bundle compatibility
+        val finalT0 = BundleDiffPerfTelemetry.nowNs()
         if (!BundleUpdateStoreAndroid.validateAllFilesInDir(context, stagingPath, targetMetadata, appVersion, bundleVersion, allowStaging = true)) {
+            telemetry.addFinalVerify(finalT0)
             throw BundleDiffReconstructionException.FallbackRequired("final diff-staging file verification failed")
         }
         if (!BundleUpdateStoreAndroid.validateBundlePairCompatibility(context, stagingPath, targetMetadata)) {
+            telemetry.addFinalVerify(finalT0)
             throw BundleUpdateError("INCOMPATIBLE", "verifyASC")
         }
+        telemetry.addFinalVerify(finalT0)
 
         return actualMetadataSha
     }
@@ -2323,6 +2563,26 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         downloadAndVerifyFullFallback()
                         return@updatePromise
                     }
+                    val diffTelemetry = BundleDiffPerfTelemetry()
+                    var perfOutcome = "error"
+                    var perfFallback = false
+                    var perfErrorCode = "unknown"
+                    var emittedPerf = false
+                    fun emitPerfLog() {
+                        if (emittedPerf) return
+                        emittedPerf = true
+                        OneKeyLog.info(
+                            "BundleUpdate",
+                            diffTelemetry.formatLogLine(
+                                platform = "android",
+                                appVersion = appVersion,
+                                bundleVersion = bundleVersion,
+                                outcome = perfOutcome,
+                                fallback = perfFallback,
+                                errorCode = perfErrorCode,
+                            ),
+                        )
+                    }
                     try {
                         val metadataSha = reconstructAndVerifyDiffZip(
                             context = context,
@@ -2337,7 +2597,9 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                             isInstalled = isInstalled,
                             skipGPG = skipGPG,
                             operation = operation,
+                            telemetry = diffTelemetry,
                         )
+                        val promoteT0 = BundleDiffPerfTelemetry.nowNs()
                         publishASC(operation, context, release, promote = !isInstalled) {
                             if (!skipGPG && !BundleDiffReconstruction.writeDescriptor(
                                     matchingDescriptor.copy(signature = signature), diffMetaFile, AndroidBundleFileSystem,
@@ -2362,8 +2624,16 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                                 )
                             }
                         }
+                        diffTelemetry.addPromote(promoteT0)
+                        perfOutcome = if (isInstalled) "already_installed" else "success"
+                        perfErrorCode = "none"
+                        emitPerfLog()
                         return@updatePromise
                     } catch (e: BundleDiffReconstructionException.IntegrityFailed) {
+                        perfOutcome = "integrity_failed"
+                        perfFallback = false
+                        perfErrorCode = "integrity_failed"
+                        emitPerfLog()
                         OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff integrity failed: ${e.message}")
                         val currentDesc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
                         if (currentDesc == null || (currentDesc.sha256 == matchingDescriptor.sha256 && currentDesc.diffSha256 == matchingDescriptor.diffSha256)) {
@@ -2372,6 +2642,10 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         }
                         throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
                     } catch (e: BundleDiffReconstructionException.SecurityRejected) {
+                        perfOutcome = "security_rejected"
+                        perfFallback = false
+                        perfErrorCode = "security_rejected"
+                        emitPerfLog()
                         OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff security rejected: ${e.message}")
                         val currentDesc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
                         if (currentDesc == null || (currentDesc.sha256 == matchingDescriptor.sha256 && currentDesc.diffSha256 == matchingDescriptor.diffSha256)) {
@@ -2380,9 +2654,39 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         }
                         throw BundleUpdateError("SECURITY_REJECTED", "verifyASC")
                     } catch (e: BundleDiffReconstructionException.FallbackRequired) {
+                        // Distinguish clear/cancellation from real diff fallback.
+                        val cancelled = try {
+                            operation.ensureActive()
+                            false
+                        } catch (_: Exception) {
+                            true
+                        }
+                        if (cancelled) {
+                            perfOutcome = "cancelled"
+                            perfFallback = false
+                            perfErrorCode = "cancelled"
+                            emitPerfLog()
+                            operation.ensureActive()
+                        }
+                        perfOutcome = "fallback"
+                        perfFallback = true
+                        perfErrorCode = "fallback_required"
+                        emitPerfLog()
                         OneKeyLog.warn("BundleUpdate", "verifyBundleASC: diff reconstruction failed (${e.message}), falling back to full bundle")
                         downloadAndVerifyFullFallback()
                         return@updatePromise
+                    } catch (e: BundleUpdateError) {
+                        perfOutcome = if (e.code == "CANCELLED") "cancelled" else "error"
+                        perfFallback = false
+                        perfErrorCode = e.code.lowercase()
+                        emitPerfLog()
+                        throw e
+                    } catch (e: Exception) {
+                        perfOutcome = "error"
+                        perfFallback = false
+                        perfErrorCode = "unknown"
+                        emitPerfLog()
+                        throw e
                     }
                 }
 

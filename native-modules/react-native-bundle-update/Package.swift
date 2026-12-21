@@ -4,11 +4,14 @@ import PackageDescription
 #if os(Linux)
 let digestTargets: [Target] = [
     .systemLibrary(name: "COpenSSL", pkgConfig: "libcrypto", providers: [.apt(["libssl-dev"])]),
+    .systemLibrary(name: "zlib", pkgConfig: "zlib", providers: [.apt(["zlib1g-dev"])]),
 ]
-let digestDependencies: [Target.Dependency] = ["COpenSSL"]
+let digestDependencies: [Target.Dependency] = ["COpenSSL", "zlib"]
+let testExtraDependencies: [Target.Dependency] = ["zlib"]
 #else
 let digestTargets: [Target] = []
 let digestDependencies: [Target.Dependency] = []
+let testExtraDependencies: [Target.Dependency] = []
 #endif
 
 let package = Package(
@@ -19,7 +22,7 @@ let package = Package(
             name: "BundleStorageSchemaPolicy",
             path: "ios",
             exclude: [
-                "ReactNativeBundleUpdate.swift", "BundleDiffReconstruction.swift", "BundleVerificationRun.swift",
+                "ReactNativeBundleUpdate.swift", "BundleDiffReconstruction.swift", "BundleBsPatch.swift", "BundleVerificationRun.swift",
                 "BundleDiffZipExtractor.h", "BundleDiffZipExtractor.mm", "tests",
             ],
             sources: ["BundleStorageSchemaPolicy.swift"]
@@ -32,11 +35,12 @@ let package = Package(
                 "ReactNativeBundleUpdate.swift", "BundleStorageSchemaPolicy.swift",
                 "BundleDiffZipExtractor.h", "BundleDiffZipExtractor.mm", "tests",
             ],
-            sources: ["BundleDiffReconstruction.swift", "BundleVerificationRun.swift"]
+            sources: ["BundleBsPatch.swift", "BundleDiffReconstruction.swift", "BundleVerificationRun.swift"],
+            linkerSettings: [.linkedLibrary("z")]
         ),
         .testTarget(
             name: "BundleStorageSchemaPolicyTests",
-            dependencies: ["BundleStorageSchemaPolicy", "BundleDiffReconstruction"],
+            dependencies: ["BundleStorageSchemaPolicy", "BundleDiffReconstruction"] + testExtraDependencies,
             path: "tests/swift"
         ),
     ] + digestTargets

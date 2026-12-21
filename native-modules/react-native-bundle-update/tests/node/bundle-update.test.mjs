@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
-import { deflateRawSync } from 'node:zlib';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -31,11 +31,15 @@ import {
   sign,
 } from 'openpgp';
 import {
+  applyBsdiffZ1Patch,
+  applyBsdiffZ1PatchToFile,
+  BsPatchError,
   BundleUpdateNode,
   BundleUpdateNodeError,
   DIFF_DOWNLOAD_DIR_NAME,
   DIFF_STAGING_DIR_NAME,
   downloadNodeFile,
+  PATCH_ALGORITHM_BSDIFF_ZLIB_1,
 } from '@onekeyfe/react-native-bundle-update/node';
 
 const appVersion = '6.8.0';
@@ -147,6 +151,7 @@ async function fixture(
   });
   const manifest = JSON.stringify({
     schemaVersion: 1,
+    patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
     appType: 'electron',
     appVersion,
     baseAppVersion: appVersion,
@@ -158,6 +163,7 @@ async function fixture(
       'assets/metadata.json': hash('sha512', nestedMetadata),
     },
     reusedFiles: { 'assets/reused.txt': hash('sha512', asset) },
+    patchedFiles: {},
     deletedFiles: [],
   });
 
@@ -2101,5 +2107,1043 @@ test('verifyExtractedBundle re-verifies a reconstructed diff bundle after restar
   await assert.rejects(
     f.makeClient().verifyExtractedBundle(appVersion, bundleVersion),
     hasCode('INTEGRITY_FAILED', 'verifyPackage')
+  );
+});
+
+function encodeUInt64LE(value) {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(BigInt(value), 0);
+  return b;
+}
+
+function encodeSignMag64LE(value) {
+  const big = BigInt(value);
+  const mag = big < 0n ? -big : big;
+  const raw = big < 0n ? mag | (1n << 63n) : mag;
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(raw, 0);
+  return b;
+}
+
+function buildTestBsdiffZ1({
+  triples,
+  diffBytes,
+  extraBytes,
+  newSize,
+  ctrlSuffix = Buffer.alloc(0),
+  diffSuffix = Buffer.alloc(0),
+  extraSuffix = Buffer.alloc(0),
+}) {
+  const ctrlRaw = Buffer.concat(
+    triples.flatMap(([a, c, s]) => [
+      encodeSignMag64LE(a),
+      encodeSignMag64LE(c),
+      encodeSignMag64LE(s),
+    ])
+  );
+  const ctrlComp = Buffer.concat([deflateSync(ctrlRaw, { level: 9 }), ctrlSuffix]);
+  const diffComp = Buffer.concat([deflateSync(diffBytes, { level: 9 }), diffSuffix]);
+  const extraComp = Buffer.concat([deflateSync(extraBytes, { level: 9 }), extraSuffix]);
+  return Buffer.concat([
+    Buffer.from('BSDIFFZ1', 'ascii'),
+    encodeUInt64LE(ctrlComp.length),
+    encodeUInt64LE(diffComp.length),
+    encodeUInt64LE(newSize),
+    ctrlComp,
+    diffComp,
+    extraComp,
+  ]);
+}
+
+test('BSDIFFZ1 decoder streams files, enforces header newSize upfront, and rejects trailing bytes or second zlib frames', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bspatch-node-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const oldBytes = Buffer.alloc(140_000);
+  for (let i = 0; i < oldBytes.length; i += 1) {
+    oldBytes[i] = (i * 31 + 7) & 0xff;
+  }
+  const prefixDiff = Buffer.alloc(70_000);
+  for (let i = 0; i < prefixDiff.length; i += 1) {
+    prefixDiff[i] = i % 5 === 0 ? 3 : 0;
+  }
+  const extraBytes = Buffer.from('--NODE-STREAM-INSERT--', 'utf8');
+  const suffixStart = 20_000;
+  const suffixLen = 65_000;
+  const suffixDiff = Buffer.alloc(suffixLen);
+  for (let i = 0; i < suffixLen; i += 1) {
+    suffixDiff[i] = i % 7 === 0 ? 1 : 0;
+  }
+
+  const expectedNew = Buffer.alloc(prefixDiff.length + extraBytes.length + suffixLen);
+  for (let i = 0; i < prefixDiff.length; i += 1) {
+    expectedNew[i] = (oldBytes[i] + prefixDiff[i]) & 0xff;
+  }
+  extraBytes.copy(expectedNew, prefixDiff.length);
+  for (let i = 0; i < suffixLen; i += 1) {
+    expectedNew[prefixDiff.length + extraBytes.length + i] =
+      (oldBytes[suffixStart + i] + suffixDiff[i]) & 0xff;
+  }
+
+  const validPatch = buildTestBsdiffZ1({
+    triples: [
+      [prefixDiff.length, extraBytes.length, suffixStart - prefixDiff.length],
+      [suffixLen, 0, 0],
+    ],
+    diffBytes: Buffer.concat([prefixDiff, suffixDiff]),
+    extraBytes,
+    newSize: expectedNew.length,
+  });
+
+  // 1. In-memory and streaming file-to-file roundtrip
+  assert.deepEqual(
+    applyBsdiffZ1Patch(oldBytes, validPatch, { expectedNewSize: expectedNew.length }),
+    expectedNew
+  );
+  const oldPath = join(dir, 'old.bin');
+  const patchPath = join(dir, 'patch.bsdiff');
+  const outPath = join(dir, 'out.bin');
+  writeFileSync(oldPath, oldBytes);
+  writeFileSync(patchPath, validPatch);
+  const written = await applyBsdiffZ1PatchToFile(oldPath, patchPath, outPath, {
+    expectedNewSize: expectedNew.length,
+  });
+  assert.equal(written, expectedNew.length);
+  assert.deepEqual(readFileSync(outPath), expectedNew);
+
+  // 2. Upfront header newSize mismatch fails before creating output file
+  const mismatchOut = join(dir, 'mismatch.bin');
+  await assert.rejects(
+    applyBsdiffZ1PatchToFile(oldPath, patchPath, mismatchOut, {
+      expectedNewSize: expectedNew.length + 1,
+    }),
+    (err) => err instanceof BsPatchError && err.kind === 'corrupt'
+  );
+  assert.equal(existsSync(mismatchOut), false);
+
+  // 3. Reject trailing garbage and concatenated second zlib frame on ctrl, diff, and extra
+  const junk = Buffer.from('garbage');
+  const secondFrame = deflateSync(Buffer.from('second-frame'));
+  const tamperedCases = [
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, ctrlSuffix: junk }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, ctrlSuffix: secondFrame }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, diffSuffix: junk }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, diffSuffix: secondFrame }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, extraSuffix: junk }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, extraSuffix: secondFrame }),
+  ];
+  for (let i = 0; i < tamperedCases.length; i += 1) {
+    assert.throws(
+      () => applyBsdiffZ1Patch(Buffer.from([42]), tamperedCases[i]),
+      (err) => err instanceof BsPatchError && err.kind === 'corrupt',
+      `in-memory tampered case ${i}`
+    );
+    const badPatchFile = join(dir, `bad-${i}.bsdiff`);
+    const badOutFile = join(dir, `bad-out-${i}.bin`);
+    writeFileSync(badPatchFile, tamperedCases[i]);
+    await assert.rejects(
+      applyBsdiffZ1PatchToFile(oldPath, badPatchFile, badOutFile),
+      (err) => err instanceof BsPatchError && err.kind === 'corrupt',
+      `file tampered case ${i}`
+    );
+  }
+
+  // 4. Zlib bomb exceeds newSize limit -> security error
+  const bombPatch = buildTestBsdiffZ1({
+    triples: [[1, 0, 0]],
+    diffBytes: Buffer.alloc(2048),
+    extraBytes: Buffer.alloc(0),
+    newSize: 1,
+  });
+  assert.throws(
+    () => applyBsdiffZ1Patch(Buffer.from([42]), bombPatch),
+    (err) => err instanceof BsPatchError && err.kind === 'security'
+  );
+
+  // 5. Empty target (newSize === 0) and empty source (oldSize === 0) roundtrips
+  const emptyTargetPatch = buildTestBsdiffZ1({
+    triples: [],
+    diffBytes: Buffer.alloc(0),
+    extraBytes: Buffer.alloc(0),
+    newSize: 0,
+  });
+  assert.deepEqual(
+    applyBsdiffZ1Patch(oldBytes, emptyTargetPatch, { expectedNewSize: 0 }),
+    Buffer.alloc(0)
+  );
+  const emptyPatchPath = join(dir, 'empty-target.bsdiff');
+  const emptyOutPath = join(dir, 'empty-target.bin');
+  writeFileSync(emptyPatchPath, emptyTargetPatch);
+  assert.equal(
+    await applyBsdiffZ1PatchToFile(oldPath, emptyPatchPath, emptyOutPath, {
+      expectedNewSize: 0,
+    }),
+    0
+  );
+  assert.equal(readFileSync(emptyOutPath).length, 0);
+
+  const emptyTargetBomb = buildTestBsdiffZ1({
+    triples: [],
+    diffBytes: Buffer.from([1]),
+    extraBytes: Buffer.alloc(0),
+    newSize: 0,
+  });
+  assert.throws(
+    () => applyBsdiffZ1Patch(oldBytes, emptyTargetBomb, { expectedNewSize: 0 }),
+    (err) => err instanceof BsPatchError && err.kind === 'security'
+  );
+
+  // 6. Regression: corrupt diff or extra stream emitted asynchronously before iterator.next()
+  // must reject cleanly with BsPatchError('corrupt') without uncaughtException and clean up destination.
+  const buildCorruptStreamPatch = (corruptStream) => {
+    const triples = corruptStream === 'diff' ? [[0, 10, 0]] : [[10, 0, 0]];
+    const ctrlRaw = Buffer.alloc(24);
+    ctrlRaw.writeBigUInt64LE(BigInt(triples[0][0]), 0);
+    ctrlRaw.writeBigUInt64LE(BigInt(triples[0][1]), 8);
+    ctrlRaw.writeBigUInt64LE(BigInt(triples[0][2]), 16);
+    const ctrlComp = deflateSync(ctrlRaw);
+    const corruptBytes = Buffer.from([0xff, 0xfe, 0xfd, 0xfc, 0x00, 0x01, 0x02, 0x03]);
+    const diffComp =
+      corruptStream === 'diff' ? corruptBytes : deflateSync(Buffer.alloc(10));
+    const extraComp =
+      corruptStream === 'extra' ? corruptBytes : deflateSync(Buffer.alloc(10));
+    const header = Buffer.alloc(32);
+    header.write('BSDIFFZ1', 0, 8, 'ascii');
+    header.writeBigUInt64LE(BigInt(ctrlComp.length), 8);
+    header.writeBigUInt64LE(BigInt(diffComp.length), 16);
+    header.writeBigUInt64LE(10n, 24);
+    return Buffer.concat([header, ctrlComp, diffComp, extraComp]);
+  };
+
+  let uncaught = null;
+  const onUncaught = (err) => {
+    uncaught = err;
+  };
+  process.on('uncaughtException', onUncaught);
+  try {
+    for (const which of ['diff', 'extra']) {
+      const corruptPatchPath = join(dir, `corrupt-${which}.bsdiff`);
+      const corruptOutPath = join(dir, `corrupt-${which}.out`);
+      writeFileSync(corruptPatchPath, buildCorruptStreamPatch(which));
+      await assert.rejects(
+        () =>
+          applyBsdiffZ1PatchToFile(oldPath, corruptPatchPath, corruptOutPath, {
+            expectedNewSize: 10,
+          }),
+        (err) => err instanceof BsPatchError && err.kind === 'corrupt'
+      );
+      assert.equal(existsSync(corruptOutPath), false);
+    }
+    // Give event loop a turn to ensure no delayed unhandled error fires
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(uncaught, null);
+  } finally {
+    process.removeListener('uncaughtException', onUncaught);
+  }
+});
+
+test('BundleUpdateNode reconstructs BSDIFFZ1 patchedFiles and cleans .patches before verification', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-bsdiff-e2e-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const builtInBuildDir = join(root, 'built-in', 'build');
+  const bundleDir = join(root, 'onekey-bundle', outputName);
+
+  const oldChunk = Buffer.from('console.log("hello world from v1");\n'.repeat(200), 'utf8');
+  const newChunk = Buffer.from(
+    'console.log("hello world from v2!");\n'.repeat(200) + '// patched\n',
+    'utf8'
+  );
+  const diffBytes = Buffer.alloc(oldChunk.length);
+  for (let i = 0; i < oldChunk.length; i += 1) {
+    diffBytes[i] = (newChunk[i] - oldChunk[i]) & 0xff;
+  }
+  const extraBytes = newChunk.subarray(oldChunk.length);
+  const patchBytes = buildTestBsdiffZ1({
+    triples: [[oldChunk.length, extraBytes.length, 0]],
+    diffBytes,
+    extraBytes,
+    newSize: newChunk.length,
+  });
+
+  const reusedAsset = Buffer.from('unchanged-static-asset', 'utf8');
+  const html = Buffer.from('<html>v2</html>', 'utf8');
+
+  mkdirSync(join(builtInBuildDir, 'static'), { recursive: true });
+  writeFileSync(join(builtInBuildDir, 'app.oldhash.js'), oldChunk);
+  writeFileSync(join(builtInBuildDir, 'static/icon.png'), reusedAsset);
+
+  const metadata = JSON.stringify({
+    'index.html': hash('sha512', html),
+    'app.newhash.js': hash('sha512', newChunk),
+    'static/icon.png': hash('sha512', reusedAsset),
+  });
+  const manifest = JSON.stringify({
+    schemaVersion: 1,
+    patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion: bundleVersion,
+    hashAlgorithm: 'sha512',
+    targetMetadataSha256: hash('sha256', metadata),
+    changedFiles: { 'index.html': hash('sha512', html) },
+    reusedFiles: { 'static/icon.png': hash('sha512', reusedAsset) },
+    patchedFiles: {
+      'app.newhash.js': {
+        hash: hash('sha512', newChunk),
+        basePath: 'app.oldhash.js',
+        baseSha256: hash('sha256', oldChunk),
+        baseSize: oldChunk.length,
+        patchPath: '.patches/p0000.bsdiff',
+        patchSha256: hash('sha256', patchBytes),
+        patchSize: patchBytes.length,
+        targetSize: newChunk.length,
+      },
+    },
+    deletedFiles: ['app.oldhash.js'],
+  });
+
+  const fullArchive = zip({
+    'metadata.json': metadata,
+    'build/index.html': html,
+    'build/app.newhash.js': newChunk,
+    'build/static/icon.png': reusedAsset,
+  });
+  const diffArchive = zip({
+    'diff-manifest.json': manifest,
+    'metadata.json': metadata,
+    'build/index.html': html,
+    '.patches/p0000.bsdiff': patchBytes,
+  });
+
+  const { publicKey } = await keys;
+  const testLogger = { info() {}, warn() {}, error() {} };
+  let installed;
+  let fallbacks = [];
+  const client = new BundleUpdateNode({
+    userDataDir: () => root,
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => builtInBuildDir,
+    publicKey,
+    logger: testLogger,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => installed,
+      getFallbackUpdateBundleData: () => fallbacks,
+      setUpdateBundleData: (d) => { installed = d; },
+      setFallbackUpdateBundleData: (d) => { fallbacks = d; },
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => { installed = undefined; },
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === downloadUrl ? fullArchive : diffArchive),
+      }),
+  });
+
+  const params = {
+    latestVersion: appVersion,
+    bundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullArchive),
+    fileSize: fullArchive.length,
+    signature: await signDigest('metadata.json', metadata, bundleVersion),
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffArchive),
+    diffFileSize: diffArchive.length,
+    diffSignature: await signDigest('diff-manifest.json', manifest, bundleVersion),
+  };
+
+  const dl = await client.downloadBundle(params);
+  await client.verifyBundleASC(dl);
+  assert.equal(existsSync(join(bundleDir, '.patches')), false);
+  assert.deepEqual(readFileSync(join(bundleDir, 'build/app.newhash.js')), newChunk);
+  assert.deepEqual(readFileSync(join(bundleDir, 'build/static/icon.png')), reusedAsset);
+
+  // Corrupt patch triggers automatic full-bundle fallback
+  const badPatch = Buffer.concat([patchBytes, Buffer.from('tail')]);
+  const badManifest = JSON.stringify({
+    ...JSON.parse(manifest),
+    patchedFiles: {
+      'app.newhash.js': {
+        ...JSON.parse(manifest).patchedFiles['app.newhash.js'],
+        patchSha256: hash('sha256', badPatch),
+        patchSize: badPatch.length,
+      },
+    },
+  });
+  const badDiffArchive = zip({
+    'diff-manifest.json': badManifest,
+    'metadata.json': metadata,
+    'build/index.html': html,
+    '.patches/p0000.bsdiff': badPatch,
+  });
+  const calls = [];
+  const fallbackRoot = mkdtempSync(join(tmpdir(), 'bundle-bsdiff-fb-'));
+  t.after(() => rmSync(fallbackRoot, { recursive: true, force: true }));
+  const fallbackClient = new BundleUpdateNode({
+    userDataDir: () => fallbackRoot,
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => builtInBuildDir,
+    publicKey,
+    logger: testLogger,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) => {
+          calls.push(url);
+          return fixtureResponse(url, 200, url === downloadUrl ? fullArchive : badDiffArchive);
+        },
+      }),
+  });
+  const fbParams = {
+    ...params,
+    diffSha256: hash('sha256', badDiffArchive),
+    diffFileSize: badDiffArchive.length,
+    diffSignature: await signDigest('diff-manifest.json', badManifest, bundleVersion),
+  };
+  const fbDl = await fallbackClient.downloadBundle(fbParams);
+  await fallbackClient.verifyBundleASC(fbDl);
+  assert.deepEqual([...new Set(calls)], [diffDownloadUrl, downloadUrl]);
+  assert.deepEqual(
+    readFileSync(join(fallbackRoot, 'onekey-bundle', outputName, 'build/app.newhash.js')),
+    newChunk
+  );
+
+  // Signed full bundle containing build/metadata.json must NOT be rejected as an archive-root control file
+  const buildMetadataRoot = mkdtempSync(join(tmpdir(), 'bundle-build-meta-'));
+  t.after(() => rmSync(buildMetadataRoot, { recursive: true, force: true }));
+  const nestedPayloadMeta = JSON.stringify({ app: 'payload-metadata' });
+  const rootMetaWithBuildMeta = JSON.stringify({
+    'index.html': hash('sha512', html),
+    'metadata.json': hash('sha512', nestedPayloadMeta),
+  });
+  const fullWithBuildMeta = zip({
+    'metadata.json': rootMetaWithBuildMeta,
+    'build/index.html': html,
+    'build/metadata.json': nestedPayloadMeta,
+  });
+  const buildMetaClient = new BundleUpdateNode({
+    userDataDir: () => buildMetadataRoot,
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => builtInBuildDir,
+    publicKey,
+    logger: testLogger,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) => fixtureResponse(url, 200, fullWithBuildMeta),
+      }),
+  });
+  const buildMetaDl = await buildMetaClient.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullWithBuildMeta),
+    fileSize: fullWithBuildMeta.length,
+    signature: await signDigest('metadata.json', rootMetaWithBuildMeta, bundleVersion),
+  });
+  await buildMetaClient.verifyBundleASC(buildMetaDl);
+  assert.equal(
+    readFileSync(join(buildMetadataRoot, 'onekey-bundle', outputName, 'build/metadata.json'), 'utf8'),
+    nestedPayloadMeta
+  );
+});
+
+test('applyBsdiffZ1PatchToFile loops on partial fs.writeSync and fails cleanly on zero-progress write', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bspatch-partial-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const oldBytes = Buffer.from('0123456789abcdef'.repeat(40), 'utf8');
+  const newBytes = Buffer.from('0123456789ABCDEF'.repeat(40) + '--EXTRA-TAIL--', 'utf8');
+  const diffBytes = Buffer.alloc(oldBytes.length);
+  for (let i = 0; i < oldBytes.length; i += 1) {
+    diffBytes[i] = (newBytes[i] - oldBytes[i]) & 0xff;
+  }
+  const extraBytes = newBytes.subarray(oldBytes.length);
+  const patchBytes = buildTestBsdiffZ1({
+    triples: [[oldBytes.length, extraBytes.length, 0]],
+    diffBytes,
+    extraBytes,
+    newSize: newBytes.length,
+  });
+  const oldPath = join(dir, 'old.bin');
+  const patchPath = join(dir, 'p.bsdiff');
+  const outPath = join(dir, 'out.bin');
+  writeFileSync(oldPath, oldBytes);
+  writeFileSync(patchPath, patchBytes);
+
+  const origWriteSync = fs.writeSync;
+  t.after(() => {
+    fs.writeSync = origWriteSync;
+  });
+
+  // 1. Partial writes (max 7 bytes per writeSync call) must still write complete output
+  let partialCalls = 0;
+  fs.writeSync = (fd, buf, offset = 0, length = buf.length) => {
+    partialCalls += 1;
+    return origWriteSync(fd, buf, offset, Math.min(7, length));
+  };
+  const written = await applyBsdiffZ1PatchToFile(oldPath, patchPath, outPath, {
+    expectedNewSize: newBytes.length,
+  });
+  assert.equal(written, newBytes.length);
+  assert.ok(partialCalls > 20);
+  assert.deepEqual(readFileSync(outPath), newBytes);
+
+  // 2. Zero-progress writeSync throws BsPatchError('corrupt') and cleans up output file
+  const failOutPath = join(dir, 'fail-out.bin');
+  fs.writeSync = () => 0;
+  await assert.rejects(
+    () =>
+      applyBsdiffZ1PatchToFile(oldPath, patchPath, failOutPath, {
+        expectedNewSize: newBytes.length,
+      }),
+    (err) => err instanceof BsPatchError && err.kind === 'corrupt'
+  );
+  assert.equal(existsSync(failOutPath), false);
+});
+
+test('Electron diff verifyBundleASC emits structured [ota-diff-perf] telemetry on success and fallback without leaking paths or hashes', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-diff-perf-telemetry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { publicKey } = await keys;
+  const baseBundleVersion = '30382001';
+  const targetBundleVersion = '30382002';
+  const builtInDir = join(root, 'builtin-build');
+  mkdirSync(builtInDir, { recursive: true });
+  const reusedPayload = Buffer.from('reused-desktop-asset-content-v1'.repeat(32), 'utf8');
+  const oldChunk = Buffer.from('desktop-main-chunk-old-'.repeat(64), 'utf8');
+  const newChunk = Buffer.from('desktop-main-chunk-new-'.repeat(64) + '-tail', 'utf8');
+  const changedPayload = Buffer.from('console.log("changed-v2");', 'utf8');
+  writeFileSync(join(builtInDir, 'asset.js'), reusedPayload);
+  writeFileSync(join(builtInDir, 'main.bundle.js'), oldChunk);
+
+  const diffBytes = Buffer.alloc(oldChunk.length);
+  for (let i = 0; i < oldChunk.length; i += 1) {
+    diffBytes[i] = (newChunk[i] - oldChunk[i]) & 0xff;
+  }
+  const extraBytes = newChunk.subarray(oldChunk.length);
+  const patchBytes = buildTestBsdiffZ1({
+    triples: [[oldChunk.length, extraBytes.length, 0]],
+    diffBytes,
+    extraBytes,
+    newSize: newChunk.length,
+  });
+
+  const targetMetaObj = {
+    'asset.js': hash('sha512', reusedPayload),
+    'main.bundle.js': hash('sha512', newChunk),
+    'changed.js': hash('sha512', changedPayload),
+  };
+  const targetMetaStr = JSON.stringify(targetMetaObj);
+  const diffManifestObj = {
+    schemaVersion: 1,
+    patchAlgorithm: 'bsdiff-zlib-1',
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion,
+    targetMetadataSha256: hash('sha256', Buffer.from(targetMetaStr, 'utf8')),
+    hashAlgorithm: 'sha512',
+    changedFiles: { 'changed.js': targetMetaObj['changed.js'] },
+    reusedFiles: { 'asset.js': targetMetaObj['asset.js'] },
+    patchedFiles: {
+      'main.bundle.js': {
+        hash: targetMetaObj['main.bundle.js'],
+        basePath: 'main.bundle.js',
+        baseSha256: hash('sha256', oldChunk),
+        baseSize: oldChunk.length,
+        patchPath: '.patches/p0000.bsdiff',
+        patchSha256: hash('sha256', patchBytes),
+        patchSize: patchBytes.length,
+        targetSize: newChunk.length,
+      },
+    },
+    deletedFiles: [],
+  };
+  const diffManifestStr = JSON.stringify(diffManifestObj);
+  const diffZip = zip({
+    'metadata.json': targetMetaStr,
+    'diff-manifest.json': diffManifestStr,
+    'build/changed.js': changedPayload,
+    '.patches/p0000.bsdiff': patchBytes,
+  });
+  const fullZip = zip({
+    'metadata.json': targetMetaStr,
+    'build/asset.js': reusedPayload,
+    'build/main.bundle.js': newChunk,
+    'build/changed.js': changedPayload,
+  });
+
+  const infoLogs = [];
+  const logger = {
+    info: (...args) => infoLogs.push(args.map(String).join(' ')),
+    warn: () => {},
+    error: () => {},
+  };
+  const metaSig = await signDigest('metadata.json', targetMetaStr, targetBundleVersion);
+  const diffSig = await signDigest('diff-manifest.json', diffManifestStr, targetBundleVersion);
+
+  const client = new BundleUpdateNode({
+    userDataDir: () => join(root, 'userData-ok'),
+    appVersion: () => appVersion,
+    buildNumber: () => baseBundleVersion,
+    publicKey,
+    builtInBuildDir: () => builtInDir,
+    logger,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+      }),
+  });
+
+  const dl = await client.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await client.verifyBundleASC(dl);
+
+  const perfLines = infoLogs.filter((line) => line.startsWith('[ota-diff-perf] '));
+  assert.equal(perfLines.length, 1);
+  const perfLine = perfLines[0];
+  assert.equal(perfLine.includes(root), false, 'perf log must not contain filesystem path');
+  assert.equal(perfLine.includes(targetMetaObj['asset.js']), false, 'perf log must not contain sha512 hash');
+  assert.equal(perfLine.includes(hash('sha256', oldChunk)), false, 'perf log must not contain sha256 hash');
+  const perf = JSON.parse(perfLine.slice('[ota-diff-perf] '.length));
+  assert.equal(perf.platform, 'electron');
+  assert.equal(perf.outcome, 'success');
+  assert.equal(perf.fallback, false);
+  assert.equal(perf.errorCode, 'none');
+  assert.equal(perf.workers, 1);
+  assert.ok(perf.totalMs >= 0);
+  assert.equal(perf.counts.changed, 1);
+  assert.equal(perf.counts.reused, 1);
+  assert.equal(perf.counts.patched, 1);
+  assert.equal(perf.counts.reuseHitBuiltin, 1);
+  assert.equal(perf.counts.patchBaseHitBuiltin, 1);
+  assert.ok(perf.counts.digestCalls >= 4);
+  assert.ok(perf.resources.cpuUserMs >= 0);
+  assert.ok(perf.resources.rssEndKb > 0);
+
+  // Fallback path: empty builtInDir causes diff reuse miss -> falls back to full bundle and logs fallback=true
+  const emptyBuiltinDir = join(root, 'empty-builtin');
+  mkdirSync(emptyBuiltinDir, { recursive: true });
+  const fallbackLogs = [];
+  const fallbackClient = new BundleUpdateNode({
+    userDataDir: () => join(root, 'userData-fallback'),
+    appVersion: () => appVersion,
+    buildNumber: () => baseBundleVersion,
+    publicKey,
+    builtInBuildDir: () => emptyBuiltinDir,
+    logger: {
+      info: (...args) => fallbackLogs.push(args.map(String).join(' ')),
+      warn: () => {},
+      error: () => {},
+    },
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+      }),
+  });
+  const dlFallback = await fallbackClient.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await fallbackClient.verifyBundleASC(dlFallback);
+
+  const fallbackPerfLines = fallbackLogs.filter((line) => line.startsWith('[ota-diff-perf] '));
+  assert.equal(fallbackPerfLines.length, 1);
+  const fallbackPerf = JSON.parse(fallbackPerfLines[0].slice('[ota-diff-perf] '.length));
+  assert.equal(fallbackPerf.platform, 'electron');
+  assert.equal(fallbackPerf.outcome, 'fallback');
+  assert.equal(fallbackPerf.fallback, true);
+  assert.equal(fallbackPerf.errorCode, 'package_missing');
+  assert.equal(fallbackPerfLines[0].includes(root), false);
+});
+
+test('Desktop diff case-sensitivity probe uses updater-owned file (not archive METADATA.JSON) and fails closed when probe is inconclusive', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-diff-case-probe-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { publicKey } = await keys;
+  const baseBundleVersion = '30382010';
+  const targetBundleVersion = '30382011';
+  const payloadLower = Buffer.from('lower-case-asset-v1', 'utf8');
+  const payloadUpper = Buffer.from('UPPER-CASE-ASSET-V1', 'utf8');
+  const targetMetaObj = {
+    'asset.js': hash('sha512', payloadLower),
+    'ASSET.js': hash('sha512', payloadUpper),
+  };
+  const targetMetaStr = JSON.stringify(targetMetaObj);
+  const diffManifestObj = {
+    schemaVersion: 1,
+    patchAlgorithm: 'bsdiff-zlib-1',
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion,
+    targetMetadataSha256: hash('sha256', Buffer.from(targetMetaStr, 'utf8')),
+    hashAlgorithm: 'sha512',
+    changedFiles: {
+      'asset.js': targetMetaObj['asset.js'],
+      'ASSET.js': targetMetaObj['ASSET.js'],
+    },
+    reusedFiles: {},
+    patchedFiles: {},
+    deletedFiles: [],
+  };
+  const diffManifestStr = JSON.stringify(diffManifestObj);
+  // Include an extra METADATA.JSON entry to verify the probe never relies on archive-controlled filenames.
+  const diffZip = zip({
+    'metadata.json': targetMetaStr,
+    'METADATA.JSON': targetMetaStr,
+    'diff-manifest.json': diffManifestStr,
+    'build/asset.js': payloadLower,
+    'build/ASSET.js': payloadUpper,
+  });
+  const fullZip = zip({
+    'metadata.json': targetMetaStr,
+    'build/asset.js': payloadLower,
+    'build/ASSET.js': payloadUpper,
+  });
+
+  const metaSig = await signDigest('metadata.json', targetMetaStr, targetBundleVersion);
+  const diffSig = await signDigest('diff-manifest.json', diffManifestStr, targetBundleVersion);
+
+  const makeClient = (subDir) =>
+    new BundleUpdateNode({
+      userDataDir: () => join(root, subDir),
+      appVersion: () => appVersion,
+      buildNumber: () => baseBundleVersion,
+      publicKey,
+      restart: () => {},
+      store: {
+        getUpdateBundleData: () => undefined,
+        getFallbackUpdateBundleData: () => [],
+        setUpdateBundleData: () => {},
+        setFallbackUpdateBundleData: () => {},
+        setNativeBuildNumber: () => {},
+        setNativeVersion: () => {},
+        clearUpdateBundleData: () => {},
+      },
+      download: (request) =>
+        downloadNodeFile({
+          ...request,
+          transport: async (url) =>
+            fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+        }),
+    });
+
+  // Detect host FS case sensitivity independently with our own temp probe.
+  const hostProbeLower = join(root, 'host-case-probe-a');
+  writeFileSync(hostProbeLower, '1');
+  const hostIsCaseInsensitive = existsSync(join(root, 'host-case-probe-A'));
+
+  const client1 = makeClient('ud-normal');
+  const dl1 = await client1.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  if (hostIsCaseInsensitive) {
+    await assert.rejects(
+      () => client1.verifyBundleASC(dl1),
+      hasCode('SECURITY_REJECTED', 'verifyASC')
+    );
+  } else {
+    await client1.verifyBundleASC(dl1);
+    assert.deepEqual(
+      readFileSync(join(root, 'ud-normal', 'onekey-bundle', `${appVersion}-${targetBundleVersion}`, 'build/asset.js')),
+      payloadLower
+    );
+    assert.deepEqual(
+      readFileSync(join(root, 'ud-normal', 'onekey-bundle', `${appVersion}-${targetBundleVersion}`, 'build/ASSET.js')),
+      payloadUpper
+    );
+  }
+
+  // When the updater-owned probe cannot be created (inconclusive), case folding must stay enabled fail-safe.
+  const origOpenSync = fs.openSync;
+  t.after(() => {
+    fs.openSync = origOpenSync;
+  });
+  let probeAttempted = false;
+  fs.openSync = (filePath, flags, mode) => {
+    if (typeof filePath === 'string' && basename(filePath).startsWith('.ota-case-probe-')) {
+      probeAttempted = true;
+      const err = new Error('EACCES: probe blocked');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return origOpenSync(filePath, flags, mode);
+  };
+
+  const client2 = makeClient('ud-inconclusive');
+  const dl2 = await client2.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await assert.rejects(
+    () => client2.verifyBundleASC(dl2),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+  assert.equal(probeAttempted, true);
+});
+
+test('desktop diff rejects file/directory prefix collision when a-b sorts between a and a/c', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-update-prefix-trap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { publicKey } = await keys;
+  const targetBundleVersion = '20260402';
+  const payloadA = Buffer.from('file-a');
+  const payloadAB = Buffer.from('file-a-b');
+  const payloadAC = Buffer.from('file-a-c');
+  const targetMetaObj = {
+    a: hash('sha512', payloadA),
+    'a-b': hash('sha512', payloadAB),
+    'a/c': hash('sha512', payloadAC),
+  };
+  const targetMetaStr = JSON.stringify(targetMetaObj);
+  const diffManifestObj = {
+    schemaVersion: 1,
+    patchAlgorithm: 'bsdiff-zlib-1',
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion,
+    targetMetadataSha256: hash('sha256', Buffer.from(targetMetaStr, 'utf8')),
+    hashAlgorithm: 'sha512',
+    changedFiles: {
+      a: targetMetaObj.a,
+      'a-b': targetMetaObj['a-b'],
+    },
+    reusedFiles: {
+      'a/c': targetMetaObj['a/c'],
+    },
+    patchedFiles: {},
+    deletedFiles: [],
+  };
+  const diffManifestStr = JSON.stringify(diffManifestObj);
+  const diffZip = zip({
+    'metadata.json': targetMetaStr,
+    'diff-manifest.json': diffManifestStr,
+    'build/a': payloadA,
+    'build/a-b': payloadAB,
+  });
+  const fullZip = zip({
+    'metadata.json': targetMetaStr,
+    'build/a': payloadA,
+  });
+  const metaSig = await signDigest('metadata.json', targetMetaStr, targetBundleVersion);
+  const diffSig = await signDigest('diff-manifest.json', diffManifestStr, targetBundleVersion);
+
+  const client = new BundleUpdateNode({
+    userDataDir: () => join(root, 'ud'),
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    publicKey,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+      }),
+  });
+
+  const dl = await client.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await assert.rejects(
+    () => client.verifyBundleASC(dl),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+});
+
+test('desktop diff rejects NFC vs NFD Unicode filename and directory collisions', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-update-nfc-nfd-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { publicKey } = await keys;
+  const targetBundleVersion = '20260403';
+  const payloadFile = Buffer.from('cafe-file');
+  const payloadChild = Buffer.from('cafe-icon');
+  const nfcPath = 'assets/caf\u00E9';
+  const nfdChildPath = 'assets/cafe\u0301/icon.png';
+  const targetMetaObj = {
+    [nfcPath]: hash('sha512', payloadFile),
+    [nfdChildPath]: hash('sha512', payloadChild),
+  };
+  const targetMetaStr = JSON.stringify(targetMetaObj);
+  const diffManifestObj = {
+    schemaVersion: 1,
+    patchAlgorithm: 'bsdiff-zlib-1',
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion,
+    targetMetadataSha256: hash('sha256', Buffer.from(targetMetaStr, 'utf8')),
+    hashAlgorithm: 'sha512',
+    changedFiles: {
+      [nfcPath]: targetMetaObj[nfcPath],
+    },
+    reusedFiles: {
+      [nfdChildPath]: targetMetaObj[nfdChildPath],
+    },
+    patchedFiles: {},
+    deletedFiles: [],
+  };
+  const diffManifestStr = JSON.stringify(diffManifestObj);
+  const diffZip = zip({
+    'metadata.json': targetMetaStr,
+    'diff-manifest.json': diffManifestStr,
+    [`build/${nfcPath}`]: payloadFile,
+  });
+  const fullZip = zip({
+    'metadata.json': targetMetaStr,
+    [`build/${nfcPath}`]: payloadFile,
+  });
+  const metaSig = await signDigest('metadata.json', targetMetaStr, targetBundleVersion);
+  const diffSig = await signDigest('diff-manifest.json', diffManifestStr, targetBundleVersion);
+
+  const client = new BundleUpdateNode({
+    userDataDir: () => join(root, 'ud'),
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    publicKey,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === diffDownloadUrl ? diffZip : fullZip),
+      }),
+  });
+
+  const dl = await client.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: targetBundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullZip),
+    fileSize: fullZip.length,
+    signature: metaSig,
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffZip),
+    diffFileSize: diffZip.length,
+    diffSignature: diffSig,
+  });
+  await assert.rejects(
+    () => client.verifyBundleASC(dl),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
   );
 });
