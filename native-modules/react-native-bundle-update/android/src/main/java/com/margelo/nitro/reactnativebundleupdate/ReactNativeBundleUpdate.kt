@@ -2008,9 +2008,13 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             val ok = try {
                 var written = 0L
                 var exceeded = false
+                var budgetDenied = false
+                var matchedWhenDenied = false
+                val streamDigest = if (reserveBytes != null) java.security.MessageDigest.getInstance("SHA-256") else null
                 context.assets.open(assetPath).use { input ->
                     val buffer = assetCopyBuffer ?: ByteArray(65536).also { assetCopyBuffer = it }
-                    FileOutputStream(destinationFile).use { output ->
+                    var output: FileOutputStream? = FileOutputStream(destinationFile)
+                    try {
                         while (true) {
                             val count = input.read(buffer)
                             if (count <= 0) break
@@ -2021,18 +2025,49 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                             }
                             if (reserveBytes != null) {
                                 if (!reserveBytes(count.toLong())) {
-                                    throw BundleDiffReconstructionException.SecurityRejected(
-                                        "reconstructed bundle size exceeds maximum allowed",
+                                    budgetDenied = true
+                                    output?.close()
+                                    output = null
+                                    if (destinationFile.exists()) destinationFile.delete()
+                                    if (reserved > 0L) {
+                                        releaseBytes?.invoke(reserved)
+                                        reserved = 0L
+                                    }
+                                    streamDigest?.update(buffer, 0, count)
+                                    matchedWhenDenied = BundleDiffReconstruction.streamMatchesSha256(
+                                        input = input,
+                                        expectedHash = expectedHash,
+                                        expectedSize = expectedSize,
+                                        maxBytes = maxAllowedBytes,
+                                        buffer = buffer,
+                                        initialDigest = streamDigest,
+                                        initialBytes = nextWritten,
                                     )
+                                    break
                                 }
                                 reserved += count.toLong()
                             }
-                            output.write(buffer, 0, count)
+                            streamDigest?.update(buffer, 0, count)
+                            output?.write(buffer, 0, count)
                             written = nextWritten
                         }
+                    } finally {
+                        output?.close()
                     }
                 }
-                if (exceeded || (expectedSize != null && written != expectedSize)) {
+                if (budgetDenied) {
+                    if (destinationFile.exists()) destinationFile.delete()
+                    if (reserved > 0L) {
+                        releaseBytes?.invoke(reserved)
+                        reserved = 0L
+                    }
+                    if (matchedWhenDenied) {
+                        throw BundleDiffReconstructionException.SecurityRejected(
+                            "reconstructed bundle size exceeds maximum allowed",
+                        )
+                    }
+                    false
+                } else if (exceeded || (expectedSize != null && written != expectedSize)) {
                     if (destinationFile.exists()) destinationFile.delete()
                     if (reserved > 0L) {
                         releaseBytes?.invoke(reserved)

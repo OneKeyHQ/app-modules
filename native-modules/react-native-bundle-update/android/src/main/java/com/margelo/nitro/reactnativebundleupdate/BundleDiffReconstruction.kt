@@ -1033,6 +1033,30 @@ internal object BundleDiffReconstruction {
         }
     }
 
+    internal fun streamMatchesSha256(
+        input: java.io.InputStream,
+        expectedHash: String,
+        expectedSize: Long?,
+        maxBytes: Long,
+        buffer: ByteArray,
+        initialDigest: MessageDigest? = null,
+        initialBytes: Long = 0L,
+    ): Boolean {
+        val digest = initialDigest ?: MessageDigest.getInstance("SHA-256")
+        var totalBytes = initialBytes
+        if (totalBytes > maxBytes) return false
+        while (true) {
+            val count = input.read(buffer)
+            if (count <= 0) break
+            totalBytes += count.toLong()
+            if (totalBytes > maxBytes) return false
+            digest.update(buffer, 0, count)
+        }
+        if (expectedSize != null && totalBytes != expectedSize) return false
+        val actualHash = bytesToHex(digest.digest())
+        return constantTimeEqualHex(actualHash, expectedHash)
+    }
+
     fun copyMatchingZipEntryFromApks(
         apkPaths: List<String>,
         candidateEntryNames: List<String>,
@@ -1061,16 +1085,34 @@ internal object BundleDiffReconstruction {
                         val ok = try {
                             if (reserveBytes != null && entry.size > 0L) {
                                 if (!reserveBytes(entry.size)) {
-                                    throw BundleDiffReconstructionException.SecurityRejected(
-                                        "reconstructed bundle size exceeds maximum allowed",
-                                    )
+                                    // Unmatched oversized candidates must NOT abort the update;
+                                    // hash in memory (zero staging writes) and only reject on true match.
+                                    val matchedOversized = zipFile.getInputStream(entry).use { input ->
+                                        streamMatchesSha256(
+                                            input = input,
+                                            expectedHash = expectedHash,
+                                            expectedSize = expectedSize,
+                                            maxBytes = maxAllowedBytes,
+                                            buffer = buffer,
+                                        )
+                                    }
+                                    if (matchedOversized) {
+                                        throw BundleDiffReconstructionException.SecurityRejected(
+                                            "reconstructed bundle size exceeds maximum allowed",
+                                        )
+                                    }
+                                    continue
                                 }
                                 reserved = entry.size
                             }
                             var written = 0L
                             var exceeded = false
+                            var budgetDenied = false
+                            val streamDigest = if (reserveBytes != null) MessageDigest.getInstance("SHA-256") else null
+                            var matchedWhenDenied = false
                             zipFile.getInputStream(entry).use { input ->
-                                FileOutputStream(destinationFile).use { output ->
+                                var output: FileOutputStream? = FileOutputStream(destinationFile)
+                                try {
                                     while (true) {
                                         val count = input.read(buffer)
                                         if (count <= 0) break
@@ -1082,18 +1124,49 @@ internal object BundleDiffReconstruction {
                                         if (reserveBytes != null && nextWritten > reserved) {
                                             val delta = nextWritten - reserved
                                             if (!reserveBytes(delta)) {
-                                                throw BundleDiffReconstructionException.SecurityRejected(
-                                                    "reconstructed bundle size exceeds maximum allowed",
+                                                budgetDenied = true
+                                                output?.close()
+                                                output = null
+                                                if (destinationFile.exists()) destinationFile.delete()
+                                                if (reserved > 0L) {
+                                                    releaseBytes?.invoke(reserved)
+                                                    reserved = 0L
+                                                }
+                                                streamDigest?.update(buffer, 0, count)
+                                                matchedWhenDenied = streamMatchesSha256(
+                                                    input = input,
+                                                    expectedHash = expectedHash,
+                                                    expectedSize = expectedSize,
+                                                    maxBytes = maxAllowedBytes,
+                                                    buffer = buffer,
+                                                    initialDigest = streamDigest,
+                                                    initialBytes = nextWritten,
                                                 )
+                                                break
                                             }
                                             reserved += delta
                                         }
-                                        output.write(buffer, 0, count)
+                                        streamDigest?.update(buffer, 0, count)
+                                        output?.write(buffer, 0, count)
                                         written = nextWritten
                                     }
+                                } finally {
+                                    output?.close()
                                 }
                             }
-                            if (exceeded || (expectedSize != null && written != expectedSize)) {
+                            if (budgetDenied) {
+                                if (destinationFile.exists()) destinationFile.delete()
+                                if (reserved > 0L) {
+                                    releaseBytes?.invoke(reserved)
+                                    reserved = 0L
+                                }
+                                if (matchedWhenDenied) {
+                                    throw BundleDiffReconstructionException.SecurityRejected(
+                                        "reconstructed bundle size exceeds maximum allowed",
+                                    )
+                                }
+                                false
+                            } else if (exceeded || (expectedSize != null && written != expectedSize)) {
                                 if (destinationFile.exists()) destinationFile.delete()
                                 if (reserved > 0L) {
                                     releaseBytes?.invoke(reserved)

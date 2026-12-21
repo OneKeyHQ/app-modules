@@ -1277,6 +1277,66 @@ fun main() {
             "pre-write built-in reservation never writes more than maxTotalBytes (${preWriteBytesWritten.get()} <= 600)",
         )
 
+        // Regression (PRRT_kwDOQmw97c7G7N3i): oversized UNMATCHED APK candidate must NOT throw SecurityRejected
+        // or block a smaller matching candidate; oversized MATCHING APK candidate MUST throw SecurityRejected without writing.
+        val budgetApk = File(tempRoot, "budget-candidates.apk")
+        val oversizedUnmatched = ByteArray(500) { 0x55 }
+        val smallMatching = ByteArray(100) { 0x33 }
+        val smallMatchingHash = sha256Hex(smallMatching)
+        val oversizedMatching = ByteArray(500) { 0x77 }
+        val oversizedMatchingHash = sha256Hex(oversizedMatching)
+        java.util.zip.ZipOutputStream(java.io.FileOutputStream(budgetApk)).use { zos ->
+            for ((name, bytes) in listOf(
+                "res/wrong_big.bin" to oversizedUnmatched,
+                "res/good_small.bin" to smallMatching,
+                "res/match_big.bin" to oversizedMatching,
+            )) {
+                zos.putNextEntry(java.util.zip.ZipEntry(name))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+        val destSkipBig = File(tempRoot, "dest-skip-big.bin")
+        var remainingA = 200L
+        val skippedOk = BundleDiffReconstruction.copyMatchingZipEntryFromApks(
+            apkPaths = listOf(budgetApk.absolutePath),
+            candidateEntryNames = listOf("res/wrong_big.bin", "res/good_small.bin"),
+            destinationFile = destSkipBig,
+            expectedHash = smallMatchingHash,
+            sha256OfFile = ::sha256OfFile,
+            reserveBytes = { bytes ->
+                if (bytes > remainingA) false else { remainingA -= bytes; true }
+            },
+            releaseBytes = { bytes -> remainingA += bytes },
+        )
+        expect(
+            skippedOk && sha256OfFile(destSkipBig.absolutePath) == smallMatchingHash && remainingA == 100L,
+            "oversized unmatched APK candidate is skipped without SecurityRejected so smaller matching candidate succeeds",
+        )
+
+        val destRejectBigMatch = File(tempRoot, "dest-reject-big-match.bin")
+        var remainingB = 200L
+        var bigMatchRejected = false
+        try {
+            BundleDiffReconstruction.copyMatchingZipEntryFromApks(
+                apkPaths = listOf(budgetApk.absolutePath),
+                candidateEntryNames = listOf("res/match_big.bin"),
+                destinationFile = destRejectBigMatch,
+                expectedHash = oversizedMatchingHash,
+                sha256OfFile = ::sha256OfFile,
+                reserveBytes = { bytes ->
+                    if (bytes > remainingB) false else { remainingB -= bytes; true }
+                },
+                releaseBytes = { bytes -> remainingB += bytes },
+            )
+        } catch (_: BundleDiffReconstructionException.SecurityRejected) {
+            bigMatchRejected = true
+        }
+        expect(
+            bigMatchRejected && !destRejectBigMatch.exists() && remainingB == 200L,
+            "oversized matching APK candidate throws SecurityRejected without writing to staging",
+        )
+
         // =========================================================================
         // 11. Regression: Dual-worker callback exceptions caught, joined, propagated
         // =========================================================================
