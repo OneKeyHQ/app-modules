@@ -12,8 +12,21 @@ enum BundleDiffReconstructionError: Error, Equatable {
     case fallbackRequired(String)
 }
 
+struct BundlePatchedFileEntry: Equatable {
+    let hash: String
+    let basePath: String
+    let baseSha256: String
+    let baseSize: Int
+    let baseSourcePaths: [String]
+    let patchPath: String
+    let patchSha256: String
+    let patchSize: Int
+    let targetSize: Int
+}
+
 struct BundleDiffManifest: Equatable {
     let schemaVersion: Int
+    let patchAlgorithm: String
     let appType: String
     let appVersion: String
     let baseAppVersion: String
@@ -23,15 +36,20 @@ struct BundleDiffManifest: Equatable {
     let hashAlgorithm: String
     let changedFiles: [String: String]
     let reusedFiles: [String: String]
+    let reuseSources: [String: [String]]
+    let patchedFiles: [String: BundlePatchedFileEntry]
     let deletedFiles: [String]
 }
 
 enum BundleDiffReconstruction {
     static let expectedSchemaVersion = 1
+    static let expectedPatchAlgorithm = BundleBsPatch.patchAlgorithm
     static let expectedHashAlgorithm = "sha256"
     static let maxBundleEntries = 4096
     static let maxBundleUncompressedBytes: UInt64 = 512 * 1024 * 1024
     static let maxControlJsonBytes: UInt64 = 16 * 1024 * 1024
+    static let maxSourcePathHints = 16
+    static let patchesDirName = ".patches"
     static let stagingRootDirName = ".diff-staging"
     static let diffDownloadDirName = ".diff"
     static let diffZipExtension = ".diff.zip"
@@ -503,11 +521,46 @@ enum BundleDiffReconstruction {
         if relPath.isEmpty || relPath.hasPrefix("/") || relPath.contains("\\") || relPath.contains("\0") {
             return false
         }
-        if relPath == "metadata.json" || relPath == "diff-manifest.json" {
+        if relPath == "metadata.json" ||
+           relPath == "diff-manifest.json" ||
+           relPath == patchesDirName ||
+           relPath.hasPrefix("\(patchesDirName)/") {
             return false
         }
         let components = relPath.split(separator: "/", omittingEmptySubsequences: false)
         if components.isEmpty { return false }
+        for component in components {
+            if component.isEmpty || component == "." || component == ".." {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func isSafeSourceHintPath(_ relPath: String) -> Bool {
+        if relPath.isEmpty || relPath.hasPrefix("/") || relPath.contains("\\") || relPath.contains("\0") {
+            return false
+        }
+        let components = relPath.split(separator: "/", omittingEmptySubsequences: false)
+        if components.isEmpty { return false }
+        for component in components {
+            if component.isEmpty || component == "." || component == ".." {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func isSafePatchRelativePath(_ relPath: String) -> Bool {
+        guard relPath.hasPrefix("\(patchesDirName)/"),
+              !relPath.contains("\\"),
+              !relPath.contains("\0") else {
+            return false
+        }
+        let components = relPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count >= 2, components[0] == Substring(patchesDirName) else {
+            return false
+        }
         for component in components {
             if component.isEmpty || component == "." || component == ".." {
                 return false
@@ -579,6 +632,11 @@ enum BundleDiffReconstruction {
             throw BundleDiffReconstructionError.fallbackRequired("unsupported diff-manifest schemaVersion")
         }
 
+        guard let patchAlgorithm = dict["patchAlgorithm"] as? String,
+              patchAlgorithm == expectedPatchAlgorithm else {
+            throw BundleDiffReconstructionError.fallbackRequired("unsupported diff-manifest patchAlgorithm")
+        }
+
         guard let appType = dict["appType"] as? String, appType == expectedAppType else {
             throw BundleDiffReconstructionError.integrityFailed("diff-manifest appType mismatch")
         }
@@ -603,9 +661,31 @@ enum BundleDiffReconstruction {
 
         let changedFiles = try parseHashMap(dict["changedFiles"], fieldName: "changedFiles")
         let reusedFiles = try parseHashMap(dict["reusedFiles"], fieldName: "reusedFiles")
+        let patchedFiles = try parsePatchedFilesMap(dict["patchedFiles"])
 
-        for relPath in changedFiles.keys where reusedFiles[relPath] != nil {
-            throw BundleDiffReconstructionError.fallbackRequired("overlapping path in changedFiles and reusedFiles: \(relPath)")
+        for relPath in changedFiles.keys {
+            if reusedFiles[relPath] != nil || patchedFiles[relPath] != nil {
+                throw BundleDiffReconstructionError.fallbackRequired("overlapping path in changedFiles: \(relPath)")
+            }
+        }
+        for relPath in reusedFiles.keys where patchedFiles[relPath] != nil {
+            throw BundleDiffReconstructionError.fallbackRequired("overlapping path in reusedFiles and patchedFiles: \(relPath)")
+        }
+
+        var reuseSources: [String: [String]] = [:]
+        if let rawReuseSources = dict["reuseSources"] {
+            guard let sourceMap = rawReuseSources as? [String: Any] else {
+                throw BundleDiffReconstructionError.fallbackRequired("invalid reuseSources object")
+            }
+            for (relPath, rawHints) in sourceMap {
+                guard isSafeRelativeBundlePath(relPath) else {
+                    throw BundleDiffReconstructionError.securityRejected("unsafe path in reuseSources: \(relPath)")
+                }
+                guard reusedFiles[relPath] != nil else {
+                    throw BundleDiffReconstructionError.fallbackRequired("reuseSources key not in reusedFiles: \(relPath)")
+                }
+                reuseSources[relPath] = try parseSourceHints(rawHints, fieldName: "reuseSources[\(relPath)]")
+            }
         }
 
         var deletedFiles: [String] = []
@@ -623,6 +703,7 @@ enum BundleDiffReconstruction {
 
         return BundleDiffManifest(
             schemaVersion: expectedSchemaVersion,
+            patchAlgorithm: patchAlgorithm,
             appType: appType,
             appVersion: appVersion,
             baseAppVersion: baseAppVersion,
@@ -632,8 +713,91 @@ enum BundleDiffReconstruction {
             hashAlgorithm: hashAlgorithm,
             changedFiles: changedFiles,
             reusedFiles: reusedFiles,
+            reuseSources: reuseSources,
+            patchedFiles: patchedFiles,
             deletedFiles: deletedFiles
         )
+    }
+
+    private static func parseNonNegativeInt(_ raw: Any?, fieldName: String) throws -> Int {
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) != CFBooleanGetTypeID() else {
+            throw BundleDiffReconstructionError.fallbackRequired("invalid integer \(fieldName)")
+        }
+        let d = num.doubleValue
+        guard d.isFinite, d >= 0, floor(d) == d, d <= Double(Int.max) else {
+            throw BundleDiffReconstructionError.fallbackRequired("invalid integer \(fieldName)")
+        }
+        return Int(d)
+    }
+
+    private static func parseSourceHints(_ raw: Any?, fieldName: String) throws -> [String] {
+        guard let arr = raw as? [String], arr.count <= maxSourcePathHints else {
+            throw BundleDiffReconstructionError.fallbackRequired("invalid \(fieldName) array")
+        }
+        for hint in arr {
+            guard isSafeSourceHintPath(hint) else {
+                throw BundleDiffReconstructionError.securityRejected("unsafe source hint path in \(fieldName): \(hint)")
+            }
+        }
+        return arr
+    }
+
+    private static func parsePatchedFilesMap(_ rawValue: Any?) throws -> [String: BundlePatchedFileEntry] {
+        guard let rawMap = rawValue as? [String: Any] else {
+            throw BundleDiffReconstructionError.fallbackRequired("missing or invalid patchedFiles")
+        }
+        var parsed: [String: BundlePatchedFileEntry] = [:]
+        var seenPatchPaths = Set<String>()
+        for (relPath, rawEntry) in rawMap {
+            guard isSafeRelativeBundlePath(relPath) else {
+                throw BundleDiffReconstructionError.securityRejected("unsafe relative path in patchedFiles: \(relPath)")
+            }
+            guard let obj = rawEntry as? [String: Any] else {
+                throw BundleDiffReconstructionError.fallbackRequired("invalid patchedFiles entry for \(relPath)")
+            }
+            guard let hash = obj["hash"] as? String, isHex64(hash),
+                  let baseSha256 = obj["baseSha256"] as? String, isHex64(baseSha256),
+                  let patchSha256 = obj["patchSha256"] as? String, isHex64(patchSha256) else {
+                throw BundleDiffReconstructionError.fallbackRequired("invalid hashes in patchedFiles for \(relPath)")
+            }
+            guard let basePath = obj["basePath"] as? String, isSafeRelativeBundlePath(basePath) else {
+                throw BundleDiffReconstructionError.securityRejected("unsafe basePath in patchedFiles for \(relPath)")
+            }
+            guard let patchPath = obj["patchPath"] as? String, isSafePatchRelativePath(patchPath) else {
+                throw BundleDiffReconstructionError.securityRejected("unsafe patchPath in patchedFiles for \(relPath)")
+            }
+            guard seenPatchPaths.insert(patchPath).inserted else {
+                throw BundleDiffReconstructionError.fallbackRequired("duplicate patchPath in patchedFiles: \(patchPath)")
+            }
+            let baseSize = try parseNonNegativeInt(obj["baseSize"], fieldName: "baseSize")
+            let targetSize = try parseNonNegativeInt(obj["targetSize"], fieldName: "targetSize")
+            let patchSize = try parseNonNegativeInt(obj["patchSize"], fieldName: "patchSize")
+            guard patchSize >= BundleBsPatch.headerBytes else {
+                throw BundleDiffReconstructionError.fallbackRequired("patchSize too small for \(relPath)")
+            }
+            if baseSize > BundleBsPatch.maxPatchInputBytes ||
+               targetSize > BundleBsPatch.maxPatchOutputBytes ||
+               patchSize > BundleBsPatch.maxPatchFileBytes {
+                throw BundleDiffReconstructionError.securityRejected("patchedFiles size exceeds limit for \(relPath)")
+            }
+            var baseSourcePaths: [String] = []
+            if let rawBaseSources = obj["baseSourcePaths"] {
+                baseSourcePaths = try parseSourceHints(rawBaseSources, fieldName: "baseSourcePaths[\(relPath)]")
+            }
+            parsed[relPath] = BundlePatchedFileEntry(
+                hash: hash.lowercased(),
+                basePath: basePath,
+                baseSha256: baseSha256.lowercased(),
+                baseSize: baseSize,
+                baseSourcePaths: baseSourcePaths,
+                patchPath: patchPath,
+                patchSha256: patchSha256.lowercased(),
+                patchSize: patchSize,
+                targetSize: targetSize
+            )
+        }
+        return parsed
     }
 
     private static func parseHashMap(_ rawValue: Any?, fieldName: String) throws -> [String: String] {
@@ -655,8 +819,9 @@ enum BundleDiffReconstruction {
 
     /// Resolves a relative file path inside `baseDir`, returning nil if any path
     /// component is a symlink or escapes `baseDir`.
-    static func confinedExistingFilePath(baseDir: String, relativePath: String) -> String? {
-        guard isSafeRelativeBundlePath(relativePath) else { return nil }
+    static func confinedExistingFilePath(baseDir: String, relativePath: String, allowPatchPath: Bool = false) -> String? {
+        let validPath = allowPatchPath ? isSafePatchRelativePath(relativePath) : isSafeSourceHintPath(relativePath)
+        guard validPath else { return nil }
         let fm = FileManager.default
         let resolvedBase = (baseDir as NSString).resolvingSymlinksInPath
         let fullPath = (baseDir as NSString).appendingPathComponent(relativePath)
@@ -713,7 +878,7 @@ enum BundleDiffReconstruction {
         targetFileEntries: [String: String],
         maxEntries: Int = maxBundleEntries
     ) throws {
-        let totalFiles = manifest.changedFiles.count + manifest.reusedFiles.count
+        let totalFiles = manifest.changedFiles.count + manifest.reusedFiles.count + manifest.patchedFiles.count
         if totalFiles > maxEntries || targetFileEntries.count > maxEntries {
             throw BundleDiffReconstructionError.securityRejected(
                 "bundle entry count exceeds maximum allowed (\(maxEntries))"
@@ -731,7 +896,9 @@ enum BundleDiffReconstruction {
             guard isHex64(expectedHash) else {
                 throw BundleDiffReconstructionError.fallbackRequired("invalid sha256 in metadata.json for \(relPath)")
             }
-            let manifestHash = manifest.changedFiles[relPath] ?? manifest.reusedFiles[relPath]
+            let manifestHash = manifest.changedFiles[relPath]
+                ?? manifest.reusedFiles[relPath]
+                ?? manifest.patchedFiles[relPath]?.hash
             guard let manifestHash, constantTimeEqualHex(manifestHash, expectedHash) else {
                 throw BundleDiffReconstructionError.fallbackRequired("diff-manifest partition mismatch for \(relPath)")
             }
@@ -739,7 +906,8 @@ enum BundleDiffReconstruction {
         for deletedPath in manifest.deletedFiles {
             if targetFileEntries[deletedPath] != nil ||
                manifest.changedFiles[deletedPath] != nil ||
-               manifest.reusedFiles[deletedPath] != nil {
+               manifest.reusedFiles[deletedPath] != nil ||
+               manifest.patchedFiles[deletedPath] != nil {
                 throw BundleDiffReconstructionError.fallbackRequired("deletedFiles entry present in target bundle: \(deletedPath)")
             }
         }
@@ -750,12 +918,13 @@ enum BundleDiffReconstruction {
         manifest: BundleDiffManifest,
         candidateBundleDirs: [String],
         sha256OfFile: (String) -> String?,
-        builtinCopy: (_ relativePath: String, _ destinationPath: String, _ expectedHash: String) -> Bool,
+        builtinCopy: (_ relativePath: String, _ sourceHints: [String], _ destinationPath: String, _ expectedHash: String) -> Bool,
+        builtinLocateBase: (_ basePath: String, _ targetRelativePath: String, _ sourceHints: [String], _ expectedBaseSha256: String, _ expectedBaseSize: Int) -> String? = { _, _, _, _, _ in nil },
         maxEntries: Int = maxBundleEntries,
         maxTotalBytes: UInt64 = maxBundleUncompressedBytes
     ) throws {
         let fm = FileManager.default
-        let totalDeclaredEntries = manifest.changedFiles.count + manifest.reusedFiles.count
+        let totalDeclaredEntries = manifest.changedFiles.count + manifest.reusedFiles.count + manifest.patchedFiles.count
         if totalDeclaredEntries > maxEntries {
             throw BundleDiffReconstructionError.securityRejected(
                 "reconstructed entry count exceeds maximum allowed (\(maxEntries))"
@@ -864,7 +1033,8 @@ enum BundleDiffReconstruction {
             }
 
             if !copied {
-                if builtinCopy(relPath, destPath, expectedHash),
+                let sourceHints = manifest.reuseSources[relPath] ?? []
+                if builtinCopy(relPath, sourceHints, destPath, expectedHash),
                    let copiedHash = sha256OfFile(destPath),
                    constantTimeEqualHex(copiedHash, expectedHash) {
                     copied = true
@@ -889,5 +1059,119 @@ enum BundleDiffReconstruction {
                 cumulativeBytes = nextBytes
             }
         }
+
+        // 3. Reconstruct every patchedFile via streaming BSDIFFZ1 from verified local/built-in base.
+        for (relPath, entry) in manifest.patchedFiles {
+            cumulativeEntries += 1
+            if cumulativeEntries > maxEntries {
+                throw BundleDiffReconstructionError.securityRejected(
+                    "reconstructed entry count exceeds maximum allowed (\(maxEntries))"
+                )
+            }
+            guard let destPath = confinedDestinationFilePath(baseDir: stagingDir, relativePath: relPath) else {
+                throw BundleDiffReconstructionError.securityRejected("unsafe destination path for patched file: \(relPath)")
+            }
+            guard let stagedPatchPath = confinedExistingFilePath(baseDir: stagingDir, relativePath: entry.patchPath, allowPatchPath: true) else {
+                throw BundleDiffReconstructionError.fallbackRequired("patch file missing or unsafe: \(entry.patchPath)")
+            }
+            guard let patchAttrs = try? fm.attributesOfItem(atPath: stagedPatchPath),
+                  let patchActualSize = patchAttrs[.size] as? UInt64 else {
+                throw BundleDiffReconstructionError.fallbackRequired("cannot stat patch file: \(entry.patchPath)")
+            }
+            if patchActualSize > UInt64(BundleBsPatch.maxPatchFileBytes) {
+                throw BundleDiffReconstructionError.securityRejected("patch file exceeds limit: \(entry.patchPath)")
+            }
+            guard patchActualSize == UInt64(entry.patchSize),
+                  let actualPatchSha = sha256OfFile(stagedPatchPath),
+                  constantTimeEqualHex(actualPatchSha, entry.patchSha256) else {
+                throw BundleDiffReconstructionError.fallbackRequired("patch file size or sha256 mismatch: \(entry.patchPath)")
+            }
+
+            let targetSizeU64 = UInt64(entry.targetSize)
+            let (projectedBytes, overflow) = cumulativeBytes.addingReportingOverflow(targetSizeU64)
+            if overflow || projectedBytes > maxTotalBytes {
+                throw BundleDiffReconstructionError.securityRejected(
+                    "reconstructed bundle size exceeds maximum allowed (\(maxTotalBytes))"
+                )
+            }
+            let remainingBudget = maxTotalBytes - cumulativeBytes
+
+            var matchedBasePath: String?
+            let baseRelCandidates = entry.basePath == relPath ? [entry.basePath] : [entry.basePath, relPath]
+            outerLoop: for candidateDir in candidateBundleDirs {
+                for candidateRel in baseRelCandidates {
+                    guard let candidatePath = confinedExistingFilePath(baseDir: candidateDir, relativePath: candidateRel),
+                          let baseAttrs = try? fm.attributesOfItem(atPath: candidatePath),
+                          let baseSizeU64 = baseAttrs[.size] as? UInt64,
+                          baseSizeU64 == UInt64(entry.baseSize),
+                          let actualBaseSha = sha256OfFile(candidatePath),
+                          constantTimeEqualHex(actualBaseSha, entry.baseSha256) else {
+                        continue
+                    }
+                    matchedBasePath = candidatePath
+                    break outerLoop
+                }
+            }
+            if matchedBasePath == nil {
+                if let builtInPath = builtinLocateBase(
+                    entry.basePath,
+                    relPath,
+                    entry.baseSourcePaths,
+                    entry.baseSha256,
+                    entry.baseSize
+                ),
+                   let baseAttrs = try? fm.attributesOfItem(atPath: builtInPath),
+                   let baseSizeU64 = baseAttrs[.size] as? UInt64,
+                   baseSizeU64 == UInt64(entry.baseSize),
+                   let actualBaseSha = sha256OfFile(builtInPath),
+                   constantTimeEqualHex(actualBaseSha, entry.baseSha256) {
+                    matchedBasePath = builtInPath
+                }
+            }
+            guard let resolvedBasePath = matchedBasePath else {
+                throw BundleDiffReconstructionError.fallbackRequired("patch base file unavailable or hash mismatch: \(entry.basePath)")
+            }
+
+            if fm.fileExists(atPath: destPath) {
+                try? fm.removeItem(atPath: destPath)
+            }
+            let destParent = (destPath as NSString).deletingLastPathComponent
+            do {
+                try fm.createDirectory(atPath: destParent, withIntermediateDirectories: true)
+            } catch {
+                throw BundleDiffReconstructionError.fallbackRequired("failed to create staging dir for \(relPath)")
+            }
+            guard confinedDestinationFilePath(baseDir: stagingDir, relativePath: relPath) != nil else {
+                throw BundleDiffReconstructionError.securityRejected("symlink appeared along destination path: \(relPath)")
+            }
+
+            let writtenBytes = try BundleBsPatch.applyToFile(
+                oldFilePath: resolvedBasePath,
+                patchFilePath: stagedPatchPath,
+                destinationPath: destPath,
+                maxPatchBytes: BundleBsPatch.maxPatchFileBytes,
+                maxInputBytes: BundleBsPatch.maxPatchInputBytes,
+                maxOutputBytes: Int(min(UInt64(BundleBsPatch.maxPatchOutputBytes), remainingBudget)),
+                expectedNewSize: entry.targetSize
+            )
+            guard writtenBytes == entry.targetSize,
+                  let actualTargetHash = sha256OfFile(destPath),
+                  constantTimeEqualHex(actualTargetHash, entry.hash) else {
+                try? fm.removeItem(atPath: destPath)
+                throw BundleDiffReconstructionError.fallbackRequired("patched output size or sha256 mismatch: \(relPath)")
+            }
+            cumulativeBytes = projectedBytes
+        }
+    }
+
+    static func removePatchesDirectory(in stagingDir: String) throws {
+        let fm = FileManager.default
+        let patchesPath = (stagingDir as NSString).appendingPathComponent(patchesDirName)
+        guard fm.fileExists(atPath: patchesPath) else { return }
+        if let attrs = try? fm.attributesOfItem(atPath: patchesPath),
+           attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+            throw BundleDiffReconstructionError.securityRejected("symlink detected at .patches directory")
+        }
+        try? fm.removeItem(atPath: patchesPath)
     }
 }

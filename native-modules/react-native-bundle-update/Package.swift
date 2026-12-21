@@ -19,7 +19,7 @@ let package = Package(
             name: "BundleStorageSchemaPolicy",
             path: "ios",
             exclude: [
-                "ReactNativeBundleUpdate.swift", "BundleDiffReconstruction.swift", "BundleVerificationRun.swift",
+                "ReactNativeBundleUpdate.swift", "BundleDiffReconstruction.swift", "BundleBsPatch.swift", "BundleVerificationRun.swift",
                 "BundleDiffZipExtractor.h", "BundleDiffZipExtractor.mm", "tests",
             ],
             sources: ["BundleStorageSchemaPolicy.swift"]
@@ -32,7 +32,8 @@ let package = Package(
                 "ReactNativeBundleUpdate.swift", "BundleStorageSchemaPolicy.swift",
                 "BundleDiffZipExtractor.h", "BundleDiffZipExtractor.mm", "tests",
             ],
-            sources: ["BundleDiffReconstruction.swift", "BundleVerificationRun.swift"]
+            sources: ["BundleBsPatch.swift", "BundleDiffReconstruction.swift", "BundleVerificationRun.swift"],
+            linkerSettings: [.linkedLibrary("z")]
         ),
         .testTarget(
             name: "BundleStorageSchemaPolicyTests",

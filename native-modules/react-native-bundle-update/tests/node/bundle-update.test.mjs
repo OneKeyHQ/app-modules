@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
-import { deflateRawSync } from 'node:zlib';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -31,11 +31,15 @@ import {
   sign,
 } from 'openpgp';
 import {
+  applyBsdiffZ1Patch,
+  applyBsdiffZ1PatchToFile,
+  BsPatchError,
   BundleUpdateNode,
   BundleUpdateNodeError,
   DIFF_DOWNLOAD_DIR_NAME,
   DIFF_STAGING_DIR_NAME,
   downloadNodeFile,
+  PATCH_ALGORITHM_BSDIFF_ZLIB_1,
 } from '@onekeyfe/react-native-bundle-update/node';
 
 const appVersion = '6.8.0';
@@ -147,6 +151,7 @@ async function fixture(
   });
   const manifest = JSON.stringify({
     schemaVersion: 1,
+    patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
     appType: 'electron',
     appVersion,
     baseAppVersion: appVersion,
@@ -158,6 +163,7 @@ async function fixture(
       'assets/metadata.json': hash('sha512', nestedMetadata),
     },
     reusedFiles: { 'assets/reused.txt': hash('sha512', asset) },
+    patchedFiles: {},
     deletedFiles: [],
   });
 
@@ -2101,5 +2107,340 @@ test('verifyExtractedBundle re-verifies a reconstructed diff bundle after restar
   await assert.rejects(
     f.makeClient().verifyExtractedBundle(appVersion, bundleVersion),
     hasCode('INTEGRITY_FAILED', 'verifyPackage')
+  );
+});
+
+function encodeUInt64LE(value) {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(BigInt(value), 0);
+  return b;
+}
+
+function encodeSignMag64LE(value) {
+  const big = BigInt(value);
+  const mag = big < 0n ? -big : big;
+  const raw = big < 0n ? mag | (1n << 63n) : mag;
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(raw, 0);
+  return b;
+}
+
+function buildTestBsdiffZ1({
+  triples,
+  diffBytes,
+  extraBytes,
+  newSize,
+  ctrlSuffix = Buffer.alloc(0),
+  diffSuffix = Buffer.alloc(0),
+  extraSuffix = Buffer.alloc(0),
+}) {
+  const ctrlRaw = Buffer.concat(
+    triples.flatMap(([a, c, s]) => [
+      encodeSignMag64LE(a),
+      encodeSignMag64LE(c),
+      encodeSignMag64LE(s),
+    ])
+  );
+  const ctrlComp = Buffer.concat([deflateSync(ctrlRaw, { level: 9 }), ctrlSuffix]);
+  const diffComp = Buffer.concat([deflateSync(diffBytes, { level: 9 }), diffSuffix]);
+  const extraComp = Buffer.concat([deflateSync(extraBytes, { level: 9 }), extraSuffix]);
+  return Buffer.concat([
+    Buffer.from('BSDIFFZ1', 'ascii'),
+    encodeUInt64LE(ctrlComp.length),
+    encodeUInt64LE(diffComp.length),
+    encodeUInt64LE(newSize),
+    ctrlComp,
+    diffComp,
+    extraComp,
+  ]);
+}
+
+test('BSDIFFZ1 decoder streams files, enforces header newSize upfront, and rejects trailing bytes or second zlib frames', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bspatch-node-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const oldBytes = Buffer.alloc(140_000);
+  for (let i = 0; i < oldBytes.length; i += 1) {
+    oldBytes[i] = (i * 31 + 7) & 0xff;
+  }
+  const prefixDiff = Buffer.alloc(70_000);
+  for (let i = 0; i < prefixDiff.length; i += 1) {
+    prefixDiff[i] = i % 5 === 0 ? 3 : 0;
+  }
+  const extraBytes = Buffer.from('--NODE-STREAM-INSERT--', 'utf8');
+  const suffixStart = 20_000;
+  const suffixLen = 65_000;
+  const suffixDiff = Buffer.alloc(suffixLen);
+  for (let i = 0; i < suffixLen; i += 1) {
+    suffixDiff[i] = i % 7 === 0 ? 1 : 0;
+  }
+
+  const expectedNew = Buffer.alloc(prefixDiff.length + extraBytes.length + suffixLen);
+  for (let i = 0; i < prefixDiff.length; i += 1) {
+    expectedNew[i] = (oldBytes[i] + prefixDiff[i]) & 0xff;
+  }
+  extraBytes.copy(expectedNew, prefixDiff.length);
+  for (let i = 0; i < suffixLen; i += 1) {
+    expectedNew[prefixDiff.length + extraBytes.length + i] =
+      (oldBytes[suffixStart + i] + suffixDiff[i]) & 0xff;
+  }
+
+  const validPatch = buildTestBsdiffZ1({
+    triples: [
+      [prefixDiff.length, extraBytes.length, suffixStart - prefixDiff.length],
+      [suffixLen, 0, 0],
+    ],
+    diffBytes: Buffer.concat([prefixDiff, suffixDiff]),
+    extraBytes,
+    newSize: expectedNew.length,
+  });
+
+  // 1. In-memory and streaming file-to-file roundtrip
+  assert.deepEqual(
+    applyBsdiffZ1Patch(oldBytes, validPatch, { expectedNewSize: expectedNew.length }),
+    expectedNew
+  );
+  const oldPath = join(dir, 'old.bin');
+  const patchPath = join(dir, 'patch.bsdiff');
+  const outPath = join(dir, 'out.bin');
+  writeFileSync(oldPath, oldBytes);
+  writeFileSync(patchPath, validPatch);
+  const written = await applyBsdiffZ1PatchToFile(oldPath, patchPath, outPath, {
+    expectedNewSize: expectedNew.length,
+  });
+  assert.equal(written, expectedNew.length);
+  assert.deepEqual(readFileSync(outPath), expectedNew);
+
+  // 2. Upfront header newSize mismatch fails before creating output file
+  const mismatchOut = join(dir, 'mismatch.bin');
+  await assert.rejects(
+    applyBsdiffZ1PatchToFile(oldPath, patchPath, mismatchOut, {
+      expectedNewSize: expectedNew.length + 1,
+    }),
+    (err) => err instanceof BsPatchError && err.kind === 'corrupt'
+  );
+  assert.equal(existsSync(mismatchOut), false);
+
+  // 3. Reject trailing garbage and concatenated second zlib frame on ctrl, diff, and extra
+  const junk = Buffer.from('garbage');
+  const secondFrame = deflateSync(Buffer.from('second-frame'));
+  const tamperedCases = [
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, ctrlSuffix: junk }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, ctrlSuffix: secondFrame }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, diffSuffix: junk }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, diffSuffix: secondFrame }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, extraSuffix: junk }),
+    buildTestBsdiffZ1({ triples: [[1, 0, 0]], diffBytes: Buffer.from([0]), extraBytes: Buffer.alloc(0), newSize: 1, extraSuffix: secondFrame }),
+  ];
+  for (let i = 0; i < tamperedCases.length; i += 1) {
+    assert.throws(
+      () => applyBsdiffZ1Patch(Buffer.from([42]), tamperedCases[i]),
+      (err) => err instanceof BsPatchError && err.kind === 'corrupt',
+      `in-memory tampered case ${i}`
+    );
+    const badPatchFile = join(dir, `bad-${i}.bsdiff`);
+    const badOutFile = join(dir, `bad-out-${i}.bin`);
+    writeFileSync(badPatchFile, tamperedCases[i]);
+    await assert.rejects(
+      applyBsdiffZ1PatchToFile(oldPath, badPatchFile, badOutFile),
+      (err) => err instanceof BsPatchError && err.kind === 'corrupt',
+      `file tampered case ${i}`
+    );
+  }
+
+  // 4. Zlib bomb exceeds newSize limit -> security error
+  const bombPatch = buildTestBsdiffZ1({
+    triples: [[1, 0, 0]],
+    diffBytes: Buffer.alloc(2048),
+    extraBytes: Buffer.alloc(0),
+    newSize: 1,
+  });
+  assert.throws(
+    () => applyBsdiffZ1Patch(Buffer.from([42]), bombPatch),
+    (err) => err instanceof BsPatchError && err.kind === 'security'
+  );
+});
+
+test('BundleUpdateNode reconstructs BSDIFFZ1 patchedFiles and cleans .patches before verification', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-bsdiff-e2e-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const builtInBuildDir = join(root, 'built-in', 'build');
+  const bundleDir = join(root, 'onekey-bundle', outputName);
+
+  const oldChunk = Buffer.from('console.log("hello world from v1");\n'.repeat(200), 'utf8');
+  const newChunk = Buffer.from(
+    'console.log("hello world from v2!");\n'.repeat(200) + '// patched\n',
+    'utf8'
+  );
+  const diffBytes = Buffer.alloc(oldChunk.length);
+  for (let i = 0; i < oldChunk.length; i += 1) {
+    diffBytes[i] = (newChunk[i] - oldChunk[i]) & 0xff;
+  }
+  const extraBytes = newChunk.subarray(oldChunk.length);
+  const patchBytes = buildTestBsdiffZ1({
+    triples: [[oldChunk.length, extraBytes.length, 0]],
+    diffBytes,
+    extraBytes,
+    newSize: newChunk.length,
+  });
+
+  const reusedAsset = Buffer.from('unchanged-static-asset', 'utf8');
+  const html = Buffer.from('<html>v2</html>', 'utf8');
+
+  mkdirSync(join(builtInBuildDir, 'static'), { recursive: true });
+  writeFileSync(join(builtInBuildDir, 'app.oldhash.js'), oldChunk);
+  writeFileSync(join(builtInBuildDir, 'static/icon.png'), reusedAsset);
+
+  const metadata = JSON.stringify({
+    'index.html': hash('sha512', html),
+    'app.newhash.js': hash('sha512', newChunk),
+    'static/icon.png': hash('sha512', reusedAsset),
+  });
+  const manifest = JSON.stringify({
+    schemaVersion: 1,
+    patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+    appType: 'electron',
+    appVersion,
+    baseAppVersion: appVersion,
+    targetBundleVersion: bundleVersion,
+    hashAlgorithm: 'sha512',
+    targetMetadataSha256: hash('sha256', metadata),
+    changedFiles: { 'index.html': hash('sha512', html) },
+    reusedFiles: { 'static/icon.png': hash('sha512', reusedAsset) },
+    patchedFiles: {
+      'app.newhash.js': {
+        hash: hash('sha512', newChunk),
+        basePath: 'app.oldhash.js',
+        baseSha256: hash('sha256', oldChunk),
+        baseSize: oldChunk.length,
+        patchPath: '.patches/p0000.bsdiff',
+        patchSha256: hash('sha256', patchBytes),
+        patchSize: patchBytes.length,
+        targetSize: newChunk.length,
+      },
+    },
+    deletedFiles: ['app.oldhash.js'],
+  });
+
+  const fullArchive = zip({
+    'metadata.json': metadata,
+    'build/index.html': html,
+    'build/app.newhash.js': newChunk,
+    'build/static/icon.png': reusedAsset,
+  });
+  const diffArchive = zip({
+    'diff-manifest.json': manifest,
+    'metadata.json': metadata,
+    'build/index.html': html,
+    '.patches/p0000.bsdiff': patchBytes,
+  });
+
+  const { publicKey } = await keys;
+  const testLogger = { info() {}, warn() {}, error() {} };
+  let installed;
+  let fallbacks = [];
+  const client = new BundleUpdateNode({
+    userDataDir: () => root,
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => builtInBuildDir,
+    publicKey,
+    logger: testLogger,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => installed,
+      getFallbackUpdateBundleData: () => fallbacks,
+      setUpdateBundleData: (d) => { installed = d; },
+      setFallbackUpdateBundleData: (d) => { fallbacks = d; },
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => { installed = undefined; },
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) =>
+          fixtureResponse(url, 200, url === downloadUrl ? fullArchive : diffArchive),
+      }),
+  });
+
+  const params = {
+    latestVersion: appVersion,
+    bundleVersion,
+    downloadUrl,
+    sha256: hash('sha256', fullArchive),
+    fileSize: fullArchive.length,
+    signature: await signDigest('metadata.json', metadata, bundleVersion),
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffArchive),
+    diffFileSize: diffArchive.length,
+    diffSignature: await signDigest('diff-manifest.json', manifest, bundleVersion),
+  };
+
+  const dl = await client.downloadBundle(params);
+  await client.verifyBundleASC(dl);
+  assert.equal(existsSync(join(bundleDir, '.patches')), false);
+  assert.deepEqual(readFileSync(join(bundleDir, 'build/app.newhash.js')), newChunk);
+  assert.deepEqual(readFileSync(join(bundleDir, 'build/static/icon.png')), reusedAsset);
+
+  // Corrupt patch triggers automatic full-bundle fallback
+  const badPatch = Buffer.concat([patchBytes, Buffer.from('tail')]);
+  const badManifest = JSON.stringify({
+    ...JSON.parse(manifest),
+    patchedFiles: {
+      'app.newhash.js': {
+        ...JSON.parse(manifest).patchedFiles['app.newhash.js'],
+        patchSha256: hash('sha256', badPatch),
+        patchSize: badPatch.length,
+      },
+    },
+  });
+  const badDiffArchive = zip({
+    'diff-manifest.json': badManifest,
+    'metadata.json': metadata,
+    'build/index.html': html,
+    '.patches/p0000.bsdiff': badPatch,
+  });
+  const calls = [];
+  const fallbackRoot = mkdtempSync(join(tmpdir(), 'bundle-bsdiff-fb-'));
+  t.after(() => rmSync(fallbackRoot, { recursive: true, force: true }));
+  const fallbackClient = new BundleUpdateNode({
+    userDataDir: () => fallbackRoot,
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => builtInBuildDir,
+    publicKey,
+    logger: testLogger,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (request) =>
+      downloadNodeFile({
+        ...request,
+        transport: async (url) => {
+          calls.push(url);
+          return fixtureResponse(url, 200, url === downloadUrl ? fullArchive : badDiffArchive);
+        },
+      }),
+  });
+  const fbParams = {
+    ...params,
+    diffSha256: hash('sha256', badDiffArchive),
+    diffFileSize: badDiffArchive.length,
+    diffSignature: await signDigest('diff-manifest.json', badManifest, bundleVersion),
+  };
+  const fbDl = await fallbackClient.downloadBundle(fbParams);
+  await fallbackClient.verifyBundleASC(fbDl);
+  assert.deepEqual([...new Set(calls)], [diffDownloadUrl, downloadUrl]);
+  assert.deepEqual(
+    readFileSync(join(fallbackRoot, 'onekey-bundle', outputName, 'build/app.newhash.js')),
+    newChunk
   );
 });

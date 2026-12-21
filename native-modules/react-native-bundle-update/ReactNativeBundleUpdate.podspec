@@ -33,6 +33,7 @@ Pod::Spec.new do |s|
     )
   end
 
+  s.libraries    = 'z'
   s.dependency 'React-jsi'
   s.dependency 'React-callinvoker'
   s.dependency 'ReactNativeNativeLogger'

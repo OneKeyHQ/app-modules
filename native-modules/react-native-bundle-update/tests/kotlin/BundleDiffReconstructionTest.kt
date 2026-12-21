@@ -2,6 +2,7 @@ package com.margelo.nitro.reactnativebundleupdate
 
 import com.margelo.nitro.reactnativebundlecrypto.BundleFileSystem
 import com.margelo.nitro.reactnativebundlecrypto.JvmBundleFileSystem
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -9,6 +10,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.zip.Deflater
 
 // Dependency-free JVM tests compile the shipping BundleDiffReconstruction.kt directly.
 fun main() {
@@ -74,6 +76,7 @@ fun main() {
     val validJson = """
         {
           "schemaVersion": 1,
+          "patchAlgorithm": "bsdiff-zlib-1",
           "appType": "android",
           "appVersion": "6.8.0",
           "baseAppVersion": "6.8.0",
@@ -87,6 +90,7 @@ fun main() {
           "reusedFiles": {
             "segments/chunk.seg.hbc": "$hashB"
           },
+          "patchedFiles": {},
           "deletedFiles": ["segments/old.seg.hbc"]
         }
     """.trimIndent()
@@ -157,6 +161,7 @@ fun main() {
 
         val manifest = BundleDiffManifest(
             schemaVersion = 1,
+            patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
             appType = "android",
             appVersion = "6.8.0",
             baseAppVersion = "6.8.0",
@@ -169,6 +174,8 @@ fun main() {
                 "segments/a.seg.hbc" to segHash,
                 "common.bundle" to commonHash,
             ),
+            reuseSources = emptyMap(),
+            patchedFiles = emptyMap(),
             deletedFiles = emptyList(),
         )
 
@@ -180,7 +187,7 @@ fun main() {
             candidateBundleDirs = listOf(oldOta, activeOta, olderOta),
             sha256OfFile = ::sha256OfFile,
             fileSystem = JvmBundleFileSystem,
-            builtinCopy = { relPath, destFile, expectedHash ->
+            builtinCopy = { relPath, _, destFile, expectedHash ->
                 val src = File(builtin, relPath)
                 if (!src.exists() || sha256OfFile(src.absolutePath) != expectedHash) {
                     false
@@ -207,7 +214,7 @@ fun main() {
                 candidateBundleDirs = listOf(activeOta, olderOta),
                 sha256OfFile = ::sha256OfFile,
                 fileSystem = JvmBundleFileSystem,
-                builtinCopy = { _, _, _ -> false },
+                builtinCopy = { _, _, _, _ -> false },
             )
         }.exceptionOrNull()
         expect(missingErr is BundleDiffReconstructionException.FallbackRequired, "missing reused file -> FallbackRequired")
@@ -289,7 +296,7 @@ fun main() {
                 candidateBundleDirs = listOf(activeOta, olderOta),
                 sha256OfFile = ::sha256OfFile,
                 fileSystem = JvmBundleFileSystem,
-                builtinCopy = { _, _, _ -> false },
+                builtinCopy = { _, _, _, _ -> false },
                 maxEntries = 2,
                 maxTotalBytes = 1024L * 1024L,
             )
@@ -306,7 +313,7 @@ fun main() {
                 candidateBundleDirs = listOf(activeOta, olderOta),
                 sha256OfFile = ::sha256OfFile,
                 fileSystem = JvmBundleFileSystem,
-                builtinCopy = { _, _, _ -> false },
+                builtinCopy = { _, _, _, _ -> false },
                 maxEntries = 10,
                 maxTotalBytes = 15L,
             )
@@ -324,7 +331,7 @@ fun main() {
             candidateBundleDirs = listOf(activeOta, olderOta),
             sha256OfFile = ::sha256OfFile,
             fileSystem = JvmBundleFileSystem,
-            builtinCopy = { relPath, destFile, expectedHash ->
+            builtinCopy = { relPath, _, destFile, expectedHash ->
                 val src = File(builtin, relPath)
                 if (!src.exists() || sha256OfFile(src.absolutePath) != expectedHash) {
                     false
@@ -720,6 +727,229 @@ fun main() {
             BundleDiffReconstruction.unzipFile(zip.path, File(tempRoot, "over-entries").path, JvmBundleFileSystem, maxEntries = 1)
         }
         expect(overEntryLimit.exceptionOrNull() is SecurityException, "extraction entry limit raises a terminal security error")
+
+        // 10. Streaming BSDIFFZ1 bspatch + trailing-byte rejection + ApkAssetIndex + patchedFiles reconstruction
+        fun zlibCompress(input: ByteArray): ByteArray {
+            val deflater = Deflater(Deflater.BEST_COMPRESSION)
+            deflater.setInput(input)
+            deflater.finish()
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                if (n > 0) out.write(buf, 0, n)
+            }
+            deflater.end()
+            return out.toByteArray()
+        }
+        fun encodeUInt64LE(v: Long): ByteArray = ByteArray(8) { i -> ((v ushr (i * 8)) and 0xFFL).toByte() }
+        fun encodeSignMag64LE(v: Long): ByteArray {
+            var mag = if (v < 0L) -v else v
+            if (v < 0L) mag = mag or Long.MIN_VALUE
+            return encodeUInt64LE(mag)
+        }
+        fun buildPatch(
+            triples: List<Triple<Long, Long, Long>>,
+            diffBytes: ByteArray,
+            extraBytes: ByteArray,
+            newSize: Long,
+            ctrlSuffix: ByteArray = ByteArray(0),
+            diffSuffix: ByteArray = ByteArray(0),
+            extraSuffix: ByteArray = ByteArray(0),
+        ): ByteArray {
+            val ctrlRaw = ByteArrayOutputStream()
+            for ((a, c, s) in triples) {
+                ctrlRaw.write(encodeSignMag64LE(a))
+                ctrlRaw.write(encodeSignMag64LE(c))
+                ctrlRaw.write(encodeSignMag64LE(s))
+            }
+            val ctrlComp = zlibCompress(ctrlRaw.toByteArray()) + ctrlSuffix
+            val diffComp = zlibCompress(diffBytes) + diffSuffix
+            val extraComp = zlibCompress(extraBytes) + extraSuffix
+            val out = ByteArrayOutputStream()
+            out.write("BSDIFFZ1".toByteArray(Charsets.US_ASCII))
+            out.write(encodeUInt64LE(ctrlComp.size.toLong()))
+            out.write(encodeUInt64LE(diffComp.size.toLong()))
+            out.write(encodeUInt64LE(newSize))
+            out.write(ctrlComp)
+            out.write(diffComp)
+            out.write(extraComp)
+            return out.toByteArray()
+        }
+
+        val chunkLen = 140_000
+        val oldBin = ByteArray(chunkLen) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        val prefixDiff = ByteArray(70_000) { i -> if (i % 5 == 0) 3.toByte() else 0.toByte() }
+        val insertedExtra = "--MIDDLE-INSERT--".toByteArray()
+        val suffixStart = 20_000
+        val suffixLen = 65_000
+        val suffixDiff = ByteArray(suffixLen) { i -> if (i % 7 == 0) 1.toByte() else 0.toByte() }
+        val expectedNewOut = ByteArrayOutputStream()
+        for (i in prefixDiff.indices) expectedNewOut.write((oldBin[i].toInt() + prefixDiff[i].toInt()) and 0xFF)
+        expectedNewOut.write(insertedExtra)
+        for (i in 0 until suffixLen) expectedNewOut.write((oldBin[suffixStart + i].toInt() + suffixDiff[i].toInt()) and 0xFF)
+        val expectedNew = expectedNewOut.toByteArray()
+
+        val validPatch = buildPatch(
+            triples = listOf(
+                Triple(prefixDiff.size.toLong(), insertedExtra.size.toLong(), (suffixStart - prefixDiff.size).toLong()),
+                Triple(suffixLen.toLong(), 0L, 0L),
+            ),
+            diffBytes = prefixDiff + suffixDiff,
+            extraBytes = insertedExtra,
+            newSize = expectedNew.size.toLong(),
+        )
+        expect(
+            BundleBsPatch.apply(oldBin, validPatch, expectedNewSize = expectedNew.size).contentEquals(expectedNew),
+            "BundleBsPatch.apply multi-chunk negative-seek roundtrip",
+        )
+        val oldFile = File(tempRoot, "old.bin").apply { writeBytes(oldBin) }
+        val patchFile = File(tempRoot, "patch.bsdiff").apply { writeBytes(validPatch) }
+        val outFile = File(tempRoot, "patched.bin")
+        val written = BundleBsPatch.applyToFile(oldFile, patchFile, outFile, expectedNewSize = expectedNew.size)
+        expect(written == expectedNew.size && outFile.readBytes().contentEquals(expectedNew), "BundleBsPatch.applyToFile roundtrip")
+
+        val mismatchOut = File(tempRoot, "mismatch.bin")
+        val mismatchErr = runCatching {
+            BundleBsPatch.applyToFile(oldFile, patchFile, mismatchOut, expectedNewSize = expectedNew.size + 1)
+        }.exceptionOrNull()
+        expect(mismatchErr is BundleDiffReconstructionException.FallbackRequired && !mismatchOut.exists(), "upfront newSize mismatch fails before creating dest")
+
+        val junk = "junk".toByteArray()
+        val secondFrame = zlibCompress("second".toByteArray())
+        val tamperedList = listOf(
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, ctrlSuffix = junk),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, ctrlSuffix = secondFrame),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, diffSuffix = junk),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, diffSuffix = secondFrame),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, extraSuffix = junk),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, extraSuffix = secondFrame),
+        )
+        for ((idx, tampered) in tamperedList.withIndex()) {
+            expect(
+                runCatching { BundleBsPatch.apply(byteArrayOf(42), tampered) }.exceptionOrNull() is BundleDiffReconstructionException.FallbackRequired,
+                "reject trailing bytes in-memory case $idx",
+            )
+            val badPatchFile = File(tempRoot, "bad-$idx.bsdiff").apply { writeBytes(tampered) }
+            val badOut = File(tempRoot, "bad-out-$idx.bin")
+            expect(
+                runCatching { BundleBsPatch.applyToFile(oldFile, badPatchFile, badOut) }.exceptionOrNull() is BundleDiffReconstructionException.FallbackRequired,
+                "reject trailing bytes file case $idx",
+            )
+            expect(!badOut.exists(), "failed file patch leaves no output case $idx")
+        }
+
+        val bombPatch = buildPatch(listOf(Triple(1L, 0L, 0L)), ByteArray(1024), ByteArray(0), 1L)
+        expect(
+            runCatching { BundleBsPatch.apply(byteArrayOf(42), bombPatch) }.exceptionOrNull() is BundleDiffReconstructionException.SecurityRejected,
+            "zlib bomb rejected as SecurityRejected",
+        )
+
+        // ApkAssetIndex: renamed AAPT2 resource (res/VT.mp4) + split APK + BSDiff patched PNG from APK
+        val renamedRawBytes = "renamed-aapt2-mp4-bytes".toByteArray()
+        val renamedRawHash = sha256Hex(renamedRawBytes)
+        val apkWithAssets = File(tempRoot, "app-base.apk")
+        java.util.zip.ZipOutputStream(apkWithAssets.outputStream()).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("res/VT.mp4"))
+            zos.write(renamedRawBytes)
+            zos.closeEntry()
+            zos.putNextEntry(java.util.zip.ZipEntry("assets/index.android.bundle"))
+            zos.write(oldBin)
+            zos.closeEntry()
+        }
+        val apkIndex = BundleDiffReconstruction.ApkAssetIndex(listOf(apkWithAssets.absolutePath, splitXhdpiApk.absolutePath))
+        val patchStaging = File(tempRoot, "staging-bsdiff").apply { mkdirs() }
+        File(patchStaging, ".patches").mkdirs()
+        File(patchStaging, ".patches/p0000.bsdiff").writeBytes(validPatch)
+
+        val targetMainHash = sha256Hex(expectedNew)
+        val baseMainHash = sha256Hex(oldBin)
+        val patchMainHash = sha256Hex(validPatch)
+        val bsdiffManifestJson = """
+            {
+              "schemaVersion": 1,
+              "patchAlgorithm": "bsdiff-zlib-1",
+              "appType": "android",
+              "appVersion": "6.9.0",
+              "targetBundleVersion": "30382002",
+              "targetMetadataSha256": "$targetMainHash",
+              "hashAlgorithm": "sha256",
+              "changedFiles": {},
+              "reusedFiles": {
+                "assets/raw/video.mp4": "$renamedRawHash",
+                "assets/drawable-xhdpi/icon.png": "$iconHash"
+              },
+              "reuseSources": {
+                "assets/raw/video.mp4": ["res/VT.mp4"]
+              },
+              "patchedFiles": {
+                "main.jsbundle.hbc": {
+                  "hash": "$targetMainHash",
+                  "basePath": "main.jsbundle.hbc",
+                  "baseSha256": "$baseMainHash",
+                  "baseSize": ${oldBin.size},
+                  "baseSourcePaths": ["assets/index.android.bundle"],
+                  "patchPath": ".patches/p0000.bsdiff",
+                  "patchSha256": "$patchMainHash",
+                  "patchSize": ${validPatch.size},
+                  "targetSize": ${expectedNew.size}
+                }
+              },
+              "deletedFiles": []
+            }
+        """.trimIndent()
+        val parsedBsdiff = BundleDiffReconstruction.parseAndValidateManifest(bsdiffManifestJson, "android", "6.9.0", "30382002")
+        BundleDiffReconstruction.validateManifestAgainstTargetMetadata(
+            parsedBsdiff,
+            mapOf(
+                "assets/raw/video.mp4" to renamedRawHash,
+                "assets/drawable-xhdpi/icon.png" to iconHash,
+                "main.jsbundle.hbc" to targetMainHash,
+            ),
+        )
+        BundleDiffReconstruction.reconstruct(
+            stagingDir = patchStaging,
+            manifest = parsedBsdiff,
+            candidateBundleDirs = emptyList(),
+            sha256OfFile = ::sha256OfFile,
+            fileSystem = JvmBundleFileSystem,
+            builtinCopy = { relPath, hints, dest, expectedHash ->
+                apkIndex.copyMatchingEntry(
+                    candidateEntryNames = hints + BundleDiffReconstruction.builtinCandidateApkResZipEntries(relPath),
+                    destinationFile = dest,
+                    expectedHash = expectedHash,
+                    expectedSize = null,
+                    sha256OfFile = ::sha256OfFile,
+                )
+            },
+            builtinExtractBase = { basePath, _, hints, dest, expectedSha, expectedSize ->
+                apkIndex.copyMatchingEntry(
+                    candidateEntryNames = hints + BundleDiffReconstruction.builtinCandidateApkResZipEntries(basePath),
+                    destinationFile = dest,
+                    expectedHash = expectedSha,
+                    expectedSize = expectedSize.toLong(),
+                    sha256OfFile = ::sha256OfFile,
+                )
+            },
+        )
+        BundleDiffReconstruction.removePatchesDirectory(patchStaging, JvmBundleFileSystem)
+        expect(!File(patchStaging, ".patches").exists(), ".patches directory removed after reconstruction")
+        expect(sha256OfFile(File(patchStaging, "assets/raw/video.mp4").absolutePath) == renamedRawHash, "renamed AAPT2 raw asset reconstructed")
+        expect(sha256OfFile(File(patchStaging, "assets/drawable-xhdpi/icon.png").absolutePath) == iconHash, "split APK drawable reconstructed")
+        expect(sha256OfFile(File(patchStaging, "main.jsbundle.hbc").absolutePath) == targetMainHash, "BSDIFFZ1 patched main.jsbundle.hbc reconstructed")
+
+        // Verify lazy content-hash fallback works even WITHOUT reuseSources hint
+        val hashFallbackDest = File(tempRoot, "hash-fallback-video.mp4")
+        expect(
+            apkIndex.copyMatchingEntry(
+                candidateEntryNames = emptyList(),
+                destinationFile = hashFallbackDest,
+                expectedHash = renamedRawHash,
+                expectedSize = null,
+                sha256OfFile = ::sha256OfFile,
+            ) && sha256OfFile(hashFallbackDest.absolutePath) == renamedRawHash,
+            "lazy APK content-hash index finds renamed AAPT2 resource without explicit hint",
+        )
     } finally {
         tempRoot.deleteRecursively()
     }

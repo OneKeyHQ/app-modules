@@ -6,7 +6,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 internal sealed class BundleDiffReconstructionException(message: String) : Exception(message) {
@@ -15,8 +17,21 @@ internal sealed class BundleDiffReconstructionException(message: String) : Excep
     class FallbackRequired(message: String) : BundleDiffReconstructionException(message)
 }
 
+internal data class BundlePatchedFileEntry(
+    val hash: String,
+    val basePath: String,
+    val baseSha256: String,
+    val baseSize: Int,
+    val baseSourcePaths: List<String>,
+    val patchPath: String,
+    val patchSha256: String,
+    val patchSize: Int,
+    val targetSize: Int,
+)
+
 internal data class BundleDiffManifest(
     val schemaVersion: Int,
+    val patchAlgorithm: String,
     val appType: String,
     val appVersion: String,
     val baseAppVersion: String,
@@ -26,16 +41,21 @@ internal data class BundleDiffManifest(
     val hashAlgorithm: String,
     val changedFiles: Map<String, String>,
     val reusedFiles: Map<String, String>,
+    val reuseSources: Map<String, List<String>>,
+    val patchedFiles: Map<String, BundlePatchedFileEntry>,
     val deletedFiles: List<String>,
 )
 
 internal object BundleDiffReconstruction {
     const val EXPECTED_SCHEMA_VERSION = 1
+    const val EXPECTED_PATCH_ALGORITHM = BundleBsPatch.PATCH_ALGORITHM
     const val EXPECTED_HASH_ALGORITHM = "sha256"
     const val MAX_BUNDLE_ENTRIES = 4096
     const val MAX_BUNDLE_ARCHIVE_BYTES = 512L * 1024 * 1024
     const val MAX_BUNDLE_UNCOMPRESSED_BYTES = 512L * 1024 * 1024
     const val MAX_CONTROL_JSON_BYTES = 16L * 1024 * 1024
+    const val MAX_SOURCE_PATH_HINTS = 16
+    const val PATCHES_DIR_NAME = ".patches"
     const val STAGING_ROOT_DIR_NAME = ".diff-staging"
     const val DIFF_DOWNLOAD_DIR_NAME = ".diff"
     const val DIFF_ZIP_EXTENSION = ".diff.zip"
@@ -495,11 +515,43 @@ internal object BundleDiffReconstruction {
         if (relPath.isEmpty() || relPath.startsWith("/") || relPath.contains('\\') || relPath.contains('\u0000')) {
             return false
         }
-        if (relPath == "metadata.json" || relPath == "diff-manifest.json") {
+        if (relPath == "metadata.json" ||
+            relPath == "diff-manifest.json" ||
+            relPath == PATCHES_DIR_NAME ||
+            relPath.startsWith("$PATCHES_DIR_NAME/")
+        ) {
             return false
         }
         val components = relPath.split('/')
         if (components.isEmpty()) return false
+        for (component in components) {
+            if (component.isEmpty() || component == "." || component == "..") {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun isSafeSourceHintPath(relPath: String): Boolean {
+        if (relPath.isEmpty() || relPath.startsWith("/") || relPath.contains('\\') || relPath.contains('\u0000')) {
+            return false
+        }
+        val components = relPath.split('/')
+        if (components.isEmpty()) return false
+        for (component in components) {
+            if (component.isEmpty() || component == "." || component == "..") {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun isSafePatchRelativePath(relPath: String): Boolean {
+        if (!relPath.startsWith("$PATCHES_DIR_NAME/") || relPath.contains('\\') || relPath.contains('\u0000')) {
+            return false
+        }
+        val components = relPath.split('/')
+        if (components.size < 2 || components[0] != PATCHES_DIR_NAME) return false
         for (component in components) {
             if (component.isEmpty() || component == "." || component == "..") {
                 return false
@@ -586,38 +638,157 @@ internal object BundleDiffReconstruction {
         return result
     }
 
+    internal data class ApkEntryLocation(
+        val apkPath: String,
+        val entryName: String,
+        val size: Long,
+    )
+
+    /**
+     * Per-run lazy APK static-asset index spanning base APK (`sourceDir`) and
+     * all installed split APKs (`splitSourceDirs`). Direct path lookup runs first;
+     * content-hash indexing over `res/` and `assets/` is built lazily on first miss.
+     */
+    internal class ApkAssetIndex(private val apkPaths: List<String>) {
+        private var hashIndex: Map<String, List<ApkEntryLocation>>? = null
+
+        private fun ensureHashIndex(): Map<String, List<ApkEntryLocation>> {
+            hashIndex?.let { return it }
+            val map = HashMap<String, MutableList<ApkEntryLocation>>()
+            val buffer = ByteArray(8192)
+            for (apkPath in apkPaths) {
+                val apkFile = File(apkPath)
+                if (!apkFile.isFile) continue
+                try {
+                    ZipFile(apkFile).use { zipFile ->
+                        val entries = zipFile.entries()
+                        while (entries.hasMoreElements()) {
+                            val entry = entries.nextElement()
+                            if (entry.isDirectory) continue
+                            val name = entry.name
+                            if (!name.startsWith("res/") && !name.startsWith("assets/")) continue
+                            if (entry.size > BundleBsPatch.MAX_PATCH_INPUT_BYTES.toLong()) continue
+                            val digest = MessageDigest.getInstance("SHA-256")
+                            var totalRead = 0L
+                            var exceeded = false
+                            try {
+                                zipFile.getInputStream(entry).use { input ->
+                                    while (true) {
+                                        val count = input.read(buffer)
+                                        if (count <= 0) break
+                                        totalRead += count.toLong()
+                                        if (totalRead > BundleBsPatch.MAX_PATCH_INPUT_BYTES.toLong()) {
+                                            exceeded = true
+                                            break
+                                        }
+                                        digest.update(buffer, 0, count)
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                continue
+                            }
+                            if (exceeded) continue
+                            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                            map.getOrPut(hex) { ArrayList(1) }.add(ApkEntryLocation(apkPath, name, totalRead))
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Ignore unreadable split APKs; other splits may still match.
+                }
+            }
+            hashIndex = map
+            return map
+        }
+
+        fun copyMatchingEntry(
+            candidateEntryNames: List<String>,
+            destinationFile: File,
+            expectedHash: String,
+            expectedSize: Long?,
+            sha256OfFile: (String) -> String?,
+        ): Boolean {
+            if (apkPaths.isEmpty()) return false
+            val normHash = normalizeSha256(expectedHash) ?: return false
+
+            if (candidateEntryNames.isNotEmpty() &&
+                copyMatchingZipEntryFromApks(
+                    apkPaths = apkPaths,
+                    candidateEntryNames = candidateEntryNames,
+                    destinationFile = destinationFile,
+                    expectedHash = normHash,
+                    expectedSize = expectedSize,
+                    sha256OfFile = sha256OfFile,
+                )
+            ) {
+                return true
+            }
+
+            val indexedCandidates = ensureHashIndex()[normHash] ?: return false
+            for (loc in indexedCandidates) {
+                if (expectedSize != null && loc.size != expectedSize) continue
+                if (copyMatchingZipEntryFromApks(
+                        apkPaths = listOf(loc.apkPath),
+                        candidateEntryNames = listOf(loc.entryName),
+                        destinationFile = destinationFile,
+                        expectedHash = normHash,
+                        expectedSize = expectedSize,
+                        sha256OfFile = sha256OfFile,
+                    )
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     fun copyMatchingZipEntryFromApks(
         apkPaths: List<String>,
         candidateEntryNames: List<String>,
         destinationFile: File,
         expectedHash: String,
         sha256OfFile: (String) -> String?,
+        expectedSize: Long? = null,
     ): Boolean {
         if (apkPaths.isEmpty() || candidateEntryNames.isEmpty()) return false
+        val maxAllowedBytes = expectedSize ?: MAX_BUNDLE_UNCOMPRESSED_BYTES
         for (apkPath in apkPaths) {
             val apkFile = File(apkPath)
             if (!apkFile.isFile) continue
             try {
-                java.util.zip.ZipFile(apkFile).use { zipFile ->
+                ZipFile(apkFile).use { zipFile ->
                     for (entryName in candidateEntryNames) {
                         val entry = zipFile.getEntry(entryName) ?: continue
+                        if (entry.isDirectory) continue
                         val ok = try {
+                            var written = 0L
+                            var exceeded = false
                             zipFile.getInputStream(entry).use { input ->
                                 FileOutputStream(destinationFile).use { output ->
                                     val buffer = ByteArray(8192)
                                     while (true) {
                                         val count = input.read(buffer)
                                         if (count <= 0) break
+                                        written += count.toLong()
+                                        if (written > maxAllowedBytes) {
+                                            exceeded = true
+                                            break
+                                        }
                                         output.write(buffer, 0, count)
                                     }
                                 }
                             }
-                            val hash = sha256OfFile(destinationFile.absolutePath)
-                            if (hash != null && constantTimeEqualHex(hash, expectedHash)) {
-                                true
-                            } else {
+                            if (exceeded || (expectedSize != null && written != expectedSize)) {
                                 if (destinationFile.exists()) destinationFile.delete()
                                 false
+                            } else {
+                                val hash = sha256OfFile(destinationFile.absolutePath)
+                                if (hash != null && constantTimeEqualHex(hash, expectedHash)) {
+                                    true
+                                } else {
+                                    if (destinationFile.exists()) destinationFile.delete()
+                                    false
+                                }
                             }
                         } catch (_: Exception) {
                             if (destinationFile.exists()) destinationFile.delete()
@@ -650,6 +821,11 @@ internal object BundleDiffReconstruction {
             if (num is Long && num == EXPECTED_SCHEMA_VERSION.toLong()) EXPECTED_SCHEMA_VERSION else null
         } ?: throw BundleDiffReconstructionException.FallbackRequired("unsupported diff-manifest schemaVersion")
 
+        val patchAlgorithm = root["patchAlgorithm"] as? String
+        if (patchAlgorithm != EXPECTED_PATCH_ALGORITHM) {
+            throw BundleDiffReconstructionException.FallbackRequired("unsupported diff-manifest patchAlgorithm")
+        }
+
         val appType = root["appType"] as? String
         if (appType != expectedAppType) {
             throw BundleDiffReconstructionException.IntegrityFailed("diff-manifest appType mismatch")
@@ -680,12 +856,37 @@ internal object BundleDiffReconstruction {
 
         val changedFiles = parseHashMap(root["changedFiles"], "changedFiles")
         val reusedFiles = parseHashMap(root["reusedFiles"], "reusedFiles")
+        val patchedFiles = parsePatchedFilesMap(root["patchedFiles"])
 
         for (relPath in changedFiles.keys) {
-            if (reusedFiles.containsKey(relPath)) {
+            if (reusedFiles.containsKey(relPath) || patchedFiles.containsKey(relPath)) {
                 throw BundleDiffReconstructionException.FallbackRequired(
-                    "overlapping path in changedFiles and reusedFiles: $relPath",
+                    "overlapping path in changedFiles: $relPath",
                 )
+            }
+        }
+        for (relPath in reusedFiles.keys) {
+            if (patchedFiles.containsKey(relPath)) {
+                throw BundleDiffReconstructionException.FallbackRequired(
+                    "overlapping path in reusedFiles and patchedFiles: $relPath",
+                )
+            }
+        }
+
+        val reuseSources = LinkedHashMap<String, List<String>>()
+        if (root.containsKey("reuseSources")) {
+            val rawSources = root["reuseSources"] as? Map<*, *>
+                ?: throw BundleDiffReconstructionException.FallbackRequired("invalid reuseSources object")
+            for ((k, v) in rawSources) {
+                val relPath = k as? String
+                    ?: throw BundleDiffReconstructionException.FallbackRequired("non-string key in reuseSources")
+                if (!isSafeRelativeBundlePath(relPath)) {
+                    throw BundleDiffReconstructionException.SecurityRejected("unsafe path in reuseSources: $relPath")
+                }
+                if (!reusedFiles.containsKey(relPath)) {
+                    throw BundleDiffReconstructionException.FallbackRequired("reuseSources key not in reusedFiles: $relPath")
+                }
+                reuseSources[relPath] = parseSourceHints(v, "reuseSources[$relPath]")
             }
         }
 
@@ -705,6 +906,7 @@ internal object BundleDiffReconstruction {
 
         return BundleDiffManifest(
             schemaVersion = schemaVersion,
+            patchAlgorithm = patchAlgorithm,
             appType = appType,
             appVersion = appVersion,
             baseAppVersion = baseAppVersion,
@@ -714,8 +916,99 @@ internal object BundleDiffReconstruction {
             hashAlgorithm = hashAlgorithm,
             changedFiles = changedFiles,
             reusedFiles = reusedFiles,
+            reuseSources = reuseSources,
+            patchedFiles = patchedFiles,
             deletedFiles = deletedFiles,
         )
+    }
+
+    private fun parseNonNegativeInt(raw: Any?, fieldName: String): Int {
+        val value = (raw as? Long)
+            ?: throw BundleDiffReconstructionException.FallbackRequired("invalid integer $fieldName")
+        if (value < 0L || value > Int.MAX_VALUE.toLong()) {
+            throw BundleDiffReconstructionException.FallbackRequired("out-of-range integer $fieldName")
+        }
+        return value.toInt()
+    }
+
+    private fun parseSourceHints(raw: Any?, fieldName: String): List<String> {
+        val list = raw as? List<*>
+            ?: throw BundleDiffReconstructionException.FallbackRequired("invalid $fieldName array")
+        if (list.size > MAX_SOURCE_PATH_HINTS) {
+            throw BundleDiffReconstructionException.FallbackRequired("$fieldName exceeds max hints")
+        }
+        val result = ArrayList<String>(list.size)
+        for (item in list) {
+            val hint = item as? String
+                ?: throw BundleDiffReconstructionException.FallbackRequired("non-string entry in $fieldName")
+            if (!isSafeSourceHintPath(hint)) {
+                throw BundleDiffReconstructionException.SecurityRejected("unsafe source hint path in $fieldName: $hint")
+            }
+            result.add(hint)
+        }
+        return result
+    }
+
+    private fun parsePatchedFilesMap(rawValue: Any?): Map<String, BundlePatchedFileEntry> {
+        val rawMap = rawValue as? Map<*, *>
+            ?: throw BundleDiffReconstructionException.FallbackRequired("missing or invalid patchedFiles")
+        val result = LinkedHashMap<String, BundlePatchedFileEntry>(rawMap.size)
+        val seenPatchPaths = HashSet<String>(rawMap.size)
+        for ((k, v) in rawMap) {
+            val relPath = k as? String
+                ?: throw BundleDiffReconstructionException.FallbackRequired("non-string key in patchedFiles")
+            if (!isSafeRelativeBundlePath(relPath)) {
+                throw BundleDiffReconstructionException.SecurityRejected("unsafe relative path in patchedFiles: $relPath")
+            }
+            val obj = v as? Map<*, *>
+                ?: throw BundleDiffReconstructionException.FallbackRequired("invalid patchedFiles entry for $relPath")
+            val hash = obj["hash"] as? String
+            val baseSha256 = obj["baseSha256"] as? String
+            val patchSha256 = obj["patchSha256"] as? String
+            if (!isHex64(hash) || !isHex64(baseSha256) || !isHex64(patchSha256)) {
+                throw BundleDiffReconstructionException.FallbackRequired("invalid hashes in patchedFiles for $relPath")
+            }
+            val basePath = obj["basePath"] as? String
+            if (basePath == null || !isSafeRelativeBundlePath(basePath)) {
+                throw BundleDiffReconstructionException.SecurityRejected("unsafe basePath in patchedFiles for $relPath")
+            }
+            val patchPath = obj["patchPath"] as? String
+            if (patchPath == null || !isSafePatchRelativePath(patchPath)) {
+                throw BundleDiffReconstructionException.SecurityRejected("unsafe patchPath in patchedFiles for $relPath")
+            }
+            if (!seenPatchPaths.add(patchPath)) {
+                throw BundleDiffReconstructionException.FallbackRequired("duplicate patchPath in patchedFiles: $patchPath")
+            }
+            val baseSize = parseNonNegativeInt(obj["baseSize"], "baseSize")
+            val targetSize = parseNonNegativeInt(obj["targetSize"], "targetSize")
+            val patchSize = parseNonNegativeInt(obj["patchSize"], "patchSize")
+            if (patchSize < BundleBsPatch.HEADER_BYTES) {
+                throw BundleDiffReconstructionException.FallbackRequired("patchSize too small for $relPath")
+            }
+            if (baseSize > BundleBsPatch.MAX_PATCH_INPUT_BYTES ||
+                targetSize > BundleBsPatch.MAX_PATCH_OUTPUT_BYTES ||
+                patchSize > BundleBsPatch.MAX_PATCH_FILE_BYTES
+            ) {
+                throw BundleDiffReconstructionException.SecurityRejected("patchedFiles size exceeds limit for $relPath")
+            }
+            val baseSourcePaths = if (obj.containsKey("baseSourcePaths")) {
+                parseSourceHints(obj["baseSourcePaths"], "baseSourcePaths[$relPath]")
+            } else {
+                emptyList()
+            }
+            result[relPath] = BundlePatchedFileEntry(
+                hash = hash!!.lowercase(),
+                basePath = basePath,
+                baseSha256 = baseSha256!!.lowercase(),
+                baseSize = baseSize,
+                baseSourcePaths = baseSourcePaths,
+                patchPath = patchPath,
+                patchSha256 = patchSha256!!.lowercase(),
+                patchSize = patchSize,
+                targetSize = targetSize,
+            )
+        }
+        return result
     }
 
     private fun parseHashMap(rawValue: Any?, fieldName: String): Map<String, String> {
@@ -737,8 +1030,14 @@ internal object BundleDiffReconstruction {
         return result
     }
 
-    private fun confinedExistingFile(baseDir: File, relativePath: String, fileSystem: BundleFileSystem): File? {
-        if (!isSafeRelativeBundlePath(relativePath)) return null
+    private fun confinedExistingFile(
+        baseDir: File,
+        relativePath: String,
+        fileSystem: BundleFileSystem,
+        allowPatchPath: Boolean = false,
+    ): File? {
+        val valid = if (allowPatchPath) isSafePatchRelativePath(relativePath) else isSafeSourceHintPath(relativePath)
+        if (!valid) return null
         val resolvedBase = try { baseDir.canonicalPath } catch (_: Exception) { return null }
         var current = baseDir
         val components = relativePath.split('/')
@@ -773,7 +1072,7 @@ internal object BundleDiffReconstruction {
         targetFileEntries: Map<String, String>,
         maxEntries: Int = MAX_BUNDLE_ENTRIES,
     ) {
-        val totalFiles = manifest.changedFiles.size + manifest.reusedFiles.size
+        val totalFiles = manifest.changedFiles.size + manifest.reusedFiles.size + manifest.patchedFiles.size
         if (totalFiles > maxEntries || targetFileEntries.size > maxEntries) {
             throw BundleDiffReconstructionException.SecurityRejected(
                 "bundle entry count exceeds maximum allowed ($maxEntries)",
@@ -791,7 +1090,9 @@ internal object BundleDiffReconstruction {
             if (!isHex64(expectedHash)) {
                 throw BundleDiffReconstructionException.FallbackRequired("invalid sha256 in metadata.json for $relPath")
             }
-            val manifestHash = manifest.changedFiles[relPath] ?: manifest.reusedFiles[relPath]
+            val manifestHash = manifest.changedFiles[relPath]
+                ?: manifest.reusedFiles[relPath]
+                ?: manifest.patchedFiles[relPath]?.hash
             if (manifestHash == null || !constantTimeEqualHex(manifestHash, expectedHash)) {
                 throw BundleDiffReconstructionException.FallbackRequired("diff-manifest partition mismatch for $relPath")
             }
@@ -799,7 +1100,8 @@ internal object BundleDiffReconstruction {
         for (deletedPath in manifest.deletedFiles) {
             if (targetFileEntries.containsKey(deletedPath) ||
                 manifest.changedFiles.containsKey(deletedPath) ||
-                manifest.reusedFiles.containsKey(deletedPath)
+                manifest.reusedFiles.containsKey(deletedPath) ||
+                manifest.patchedFiles.containsKey(deletedPath)
             ) {
                 throw BundleDiffReconstructionException.FallbackRequired("deletedFiles entry present in target bundle: $deletedPath")
             }
@@ -811,12 +1113,13 @@ internal object BundleDiffReconstruction {
         manifest: BundleDiffManifest,
         candidateBundleDirs: List<File>,
         sha256OfFile: (String) -> String?,
-        builtinCopy: (relativePath: String, destinationFile: File, expectedHash: String) -> Boolean,
+        builtinCopy: (relativePath: String, sourceHints: List<String>, destinationFile: File, expectedHash: String) -> Boolean,
         fileSystem: BundleFileSystem,
+        builtinExtractBase: (basePath: String, targetRelativePath: String, sourceHints: List<String>, destinationFile: File, expectedBaseSha256: String, expectedBaseSize: Int) -> Boolean = { _, _, _, _, _, _ -> false },
         maxEntries: Int = MAX_BUNDLE_ENTRIES,
         maxTotalBytes: Long = MAX_BUNDLE_UNCOMPRESSED_BYTES,
     ) {
-        val totalDeclaredEntries = manifest.changedFiles.size + manifest.reusedFiles.size
+        val totalDeclaredEntries = manifest.changedFiles.size + manifest.reusedFiles.size + manifest.patchedFiles.size
         if (totalDeclaredEntries > maxEntries) {
             throw BundleDiffReconstructionException.SecurityRejected(
                 "reconstructed entry count exceeds maximum allowed ($maxEntries)",
@@ -904,7 +1207,8 @@ internal object BundleDiffReconstruction {
             }
 
             if (!copied) {
-                if (builtinCopy(relPath, destFile, expectedHash)) {
+                val hints = manifest.reuseSources[relPath].orEmpty()
+                if (builtinCopy(relPath, hints, destFile, expectedHash)) {
                     val copiedHash = sha256OfFile(destFile.absolutePath)
                     if (copiedHash != null && constantTimeEqualHex(copiedHash, expectedHash)) {
                         copied = true
@@ -931,6 +1235,126 @@ internal object BundleDiffReconstruction {
             }
             cumulativeBytes += copiedSize
         }
+
+        // 3. Reconstruct every patchedFile via streaming BSDIFFZ1 from verified local/built-in base.
+        val tempBaseFile = File(File(stagingDir, PATCHES_DIR_NAME), ".base.tmp")
+        for ((relPath, entry) in manifest.patchedFiles) {
+            cumulativeEntries += 1
+            if (cumulativeEntries > maxEntries) {
+                throw BundleDiffReconstructionException.SecurityRejected(
+                    "reconstructed entry count exceeds maximum allowed ($maxEntries)",
+                )
+            }
+            val destFile = confinedDestinationFile(stagingDir, relPath, fileSystem)
+                ?: throw BundleDiffReconstructionException.SecurityRejected(
+                    "unsafe destination path for patched file: $relPath",
+                )
+            val stagedPatchFile = confinedExistingFile(stagingDir, entry.patchPath, fileSystem, allowPatchPath = true)
+                ?: throw BundleDiffReconstructionException.FallbackRequired("patch file missing or unsafe: ${entry.patchPath}")
+            val patchActualSize = stagedPatchFile.length().coerceAtLeast(0L)
+            if (patchActualSize > BundleBsPatch.MAX_PATCH_FILE_BYTES.toLong()) {
+                throw BundleDiffReconstructionException.SecurityRejected("patch file exceeds limit: ${entry.patchPath}")
+            }
+            val actualPatchSha = sha256OfFile(stagedPatchFile.absolutePath)
+            if (patchActualSize != entry.patchSize.toLong() ||
+                actualPatchSha == null ||
+                !constantTimeEqualHex(actualPatchSha, entry.patchSha256)
+            ) {
+                throw BundleDiffReconstructionException.FallbackRequired("patch file size or sha256 mismatch: ${entry.patchPath}")
+            }
+            val remainingBudget = maxTotalBytes - cumulativeBytes
+            if (entry.targetSize.toLong() > remainingBudget) {
+                throw BundleDiffReconstructionException.SecurityRejected(
+                    "reconstructed bundle size exceeds maximum allowed ($maxTotalBytes)",
+                )
+            }
+
+            var resolvedBaseFile: File? = null
+            var usedTempBase = false
+            val baseRelCandidates = if (entry.basePath == relPath) listOf(entry.basePath) else listOf(entry.basePath, relPath)
+            outer@ for (candidateDir in candidateBundleDirs) {
+                for (candidateRel in baseRelCandidates) {
+                    val candidateFile = confinedExistingFile(candidateDir, candidateRel, fileSystem) ?: continue
+                    if (candidateFile.length() != entry.baseSize.toLong()) continue
+                    val actualBaseSha = sha256OfFile(candidateFile.absolutePath) ?: continue
+                    if (constantTimeEqualHex(actualBaseSha, entry.baseSha256)) {
+                        resolvedBaseFile = candidateFile
+                        break@outer
+                    }
+                }
+            }
+
+            try {
+                if (resolvedBaseFile == null) {
+                    tempBaseFile.parentFile?.mkdirs()
+                    if (tempBaseFile.exists()) tempBaseFile.delete()
+                    val extracted = builtinExtractBase(
+                        entry.basePath,
+                        relPath,
+                        entry.baseSourcePaths,
+                        tempBaseFile,
+                        entry.baseSha256,
+                        entry.baseSize,
+                    )
+                    if (extracted &&
+                        tempBaseFile.isFile &&
+                        tempBaseFile.length() == entry.baseSize.toLong() &&
+                        sha256OfFile(tempBaseFile.absolutePath)?.let { constantTimeEqualHex(it, entry.baseSha256) } == true
+                    ) {
+                        resolvedBaseFile = tempBaseFile
+                        usedTempBase = true
+                    } else {
+                        if (tempBaseFile.exists()) tempBaseFile.delete()
+                    }
+                }
+
+                val baseFile = resolvedBaseFile
+                    ?: throw BundleDiffReconstructionException.FallbackRequired(
+                        "patch base file unavailable or hash mismatch: ${entry.basePath}",
+                    )
+
+                if (destFile.exists()) destFile.delete()
+                val parent = destFile.parentFile
+                if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                    throw BundleDiffReconstructionException.FallbackRequired("failed to create staging dir for $relPath")
+                }
+                if (confinedDestinationFile(stagingDir, relPath, fileSystem) == null) {
+                    throw BundleDiffReconstructionException.SecurityRejected("symlink appeared along destination path: $relPath")
+                }
+
+                val writtenBytes = BundleBsPatch.applyToFile(
+                    oldFile = baseFile,
+                    patchFile = stagedPatchFile,
+                    destFile = destFile,
+                    maxPatchBytes = BundleBsPatch.MAX_PATCH_FILE_BYTES,
+                    maxInputBytes = BundleBsPatch.MAX_PATCH_INPUT_BYTES,
+                    maxOutputBytes = minOf(BundleBsPatch.MAX_PATCH_OUTPUT_BYTES.toLong(), remainingBudget).toInt(),
+                    expectedNewSize = entry.targetSize,
+                )
+                val actualTargetSha = sha256OfFile(destFile.absolutePath)
+                if (writtenBytes != entry.targetSize ||
+                    actualTargetSha == null ||
+                    !constantTimeEqualHex(actualTargetSha, entry.hash)
+                ) {
+                    destFile.delete()
+                    throw BundleDiffReconstructionException.FallbackRequired("patched output size or sha256 mismatch: $relPath")
+                }
+                cumulativeBytes += writtenBytes.toLong()
+            } finally {
+                if (usedTempBase && tempBaseFile.exists()) {
+                    tempBaseFile.delete()
+                }
+            }
+        }
+    }
+
+    fun removePatchesDirectory(stagingDir: File, fileSystem: BundleFileSystem) {
+        val patchesDir = File(stagingDir, PATCHES_DIR_NAME)
+        val type = fileSystem.lstat(patchesDir)?.type ?: return
+        if (type == BundleFileType.SYMLINK) {
+            throw BundleDiffReconstructionException.SecurityRejected("symlink detected at .patches directory")
+        }
+        deleteEntryWithoutFollowingLinks(patchesDir, fileSystem)
     }
 
     private fun copyFileAndVerify(

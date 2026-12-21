@@ -2430,28 +2430,37 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         return candidates
     }
 
-    private func copyBuiltinBundleFile(relativePath: String, destinationPath: String, expectedHash: String) -> Bool {
-        guard let resourcePath = Bundle.main.resourcePath else { return false }
+    private func locateBuiltinBundleFile(
+        relativePath: String,
+        sourceHints: [String],
+        expectedHash: String,
+        expectedSize: Int? = nil
+    ) -> String? {
+        guard let resourcePath = Bundle.main.resourcePath else { return nil }
         let fm = FileManager.default
-        let candidateRelativePaths = BundleDiffReconstruction.builtinCandidateRelativePaths(for: relativePath)
+        var candidateRelativePaths = sourceHints
+        for candidate in BundleDiffReconstruction.builtinCandidateRelativePaths(for: relativePath) {
+            if !candidateRelativePaths.contains(candidate) {
+                candidateRelativePaths.append(candidate)
+            }
+        }
         for candidateRel in candidateRelativePaths {
             guard let sourcePath = BundleDiffReconstruction.confinedExistingFilePath(
                 baseDir: resourcePath,
                 relativePath: candidateRel
             ) else { continue }
+            if let expectedSize {
+                guard let attrs = try? fm.attributesOfItem(atPath: sourcePath),
+                      let actualSize = attrs[.size] as? UInt64,
+                      actualSize == UInt64(expectedSize) else {
+                    continue
+                }
+            }
             guard let actualHash = BundleUpdateStore.calculateSHA256(sourcePath),
                   BundleCryptoCore.secureEqualHex(actualHash, expectedHash) else {
                 continue
             }
-            do {
-                if fm.fileExists(atPath: destinationPath) {
-                    try fm.removeItem(atPath: destinationPath)
-                }
-                try fm.copyItem(atPath: sourcePath, toPath: destinationPath)
-                return true
-            } catch {
-                try? fm.removeItem(atPath: destinationPath)
-            }
+            return sourcePath
         }
         // Fallback for Xcode folder reference `web-embed` resolved via Bundle.main.path(forResource:ofType:)
         if relativePath.hasPrefix("web-embed/"),
@@ -2460,21 +2469,45 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             if let sourcePath = BundleDiffReconstruction.confinedExistingFilePath(
                 baseDir: webEmbedBaseDir,
                 relativePath: subPath
-            ),
-               let actualHash = BundleUpdateStore.calculateSHA256(sourcePath),
-               BundleCryptoCore.secureEqualHex(actualHash, expectedHash) {
-                do {
-                    if fm.fileExists(atPath: destinationPath) {
-                        try fm.removeItem(atPath: destinationPath)
+            ) {
+                if let expectedSize {
+                    guard let attrs = try? fm.attributesOfItem(atPath: sourcePath),
+                          let actualSize = attrs[.size] as? UInt64,
+                          actualSize == UInt64(expectedSize) else {
+                        return nil
                     }
-                    try fm.copyItem(atPath: sourcePath, toPath: destinationPath)
-                    return true
-                } catch {
-                    try? fm.removeItem(atPath: destinationPath)
+                }
+                if let actualHash = BundleUpdateStore.calculateSHA256(sourcePath),
+                   BundleCryptoCore.secureEqualHex(actualHash, expectedHash) {
+                    return sourcePath
                 }
             }
         }
-        return false
+        return nil
+    }
+
+    private func copyBuiltinBundleFile(
+        relativePath: String,
+        sourceHints: [String],
+        destinationPath: String,
+        expectedHash: String
+    ) -> Bool {
+        guard let sourcePath = locateBuiltinBundleFile(
+            relativePath: relativePath,
+            sourceHints: sourceHints,
+            expectedHash: expectedHash
+        ) else { return false }
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: destinationPath) {
+                try fm.removeItem(atPath: destinationPath)
+            }
+            try fm.copyItem(atPath: sourcePath, toPath: destinationPath)
+            return true
+        } catch {
+            try? fm.removeItem(atPath: destinationPath)
+            return false
+        }
     }
 
     private func reconstructAndVerifyDiffZip(
@@ -2682,15 +2715,39 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             throw BundleUpdateError(.cancelled, .verifyASC)
         }
 
-        // f & g. Verify changedFiles and reconstruct reusedFiles
+        // f & g. Verify changedFiles, reconstruct reusedFiles, and apply patchedFiles
         let candidateDirs = collectCandidateOtaDirs(appVersion: appVersion, excludingFolder: folderName)
         try BundleDiffReconstruction.reconstruct(
             stagingDir: stagingDir,
             manifest: manifest,
             candidateBundleDirs: candidateDirs,
             sha256OfFile: { BundleUpdateStore.calculateSHA256($0) },
-            builtinCopy: { relPath, destPath, expectedHash in
-                self.copyBuiltinBundleFile(relativePath: relPath, destinationPath: destPath, expectedHash: expectedHash)
+            builtinCopy: { relPath, sourceHints, destPath, expectedHash in
+                self.copyBuiltinBundleFile(
+                    relativePath: relPath,
+                    sourceHints: sourceHints,
+                    destinationPath: destPath,
+                    expectedHash: expectedHash
+                )
+            },
+            builtinLocateBase: { basePath, targetRelPath, sourceHints, expectedBaseSha256, expectedBaseSize in
+                if let found = self.locateBuiltinBundleFile(
+                    relativePath: basePath,
+                    sourceHints: sourceHints,
+                    expectedHash: expectedBaseSha256,
+                    expectedSize: expectedBaseSize
+                ) {
+                    return found
+                }
+                if targetRelPath != basePath {
+                    return self.locateBuiltinBundleFile(
+                        relativePath: targetRelPath,
+                        sourceHints: sourceHints,
+                        expectedHash: expectedBaseSha256,
+                        expectedSize: expectedBaseSize
+                    )
+                }
+                return nil
             }
         )
 
@@ -2698,8 +2755,9 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             throw BundleUpdateError(.cancelled, .verifyASC)
         }
 
-        // h. Delete diff-manifest.json before full directory validation
+        // h. Delete diff-manifest.json and .patches/ before full directory validation
         try? fm.removeItem(atPath: diffManifestPath)
+        try BundleDiffReconstruction.removePatchesDirectory(in: stagingDir)
 
         // i. Validate all files in .diff-staging and bundle compatibility
         guard BundleCryptoCore.validateExtractedPathSafety(stagingDir) else {

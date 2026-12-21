@@ -1954,29 +1954,54 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
 
     private fun copyBuiltinAssetFile(
         context: Context,
+        apkAssetIndex: BundleDiffReconstruction.ApkAssetIndex,
         relativePath: String,
+        sourceHints: List<String>,
         destinationFile: File,
         expectedHash: String,
+        expectedSize: Long? = null,
     ): Boolean {
-        val candidateAssetPaths = BundleDiffReconstruction.builtinCandidateAssetPaths(relativePath)
+        val candidateAssetPaths = LinkedHashSet<String>()
+        for (hint in sourceHints) {
+            if (hint.startsWith("assets/")) {
+                val stripped = hint.removePrefix("assets/")
+                if (stripped.isNotEmpty()) candidateAssetPaths.add(stripped)
+            }
+            candidateAssetPaths.add(hint)
+        }
+        candidateAssetPaths.addAll(BundleDiffReconstruction.builtinCandidateAssetPaths(relativePath))
+
+        val maxAllowedBytes = expectedSize ?: BundleDiffReconstruction.MAX_BUNDLE_UNCOMPRESSED_BYTES
         for (assetPath in candidateAssetPaths) {
             val ok = try {
+                var written = 0L
+                var exceeded = false
                 context.assets.open(assetPath).use { input ->
                     FileOutputStream(destinationFile).use { output ->
                         val buffer = ByteArray(8192)
                         while (true) {
                             val count = input.read(buffer)
                             if (count <= 0) break
+                            written += count.toLong()
+                            if (written > maxAllowedBytes) {
+                                exceeded = true
+                                break
+                            }
                             output.write(buffer, 0, count)
                         }
                     }
                 }
-                val hash = BundleUpdateStoreAndroid.calculateSHA256(destinationFile.absolutePath)
-                if (hash != null && BundleDiffReconstruction.constantTimeEqualHex(hash, expectedHash)) {
-                    true
-                } else {
+                if (exceeded || (expectedSize != null && written != expectedSize)) {
                     if (destinationFile.exists()) destinationFile.delete()
                     false
+                } else {
+                    val hash = BundleUpdateStoreAndroid.calculateSHA256(destinationFile.absolutePath)
+                    if (hash != null && BundleDiffReconstruction.constantTimeEqualHex(hash, expectedHash)) {
+                        true
+                    } else {
+                        if (destinationFile.exists()) destinationFile.delete()
+                        false
+                    }
                 }
             } catch (_: Exception) {
                 if (destinationFile.exists()) destinationFile.delete()
@@ -1985,25 +2010,20 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             if (ok) return true
         }
 
-        val apkResEntries = BundleDiffReconstruction.builtinCandidateApkResZipEntries(relativePath)
-        if (apkResEntries.isNotEmpty()) {
-            val appInfo = try { context.applicationInfo } catch (_: Exception) { null }
-            val apkPaths = BundleDiffReconstruction.collectInstalledApkPaths(
-                sourceDir = appInfo?.sourceDir,
-                splitSourceDirs = appInfo?.splitSourceDirs,
-            )
-            if (BundleDiffReconstruction.copyMatchingZipEntryFromApks(
-                    apkPaths = apkPaths,
-                    candidateEntryNames = apkResEntries,
-                    destinationFile = destinationFile,
-                    expectedHash = expectedHash,
-                    sha256OfFile = { BundleUpdateStoreAndroid.calculateSHA256(it) },
-                )
-            ) {
-                return true
+        val apkCandidates = ArrayList<String>()
+        for (hint in sourceHints) {
+            if (hint.startsWith("res/") || hint.startsWith("assets/")) {
+                apkCandidates.add(hint)
             }
         }
-        return false
+        apkCandidates.addAll(BundleDiffReconstruction.builtinCandidateApkResZipEntries(relativePath))
+        return apkAssetIndex.copyMatchingEntry(
+            candidateEntryNames = apkCandidates,
+            destinationFile = destinationFile,
+            expectedHash = expectedHash,
+            expectedSize = expectedSize,
+            sha256OfFile = { BundleUpdateStoreAndroid.calculateSHA256(it) },
+        )
     }
 
     private fun reconstructAndVerifyDiffZip(
@@ -2153,23 +2173,52 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
 
         operation.ensureActive()
 
-        // f & g. Verify changedFiles and reconstruct reusedFiles
+        // f & g. Verify changedFiles, reconstruct reusedFiles, and apply patchedFiles
         val candidateDirs = collectCandidateOtaDirs(context, appVersion, folderName)
+        val appInfo = try { context.applicationInfo } catch (_: Exception) { null }
+        val apkAssetIndex = BundleDiffReconstruction.ApkAssetIndex(
+            BundleDiffReconstruction.collectInstalledApkPaths(
+                sourceDir = appInfo?.sourceDir,
+                splitSourceDirs = appInfo?.splitSourceDirs,
+            ),
+        )
         BundleDiffReconstruction.reconstruct(
             stagingDir = stagingDir,
             manifest = manifest,
             candidateBundleDirs = candidateDirs,
             sha256OfFile = { BundleUpdateStoreAndroid.calculateSHA256(it) },
             fileSystem = AndroidBundleFileSystem,
-            builtinCopy = { relPath, destFile, expectedHash ->
-                copyBuiltinAssetFile(context, relPath, destFile, expectedHash)
+            builtinCopy = { relPath, sourceHints, destFile, expectedHash ->
+                copyBuiltinAssetFile(context, apkAssetIndex, relPath, sourceHints, destFile, expectedHash)
+            },
+            builtinExtractBase = { basePath, targetRelPath, sourceHints, destFile, expectedBaseSha256, expectedBaseSize ->
+                copyBuiltinAssetFile(
+                    context,
+                    apkAssetIndex,
+                    basePath,
+                    sourceHints,
+                    destFile,
+                    expectedBaseSha256,
+                    expectedBaseSize.toLong(),
+                ) || (
+                    targetRelPath != basePath && copyBuiltinAssetFile(
+                        context,
+                        apkAssetIndex,
+                        targetRelPath,
+                        sourceHints,
+                        destFile,
+                        expectedBaseSha256,
+                        expectedBaseSize.toLong(),
+                    )
+                )
             },
         )
 
         operation.ensureActive()
 
-        // h. Delete diff-manifest.json before full directory validation
+        // h. Delete diff-manifest.json and .patches/ before full directory validation
         diffManifestFile.delete()
+        BundleDiffReconstruction.removePatchesDirectory(stagingDir, AndroidBundleFileSystem)
 
         // i. Validate all files in .diff-staging and bundle compatibility
         if (!BundleCryptoCore.validateExtractedPathSafety(stagingPath)) {

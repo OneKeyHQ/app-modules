@@ -36,11 +36,15 @@ existing on-disk layout. Node failures provide the existing
 Desktop retains `build/` archives and SHA-512 per-file metadata. The signed
 JSON and ZIP digests use SHA-256. Both cleartext signatures must use the
 configured trusted key and bind the file name, Electron app type, app version,
-and bundle version. Diff verification limits control JSON to 16 MiB and bounds
-extraction/reconstruction to 4,096 entries and 512 MiB. It reuses files from
-the current version's local bundles and configured built-in/resource
-locations. Unavailable reuse or an unusable archive may trigger full-bundle
-fallback. Signature failures and archive security violations are terminal.
+and bundle version. Diff verification requires `patchAlgorithm: "bsdiff-zlib-1"`,
+limits control JSON to 16 MiB, bounds individual patch files to 64 MiB and
+patch input/output files to 128 MiB, and bounds extraction/reconstruction to
+4,096 entries and 512 MiB. It reuses or BSDiff-patches files from the current
+version's local bundles and configured built-in/resource locations, verifying
+old-file SHA-256, patch SHA-256, reconstructed output size/hash, and full 1-to-1
+staging verification after deleting `diff-manifest.json` and `.patches/`.
+Unavailable reuse/base files or corrupt patches/archives trigger full-bundle
+fallback. Signature failures and archive/patch security violations are terminal.
 Only the trusted Desktop host can enable its existing development-only
 verification setting.
 
@@ -241,28 +245,46 @@ lifecycle acceptance remain pending.
      and their streaming SHA-256 hashes are verified against the GPG-signed
      digests (and `manifest.targetMetadataSha256`) before reading their bytes
      into memory or parsing JSON.
-   - `changedFiles` and `reusedFiles` must form a bijective partition of the
-     file entries in `metadata.json`. Cumulative entry count (`<= 4,096`) and
-     cumulative uncompressed byte size (`<= 512 MiB`) are enforced across all
-     `changedFiles` plus `reusedFiles`.
+   - `diff-manifest.json` uses the single unified protocol (`schemaVersion: 1`,
+     `patchAlgorithm: "bsdiff-zlib-1"`). `changedFiles`, `reusedFiles`, and
+     `patchedFiles` must be pairwise disjoint and form a bijective 3-way
+     partition of the file entries in `metadata.json`. Cumulative entry count
+     (`<= 4,096`) and cumulative uncompressed byte size (`<= 512 MiB`) are
+     enforced across `metadata.json` plus all `changedFiles`, `reusedFiles`,
+     and `patchedFiles`. Optional `reuseSources` maps a `reusedFiles` entry to
+     safe built-in physical source path hints.
      A listed `.DS_Store` follows the same partition, path, and hash rules
      as any other bundle file, including when it is listed for deletion.
-   - Each `reusedFiles` entry is copied and SHA-256 verified from candidate
+   - Each `reusedFiles` entry is copied and hash-verified from candidate
      same-`appVersion` local OTA directories (active first, then newest; a
-     candidate whose SHA-256 does not match the expected hash is skipped before
+     candidate whose hash does not match the expected hash is skipped before
      enforcing the remaining byte budget so an unrelated larger file in an
      earlier directory cannot block a matching smaller file in a later candidate)
      or from the built-in app package (`Bundle.main` on iOS mapping
      `main.jsbundle.hbc` -> `main.jsbundle`, `assets/**`, and `web-embed/**`;
-     `context.assets` and base + installed split APK (`sourceDir` +
-     `splitSourceDirs`) `res/drawable*` / `res/raw*` entries on Android mapping
-     `main.jsbundle.hbc` -> `index.android.bundle`, `assets/**`, and
-     `web-embed/**`).
-   - After deleting `diff-manifest.json` from staging, the module validates path
-     safety, every file's SHA-256 against `metadata.json`, and bundle-pair /
-     storage-schema compatibility. It records the verified `signature` in
-     `.diff.zip.meta.json` before promoting the verified staging directory to
-     `onekey-bundle/<latestVersion>-<bundleVersion>`.
+     `context.assets`, base + installed split APK (`sourceDir` +
+     `splitSourceDirs`) `res/`/`assets/` entries via `reuseSources`,
+     `builtinCandidateApkResZipEntries`, and a lazy per-run APK content-hash
+     index on Android mapping `main.jsbundle.hbc` -> `index.android.bundle`,
+     `assets/**`, and `web-embed/**`).
+   - Each `patchedFiles` entry specifies `hash`, `basePath`, `baseSha256`,
+     `baseSize` (`<= 128 MiB`), optional safe `baseSourcePaths`, `patchPath`
+     (strictly confined under `.patches/`), `patchSha256`, `patchSize`
+     (`<= 64 MiB`), and `targetSize` (`<= 128 MiB`). The updater verifies the
+     staged patch file's confinement, exact size, and SHA-256, locates and
+     verifies the base file's exact size and SHA-256 from local OTA or built-in
+     sources, applies the `BSDIFFZ1` patch (32-byte header `"BSDIFFZ1"` +
+     three uint64 LE lengths + zlib-compressed ctrl/diff/extra streams using
+     signed 64-bit sign-magnitude triples, strict bounds, and full stream
+     exhaustion), writes the output to the confined destination, and verifies
+     both `targetSize` and target hash. Oversized/bomb patches or path/symlink
+     escapes are terminal `SECURITY_REJECTED`; missing base files or corrupt
+     patch streams trigger `FallbackRequired` full-bundle fallback.
+   - After deleting `diff-manifest.json` and `.patches/` from staging, the
+     module validates path safety, every file's hash against `metadata.json`,
+     and bundle-pair / storage-schema compatibility. It records the verified
+     `signature` in `.diff.zip.meta.json` before promoting the verified staging
+     directory to `onekey-bundle/<latestVersion>-<bundleVersion>`.
    - If diff extraction (including an empty or corrupt archive, whereas zip-bomb
      size/entry violations and symlink/traversal escapes remain hard
      `SECURITY_REJECTED` failures) or local file reuse fails with
