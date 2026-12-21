@@ -29,6 +29,193 @@ write files. The owning updater must not parse
 exception prose for status. Runtime acceptance of the enclosing update flow
 remains with each updater.
 
+## iOS cold background session recovery
+
+Status: Implemented in native iOS source and verified by deterministic SwiftPM
+tests, macOS host production `RangeDownloader` harness tests, and `iphoneos`
+SDK typechecking. Real `nsurlsessiond` cold relaunch and physical-device BFU
+(Before First Unlock) runtime acceptance remain pending.
+
+### Scope and boundaries
+
+- Applies to iOS only. Android, Desktop (`./node`), JS/Nitro public types,
+  existing range validation, retry/cancel ownership, and SDK ABI are unchanged.
+- Cold background event handling MUST NOT initialize Nitro, React Native / JS,
+  or MMKV, and MUST NOT require unlocked user storage to accept or drain a
+  background `URLSession`.
+
+### Objective-C bridge (`OneKeyRangeDownloaderBackgroundBridge`)
+
+- Exported ObjC-visible class `@objc(OneKeyRangeDownloaderBackgroundBridge)`
+  inheriting from `NSObject`, with class method:
+  `+ (NSNumber *)handleBackgroundSession:(NSString *)identifier completionHandler:(void (^)(void))completionHandler`
+  (selector `handleBackgroundSession:completionHandler:`).
+- Returning `NSNumber` (boxed `BOOL`) allows host `AppDelegate` callers to
+  invoke the bridge dynamically via `NSClassFromString` + `perform(_:with:with:)`
+  with a `@convention(block) () -> Void` handler without importing Nitro or
+  booting the JS runtime.
+- Ownership validation:
+  - Owned identifiers are `so.onekey.rangedownloader.bg.<channel>` for exact
+    known `DownloadChannel` values (`bundle`, `apk`, `chart`, `firmware`), plus
+    the known legacy bundle-update identifier
+    `so.onekey.bundleupdate.concurrent.bg` (exact match or with a `.` suffix).
+  - Unknown identifiers MUST be rejected statically BEFORE touching
+    `RangeDownloader.shared`, precreating any directory, creating a
+    `URLSession`, storing state, or invoking `completionHandler`.
+- Owned identifiers instantiate `RangeDownloader.shared`, store
+  `completionHandler` before reconnecting the background `URLSession`, and
+  route through `attachBackgroundEvents(identifier:completionHandler:)`.
+- Callback completion contract:
+  - Each stored completion handler is invoked **at most once** and on the main
+    thread when `urlSessionDidFinishEvents(forBackgroundURLSession:)` fires.
+  - If a duplicate handler arrives for the same identifier before the prior one
+    completes, the superseded handler is completed once on the main thread
+    rather than leaked, and the new handler becomes the live one.
+- The legacy `NotificationCenter` observer (`RangeDownloaderBackgroundEvents`)
+  routes through the same ownership check and `attachBackgroundEvents` path.
+
+### Durable cold-relaunch segment association, run nonce manifest, and staging
+
+- Colocated protected resume manifest (`<destFilePath>.cold-resume`):
+  - Before enqueuing cold-recoverable tasks for a run with a strong `ETag`
+    (RFC 9110 quoted non-weak validator, length `2...256` bytes, no inner
+    quotes or control characters, rejecting `W/` / `w/`), the downloader reads
+    or creates `<destFilePath>.cold-resume` under Class B
+    (`completeUnlessOpen`) or stronger existing protection (preserving Class A
+    if either the old manifest or the temp file is already stronger; never
+    Class D).
+  - New manifests are created by creating an empty temp file first, applying
+    and verifying Class B+ protection BEFORE writing the tiny encoded JSON via
+    `FileHandle`, closing and re-verifying protection, then installing via
+    remove+move and re-verifying at the final path (no unprotected metadata
+    write). Replacement is fail-closed: if moving the new temp file fails after
+    removing an old manifest, any partial destination is removed and
+    `prepareRunNonce` returns `nil` (disabling cold staging for that run).
+  - The manifest stores only `{ version: 1, identityDigest, nonce }`, where
+    `identityDigest` is the SHA-256 of `(channel, taskIdDigest, destDigest,
+    urlDigest, etagDigest, total, segmentCount)` and `nonce` is a 128-bit
+    random lowercase hex token (`32` hex chars). No secrets, raw destination
+    paths, URLs, or tokens are written.
+  - A fresh `download()` reuses an existing manifest's `nonce` ONLY when the
+    manifest is a regular file (not symlink), readable with protection
+    `>= completeUnlessOpen`, valid v1 JSON, and its `identityDigest` matches
+    the current `(channel, taskId, destination, URL, strong ETag, total, range
+    plan)`. Otherwise `prepareRunNonce` MUST remove any existing stale manifest
+    (failing closed if removal fails) and run a throwing pre-publish cleanup
+    hook BEFORE creating or publishing the fresh manifest and `nonce`. That
+    pre-publish cleanup invalidates prior staged entries for the run/destination
+    and removes all prior direct `<dest>.seg<digits>` artifacts across every
+    previously supported segment index as well as `<dest>.partial`. If the
+    pre-publish cleanup fails (or the process dies before it completes), no
+    fresh manifest is published and the failure propagates out of
+    `validateSavedSegments` so neither the current run nor a subsequent launch
+    can reuse stale direct segments. This causes at most a one-time redownload
+    of old transient segments that lack a matching manifest; user data is
+    unaffected, and legacy in-process behavior outside the strong-validator
+    cold-resume path is unchanged.
+  - If creating, protecting, or installing the new manifest fails after
+    pre-publish cleanup succeeds (for example, unavailable file protection),
+    `prepareRunNonce` removes any partial manifest and returns `nil` (disabling
+    cold staging and falling back safely to legacy v1 `taskDescription` without
+    crashing), while the prior stale manifest and stale direct/staged artifacts
+    are already removed so a later run cannot accept a stale identity. On the
+    legacy v1 / non-strong-ETag path (`strongETag == nil`), any stale
+    `<dest>.cold-resume` manifest and staged entries are also removed without
+    failing the run.
+  - Explicit `cancel`, `discardArtifacts`, permanent fallback, SHA-256
+    mismatch, successful completion, 416 object-change re-probe, and external
+    directory deletion (e.g. Quick Fix removing `onekey-bundle-download/`) all
+    invalidate `<destFilePath>.cold-resume`, preventing any stale cold callback
+    from resurrecting artifacts across process death.
+- Persisted `URLSessionTask.taskDescription`:
+  - Cold-recoverable v2 format (when strong `ETag` and run `nonce` exist):
+    `okrd2|<channel>|<segIndex>|<start>-<end>/<total>|<urlDigest>|<etagDigest>|<destDigest>|<taskIdDigest>|<nonce>`
+    (bounded `<= 512` bytes; all digests are 64-char lowercase SHA-256 hex).
+  - Legacy v1 format (`<channel>|<taskId>|<segIndex>`) remains decodable for
+    in-process callbacks, cancellation, and live-task adoption. A cold
+    completion with legacy v1, missing, or malformed `taskDescription` MUST
+    fail closed (no staging) and re-download cleanly on the next run.
+- Cold completion (`urlSession(_:downloadTask:didFinishDownloadingTo:)` with no
+  active in-memory `RunState`):
+  - If an active run or in-progress cancellation exists for `(channel, taskId)`
+    before OR after staging, cold staging MUST fail closed / remove the entry.
+  - Before staging, the callback validates:
+    1. Session matches the channel's owned session; v2 descriptor parses cleanly
+       with valid range `0 <= start <= end < total` and valid 32-hex `nonce`.
+    2. Original request URL is `https://` and matches `urlDigest`; current
+       request URL (if present) and HTTP response URL (if present) are
+       `https://`.
+    3. Original request `Range` equals `bytes=<start>-<end>` and `If-Range` is
+       a strong `ETag` matching `etagDigest`.
+    4. Response is HTTP `206`, `Content-Type` is not `multipart/byteranges`,
+       `Content-Range` exactly matches `<start>-<end>/<total>`, and response
+       `ETag` is a strong `ETag` matching `etagDigest`.
+    5. `location` is a regular file (not a symlink or directory) whose byte size
+       equals `end - start + 1` and is within the per-segment cache cap.
+  - Verified bytes are moved into an app-private cache root
+    (`<Caches>/so.onekey.rangedownloader.coldstage`) under a full-digest opaque
+    filename `<destDigest64>.<runDigest64>.<segIndex>.<entryDigest64>.seg`
+    (`< 255` bytes; `entryDigest64` hashes the full v2 descriptor including
+    `nonce`). Cold callbacks NEVER write directly to caller paths.
+- Bounded stage cache limits and fail-closed eviction:
+  - Per-segment cap: `64 MiB` (`67,108,864` bytes).
+  - Total stage cache cap: `256 MiB` (`268,435,456` bytes).
+  - Maximum staged file count: `32` regular `.seg` files.
+  - TTL: `24 hours` (`86,400` seconds).
+  - All sweep, stage, adopt, and invalidate paths validate that the stage root
+    is a real directory (not a symlink).
+  - If directory enumeration fails during staging, or an unremovable invalid or
+    expired entry is non-regular or has unknown size, staging/adoption MUST
+    fail closed (never treat failure as an empty cache or count unknown size as
+    zero). Byte totals use overflow-safe summation.
+  - Eviction removes oldest entries by modification time and ONLY decrements
+    counted bytes/files when deletion actually succeeds; if deletion fails and
+    remaining entries still exceed `maxFileCount` or `maxTotalBytes`, staging
+    refuses (fail closed).
+- Adoption and live-task reconciliation:
+  - During `download()`, inside `validateSavedSegments` (under
+    `beginFileMutation(state)`), staged segments are adopted ONLY when a valid
+    existing `<destFilePath>.cold-resume` manifest matched the run's identity
+    and `nonce`.
+  - Adoption re-checks that the staged file is a regular file of exact length
+    with protection `>= completeUnlessOpen`, refuses to overwrite any existing
+    file/symlink at `<dest>.seg<idx>`, uses atomic same-volume `moveItem` only
+    (no unprotected cross-volume copy fallback), and verifies protection at the
+    destination after move. If post-move protection verification fails,
+    adoption removes its own moved result and returns `false`; if removing that
+    moved unsafe file also fails, adoption throws so `validateSavedSegments`
+    invalidates `<dest>.cold-resume` and fails closed, preventing either the
+    current run or a later run from using the unsafe file.
+  - In `reconcileAndStartTasks`, live v2 tasks are adopted ONLY when
+    `ranges.indices.contains(idx)`, no duplicate task is already adopted for
+    `idx`, `<dest>.seg<idx>` does not exist, `originalRequest` `Range` and
+    `If-Range` match the exact fresh probe, and the v2 descriptor matches the
+    run's URL, strong ETag, total, destination, and `nonce` (even when
+    `maxTotalBytes` is `nil`); mismatched or duplicate v2 tasks are cancelled.
+
+### Protected data and BFU (Before First Unlock)
+
+- Staged payloads, the stage directory, and `<destFilePath>.cold-resume` MUST
+  NOT lower file protection and MUST NOT create Class D (`NSFileProtectionNone`)
+  payloads.
+- Before moving a cold temp file into the stage cache, its current protection
+  is read (unknown/unreadable protection fails closed) and upgraded on the temp
+  file to at least Class B (`completeUnlessOpen`), preserving stronger Class A
+  (`complete`), then verified before move and re-verified after move so there
+  is zero Class-D window in the stage cache.
+- If filesystem protection or temp-file access makes safe preservation
+  impossible before first unlock (for example `EPERM`/`EACCES`, unknown class,
+  or post-move verification failure), cold staging MUST fail closed (leaving
+  the OS to delete the temp file, or removing any moved file on post-move
+  failure) and still complete the background completion handler once
+  `urlSessionDidFinishEvents` drains. Missing segments retry after unlock.
+- Verification gap: iOS Simulator does not enforce hardware Data Protection /
+  BFU keybag locks. Deterministic unit tests verify pre-move/post-move
+  protection upgrades, Class A preservation, Class D / unknown-class rejection,
+  hard-cap enforcement on enumeration/deletion failure, and manifest/nonce
+  invalidation; physical-device BFU testing after reboot remains required for
+  runtime BFU acceptance.
+
 ## Node entry point
 
 `@onekeyfe/react-native-range-downloader/node` provides the Desktop range

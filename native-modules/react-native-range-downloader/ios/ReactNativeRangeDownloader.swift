@@ -390,6 +390,10 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
   private var runs: [String: RunState] = [:]
   /// A key stays reserved until its cancelled tasks and file writers are drained.
   private var cancellationWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+  /// Private bounded cold-relaunch staging cache.
+  private let coldStageCache: RangeColdStageCache
+  private let fileManager: FileManager
+  private let manifestProtection: RangeColdProtectionAdapter
 
   /// Lazy per-channel background sessions, cached by identifier.
   private var sessions: [String: URLSession] = [:]
@@ -408,6 +412,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
   private final class RunState {
     let channel: DownloadChannel
     let taskId: String
+    let taskIdDigest: String
     let filePath: String
     let segmentCount: Int
     var totalSize: Int64 = 0
@@ -441,6 +446,9 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     /// Whether a strong validator (ETag) was captured for this run. When false,
     /// resumable `.segN` state must not be trusted across attempts.
     var hasValidator = false
+    /// Random run nonce persisted in `<dest>.cold-resume` for v2 cold staging.
+    /// Nil disables v2 cold staging while keeping normal range transfer usable.
+    var coldRunNonce: String?
     let sessionIdentifier: String
 
     /// §5.4: per-segment transient retry budget (caller-tunable).
@@ -473,9 +481,10 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
 
     init(channel: DownloadChannel, taskId: String, filePath: String,
          segmentCount: Int, sessionIdentifier: String,
-         maxSegmentAttempts: Int, deadline: Date?, maxTotalBytes: Int64?) {
+         maxSegmentAttempts: Int, deadline: Date?, maxTotalBytes: Int64? = nil) {
       self.channel = channel
       self.taskId = taskId
+      self.taskIdDigest = RangeDownloadLogic.sha256Hex(taskId)
       self.filePath = filePath
       self.segmentCount = segmentCount
       self.sessionIdentifier = sessionIdentifier
@@ -500,7 +509,18 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
   private static let defaultStallTimeoutSeconds: Double = 30
   // §5.4 backoff knobs now live on `RangeDownloadLogic` (used only by backoffDelay).
 
-  override init() {
+  override convenience init() {
+    self.init(coldStageCache: RangeColdStageCache())
+  }
+
+  init(
+    coldStageCache: RangeColdStageCache,
+    fileManager: FileManager = .default,
+    manifestProtection: RangeColdProtectionAdapter = DefaultRangeColdProtectionAdapter()
+  ) {
+    self.coldStageCache = coldStageCache
+    self.fileManager = fileManager
+    self.manifestProtection = manifestProtection
     super.init()
     NotificationCenter.default.addObserver(
       self,
@@ -519,28 +539,37 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
   /// Reverse-resolves a channel from a session identifier; nil if the
   /// identifier doesn't belong to this module (so we don't preempt it).
   private static func channel(forIdentifier identifier: String) -> DownloadChannel? {
-    if identifier.hasPrefix(sessionIdentifierPrefix) {
-      let raw = String(identifier.dropFirst(sessionIdentifierPrefix.count))
-      return DownloadChannel(fromString: raw)
+    guard let channelName = RangeDownloadLogic.ownedSessionChannelName(forIdentifier: identifier) else {
+      return nil
     }
-    // Legacy bundle-update identifier maps to the bundle channel during the
-    // transition.
-    if identifier == legacySessionIdentifierPrefix
-        || identifier.hasPrefix(legacySessionIdentifierPrefix) {
-      return .bundle
+    return DownloadChannel(fromString: channelName)
+  }
+
+  /// Entry point for AppDelegate / `OneKeyRangeDownloaderBackgroundBridge`.
+  /// Returns `true` when `identifier` is owned by this module and the handler
+  /// has been attached to the matching background session; returns `false`
+  /// without touching `completionHandler` or creating any session otherwise.
+  public func handleBackgroundSession(
+    identifier: String,
+    completionHandler: @escaping () -> Void
+  ) -> Bool {
+    guard Self.channel(forIdentifier: identifier) != nil else {
+      return false
     }
-    return nil
+    attachBackgroundEvents(
+      identifier: identifier,
+      completionHandler: completionHandler
+    )
+    return true
   }
 
   @objc private func handleBackgroundEventsNotification(_ note: Notification) {
     guard let identifier = note.userInfo?["identifier"] as? String,
-          Self.channel(forIdentifier: identifier) != nil else { return }
-    if let handler = note.userInfo?["completionHandler"] as? () -> Void {
-      attachBackgroundEvents(
-        identifier: identifier,
-        completionHandler: handler
-      )
-    }
+          let handler = note.userInfo?["completionHandler"] as? () -> Void else { return }
+    _ = handleBackgroundSession(
+      identifier: identifier,
+      completionHandler: handler
+    )
   }
 
   private func attachBackgroundEvents(
@@ -554,8 +583,14 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
       )
     }
     // UIKit should provide one live handler per session. Complete an older
-    // handler instead of leaking it if the callback is unexpectedly repeated.
-    replacedHandler?()
+    // handler on the main thread instead of leaking it if repeated.
+    if let replacedHandler {
+      if Thread.isMainThread {
+        replacedHandler()
+      } else {
+        DispatchQueue.main.async(execute: replacedHandler)
+      }
+    }
     // Store the handler before creating the session. Delegate delivery can
     // begin immediately when a background relaunch reattaches this identifier.
     _ = session(forIdentifier: identifier)
@@ -571,11 +606,10 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
   private func session(forIdentifier identifier: String,
                        segmentCount: Int = RangeDownloader.defaultSegmentCount) -> URLSession {
     lock.lock()
+    defer { lock.unlock() }
     if let existing = sessions[identifier] {
-      lock.unlock()
       return existing
     }
-    lock.unlock()
     let cfg = URLSessionConfiguration.background(withIdentifier: identifier)
     cfg.tlsMinimumSupportedProtocolVersion = .TLSv12
     cfg.isDiscretionary = false
@@ -588,15 +622,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     // long suspended transfer is not killed by the OS resource clock (§5.10).
     cfg.timeoutIntervalForRequest = RangeDownloader.defaultRequestTimeoutSeconds
     let created = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-    lock.lock()
-    // Another thread may have raced us; prefer the first-stored session.
-    if let existing = sessions[identifier] {
-      lock.unlock()
-      created.invalidateAndCancel()
-      return existing
-    }
     sessions[identifier] = created
-    lock.unlock()
     return created
   }
 
@@ -635,22 +661,49 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     return "\(channel.stringValue)|\(taskId)"
   }
 
-  /// taskDescription codec: "channel|taskId|segIndex".
+  /// Must be called while holding `lock`.
+  private func hasCancellationLocked(channel: String, taskIdDigest: String) -> Bool {
+    let prefix = "\(channel)|"
+    return cancellationWaiters.keys.contains { key in
+      guard key.hasPrefix(prefix) else { return false }
+      let taskId = String(key.dropFirst(prefix.count))
+      return RangeDownloadLogic.sha256Hex(taskId) == taskIdDigest
+    }
+  }
+
+  /// Legacy v1 taskDescription codec: "channel|taskId|segIndex".
   private static func encodeTaskDescription(channel: DownloadChannel, taskId: String,
                                             segIndex: Int) -> String {
     return "\(channel.stringValue)|\(taskId)|\(segIndex)"
   }
 
-  private static func decodeTaskDescription(_ desc: String)
-    -> (channel: DownloadChannel, taskId: String, segIndex: Int)? {
-    // taskId may itself contain '|'? Keep it conservative: split into exactly 3
-    // by taking the first and last fields, joining the middle as taskId.
-    let parts = desc.components(separatedBy: "|")
-    guard parts.count >= 3,
-          let channel = DownloadChannel(fromString: parts[0]),
-          let segIndex = Int(parts[parts.count - 1]) else { return nil }
-    let taskId = parts[1..<(parts.count - 1)].joined(separator: "|")
-    return (channel, taskId, segIndex)
+  /// Encodes a bounded v2 cold-recoverable taskDescription when a strong ETag
+  /// and persisted run nonce are available; falls back to legacy v1 otherwise.
+  private static func encodeTaskDescription(state: RunState, url: URL,
+                                            segIndex: Int,
+                                            range: (start: Int64, end: Int64),
+                                            nonce: String?) -> String {
+    if let nonce,
+       let strongETag = RangeDownloadLogic.normalizedStrongETag(state.etag),
+       let descriptor = RangeColdTaskDescriptor(
+        channel: state.channel.stringValue,
+        taskId: state.taskId,
+        segIndex: segIndex,
+        start: range.start,
+        end: range.end,
+        total: state.totalSize,
+        urlString: url.absoluteString,
+        strongETag: strongETag,
+        destFilePath: state.filePath,
+        nonce: nonce
+       ) {
+      return descriptor.encode()
+    }
+    return encodeTaskDescription(channel: state.channel, taskId: state.taskId, segIndex: segIndex)
+  }
+
+  private static func decodeTaskDescription(_ desc: String) -> RangeTaskDescription? {
+    RangeTaskDescription.decode(desc)
   }
 
   private func run(forKey key: String) -> RunState? {
@@ -661,10 +714,24 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     -> (run: RunState, segIndex: Int)? {
     guard let desc = task.taskDescription else { return nil }
     guard let decoded = Self.decodeTaskDescription(desc) else { return nil }
-    let key = Self.runKey(channel: decoded.channel, taskId: decoded.taskId)
     return lock.withLockValue {
+      let state: RunState?
+      let key: String
+      switch decoded {
+      case let .legacy(channelStr, taskId, _):
+        guard let channel = DownloadChannel(fromString: channelStr) else { return nil }
+        key = Self.runKey(channel: channel, taskId: taskId)
+        state = runs[key]
+      case let .coldV2(descriptor):
+        guard let matched = runs.first(where: {
+          $0.value.channel.stringValue == descriptor.channel
+            && $0.value.taskIdDigest == descriptor.taskIdDigest
+        }) else { return nil }
+        key = matched.key
+        state = matched.value
+      }
       guard cancellationWaiters[key] == nil,
-            let state = runs[key],
+            let state,
             sessions[state.sessionIdentifier] === session,
             state.ownedTaskIdentifiers.contains(task.taskIdentifier) else { return nil }
       return (state, decoded.segIndex)
@@ -1013,32 +1080,175 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     throw HTTPStatusError(statusCode: http.statusCode)
   }
 
+  private func removeDirectSegmentArtifacts(
+    destFilePath: String,
+    rangeCount: Int,
+    fileManager fm: FileManager
+  ) throws {
+    let destURL = URL(fileURLWithPath: destFilePath)
+    let dirURL = destURL.deletingLastPathComponent()
+    let segPrefix = "\(destURL.lastPathComponent).seg"
+    var removedPaths = Set<String>()
+
+    if (try? fm.attributesOfItem(atPath: dirURL.path)) != nil {
+      let entries = try fm.contentsOfDirectory(atPath: dirURL.path)
+      for entry in entries {
+        guard entry.hasPrefix(segPrefix) else { continue }
+        let suffix = entry.dropFirst(segPrefix.count)
+        guard !suffix.isEmpty,
+              suffix.allSatisfy({ $0 >= "0" && $0 <= "9" }) else {
+          continue
+        }
+        let segPath = dirURL.appendingPathComponent(entry).path
+        try fm.removeItem(atPath: segPath)
+        removedPaths.insert(segPath)
+      }
+    }
+
+    let upperIndex = max(rangeCount, Self.defaultSegmentCount)
+    for idx in 0..<upperIndex {
+      let segPath = "\(destFilePath).seg\(idx)"
+      if removedPaths.contains(segPath) { continue }
+      if (try? fm.attributesOfItem(atPath: segPath)) != nil {
+        try fm.removeItem(atPath: segPath)
+      }
+    }
+
+    let partialPath = "\(destFilePath).partial"
+    if (try? fm.attributesOfItem(atPath: partialPath)) != nil {
+      try fm.removeItem(atPath: partialPath)
+    }
+  }
+
   private func validateSavedSegments(state: RunState, ranges: [(start: Int64, end: Int64)]) throws {
     guard beginFileMutation(state) else { throw CancellationError() }
     defer { endFileMutation(state) }
+
+    coldStageCache.precreateDirectoryIfNeeded()
 
     // Without an ETag the saved bytes cannot be tied to this server object.
     if !state.hasValidator {
       cleanupSegments(state: state, ranges: ranges)
       return
     }
-    guard let maximum = state.maxTotalBytes else { return }
 
-    let fm = FileManager.default
+    let fm = fileManager
     var savedBytes: Int64 = 0
+    var validExisting = Set<Int>()
     do {
       for (idx, range) in ranges.enumerated() {
         let path = state.segPath(idx)
+        let expectedLen = range.end - range.start + 1
         guard fm.fileExists(atPath: path) else { continue }
         let attrs = try fm.attributesOfItem(atPath: path)
         if let size = attrs[.size] as? Int64 {
-          try RangeDownloadLogic.validateSize(written: savedBytes, incoming: size, maximum: maximum)
-          savedBytes += size
-          if attrs[.type] as? FileAttributeType == .typeRegular, size == range.end - range.start + 1 {
+          if let maximum = state.maxTotalBytes {
+            try RangeDownloadLogic.validateSize(written: savedBytes, incoming: size, maximum: maximum)
+          }
+          if attrs[.type] as? FileAttributeType == .typeRegular, size == expectedLen {
+            savedBytes += size
+            validExisting.insert(idx)
             continue
           }
         }
-        try fm.removeItem(atPath: path)
+        if state.maxTotalBytes != nil {
+          try fm.removeItem(atPath: path)
+        }
+      }
+
+      if let url = state.url,
+         let strongETag = RangeDownloadLogic.normalizedStrongETag(state.etag),
+         let expectedIdentity = RangeColdResumeManifest.identityDigest(
+          channel: state.channel.stringValue,
+          taskId: state.taskId,
+          destFilePath: state.filePath,
+          urlString: url.absoluteString,
+          strongETag: strongETag,
+          total: state.totalSize,
+          segmentCount: ranges.count
+         ) {
+        let prepared = try RangeColdResumeManifest.prepareRunNonce(
+          destFilePath: state.filePath,
+          expectedIdentity: expectedIdentity,
+          fileManager: fm,
+          protection: manifestProtection,
+          beforePublish: {
+            // Identity changed or manifest was absent/invalidated (e.g. cancel,
+            // Quick Fix directory removal, or first run without a matching
+            // manifest): invalidate staged bytes and remove all prior direct
+            // `.segN`/`.partial` artifacts BEFORE publishing the fresh manifest.
+            // Any failure propagates so the run fails closed and never publishes
+            // a matching manifest over stale direct segments.
+            self.coldStageCache.invalidate(
+              channel: state.channel.stringValue,
+              taskId: state.taskId,
+              destFilePath: state.filePath
+            )
+            try self.removeDirectSegmentArtifacts(
+              destFilePath: state.filePath,
+              rangeCount: ranges.count,
+              fileManager: fm
+            )
+            validExisting.removeAll()
+            savedBytes = 0
+          }
+        )
+        if let prepared {
+          lock.withLockValue { state.coldRunNonce = prepared.nonce }
+          if prepared.reused {
+            for (idx, range) in ranges.enumerated() {
+              let expectedLen = range.end - range.start + 1
+              guard let descriptor = RangeColdTaskDescriptor(
+                channel: state.channel.stringValue,
+                taskId: state.taskId,
+                segIndex: idx,
+                start: range.start,
+                end: range.end,
+                total: state.totalSize,
+                urlString: url.absoluteString,
+                strongETag: strongETag,
+                destFilePath: state.filePath,
+                nonce: prepared.nonce
+              ) else { continue }
+              if validExisting.contains(idx) {
+                // Avoid duplicate writes; drop any redundant staged copy.
+                coldStageCache.removeEntry(descriptor: descriptor)
+                continue
+              }
+              if (try? fm.attributesOfItem(atPath: state.segPath(idx))) != nil {
+                continue
+              }
+              if let maximum = state.maxTotalBytes {
+                try RangeDownloadLogic.validateSize(written: savedBytes, incoming: expectedLen, maximum: maximum)
+              }
+              do {
+                if try coldStageCache.adopt(descriptor: descriptor, toDestinationPath: state.segPath(idx)) {
+                  savedBytes += expectedLen
+                }
+              } catch {
+                // Post-move protection verification failed AND removing the
+                // moved unsafe file failed: invalidate the manifest so no later
+                // run can accept it, then fail closed.
+                RangeColdResumeManifest.remove(destFilePath: state.filePath, fileManager: fm)
+                lock.withLockValue { state.coldRunNonce = nil }
+                throw error
+              }
+            }
+          }
+        } else {
+          lock.withLockValue { state.coldRunNonce = nil }
+        }
+      } else {
+        // Legacy v1 / non-strong-ETag path: disable cold staging and remove any
+        // prior cold-resume manifest + staged entries without failing the run so
+        // a stale strong-ETag identity cannot be accepted by a later run.
+        RangeColdResumeManifest.remove(destFilePath: state.filePath, fileManager: fm)
+        coldStageCache.invalidate(
+          channel: state.channel.stringValue,
+          taskId: state.taskId,
+          destFilePath: state.filePath
+        )
+        lock.withLockValue { state.coldRunNonce = nil }
       }
     } catch is RangeDownloadSizeLimitError {
       cleanupSegments(state: state, ranges: ranges)
@@ -1069,12 +1279,38 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
         // tasks from a DIFFERENT taskId on the same channel session that point
         // at a different URL are cancelled so their segment indexes can't
         // collide with this run's.
-        let belongsToThisRun =
-          decoded.channel.stringValue == state.channel.stringValue
-            && decoded.taskId == state.taskId
+        let belongsToThisRun = decoded.matches(
+          channel: state.channel.stringValue,
+          taskId: state.taskId
+        )
         if belongsToThisRun {
-          if state.maxTotalBytes != nil {
-            let idx = decoded.segIndex
+          let idx = decoded.segIndex
+          if case let .coldV2(descriptor) = decoded {
+            let expectedETag = RangeDownloadLogic.normalizedStrongETag(state.etag)
+            let runNonce = self.lock.withLockValue { state.coldRunNonce }
+            let reqIfRange = RangeDownloadLogic.normalizedStrongETag(
+              t.originalRequest?.value(forHTTPHeaderField: "If-Range")
+            )
+            let matchesV2 = ranges.indices.contains(idx)
+              && !liveIndexes.contains(idx)
+              && (try? FileManager.default.attributesOfItem(atPath: state.segPath(idx))) == nil
+              && t.originalRequest?.value(forHTTPHeaderField: "Range") == Self.rangeHeader(ranges[idx])
+              && expectedETag != nil
+              && reqIfRange == expectedETag
+              && runNonce == descriptor.nonce
+              && descriptor.start == ranges[idx].start
+              && descriptor.end == ranges[idx].end
+              && descriptor.total == state.totalSize
+              && descriptor.urlDigest == RangeDownloadLogic.sha256Hex(url.absoluteString)
+              && descriptor.destDigest == RangeDownloadLogic.sha256Hex(
+                RangeDownloadLogic.canonicalDestinationPath(state.filePath)
+              )
+              && expectedETag.map({ RangeDownloadLogic.sha256Hex($0) == descriptor.etagDigest }) == true
+            if !matchesV2 {
+              if self.isActive(state) { t.cancel() }
+              continue
+            }
+          } else if state.maxTotalBytes != nil {
             guard ranges.indices.contains(idx), !liveIndexes.contains(idx),
                   !FileManager.default.fileExists(atPath: state.segPath(idx)),
                   t.originalRequest?.value(forHTTPHeaderField: "Range") == Self.rangeHeader(ranges[idx]) else {
@@ -1092,7 +1328,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
               state.ownedTaskIdentifiers.insert(t.taskIdentifier)
               return true
             }
-            if adopted { liveIndexes.insert(decoded.segIndex) }
+            if adopted { liveIndexes.insert(idx) }
           } else {
             // Same run id but different URL (etag/url changed) — drop it.
             if self.isActive(state) { t.cancel() }
@@ -1129,8 +1365,9 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     req.setValue(Self.rangeHeader(range), forHTTPHeaderField: "Range")
     if let etag = state.etag { req.setValue(etag, forHTTPHeaderField: "If-Range") }
     let task = session.downloadTask(with: req)
+    let runNonce = lock.withLockValue { state.coldRunNonce }
     task.taskDescription = Self.encodeTaskDescription(
-      channel: state.channel, taskId: state.taskId, segIndex: idx
+      state: state, url: url, segIndex: idx, range: range, nonce: runNonce
     )
     // Reset this segment's progress estimate so a re-enqueued attempt doesn't
     // double-count bytes from the failed attempt in the aggregate progress.
@@ -1243,8 +1480,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
           guard self.owns(t, state: state) else { return false }
           guard let d = t.taskDescription,
                 let decoded = Self.decodeTaskDescription(d),
-                decoded.channel.stringValue == channelStr,
-                decoded.taskId == taskId,
+                decoded.matches(channel: channelStr, taskId: taskId),
                 decoded.segIndex == idx else { return false }
           return t.state == .running || t.state == .suspended
         }
@@ -1370,8 +1606,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
           guard self.owns(t, state: state) else { continue }
           guard let d = t.taskDescription,
                 let decoded = Self.decodeTaskDescription(d),
-                decoded.channel.stringValue == channelStr,
-                decoded.taskId == taskId,
+                decoded.matches(channel: channelStr, taskId: taskId),
                 t.state == .running else { continue }
           OneKeyLog.info("RangeDownloader",
                          "\(channelStr)/\(taskId): stall watchdog cancelling segment \(decoded.segIndex) (no bytes for \(String(format: "%.0f", stallSeconds))s)")
@@ -1495,7 +1730,10 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
 
   public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                   didFinishDownloadingTo location: URL) {
-    guard let (state, idx) = run(for: downloadTask, in: session) else { return }
+    guard let (state, idx) = run(for: downloadTask, in: session) else {
+      handleColdDownloadCompletion(session: session, downloadTask: downloadTask, location: location)
+      return
+    }
     let ranges = lock.withLockValue { state.ranges }
     guard idx < ranges.count else { return }
     let range = ranges[idx]
@@ -1580,6 +1818,80 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
       lock.lock()
       if state.stashError == nil { state.stashError = error }
       lock.unlock()
+    }
+  }
+
+  /// Cold-relaunch handler when `didFinishDownloadingTo` fires with no active
+  /// in-memory `RunState`. Validates a v2 persisted taskDescription, request/
+  /// response invariants, strong ETag, regular temp file, and bounds, then moves
+  /// the temp bytes into the private protected stage cache before returning.
+  /// Never writes to caller destination paths; fails closed on any mismatch,
+  /// active-run/cancel race, legacy taskDescription, or BFU protection error.
+  private func handleColdDownloadCompletion(
+    session: URLSession,
+    downloadTask: URLSessionDownloadTask,
+    location: URL
+  ) {
+    guard let desc = downloadTask.taskDescription,
+          case let .coldV2(descriptor) = Self.decodeTaskDescription(desc),
+          let channel = DownloadChannel(fromString: descriptor.channel) else {
+      return
+    }
+    let expectedSessionId = Self.sessionIdentifier(for: channel)
+    let canStageCold: Bool = lock.withLockValue {
+      guard sessions[expectedSessionId] === session else { return false }
+      guard !hasCancellationLocked(channel: descriptor.channel, taskIdDigest: descriptor.taskIdDigest) else {
+        return false
+      }
+      let hasLiveRun = runs.values.contains {
+        $0.channel.stringValue == descriptor.channel && $0.taskIdDigest == descriptor.taskIdDigest
+      }
+      return !hasLiveRun
+    }
+    guard canStageCold else { return }
+
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: location.path) else {
+      return
+    }
+    let fileType = attrs[.type] as? FileAttributeType
+    let isRegularFile = fileType == .typeRegular
+    let isSymbolicLink = fileType == .typeSymbolicLink
+    let fileSize = attrs[.size] as? Int64
+    let http = downloadTask.response as? HTTPURLResponse
+
+    let validation = RangeDownloadLogic.validateColdCompletion(
+      descriptor: descriptor,
+      originalRequestURL: downloadTask.originalRequest?.url,
+      currentRequestURL: downloadTask.currentRequest?.url,
+      originalRangeHeader: downloadTask.originalRequest?.value(forHTTPHeaderField: "Range"),
+      originalIfRangeHeader: downloadTask.originalRequest?.value(forHTTPHeaderField: "If-Range"),
+      responseURL: http?.url,
+      statusCode: http?.statusCode,
+      contentType: http?.value(forHTTPHeaderField: "Content-Type"),
+      contentRange: http?.value(forHTTPHeaderField: "Content-Range"),
+      responseETag: http?.value(forHTTPHeaderField: "ETag"),
+      fileSize: fileSize,
+      isRegularFile: isRegularFile,
+      isSymbolicLink: isSymbolicLink,
+      maxSegmentBytes: coldStageCache.config.maxSegmentBytes
+    )
+    guard case .success = validation else { return }
+
+    let staged = coldStageCache.stage(tempFileURL: location, descriptor: descriptor)
+    guard staged else { return }
+
+    // Recheck both cancellation and active run after staging so a concurrent
+    // cancel or replacement run never inherits a stale staged segment.
+    let invalidatedDuringStage: Bool = lock.withLockValue {
+      if hasCancellationLocked(channel: descriptor.channel, taskIdDigest: descriptor.taskIdDigest) {
+        return true
+      }
+      return runs.values.contains {
+        $0.channel.stringValue == descriptor.channel && $0.taskIdDigest == descriptor.taskIdDigest
+      }
+    }
+    if invalidatedDuringStage {
+      coldStageCache.removeEntry(descriptor: descriptor)
     }
   }
 
@@ -1671,8 +1983,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
         guard self.owns(t, state: state) else { return false }
         guard let d = t.taskDescription,
               let decoded = Self.decodeTaskDescription(d),
-              decoded.channel.stringValue == channel.stringValue,
-              decoded.taskId == taskId else { return false }
+              decoded.matches(channel: channel.stringValue, taskId: taskId) else { return false }
         return t.state == .running || t.state == .suspended
       }
       if stillInFlight { return }
@@ -1724,8 +2035,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
         guard self.owns(t, state: state) else { continue }
         if let d = t.taskDescription,
            let decoded = Self.decodeTaskDescription(d),
-           decoded.channel.stringValue == channel.stringValue,
-           decoded.taskId == taskId {
+           decoded.matches(channel: channel.stringValue, taskId: taskId) {
           t.cancel()
         }
       }
@@ -1882,6 +2192,12 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
       try? FileManager.default.removeItem(atPath: state.segPath(idx))
     }
     try? FileManager.default.removeItem(atPath: "\(state.filePath).partial")
+    RangeColdResumeManifest.remove(destFilePath: state.filePath)
+    coldStageCache.invalidate(
+      channel: state.channel.stringValue,
+      taskId: state.taskId,
+      destFilePath: state.filePath
+    )
   }
 
   /// Cancels any in-flight background tasks for (channel|taskId) and then
@@ -1923,8 +2239,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
         for t in tasks {
           if let d = t.taskDescription,
              let decoded = Self.decodeTaskDescription(d),
-             decoded.channel.stringValue == channel.stringValue,
-             decoded.taskId == taskId {
+             decoded.matches(channel: channel.stringValue, taskId: taskId) {
             t.cancel()
           }
         }
@@ -1949,6 +2264,11 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
       }
     }
     discardArtifacts(filePath: filePath)
+    coldStageCache.invalidate(
+      channel: channel.stringValue,
+      taskId: taskId,
+      destFilePath: filePath
+    )
     let waiters: [CheckedContinuation<Void, Never>] = lock.withLockValue {
       if let state = state, runs[key] === state { runs.removeValue(forKey: key) }
       return cancellationWaiters.removeValue(forKey: key) ?? []
@@ -1981,11 +2301,40 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
       try? FileManager.default.removeItem(atPath: "\(filePath).seg\(idx)")
     }
     try? FileManager.default.removeItem(atPath: "\(filePath).partial")
+    RangeColdResumeManifest.remove(destFilePath: filePath)
+    coldStageCache.invalidate(destFilePath: filePath)
   }
 
   // MARK: - SHA256 (streaming backstop)
 
   // calculateSHA256 (§5.5) now lives on `RangeDownloadLogic`.
+}
+
+/// Explicit ObjC-visible bridge for AppDelegate's
+/// `application(_:handleEventsForBackgroundURLSession:completionHandler:)`.
+///
+/// Host apps can invoke this via `NSClassFromString("OneKeyRangeDownloaderBackgroundBridge")`
+/// + `perform(NSSelectorFromString("handleBackgroundSession:completionHandler:"), with: id, with: block)`
+/// with a `@convention(block) () -> Void` handler without booting Nitro, React Native,
+/// or MMKV before first unlock.
+@objc(OneKeyRangeDownloaderBackgroundBridge)
+public final class OneKeyRangeDownloaderBackgroundBridge: NSObject {
+  @objc(handleBackgroundSession:completionHandler:)
+  public static func handleBackgroundSession(
+    _ identifier: String,
+    completionHandler: @escaping () -> Void
+  ) -> NSNumber {
+    // Reject unknown identifiers statically BEFORE touching lazy `RangeDownloader.shared`
+    // or any filesystem/session state.
+    guard RangeDownloadLogic.ownedSessionChannelName(forIdentifier: identifier) != nil else {
+      return NSNumber(value: false)
+    }
+    let handled = RangeDownloader.shared.handleBackgroundSession(
+      identifier: identifier,
+      completionHandler: completionHandler
+    )
+    return NSNumber(value: handled)
+  }
 }
 
 private extension NSLock {

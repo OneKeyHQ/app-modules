@@ -719,6 +719,764 @@ final class RangeDownloadLogicTests: XCTestCase {
       .appendingPathComponent("does-not-exist-\(UUID().uuidString).bin").path
     XCTAssertNil(RangeDownloadLogic.calculateSHA256(path))
   }
+
+  // MARK: - iOS cold background session recovery tests
+
+  func testOwnedSessionIdentifierValidationAndLegacyPrefixes() {
+    XCTAssertEqual(
+      RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.rangedownloader.bg.bundle"),
+      "bundle"
+    )
+    XCTAssertEqual(
+      RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.rangedownloader.bg.apk"),
+      "apk"
+    )
+    XCTAssertEqual(
+      RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.rangedownloader.bg.chart"),
+      "chart"
+    )
+    XCTAssertEqual(
+      RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.rangedownloader.bg.firmware"),
+      "firmware"
+    )
+    XCTAssertEqual(
+      RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.bundleupdate.concurrent.bg"),
+      "bundle"
+    )
+    XCTAssertEqual(
+      RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.bundleupdate.concurrent.bg.v1"),
+      "bundle"
+    )
+    // Unknown / spoofed / malformed identifiers must be rejected untouched.
+    XCTAssertNil(RangeDownloadLogic.ownedSessionChannelName(forIdentifier: ""))
+    XCTAssertNil(RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.rangedownloader.bg."))
+    XCTAssertNil(RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.rangedownloader.bg.unknown"))
+    XCTAssertNil(RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.bundleupdate.concurrent.bgfoo"))
+    XCTAssertNil(RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "so.onekey.bundleupdate.concurrent.bg."))
+    XCTAssertNil(RangeDownloadLogic.ownedSessionChannelName(forIdentifier: "com.thirdparty.session.bg"))
+  }
+
+  func testStrongETagNormalizationRejectsWeakAndMalformed() {
+    XCTAssertEqual(RangeDownloadLogic.normalizedStrongETag("\"abc123\""), "\"abc123\"")
+    XCTAssertEqual(RangeDownloadLogic.normalizedStrongETag("  \"abc123\" \n"), "\"abc123\"")
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag(nil))
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag(""))
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag("W/\"abc123\""))
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag("w/\"abc123\""))
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag("abc123"))
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag("\""))
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag("\"bad\r\nheader\""))
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag("\"inner\"quote\""))
+    XCTAssertNil(RangeDownloadLogic.normalizedStrongETag("\"\(String(repeating: "a", count: 255))\""))
+  }
+
+  func testColdTaskDescriptorV2RoundTripAndOpaqueIdentity() {
+    let secretURL = "https://cdn.onekey.so/private/bundle.zip?token=secret-token-xyz"
+    let secretDest = "/var/mobile/Containers/Data/Application/UUID/Caches/my-bundle.zip"
+    let nonce = RangeColdResumeManifest.generateNonce()
+    let descriptor = RangeColdTaskDescriptor(
+      channel: "bundle",
+      taskId: "ota|task|42",
+      segIndex: 3,
+      start: 1024,
+      end: 2047,
+      total: 8192,
+      urlString: secretURL,
+      strongETag: "\"etag-v1\"",
+      destFilePath: secretDest,
+      nonce: nonce
+    )
+    XCTAssertNotNil(descriptor)
+    let encoded = descriptor!.encode()
+    XCTAssertLessThanOrEqual(encoded.utf8.count, RangeColdTaskDescriptor.maxEncodedLength)
+    XCTAssertLessThan(descriptor!.stageFileName.utf8.count, 255)
+    // Full 64-hex digests (no truncation) and zero raw destination, URL, token, or taskId.
+    let fileParts = descriptor!.stageFileName.split(separator: ".")
+    XCTAssertEqual(fileParts.count, 5)
+    XCTAssertEqual(fileParts[0].count, 64)
+    XCTAssertEqual(fileParts[1].count, 64)
+    XCTAssertEqual(fileParts[3].count, 64)
+    XCTAssertFalse(encoded.contains("secret-token"))
+    XCTAssertFalse(encoded.contains("my-bundle.zip"))
+    XCTAssertFalse(encoded.contains("ota|task|42"))
+    XCTAssertFalse(descriptor!.stageFileName.contains("secret-token"))
+    XCTAssertFalse(descriptor!.stageFileName.contains("my-bundle.zip"))
+    XCTAssertFalse(descriptor!.stageFileName.contains("ota"))
+
+    let decoded = RangeTaskDescription.decode(encoded)
+    XCTAssertEqual(decoded, .coldV2(descriptor!))
+    XCTAssertTrue(decoded!.matches(channel: "bundle", taskId: "ota|task|42"))
+    XCTAssertFalse(decoded!.matches(channel: "bundle", taskId: "other-task"))
+    XCTAssertFalse(decoded!.matches(channel: "apk", taskId: "ota|task|42"))
+
+    // Legacy v1 compatibility.
+    let legacy = RangeTaskDescription.decode("bundle|ota|task|42|3")
+    XCTAssertEqual(legacy, .legacy(channel: "bundle", taskId: "ota|task|42", segIndex: 3))
+    XCTAssertTrue(legacy!.matches(channel: "bundle", taskId: "ota|task|42"))
+
+    // Rejects malformed / non-HTTPS / weak ETag / bad nonce / bad range.
+    XCTAssertNil(RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "t", segIndex: 0, start: 0, end: 9, total: 10,
+      urlString: "http://insecure.example/a.zip", strongETag: "\"e\"", destFilePath: "/tmp/a.zip",
+      nonce: nonce
+    ))
+    XCTAssertNil(RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "t", segIndex: 0, start: 0, end: 9, total: 10,
+      urlString: "https://secure.example/a.zip", strongETag: "W/\"e\"", destFilePath: "/tmp/a.zip",
+      nonce: nonce
+    ))
+    XCTAssertNil(RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "t", segIndex: 0, start: 0, end: 9, total: 10,
+      urlString: "https://secure.example/a.zip", strongETag: "\"e\"", destFilePath: "/tmp/a.zip",
+      nonce: "bad-nonce"
+    ))
+    XCTAssertNil(RangeColdTaskDescriptor.decode("okrd2|bundle|0|10-5/20|\(String(repeating: "a", count: 64))|\(String(repeating: "b", count: 64))|\(String(repeating: "c", count: 64))|\(String(repeating: "d", count: 64))|\(nonce)"))
+    XCTAssertNil(RangeColdTaskDescriptor.decode("okrd2|bundle|0|0-9/10|nothex|b|c|d|\(nonce)"))
+  }
+
+  func testValidateColdCompletionAcceptsValidAndRejectsEveryMismatch() {
+    let url = URL(string: "https://cdn.onekey.so/ota/v1.zip")!
+    let descriptor = RangeColdTaskDescriptor(
+      channel: "bundle",
+      taskId: "task-1",
+      segIndex: 1,
+      start: 100,
+      end: 199,
+      total: 400,
+      urlString: url.absoluteString,
+      strongETag: "\"strong-1\"",
+      destFilePath: "/tmp/dest/v1.zip",
+      nonce: RangeColdResumeManifest.generateNonce()
+    )!
+
+    func runCheck(
+      origURL: URL? = url,
+      currURL: URL? = url,
+      origRange: String? = "bytes=100-199",
+      origIfRange: String? = "\"strong-1\"",
+      respURL: URL? = url,
+      status: Int? = 206,
+      contentType: String? = "application/octet-stream",
+      contentRange: String? = "bytes 100-199/400",
+      respETag: String? = "\"strong-1\"",
+      fileSize: Int64? = 100,
+      isRegular: Bool = true,
+      isSymlink: Bool = false,
+      maxSeg: Int64 = 1024
+    ) -> Result<RangeColdTaskDescriptor, RangeColdRejectionReason> {
+      RangeDownloadLogic.validateColdCompletion(
+        descriptor: descriptor,
+        originalRequestURL: origURL,
+        currentRequestURL: currURL,
+        originalRangeHeader: origRange,
+        originalIfRangeHeader: origIfRange,
+        responseURL: respURL,
+        statusCode: status,
+        contentType: contentType,
+        contentRange: contentRange,
+        responseETag: respETag,
+        fileSize: fileSize,
+        isRegularFile: isRegular,
+        isSymbolicLink: isSymlink,
+        maxSegmentBytes: maxSeg
+      )
+    }
+
+    XCTAssertEqual(runCheck(), .success(descriptor))
+    XCTAssertEqual(runCheck(origURL: URL(string: "https://cdn.onekey.so/ota/other.zip")!), .failure(.urlMismatch))
+    XCTAssertEqual(runCheck(currURL: URL(string: "http://cdn.onekey.so/ota/v1.zip")!), .failure(.nonHTTPSRedirect))
+    XCTAssertEqual(runCheck(respURL: URL(string: "http://cdn.onekey.so/ota/v1.zip")!), .failure(.nonHTTPSRedirect))
+    XCTAssertEqual(runCheck(origRange: "bytes=0-99"), .failure(.requestRangeMismatch))
+    XCTAssertEqual(runCheck(origIfRange: "\"other\""), .failure(.validatorMismatch))
+    XCTAssertEqual(runCheck(origIfRange: "W/\"strong-1\""), .failure(.validatorMismatch))
+    XCTAssertEqual(runCheck(status: 200), .failure(.nonPartialStatus))
+    XCTAssertEqual(runCheck(contentType: "multipart/byteranges; boundary=abc"), .failure(.multipartResponse))
+    XCTAssertEqual(runCheck(contentRange: "bytes 100-198/400"), .failure(.contentRangeMismatch))
+    XCTAssertEqual(runCheck(contentRange: "bytes 100-199/401"), .failure(.contentRangeMismatch))
+    XCTAssertEqual(runCheck(contentRange: "bytes 100-199/*"), .failure(.contentRangeMismatch))
+    XCTAssertEqual(runCheck(respETag: nil), .failure(.validatorMismatch))
+    XCTAssertEqual(runCheck(respETag: "W/\"strong-1\""), .failure(.validatorMismatch))
+    XCTAssertEqual(runCheck(respETag: "\"other\""), .failure(.validatorMismatch))
+    XCTAssertEqual(runCheck(isRegular: false), .failure(.invalidTempFile))
+    XCTAssertEqual(runCheck(isSymlink: true), .failure(.invalidTempFile))
+    XCTAssertEqual(runCheck(fileSize: 99), .failure(.lengthMismatch))
+    XCTAssertEqual(runCheck(fileSize: 101), .failure(.lengthMismatch))
+    XCTAssertEqual(runCheck(maxSeg: 50), .failure(.oversizeSegment))
+  }
+
+  func testColdStageCacheStageAdoptInvalidateAndBounds() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-stage-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = dir.appendingPathComponent("stage", isDirectory: true)
+    let destDir = dir.appendingPathComponent("dest", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cache = RangeColdStageCache(
+      rootURL: stageRoot,
+      config: .init(maxSegmentBytes: 100, maxTotalBytes: 150, maxFileCount: 2, ttlSeconds: 60)
+    )
+    let baseTime = Date(timeIntervalSince1970: 1_700_000_000)
+    let nonce = RangeColdResumeManifest.generateNonce()
+
+    func makeDescriptor(taskId: String, segIndex: Int, size: Int64) -> RangeColdTaskDescriptor {
+      RangeColdTaskDescriptor(
+        channel: "bundle",
+        taskId: taskId,
+        segIndex: segIndex,
+        start: 0,
+        end: size - 1,
+        total: size * 2,
+        urlString: "https://cdn.onekey.so/ota/\(taskId).zip",
+        strongETag: "\"etag-\(taskId)\"",
+        destFilePath: destDir.appendingPathComponent("\(taskId).zip").path,
+        nonce: nonce
+      )!
+    }
+
+    // 1. Oversize segment rejected cleanly.
+    let overDesc = makeDescriptor(taskId: "over", segIndex: 0, size: 101)
+    let overTemp = dir.appendingPathComponent("over.tmp")
+    try Data(repeating: 1, count: 101).write(to: overTemp)
+    XCTAssertFalse(cache.stage(tempFileURL: overTemp, descriptor: overDesc, now: baseTime))
+
+    // 2. Stage two 70-byte segments (total 140 <= 150, count 2 <= 2).
+    let d0 = makeDescriptor(taskId: "t1", segIndex: 0, size: 70)
+    let tmp0 = dir.appendingPathComponent("tmp0")
+    let payload0 = Data(repeating: 0xAA, count: 70)
+    try payload0.write(to: tmp0)
+    XCTAssertTrue(cache.stage(tempFileURL: tmp0, descriptor: d0, now: baseTime))
+
+    let d1 = makeDescriptor(taskId: "t1", segIndex: 1, size: 70)
+    let tmp1 = dir.appendingPathComponent("tmp1")
+    let payload1 = Data(repeating: 0xBB, count: 70)
+    try payload1.write(to: tmp1)
+    XCTAssertTrue(cache.stage(tempFileURL: tmp1, descriptor: d1, now: baseTime.addingTimeInterval(5)))
+
+    // 3. Staging a 3rd 70-byte segment evicts oldest (d0) to honor maxFileCount=2 & maxTotalBytes=150.
+    let d2 = makeDescriptor(taskId: "t2", segIndex: 0, size: 70)
+    let tmp2 = dir.appendingPathComponent("tmp2")
+    let payload2 = Data(repeating: 0xCC, count: 70)
+    try payload2.write(to: tmp2)
+    XCTAssertTrue(cache.stage(tempFileURL: tmp2, descriptor: d2, now: baseTime.addingTimeInterval(10)))
+
+    // d0 was evicted, so adopting d0 fails; adopting d1 refuses if destination already exists.
+    let adoptPath0 = destDir.appendingPathComponent("t1.zip.seg0").path
+    XCTAssertFalse(try cache.adopt(descriptor: d0, toDestinationPath: adoptPath0, now: baseTime.addingTimeInterval(15)))
+
+    try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+    let adoptPath1 = destDir.appendingPathComponent("t1.zip.seg1").path
+    let existingSentinel = Data(repeating: 0x11, count: 4)
+    try existingSentinel.write(to: URL(fileURLWithPath: adoptPath1))
+    XCTAssertFalse(try cache.adopt(descriptor: d1, toDestinationPath: adoptPath1, now: baseTime.addingTimeInterval(15)))
+    XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: adoptPath1)), existingSentinel)
+    try FileManager.default.removeItem(atPath: adoptPath1)
+
+    XCTAssertTrue(try cache.adopt(descriptor: d1, toDestinationPath: adoptPath1, now: baseTime.addingTimeInterval(15)))
+    XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: adoptPath1)), payload1)
+
+    // 4. TTL expiration prevents adoption of expired d2.
+    let adoptPath2 = destDir.appendingPathComponent("t2.zip.seg0").path
+    XCTAssertFalse(try cache.adopt(descriptor: d2, toDestinationPath: adoptPath2, now: baseTime.addingTimeInterval(80)))
+
+    // 5. Invalidation by channel+taskId removes staged entry.
+    let tmp3 = dir.appendingPathComponent("tmp3")
+    try payload2.write(to: tmp3)
+    XCTAssertTrue(cache.stage(tempFileURL: tmp3, descriptor: d2, now: baseTime.addingTimeInterval(90)))
+    cache.invalidate(channel: "bundle", taskId: "t2", destFilePath: nil)
+    XCTAssertFalse(try cache.adopt(descriptor: d2, toDestinationPath: adoptPath2, now: baseTime.addingTimeInterval(91)))
+  }
+
+  func testColdStageCacheEnforcesCapsOnEnumerationAndDeletionFailureAndRejectsSymlinkRoot() throws {
+    final class FailingFileManager: FileManager {
+      var failEnumeration = false
+      var failRemove = false
+
+      override func contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions = []
+      ) throws -> [URL] {
+        if failEnumeration {
+          throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+        }
+        return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+      }
+
+      override func removeItem(at URL: URL) throws {
+        if failRemove {
+          throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        }
+        try super.removeItem(at: URL)
+      }
+    }
+
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-hardcap-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = dir.appendingPathComponent("stage", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let nonce = RangeColdResumeManifest.generateNonce()
+    let d0 = RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "cap", segIndex: 0, start: 0, end: 49, total: 100,
+      urlString: "https://cdn.onekey.so/ota/cap.zip", strongETag: "\"e\"",
+      destFilePath: dir.appendingPathComponent("cap.zip").path, nonce: nonce
+    )!
+    let d1 = RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "cap", segIndex: 1, start: 50, end: 99, total: 100,
+      urlString: "https://cdn.onekey.so/ota/cap.zip", strongETag: "\"e\"",
+      destFilePath: dir.appendingPathComponent("cap.zip").path, nonce: nonce
+    )!
+
+    let fm = FailingFileManager()
+    let cache = RangeColdStageCache(
+      rootURL: stageRoot,
+      config: .init(maxSegmentBytes: 60, maxTotalBytes: 60, maxFileCount: 1, ttlSeconds: 60),
+      fileManager: fm
+    )
+
+    // 1. Stage first 50-byte entry.
+    let tmp0 = dir.appendingPathComponent("tmp0")
+    try Data(repeating: 1, count: 50).write(to: tmp0)
+    XCTAssertTrue(cache.stage(tempFileURL: tmp0, descriptor: d0))
+
+    // 2. Enumeration failure MUST fail closed (never treat as empty cache).
+    fm.failEnumeration = true
+    let tmpEnum = dir.appendingPathComponent("tmpEnum")
+    try Data(repeating: 2, count: 50).write(to: tmpEnum)
+    XCTAssertFalse(cache.stage(tempFileURL: tmpEnum, descriptor: d1))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: tmpEnum.path))
+    fm.failEnumeration = false
+
+    // 3. Eviction deletion failure MUST keep existing entry counted and fail closed.
+    fm.failRemove = true
+    XCTAssertFalse(cache.stage(tempFileURL: tmpEnum, descriptor: d1))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stageRoot.appendingPathComponent(d1.stageFileName).path))
+    fm.failRemove = false
+
+    // 4. Symlink stage root MUST be rejected on stage/adopt/invalidate.
+    let realTarget = dir.appendingPathComponent("real-dir", isDirectory: true)
+    let symlinkRoot = dir.appendingPathComponent("symlink-stage", isDirectory: true)
+    try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: symlinkRoot, withDestinationURL: realTarget)
+    let symlinkCache = RangeColdStageCache(rootURL: symlinkRoot)
+    XCTAssertFalse(symlinkCache.stage(tempFileURL: tmpEnum, descriptor: d1))
+    XCTAssertFalse(try symlinkCache.adopt(descriptor: d1, toDestinationPath: dir.appendingPathComponent("out.seg1").path))
+  }
+
+  func testColdStageProtectionPreMoveUpgradePreservesClassAAndFailsClosedOnUnknownOrClassD() throws {
+    final class MockProtectionAdapter: RangeColdProtectionAdapter {
+      var levels: [String: RangeColdFileProtection?] = [:]
+      var failSetForPath: String?
+      var forcePostMoveLevel: RangeColdFileProtection?
+      var setCalls: [(path: String, level: RangeColdFileProtection)] = []
+
+      func currentProtection(at url: URL) throws -> RangeColdFileProtection? {
+        if let forced = forcePostMoveLevel, url.lastPathComponent.hasSuffix(".seg") {
+          return forced
+        }
+        if let entry = levels[url.path] {
+          return entry
+        }
+        return .completeUnlessOpen
+      }
+
+      func setProtection(_ protection: RangeColdFileProtection, at url: URL) throws {
+        setCalls.append((url.path, protection))
+        if let target = failSetForPath, url.path == target {
+          throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        }
+        levels[url.path] = protection
+      }
+    }
+
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-prot-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = dir.appendingPathComponent("stage", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let desc = RangeColdTaskDescriptor(
+      channel: "bundle",
+      taskId: "bfu-task",
+      segIndex: 0,
+      start: 0,
+      end: 15,
+      total: 32,
+      urlString: "https://cdn.onekey.so/ota/bfu.zip",
+      strongETag: "\"etag-bfu\"",
+      destFilePath: dir.appendingPathComponent("bfu.zip").path,
+      nonce: RangeColdResumeManifest.generateNonce()
+    )!
+    let stagedURL = stageRoot.appendingPathComponent(desc.stageFileName)
+
+    // 1. Existing Class A (.complete) is preserved, never downgraded to Class B.
+    let adapterA = MockProtectionAdapter()
+    let tmpA = dir.appendingPathComponent("tmpA")
+    try Data(repeating: 1, count: 16).write(to: tmpA)
+    adapterA.levels[tmpA.path] = .complete
+    adapterA.levels[stagedURL.path] = .complete
+    let cacheA = RangeColdStageCache(rootURL: stageRoot, protection: adapterA)
+    XCTAssertTrue(cacheA.stage(tempFileURL: tmpA, descriptor: desc))
+    XCTAssertEqual(adapterA.levels[stagedURL.path] ?? nil, .complete)
+    try? FileManager.default.removeItem(at: stagedURL)
+
+    // 2. Unknown source protection (nil) fails closed BEFORE moving temp file.
+    let adapterUnknown = MockProtectionAdapter()
+    let tmpUnknown = dir.appendingPathComponent("tmpUnknown")
+    try Data(repeating: 2, count: 16).write(to: tmpUnknown)
+    adapterUnknown.levels[tmpUnknown.path] = .some(nil)
+    let cacheUnknown = RangeColdStageCache(rootURL: stageRoot, protection: adapterUnknown)
+    XCTAssertFalse(cacheUnknown.stage(tempFileURL: tmpUnknown, descriptor: desc))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: tmpUnknown.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stagedURL.path))
+
+    // 3. BFU / EPERM error while upgrading temp file protection fails closed BEFORE moving.
+    let adapterBFU = MockProtectionAdapter()
+    let tmpBFU = dir.appendingPathComponent("tmpBFU")
+    try Data(repeating: 2, count: 16).write(to: tmpBFU)
+    adapterBFU.levels[tmpBFU.path] = .completeUntilFirstUserAuthentication
+    adapterBFU.failSetForPath = tmpBFU.path
+    let cacheBFU = RangeColdStageCache(rootURL: stageRoot, protection: adapterBFU)
+    XCTAssertFalse(cacheBFU.stage(tempFileURL: tmpBFU, descriptor: desc))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: tmpBFU.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stagedURL.path))
+
+    // 4. Post-move verification returning Class D (.none) fails closed and removes file.
+    let adapterClassD = MockProtectionAdapter()
+    adapterClassD.forcePostMoveLevel = RangeColdFileProtection.none
+    let tmpD = dir.appendingPathComponent("tmpD")
+    try Data(repeating: 3, count: 16).write(to: tmpD)
+    let cacheD = RangeColdStageCache(rootURL: stageRoot, protection: adapterClassD)
+    XCTAssertFalse(cacheD.stage(tempFileURL: tmpD, descriptor: desc))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stagedURL.path))
+
+    // 5. Adopt re-checks staged file protection >= Class B and removes downgraded file.
+    let adapterAdopt = MockProtectionAdapter()
+    let tmpAdopt = dir.appendingPathComponent("tmpAdopt")
+    try Data(repeating: 4, count: 16).write(to: tmpAdopt)
+    let cacheAdopt = RangeColdStageCache(rootURL: stageRoot, protection: adapterAdopt)
+    XCTAssertTrue(cacheAdopt.stage(tempFileURL: tmpAdopt, descriptor: desc))
+    adapterAdopt.levels[stagedURL.path] = RangeColdFileProtection.none
+    XCTAssertFalse(try cacheAdopt.adopt(descriptor: desc, toDestinationPath: dir.appendingPathComponent("bfu.zip.seg0").path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stagedURL.path))
+  }
+
+  func testColdResumeManifestReuseInvalidationAndProtectionFailure() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-manifest-\(UUID().uuidString)", isDirectory: true)
+    let downloadDir = dir.appendingPathComponent("onekey-bundle-download", isDirectory: true)
+    try FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let destPath = downloadDir.appendingPathComponent("bundle.zip").path
+    let id1 = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      total: 1000, segmentCount: 4
+    )!
+    let id2 = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e2\"",
+      total: 1000, segmentCount: 4
+    )!
+
+    // 1. Fresh run creates manifest (reused == false).
+    let first = try RangeColdResumeManifest.prepareRunNonce(destFilePath: destPath, expectedIdentity: id1)
+    XCTAssertNotNil(first)
+    XCTAssertFalse(first!.reused)
+
+    // 2. Same identity reuses exact nonce (reused == true).
+    let second = try RangeColdResumeManifest.prepareRunNonce(destFilePath: destPath, expectedIdentity: id1)
+    XCTAssertEqual(second?.nonce, first?.nonce)
+    XCTAssertEqual(second?.reused, true)
+
+    // 3. Changed validator generates a fresh nonce (reused == false).
+    let third = try RangeColdResumeManifest.prepareRunNonce(destFilePath: destPath, expectedIdentity: id2)
+    XCTAssertNotNil(third)
+    XCTAssertFalse(third!.reused)
+    XCTAssertNotEqual(third?.nonce, first?.nonce)
+
+    // 4. Quick Fix removing downloadDir invalidates manifest -> fresh nonce generated.
+    try FileManager.default.removeItem(at: downloadDir)
+    let afterQuickFix = try RangeColdResumeManifest.prepareRunNonce(destFilePath: destPath, expectedIdentity: id2)
+    XCTAssertNotNil(afterQuickFix)
+    XCTAssertFalse(afterQuickFix!.reused)
+    XCTAssertNotEqual(afterQuickFix?.nonce, third?.nonce)
+
+    // 5. Manifest file never contains raw destination path or URL.
+    let rawManifest = try String(contentsOfFile: RangeColdResumeManifest.manifestPath(forDestFilePath: destPath), encoding: .utf8)
+    XCTAssertFalse(rawManifest.contains("bundle.zip"))
+    XCTAssertFalse(rawManifest.contains("cdn.onekey.so"))
+  }
+
+  func testManifestPreWriteProtectionAndAdoptPostMoveAndUnknownResidue() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-hardening-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = dir.appendingPathComponent("stage", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 1. Manifest creates empty temp and verifies protection BEFORE writing bytes,
+    //    and preserves Class A from an existing manifest on replacement.
+    final class ManifestOrderAdapter: RangeColdProtectionAdapter {
+      var levels: [String: RangeColdFileProtection] = [:]
+      var sawEmptyTempBeforeUpgrade = false
+      func currentProtection(at url: URL) throws -> RangeColdFileProtection? {
+        levels[url.path] ?? .completeUntilFirstUserAuthentication
+      }
+      func setProtection(_ protection: RangeColdFileProtection, at url: URL) throws {
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        if (attrs[.size] as? Int64) == 0 {
+          sawEmptyTempBeforeUpgrade = true
+        }
+        levels[url.path] = protection
+      }
+    }
+
+    let destPath = dir.appendingPathComponent("bundle.zip").path
+    let manifestPath = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
+    let id1 = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      total: 1000, segmentCount: 4
+    )!
+    let id2 = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e2\"",
+      total: 1000, segmentCount: 4
+    )!
+
+    let manifestAdapter = ManifestOrderAdapter()
+    manifestAdapter.levels[manifestPath] = .complete
+    let first = try RangeColdResumeManifest.prepareRunNonce(
+      destFilePath: destPath, expectedIdentity: id1, protection: manifestAdapter
+    )
+    XCTAssertNotNil(first)
+    XCTAssertTrue(manifestAdapter.sawEmptyTempBeforeUpgrade)
+
+    // Replace existing Class A manifest with id2: temp must be upgraded to Class A.
+    manifestAdapter.levels[manifestPath] = .complete
+    let second = try RangeColdResumeManifest.prepareRunNonce(
+      destFilePath: destPath, expectedIdentity: id2, protection: manifestAdapter
+    )
+    XCTAssertNotNil(second)
+    XCTAssertFalse(second!.reused)
+    XCTAssertEqual(manifestAdapter.levels[manifestPath], .complete)
+
+    // 2. Adopt verifies protection at destination after move and removes its own
+    //    moved file if post-move protection degrades.
+    final class PostMoveDegradeAdapter: RangeColdProtectionAdapter {
+      let degradePath: String
+      init(degradePath: String) { self.degradePath = degradePath }
+      func currentProtection(at url: URL) throws -> RangeColdFileProtection? {
+        if url.path == degradePath { return RangeColdFileProtection.none }
+        return .completeUnlessOpen
+      }
+      func setProtection(_ protection: RangeColdFileProtection, at url: URL) throws {}
+    }
+
+    let segDest = dir.appendingPathComponent("bundle.zip.seg0").path
+    let desc = RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "t1", segIndex: 0,
+      start: 0, end: 15, total: 32,
+      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      destFilePath: destPath, nonce: RangeColdResumeManifest.generateNonce()
+    )!
+    let tmp = dir.appendingPathComponent("tmp-adopt")
+    try Data(repeating: 7, count: 16).write(to: tmp)
+    let degradeCache = RangeColdStageCache(
+      rootURL: stageRoot,
+      protection: PostMoveDegradeAdapter(degradePath: segDest)
+    )
+    XCTAssertTrue(degradeCache.stage(tempFileURL: tmp, descriptor: desc))
+    XCTAssertFalse(try degradeCache.adopt(descriptor: desc, toDestinationPath: segDest))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: segDest))
+
+    // 3. Unremovable non-regular residue in stageRoot causes sweepLocked/stage to fail closed.
+    final class NonRemovableDirFM: FileManager {
+      let blockedPath: String
+      var blockedRemoveAttempts = 0
+      init(blockedPath: String) {
+        self.blockedPath = URL(fileURLWithPath: blockedPath).resolvingSymlinksInPath().standardizedFileURL.path
+        super.init()
+      }
+      override func removeItem(at URL: URL) throws {
+        if URL.resolvingSymlinksInPath().standardizedFileURL.path == blockedPath {
+          blockedRemoveAttempts += 1
+          throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        }
+        try super.removeItem(at: URL)
+      }
+      override func removeItem(atPath path: String) throws {
+        if URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == blockedPath {
+          blockedRemoveAttempts += 1
+          throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        }
+        try super.removeItem(atPath: path)
+      }
+    }
+
+    let badSubdir = stageRoot.appendingPathComponent("unremovable-subdir", isDirectory: true)
+    try FileManager.default.createDirectory(at: badSubdir, withIntermediateDirectories: true)
+    let tmpBlocked = dir.appendingPathComponent("tmp-blocked")
+    try Data(repeating: 8, count: 16).write(to: tmpBlocked)
+    let blockedFM = NonRemovableDirFM(blockedPath: badSubdir.path)
+    let blockedCache = RangeColdStageCache(
+      rootURL: stageRoot,
+      fileManager: blockedFM
+    )
+    XCTAssertFalse(blockedCache.stage(tempFileURL: tmpBlocked, descriptor: desc))
+    XCTAssertGreaterThan(blockedFM.blockedRemoveAttempts, 0)
+  }
+
+  func testManifestBeforePublishThrowPreventsFreshManifestPublication() throws {
+    enum CleanupError: Error, Equatable {
+      case failedCleanup
+    }
+
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("manifest-before-publish-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let destPath = dir.appendingPathComponent("bundle.zip").path
+    let manifestPath = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
+    let id1 = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      total: 1000, segmentCount: 2
+    )!
+    let id2 = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e2\"",
+      total: 1000, segmentCount: 2
+    )!
+
+    // 1. Seed a valid manifest for id1.
+    let initial = try RangeColdResumeManifest.prepareRunNonce(
+      destFilePath: destPath, expectedIdentity: id1
+    )
+    XCTAssertNotNil(initial)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: manifestPath))
+
+    // 2. Reusing the same identity must NOT invoke beforePublish.
+    var beforePublishCalls = 0
+    let reused = try RangeColdResumeManifest.prepareRunNonce(
+      destFilePath: destPath,
+      expectedIdentity: id1,
+      beforePublish: {
+        beforePublishCalls += 1
+        throw CleanupError.failedCleanup
+      }
+    )
+    XCTAssertEqual(reused?.nonce, initial?.nonce)
+    XCTAssertEqual(reused?.reused, true)
+    XCTAssertEqual(beforePublishCalls, 0)
+
+    // 3. Mismatched identity invokes beforePublish; if it throws, the error
+    //    propagates, the stale manifest is removed, and no fresh manifest is published.
+    XCTAssertThrowsError(
+      try RangeColdResumeManifest.prepareRunNonce(
+        destFilePath: destPath,
+        expectedIdentity: id2,
+        beforePublish: {
+          beforePublishCalls += 1
+          throw CleanupError.failedCleanup
+        }
+      )
+    ) { error in
+      XCTAssertEqual(error as? CleanupError, .failedCleanup)
+    }
+    XCTAssertEqual(beforePublishCalls, 1)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: manifestPath))
+  }
+
+  func testStageAndAdoptRefuseCrossVolumeMove() throws {
+    final class CrossVolumeFM: FileManager {
+      var systemNumbers: [String: NSNumber] = [:]
+      var moveAttempts = 0
+
+      private func canonical(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+      }
+
+      func setSystemNumber(_ number: NSNumber, forPath path: String) {
+        systemNumbers[canonical(path)] = number
+      }
+
+      override func attributesOfFileSystem(forPath path: String) throws -> [FileAttributeKey: Any] {
+        var attrs = try super.attributesOfFileSystem(forPath: path)
+        if let override = systemNumbers[canonical(path)] {
+          attrs[.systemNumber] = override
+        }
+        return attrs
+      }
+
+      override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        moveAttempts += 1
+        try super.moveItem(at: srcURL, to: dstURL)
+      }
+
+      override func moveItem(atPath srcPath: String, toPath dstPath: String) throws {
+        moveAttempts += 1
+        try super.moveItem(atPath: srcPath, toPath: dstPath)
+      }
+    }
+
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cold-stage-cross-vol-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let stageRoot = dir.appendingPathComponent("stage", isDirectory: true)
+    let destDir = dir.appendingPathComponent("dest", isDirectory: true)
+    let destPath = destDir.appendingPathComponent("bundle.zip").path
+    let segDestPath = destDir.appendingPathComponent("bundle.zip.seg0").path
+    let desc = RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "t1", segIndex: 0,
+      start: 0, end: 15, total: 32,
+      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      destFilePath: destPath, nonce: RangeColdResumeManifest.generateNonce()
+    )!
+
+    let tmpFile = dir.appendingPathComponent("tmp-seg0")
+    try Data(repeating: 0xAB, count: 16).write(to: tmpFile)
+
+    // 1. stage() refuses when temp file and stageRoot are on different volumes.
+    let stageFM = CrossVolumeFM()
+    try FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+    stageFM.setSystemNumber(NSNumber(value: 101), forPath: tmpFile.path)
+    stageFM.setSystemNumber(NSNumber(value: 202), forPath: stageRoot.path)
+
+    let stageCache = RangeColdStageCache(rootURL: stageRoot, fileManager: stageFM)
+    XCTAssertFalse(stageCache.stage(tempFileURL: tmpFile, descriptor: desc))
+    XCTAssertEqual(stageFM.moveAttempts, 0)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: tmpFile.path))
+    XCTAssertFalse(
+      FileManager.default.fileExists(
+        atPath: stageRoot.appendingPathComponent(desc.stageFileName).path
+      )
+    )
+
+    // 2. Stage normally on the same volume, then adopt() refuses when stage file
+    //    and destination parent directory are on different volumes.
+    let normalCache = RangeColdStageCache(rootURL: stageRoot)
+    XCTAssertTrue(normalCache.stage(tempFileURL: tmpFile, descriptor: desc))
+
+    let stagedFileURL = stageRoot.appendingPathComponent(desc.stageFileName)
+    try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+    let adoptFM = CrossVolumeFM()
+    adoptFM.setSystemNumber(NSNumber(value: 202), forPath: stagedFileURL.path)
+    adoptFM.setSystemNumber(NSNumber(value: 303), forPath: destDir.path)
+
+    let adoptCache = RangeColdStageCache(rootURL: stageRoot, fileManager: adoptFM)
+    XCTAssertFalse(try adoptCache.adopt(descriptor: desc, toDestinationPath: segDestPath))
+    XCTAssertEqual(adoptFM.moveAttempts, 0)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: stagedFileURL.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: segDestPath))
+  }
 }
 
 // MARK: - Local SHA helper (independent reference, not the unit under test)
