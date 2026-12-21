@@ -719,16 +719,22 @@ enum BundleDiffReconstruction {
         )
     }
 
-    private static func parseNonNegativeInt(_ raw: Any?, fieldName: String) throws -> Int {
+    private static func parseNonNegativeInt(_ raw: Any?, fieldName: String, maxAllowed: Int) throws -> Int {
         guard let num = raw as? NSNumber,
               CFGetTypeID(num) != CFBooleanGetTypeID() else {
             throw BundleDiffReconstructionError.fallbackRequired("invalid integer \(fieldName)")
         }
         let d = num.doubleValue
-        guard d.isFinite, d >= 0, floor(d) == d, d <= Double(Int.max) else {
+        guard d.isFinite, d >= 0, floor(d) == d else {
             throw BundleDiffReconstructionError.fallbackRequired("invalid integer \(fieldName)")
         }
-        return Int(d)
+        if d > Double(maxAllowed) {
+            throw BundleDiffReconstructionError.securityRejected("patchedFiles \(fieldName) exceeds limit")
+        }
+        guard let value = Int(exactly: d), value >= 0, value <= maxAllowed else {
+            throw BundleDiffReconstructionError.securityRejected("patchedFiles \(fieldName) exceeds limit")
+        }
+        return value
     }
 
     private static func parseSourceHints(_ raw: Any?, fieldName: String) throws -> [String] {
@@ -770,16 +776,23 @@ enum BundleDiffReconstruction {
             guard seenPatchPaths.insert(patchPath).inserted else {
                 throw BundleDiffReconstructionError.fallbackRequired("duplicate patchPath in patchedFiles: \(patchPath)")
             }
-            let baseSize = try parseNonNegativeInt(obj["baseSize"], fieldName: "baseSize")
-            let targetSize = try parseNonNegativeInt(obj["targetSize"], fieldName: "targetSize")
-            let patchSize = try parseNonNegativeInt(obj["patchSize"], fieldName: "patchSize")
+            let baseSize = try parseNonNegativeInt(
+                obj["baseSize"],
+                fieldName: "baseSize",
+                maxAllowed: BundleBsPatch.maxPatchInputBytes
+            )
+            let targetSize = try parseNonNegativeInt(
+                obj["targetSize"],
+                fieldName: "targetSize",
+                maxAllowed: BundleBsPatch.maxPatchOutputBytes
+            )
+            let patchSize = try parseNonNegativeInt(
+                obj["patchSize"],
+                fieldName: "patchSize",
+                maxAllowed: BundleBsPatch.maxPatchFileBytes
+            )
             guard patchSize >= BundleBsPatch.headerBytes else {
                 throw BundleDiffReconstructionError.fallbackRequired("patchSize too small for \(relPath)")
-            }
-            if baseSize > BundleBsPatch.maxPatchInputBytes ||
-               targetSize > BundleBsPatch.maxPatchOutputBytes ||
-               patchSize > BundleBsPatch.maxPatchFileBytes {
-                throw BundleDiffReconstructionError.securityRejected("patchedFiles size exceeds limit for \(relPath)")
             }
             var baseSourcePaths: [String] = []
             if let rawBaseSources = obj["baseSourcePaths"] {

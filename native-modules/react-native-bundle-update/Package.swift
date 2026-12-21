@@ -4,11 +4,14 @@ import PackageDescription
 #if os(Linux)
 let digestTargets: [Target] = [
     .systemLibrary(name: "COpenSSL", pkgConfig: "libcrypto", providers: [.apt(["libssl-dev"])]),
+    .systemLibrary(name: "zlib", pkgConfig: "zlib", providers: [.apt(["zlib1g-dev"])]),
 ]
-let digestDependencies: [Target.Dependency] = ["COpenSSL"]
+let digestDependencies: [Target.Dependency] = ["COpenSSL", "zlib"]
+let testExtraDependencies: [Target.Dependency] = ["zlib"]
 #else
 let digestTargets: [Target] = []
 let digestDependencies: [Target.Dependency] = []
+let testExtraDependencies: [Target.Dependency] = []
 #endif
 
 let package = Package(
@@ -37,7 +40,7 @@ let package = Package(
         ),
         .testTarget(
             name: "BundleStorageSchemaPolicyTests",
-            dependencies: ["BundleStorageSchemaPolicy", "BundleDiffReconstruction"],
+            dependencies: ["BundleStorageSchemaPolicy", "BundleDiffReconstruction"] + testExtraDependencies,
             path: "tests/swift"
         ),
     ] + digestTargets

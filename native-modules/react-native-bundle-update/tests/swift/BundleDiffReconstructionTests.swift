@@ -1197,6 +1197,47 @@ final class BundleDiffReconstructionTests: XCTestCase {
             try BundleDiffReconstruction.removePatchesDirectory(in: staging.path)
             XCTAssertFalse(FileManager.default.fileExists(atPath: staging.appendingPathComponent(".patches").path))
             XCTAssertEqual(sha256OfFile(staging.appendingPathComponent("main.jsbundle.hbc").path), targetHash)
+
+            // 7. Regression: Int.max (9223372036854775807) in baseSize/patchSize/targetSize must not trap
+            for sizeField in ["baseSize", "patchSize", "targetSize"] {
+                let rawJson = """
+                {
+                  "schemaVersion": 1,
+                  "patchAlgorithm": "\(BundleBsPatch.patchAlgorithm)",
+                  "appType": "ios",
+                  "appVersion": "6.9.0",
+                  "targetBundleVersion": "30382002",
+                  "targetMetadataSha256": "\(targetHash)",
+                  "hashAlgorithm": "sha256",
+                  "changedFiles": {},
+                  "reusedFiles": {},
+                  "patchedFiles": {
+                    "main.jsbundle.hbc": {
+                      "hash": "\(targetHash)",
+                      "basePath": "main.jsbundle.hbc",
+                      "baseSha256": "\(baseHash)",
+                      "baseSize": \(sizeField == "baseSize" ? "9223372036854775807" : "100"),
+                      "patchPath": ".patches/p0000.bsdiff",
+                      "patchSha256": "\(patchHash)",
+                      "patchSize": \(sizeField == "patchSize" ? "9223372036854775807" : "64"),
+                      "targetSize": \(sizeField == "targetSize" ? "9223372036854775807" : "100")
+                    }
+                  },
+                  "deletedFiles": []
+                }
+                """
+                XCTAssertThrowsError(try BundleDiffReconstruction.parseAndValidateManifest(
+                    jsonData: Data(rawJson.utf8),
+                    expectedAppType: "ios",
+                    expectedAppVersion: "6.9.0",
+                    expectedBundleVersion: "30382002"
+                ), "Expected controlled error for Int.max in \(sizeField)") { error in
+                    guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                        XCTFail("Expected securityRejected for \(sizeField)=Int.max, got \(error)")
+                        return
+                    }
+                }
+            }
         }
     }
 }

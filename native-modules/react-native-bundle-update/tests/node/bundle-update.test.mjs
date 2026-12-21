@@ -2292,6 +2292,54 @@ test('BSDIFFZ1 decoder streams files, enforces header newSize upfront, and rejec
     () => applyBsdiffZ1Patch(oldBytes, emptyTargetBomb, { expectedNewSize: 0 }),
     (err) => err instanceof BsPatchError && err.kind === 'security'
   );
+
+  // 6. Regression: corrupt diff or extra stream emitted asynchronously before iterator.next()
+  // must reject cleanly with BsPatchError('corrupt') without uncaughtException and clean up destination.
+  const buildCorruptStreamPatch = (corruptStream) => {
+    const triples = corruptStream === 'diff' ? [[0, 10, 0]] : [[10, 0, 0]];
+    const ctrlRaw = Buffer.alloc(24);
+    ctrlRaw.writeBigUInt64LE(BigInt(triples[0][0]), 0);
+    ctrlRaw.writeBigUInt64LE(BigInt(triples[0][1]), 8);
+    ctrlRaw.writeBigUInt64LE(BigInt(triples[0][2]), 16);
+    const ctrlComp = deflateSync(ctrlRaw);
+    const corruptBytes = Buffer.from([0xff, 0xfe, 0xfd, 0xfc, 0x00, 0x01, 0x02, 0x03]);
+    const diffComp =
+      corruptStream === 'diff' ? corruptBytes : deflateSync(Buffer.alloc(10));
+    const extraComp =
+      corruptStream === 'extra' ? corruptBytes : deflateSync(Buffer.alloc(10));
+    const header = Buffer.alloc(32);
+    header.write('BSDIFFZ1', 0, 8, 'ascii');
+    header.writeBigUInt64LE(BigInt(ctrlComp.length), 8);
+    header.writeBigUInt64LE(BigInt(diffComp.length), 16);
+    header.writeBigUInt64LE(10n, 24);
+    return Buffer.concat([header, ctrlComp, diffComp, extraComp]);
+  };
+
+  let uncaught = null;
+  const onUncaught = (err) => {
+    uncaught = err;
+  };
+  process.on('uncaughtException', onUncaught);
+  try {
+    for (const which of ['diff', 'extra']) {
+      const corruptPatchPath = join(dir, `corrupt-${which}.bsdiff`);
+      const corruptOutPath = join(dir, `corrupt-${which}.out`);
+      writeFileSync(corruptPatchPath, buildCorruptStreamPatch(which));
+      await assert.rejects(
+        () =>
+          applyBsdiffZ1PatchToFile(oldPath, corruptPatchPath, corruptOutPath, {
+            expectedNewSize: 10,
+          }),
+        (err) => err instanceof BsPatchError && err.kind === 'corrupt'
+      );
+      assert.equal(existsSync(corruptOutPath), false);
+    }
+    // Give event loop a turn to ensure no delayed unhandled error fires
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(uncaught, null);
+  } finally {
+    process.removeListener('uncaughtException', onUncaught);
+  }
 });
 
 test('BundleUpdateNode reconstructs BSDIFFZ1 patchedFiles and cleans .patches before verification', async (t) => {
