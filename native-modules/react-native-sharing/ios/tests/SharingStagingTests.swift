@@ -16,6 +16,37 @@ final class SharingStagingTests: XCTestCase {
     XCTAssertEqual(SharingStaging.stagedName(source: other, mimeType: "image/png", uti: nil), "data.bin.png")
   }
 
+  @MainActor
+  func testFocusedOverlayWindowProvidesPresenter() {
+    let frame = CGRect(x: 0, y: 0, width: 320, height: 480)
+    let appWindow = TestSharingWindow(frame: frame)
+    let overlayWindow = TestSharingWindow(frame: frame)
+    let appRoot = UIViewController()
+    let overlayRoot = UIViewController()
+    appWindow.rootViewController = appRoot
+    overlayWindow.rootViewController = overlayRoot
+    overlayWindow.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.normal.rawValue + 10)
+    appWindow.isHidden = false
+    overlayWindow.isHidden = false
+    defer {
+      appWindow.isHidden = true
+      overlayWindow.isHidden = true
+    }
+
+    // Focus ownership changes without the app's normal-level window closing.
+    appWindow.simulatedKey = true
+    XCTAssertTrue(OutboundSharing.presenter(in: [appWindow, overlayWindow]) === appRoot)
+    appWindow.simulatedKey = false
+    overlayWindow.simulatedKey = true
+    XCTAssertTrue(OutboundSharing.presenter(in: [appWindow, overlayWindow]) === overlayRoot)
+
+    overlayWindow.isHidden = true
+    XCTAssertNil(OutboundSharing.presenter(in: [appWindow, overlayWindow]))
+    overlayWindow.isHidden = false
+    overlayWindow.alpha = 0
+    XCTAssertNil(OutboundSharing.presenter(in: [appWindow, overlayWindow]))
+  }
+
   func testPopoverAnchorDefaultsAndClampsToPresenterBounds() {
     let bounds = CGRect(x: 0, y: 0, width: 100, height: 200)
     XCTAssertEqual(OutboundSharing.popoverRect(bounds: bounds, x: nil, y: nil, width: nil, height: nil),
@@ -73,4 +104,9 @@ final class SharingStagingTests: XCTestCase {
     }
     XCTAssertTrue(manager.fileExists(atPath: outside.path))
   }
+}
+
+private final class TestSharingWindow: UIWindow {
+  var simulatedKey = false
+  override var isKeyWindow: Bool { simulatedKey }
 }

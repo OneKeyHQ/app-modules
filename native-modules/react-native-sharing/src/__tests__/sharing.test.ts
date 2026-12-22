@@ -17,12 +17,18 @@ test('import is lazy and options pass through unchanged', async () => {
     mimeType: 'application/zip',
     UTI: 'public.zip-archive',
     dialogTitle: 'Share',
+    androidLaunchMode: 'currentTask',
   });
   expect(mockCreateHybridObject).toHaveBeenCalledWith('ReactNativeSharing');
   expect(mockNative.shareAsync).toHaveBeenCalledWith('file:///cache/log%20file.zip', {
     mimeType: 'application/zip',
     UTI: 'public.zip-archive',
     dialogTitle: 'Share',
+    androidLaunchMode: 'currentTask',
+  });
+  await shareAsync('/cache/file.png', { androidLaunchMode: 'newTask' });
+  expect(mockNative.shareAsync).toHaveBeenLastCalledWith('/cache/file.png', {
+    androidLaunchMode: 'newTask',
   });
   await shareAsync('/cache/file.png');
   expect(mockNative.shareAsync).toHaveBeenLastCalledWith('/cache/file.png', {});

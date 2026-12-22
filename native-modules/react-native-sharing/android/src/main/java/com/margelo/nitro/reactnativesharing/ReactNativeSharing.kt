@@ -21,6 +21,11 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal fun targetIntentFlags(launchMode: AndroidLaunchMode?): Int {
+  val taskFlag = if (launchMode == AndroidLaunchMode.CURRENTTASK) 0 else Intent.FLAG_ACTIVITY_NEW_TASK
+  return Intent.FLAG_GRANT_READ_URI_PERMISSION or taskFlag
+}
+
 @DoNotStrip
 class ReactNativeSharing : HybridReactNativeSharingSpec() {
   init {
@@ -124,7 +129,7 @@ internal object OutboundSharing {
                   type = mimeType
                   putExtra(Intent.EXTRA_STREAM, uri)
                   clipData = ClipData.newRawUri(file.name, uri)
-                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                  addFlags(targetIntentFlags(options.androidLaunchMode))
                 }
                 activity.startActivity(Intent.createChooser(target, options.dialogTitle))
               } catch (_: Exception) {

@@ -5,7 +5,11 @@ import type {
   SharingOptions,
 } from './ReactNativeSharing.nitro';
 
-export type { SharingAnchor, SharingOptions } from './ReactNativeSharing.nitro';
+export type {
+  AndroidLaunchMode,
+  SharingAnchor,
+  SharingOptions,
+} from './ReactNativeSharing.nitro';
 
 let hybridObject: ReactNativeSharing | undefined;
 

@@ -32,15 +32,20 @@ internal enum OutboundSharing {
   }
 
   private static func presenter() -> UIViewController? {
-    let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
       .filter { $0.activationState == .foregroundActive }
       .flatMap { $0.windows }
-      .first { $0.isKeyWindow && $0.windowLevel == .normal }
+    return presenter(in: windows)
+  }
+
+  static func presenter(in windows: [UIWindow]) -> UIViewController? {
+    // Focus can belong to an app-owned overlay window above the normal level.
+    let window = windows.first { $0.isKeyWindow && !$0.isHidden && $0.alpha > 0 }
     var controller = window?.rootViewController
     while let presented = controller?.presentedViewController, !presented.isBeingDismissed {
       controller = presented
     }
-    guard let controller, controller.viewIfLoaded?.window != nil,
+    guard let controller, controller.viewIfLoaded?.window === window,
           !controller.isBeingDismissed, !controller.isBeingPresented,
           controller.presentedViewController == nil else { return nil }
     return controller

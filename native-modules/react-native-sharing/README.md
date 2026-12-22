@@ -10,8 +10,11 @@ if (await isAvailableAsync()) {
     mimeType: 'application/zip',
     UTI: 'public.zip-archive',
     dialogTitle: 'OneKey Logs',
+    androidLaunchMode: 'newTask', // Android default
   });
 }
 ```
+
+On Android, `newTask` adds `FLAG_ACTIVITY_NEW_TASK` to the share target. Set `androidLaunchMode: 'currentTask'` to omit the flag and let Android determine the recipient's task placement. The option has no effect on iOS.
 
 The module owns the copy delivered to the share sheet; the caller owns its source file. Eligible staged files are cleaned on module initialization or a later share after 24 hours. The system may evict cached data earlier. Successful handoff does not establish delivery.

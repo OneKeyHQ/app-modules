@@ -7,10 +7,13 @@ export interface SharingAnchor {
   height?: number;
 }
 
+export type AndroidLaunchMode = 'newTask' | 'currentTask';
+
 export interface SharingOptions {
   mimeType?: string;
   UTI?: string;
   dialogTitle?: string;
+  androidLaunchMode?: AndroidLaunchMode;
   anchor?: SharingAnchor;
 }
 
