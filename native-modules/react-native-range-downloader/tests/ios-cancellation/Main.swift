@@ -31,6 +31,11 @@ enum RunOwnerCancellationTests {
     try await RangeDownloader.auditColdRecoveryStageAdoptAndCancelIsolation()
     try await RangeDownloader.auditDirectSegmentResumeMismatchAndCleanupFailure()
     try await RangeDownloader.auditBoundNonceCancelsLegacyV1TasksAndPreservesUnboundV1()
+    try await RangeDownloader.auditCanonicalArtifactCollisionsAndZeroPaddedPreservation()
+    try await RangeDownloader.auditLegacyEmptyTaskIdCallbacksAndCancel()
+    try await RangeDownloader.auditFinalRedirectURLBindingLiveAndColdAndDeprecatedV2()
+    try await RangeDownloader.auditProtectedDataLockedAssemblyWaitRetryCancelAndDeadline()
+    try await RangeDownloader.auditFollowupRacesLiveETagAndLockedManifest()
     print("PASS 60 production RangeDownloader owner/cancellation checks + ObjC bridge & cold recovery checks")
   }
 }

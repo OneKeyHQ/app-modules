@@ -1,5 +1,8 @@
 import Foundation
 import CommonCrypto
+#if canImport(UIKit) && os(iOS)
+import UIKit
+#endif
 
 enum FirmwareArtifactStoreError: Error, CustomStringConvertible {
   case invalidInput(String)
@@ -111,19 +114,13 @@ func firmwareArtifactContentRangeIsValid(
   expectedTotal: Int64?,
   maxBytes: Int64
 ) -> Bool {
-  guard value.lowercased().hasPrefix("bytes ") else {
+  guard let parsed = RangeDownloadLogic.parseCompleteByteContentRange(value) else {
     return false
   }
-  guard
-    let bounds = RangeDownloadLogic.parseContentRangeBounds(value),
-    let total = RangeDownloadLogic.parseContentRangeTotal(value)
-  else {
-    return false
-  }
-  let totalMatches = expectedTotal.map { total == $0 } ?? (total > 0 && total <= maxBytes)
-  return bounds.start == expectedStart &&
-    bounds.end >= bounds.start &&
-    bounds.end < total &&
+  let totalMatches = expectedTotal.map { parsed.total == $0 } ?? (parsed.total > 0 && parsed.total <= maxBytes)
+  return parsed.start == expectedStart &&
+    parsed.end >= parsed.start &&
+    parsed.end < parsed.total &&
     totalMatches
 }
 
@@ -467,26 +464,87 @@ public enum RangeDownloadLogic {
     return seconds
   }
 
-  static func parseContentRangeTotal(_ header: String) -> Int64? {
-    // "bytes 0-0/65226095"
-    guard let slash = header.lastIndex(of: "/") else { return nil }
-    let tail = header[header.index(after: slash)...]
-    return Int64(tail.trimmingCharacters(in: .whitespaces))
+  public enum ParsedContentRange: Equatable {
+    /// Standard byte range: `bytes <start>-<end>/<total>` (`0 <= start <= end < total`)
+    /// or `bytes <start>-<end>/*` (`0 <= start <= end`, unknown total).
+    case range(start: Int64, end: Int64, total: Int64?)
+    /// Unsatisfied 416 range: `bytes */<total>` (`total >= 0`).
+    case unsatisfied(total: Int64)
   }
 
-  /// Parses the start/end of a "bytes <start>-<end>/<total>" Content-Range.
-  static func parseContentRangeBounds(_ header: String) -> (start: Int64, end: Int64)? {
-    // Drop the leading "bytes " and the trailing "/<total>".
-    let trimmed = header.trimmingCharacters(in: .whitespaces)
-    guard let spaceIdx = trimmed.firstIndex(of: " ") else { return nil }
-    var rangePart = String(trimmed[trimmed.index(after: spaceIdx)...])
-    if let slash = rangePart.firstIndex(of: "/") {
-      rangePart = String(rangePart[..<slash])
+  private static func parseStrictNonNegativeInt64(_ raw: Substring) -> Int64? {
+    guard !raw.isEmpty,
+          raw.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) else {
+      return nil
     }
-    let bounds = rangePart.split(separator: "-", maxSplits: 1).map { String($0) }
-    guard bounds.count == 2,
-          let start = Int64(bounds[0].trimmingCharacters(in: .whitespaces)),
-          let end = Int64(bounds[1].trimmingCharacters(in: .whitespaces)) else { return nil }
+    return Int64(raw)
+  }
+
+  /// Strict RFC 9110 §14.4 `bytes` Content-Range parser.
+  /// Accepts only a single `bytes <start>-<end>/<total>`, `bytes <start>-<end>/*`,
+  /// or `bytes */<total>` value. Rejects combined headers, non-`bytes` units,
+  /// extra slashes/spaces, negative/signed numbers, overflow, and out-of-range
+  /// bounds (`start > end` or `end >= total`).
+  static func parseContentRange(_ header: String) -> ParsedContentRange? {
+    let trimmed = header.trimmingCharacters(in: .whitespaces)
+    guard trimmed.count > 6 else { return nil }
+    let unitEnd = trimmed.index(trimmed.startIndex, offsetBy: 5)
+    guard trimmed[..<unitEnd].lowercased() == "bytes",
+          trimmed[unitEnd] == " " else {
+      return nil
+    }
+    let rest = trimmed[trimmed.index(after: unitEnd)...]
+    let slashParts = rest.split(separator: "/", omittingEmptySubsequences: false)
+    guard slashParts.count == 2 else { return nil }
+    let rangeSpec = slashParts[0]
+    let totalSpec = slashParts[1]
+    if rangeSpec == "*" {
+      guard let total = parseStrictNonNegativeInt64(totalSpec) else { return nil }
+      return .unsatisfied(total: total)
+    }
+    let boundParts = rangeSpec.split(separator: "-", omittingEmptySubsequences: false)
+    guard boundParts.count == 2,
+          let start = parseStrictNonNegativeInt64(boundParts[0]),
+          let end = parseStrictNonNegativeInt64(boundParts[1]),
+          start <= end else {
+      return nil
+    }
+    if totalSpec == "*" {
+      return .range(start: start, end: end, total: nil)
+    }
+    guard let total = parseStrictNonNegativeInt64(totalSpec),
+          end < total else {
+      return nil
+    }
+    return .range(start: start, end: end, total: total)
+  }
+
+  /// Parses a complete `bytes <start>-<end>/<total>` header for 206 responses.
+  static func parseCompleteByteContentRange(
+    _ header: String
+  ) -> (start: Int64, end: Int64, total: Int64)? {
+    guard case let .range(start, end, total?) = parseContentRange(header) else {
+      return nil
+    }
+    return (start, end, total)
+  }
+
+  static func parseContentRangeTotal(_ header: String) -> Int64? {
+    switch parseContentRange(header) {
+    case let .range(_, _, total):
+      return total
+    case let .unsatisfied(total):
+      return total
+    case nil:
+      return nil
+    }
+  }
+
+  /// Parses the start/end of a "bytes <start>-<end>/<total>" or "bytes <start>-<end>/*" Content-Range.
+  static func parseContentRangeBounds(_ header: String) -> (start: Int64, end: Int64)? {
+    guard case let .range(start, end, _) = parseContentRange(header) else {
+      return nil
+    }
     return (start, end)
   }
 
@@ -502,22 +560,155 @@ public enum RangeDownloadLogic {
 
   // MARK: - Integrity (§5.5)
 
-  static func calculateSHA256(_ filePath: String) -> String? {
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: filePath),
-          let fileHandle = FileHandle(forReadingAtPath: filePath) else { return nil }
+  static func calculateSHA256Throwing(_ filePath: String) throws -> String {
+    let url = URL(fileURLWithPath: filePath)
+    let fileHandle = try FileHandle(forReadingFrom: url)
     defer { try? fileHandle.close() }
     var context = CC_SHA256_CTX()
     CC_SHA256_Init(&context)
-    while autoreleasepool(invoking: { () -> Bool in
-      let data = fileHandle.readData(ofLength: 8192)
-      if data.isEmpty { return false }
+    while try autoreleasepool(invoking: { () -> Bool in
+      guard let data = try fileHandle.read(upToCount: 8192), !data.isEmpty else {
+        return false
+      }
       _ = data.withUnsafeBytes { CC_SHA256_Update(&context, $0.baseAddress, CC_LONG(data.count)) }
       return true
     }) {}
     var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
     CC_SHA256_Final(&hash, &context)
     return hash.map { String(format: "%02x", $0) }.joined()
+  }
+
+  static func calculateSHA256(_ filePath: String) -> String? {
+    try? calculateSHA256Throwing(filePath)
+  }
+
+  // MARK: - Canonical downloader artifact inspection and safe removal
+
+  public struct ArtifactCollisionError: Error, LocalizedError, Equatable {
+    public let path: String
+    public let detail: String
+
+    public init(path: String, detail: String = "canonical downloader artifact path occupied by non-regular entry") {
+      self.path = path
+      self.detail = detail
+    }
+
+    public var errorDescription: String? {
+      "\(detail): \(URL(fileURLWithPath: path).lastPathComponent)"
+    }
+  }
+
+  public enum ArtifactPathInspection: Equatable {
+    case absent
+    case regularFile(size: Int64)
+    case nonRegular(FileAttributeType?)
+  }
+
+  /// Parses a canonical nonnegative segment index from `<destName>.seg<N>`.
+  /// Rejects zero-padded forms like `.seg0009` or `.seg00`, signs, overflow,
+  /// and unrelated sibling names.
+  static func canonicalSegmentIndex(
+    fileName: String,
+    forDestFilePath destFilePath: String
+  ) -> Int? {
+    let destName = URL(fileURLWithPath: destFilePath).lastPathComponent
+    let segPrefix = "\(destName).seg"
+    guard fileName.hasPrefix(segPrefix) else { return nil }
+    let suffix = fileName.dropFirst(segPrefix.count)
+    guard !suffix.isEmpty,
+          suffix.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+          let index = Int(suffix),
+          index >= 0,
+          String(index) == String(suffix) else {
+      return nil
+    }
+    return index
+  }
+
+  /// Inspects `path` without following symlinks (`lstat` via `attributesOfItem`).
+  /// Returns `.absent` only on no-such-file errors; propagates other OS errors.
+  static func inspectArtifactPath(
+    _ path: String,
+    fileManager: FileManager = .default
+  ) throws -> ArtifactPathInspection {
+    do {
+      let attrs = try fileManager.attributesOfItem(atPath: path)
+      let fileType = attrs[.type] as? FileAttributeType
+      if fileType == .typeRegular, let size = attrs[.size] as? Int64 {
+        return .regularFile(size: size)
+      }
+      return .nonRegular(fileType)
+    } catch {
+      if isNoSuchFileError(error) {
+        return .absent
+      }
+      throw error
+    }
+  }
+
+  static func isNoSuchFileError(_ error: Error) -> Bool {
+    var current: NSError? = error as NSError
+    while let err = current {
+      if err.domain == NSCocoaErrorDomain &&
+          (err.code == NSFileNoSuchFileError || err.code == NSFileReadNoSuchFileError) {
+        return true
+      }
+      if err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT) {
+        return true
+      }
+      current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+    return false
+  }
+
+  public struct ProtectedDataUnavailableError: Error, LocalizedError {
+    public let underlyingError: Error?
+
+    public init(underlyingError: Error? = nil) {
+      self.underlyingError = underlyingError
+    }
+
+    public var errorDescription: String? {
+      "protected data unavailable"
+    }
+  }
+
+  /// True when `error` (or its underlying error chain) is a permission /
+  /// Data Protection access failure (`EPERM`/`EACCES` or Cocoa read/write no-permission).
+  static func isProtectedDataAccessError(_ error: Error) -> Bool {
+    var current: NSError? = error as NSError
+    while let err = current {
+      if err.domain == NSCocoaErrorDomain &&
+          (err.code == NSFileReadNoPermissionError || err.code == NSFileWriteNoPermissionError) {
+        return true
+      }
+      if err.domain == NSPOSIXErrorDomain &&
+          (err.code == Int(EPERM) || err.code == Int(EACCES)) {
+        return true
+      }
+      current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+    return false
+  }
+
+  /// Removes `path` ONLY when it is a regular file. Never deletes directories,
+  /// symlinks, or other non-regular entries. When `failOnNonRegular` is true,
+  /// throws `ArtifactCollisionError` on non-regular entries.
+  static func removeCanonicalRegularFileIfPresent(
+    atPath path: String,
+    fileManager: FileManager = .default,
+    failOnNonRegular: Bool
+  ) throws {
+    switch try inspectArtifactPath(path, fileManager: fileManager) {
+    case .absent:
+      return
+    case .regularFile:
+      try fileManager.removeItem(atPath: path)
+    case .nonRegular:
+      if failOnNonRegular {
+        throw ArtifactCollisionError(path: path)
+      }
+    }
   }
 
   // MARK: - iOS cold background session recovery helpers
@@ -619,13 +810,22 @@ public enum RangeDownloadLogic {
           sha256Hex(originalURL.absoluteString) == descriptor.urlDigest else {
       return .failure(.urlMismatch)
     }
-    if let currentURL = currentRequestURL,
-       currentURL.scheme?.lowercased() != "https" {
+    if let currentURL = currentRequestURL {
+      guard currentURL.scheme?.lowercased() == "https" else {
+        return .failure(.nonHTTPSRedirect)
+      }
+      guard sha256Hex(currentURL.absoluteString) == descriptor.finalURLDigest else {
+        return .failure(.finalURLMismatch)
+      }
+    }
+    guard let respURL = responseURL else {
+      return .failure(.finalURLMismatch)
+    }
+    guard respURL.scheme?.lowercased() == "https" else {
       return .failure(.nonHTTPSRedirect)
     }
-    if let respURL = responseURL,
-       respURL.scheme?.lowercased() != "https" {
-      return .failure(.nonHTTPSRedirect)
+    guard sha256Hex(respURL.absoluteString) == descriptor.finalURLDigest else {
+      return .failure(.finalURLMismatch)
     }
     let expectedRange = "bytes=\(descriptor.start)-\(descriptor.end)"
     guard originalRangeHeader == expectedRange else {
@@ -643,11 +843,10 @@ public enum RangeDownloadLogic {
       return .failure(.multipartResponse)
     }
     guard let contentRange,
-          let bounds = parseContentRangeBounds(contentRange),
-          let total = parseContentRangeTotal(contentRange),
-          bounds.start == descriptor.start,
-          bounds.end == descriptor.end,
-          total == descriptor.total else {
+          let parsedRange = parseCompleteByteContentRange(contentRange),
+          parsedRange.start == descriptor.start,
+          parsedRange.end == descriptor.end,
+          parsedRange.total == descriptor.total else {
       return .failure(.contentRangeMismatch)
     }
     guard let respStrongETag = normalizedStrongETag(responseETag),
@@ -671,6 +870,7 @@ public enum RangeDownloadLogic {
 
 public enum RangeColdRejectionReason: String, Error, Equatable {
   case urlMismatch
+  case finalURLMismatch
   case nonHTTPSRedirect
   case requestRangeMismatch
   case validatorMismatch
@@ -683,7 +883,8 @@ public enum RangeColdRejectionReason: String, Error, Equatable {
 }
 
 public struct RangeColdTaskDescriptor: Equatable {
-  public static let versionPrefix = "okrd2"
+  public static let versionPrefix = "okrd3"
+  public static let deprecatedV2Prefix = "okrd2"
   public static let maxEncodedLength = 512
 
   public let channel: String
@@ -692,6 +893,7 @@ public struct RangeColdTaskDescriptor: Equatable {
   public let end: Int64
   public let total: Int64
   public let urlDigest: String
+  public let finalURLDigest: String
   public let etagDigest: String
   public let destDigest: String
   public let taskIdDigest: String
@@ -707,6 +909,7 @@ public struct RangeColdTaskDescriptor: Equatable {
     end: Int64,
     total: Int64,
     urlString: String,
+    finalURLString: String,
     strongETag: String,
     destFilePath: String,
     nonce: String
@@ -719,6 +922,8 @@ public struct RangeColdTaskDescriptor: Equatable {
           total > end,
           let parsedURL = URL(string: urlString),
           parsedURL.scheme?.lowercased() == "https",
+          let parsedFinalURL = URL(string: finalURLString),
+          parsedFinalURL.scheme?.lowercased() == "https",
           let normalizedETag = RangeDownloadLogic.normalizedStrongETag(strongETag),
           !destFilePath.isEmpty,
           RangeDownloadLogic.isValidColdNonce(nonce) else {
@@ -730,6 +935,7 @@ public struct RangeColdTaskDescriptor: Equatable {
     self.end = end
     self.total = total
     self.urlDigest = RangeDownloadLogic.sha256Hex(parsedURL.absoluteString)
+    self.finalURLDigest = RangeDownloadLogic.sha256Hex(parsedFinalURL.absoluteString)
     self.etagDigest = RangeDownloadLogic.sha256Hex(normalizedETag)
     self.destDigest = RangeDownloadLogic.sha256Hex(
       RangeDownloadLogic.canonicalDestinationPath(destFilePath)
@@ -745,6 +951,7 @@ public struct RangeColdTaskDescriptor: Equatable {
     end: Int64,
     total: Int64,
     urlDigest: String,
+    finalURLDigest: String,
     etagDigest: String,
     destDigest: String,
     taskIdDigest: String,
@@ -756,6 +963,7 @@ public struct RangeColdTaskDescriptor: Equatable {
     self.end = end
     self.total = total
     self.urlDigest = urlDigest
+    self.finalURLDigest = finalURLDigest
     self.etagDigest = etagDigest
     self.destDigest = destDigest
     self.taskIdDigest = taskIdDigest
@@ -763,16 +971,17 @@ public struct RangeColdTaskDescriptor: Equatable {
   }
 
   public func encode() -> String {
-    "\(Self.versionPrefix)|\(channel)|\(segIndex)|\(start)-\(end)/\(total)|\(urlDigest)|\(etagDigest)|\(destDigest)|\(taskIdDigest)|\(nonce)"
+    "\(Self.versionPrefix)|\(channel)|\(segIndex)|\(start)-\(end)/\(total)|\(urlDigest)|\(finalURLDigest)|\(etagDigest)|\(destDigest)|\(taskIdDigest)|\(nonce)"
   }
 
   public static func decode(_ raw: String) -> RangeColdTaskDescriptor? {
     guard raw.utf8.count <= maxEncodedLength else { return nil }
     let parts = raw.components(separatedBy: "|")
-    guard parts.count == 9,
+    guard parts.count == 10,
           parts[0] == versionPrefix,
           RangeDownloadLogic.knownChannels.contains(parts[1]),
-          let segIndex = Int(parts[2]), segIndex >= 0 else {
+          let segIndex = Int(parts[2]), segIndex >= 0,
+          String(segIndex) == parts[2] else {
       return nil
     }
     let rangeAndTotal = parts[3].split(separator: "/", maxSplits: 1).map(String.init)
@@ -789,11 +998,13 @@ public struct RangeColdTaskDescriptor: Equatable {
       return nil
     }
     let urlDigest = parts[4]
-    let etagDigest = parts[5]
-    let destDigest = parts[6]
-    let taskIdDigest = parts[7]
-    let nonce = parts[8]
+    let finalURLDigest = parts[5]
+    let etagDigest = parts[6]
+    let destDigest = parts[7]
+    let taskIdDigest = parts[8]
+    let nonce = parts[9]
     guard RangeDownloadLogic.isLowercaseSHA256Hex(urlDigest),
+          RangeDownloadLogic.isLowercaseSHA256Hex(finalURLDigest),
           RangeDownloadLogic.isLowercaseSHA256Hex(etagDigest),
           RangeDownloadLogic.isLowercaseSHA256Hex(destDigest),
           RangeDownloadLogic.isLowercaseSHA256Hex(taskIdDigest),
@@ -807,11 +1018,30 @@ public struct RangeColdTaskDescriptor: Equatable {
       end: end,
       total: total,
       urlDigest: urlDigest,
+      finalURLDigest: finalURLDigest,
       etagDigest: etagDigest,
       destDigest: destDigest,
       taskIdDigest: taskIdDigest,
       nonce: nonce
     )
+  }
+
+  /// Parses only the identity fields of a deprecated `okrd2|...` descriptor so
+  /// cancellation and live reconciliation can identify and cancel it while cold
+  /// completion and adoption always fail closed.
+  public static func decodeDeprecatedV2Identity(
+    _ raw: String
+  ) -> (channel: String, taskIdDigest: String, segIndex: Int)? {
+    guard raw.utf8.count <= maxEncodedLength else { return nil }
+    let parts = raw.components(separatedBy: "|")
+    guard parts.count == 9,
+          parts[0] == deprecatedV2Prefix,
+          RangeDownloadLogic.knownChannels.contains(parts[1]),
+          let segIndex = Int(parts[2]), segIndex >= 0,
+          RangeDownloadLogic.isLowercaseSHA256Hex(parts[7]) else {
+      return nil
+    }
+    return (parts[1], parts[7], segIndex)
   }
 
   public func matches(channel: String, taskId: String) -> Bool {
@@ -837,12 +1067,13 @@ public struct RangeColdTaskDescriptor: Equatable {
   /// Full-digest opaque filename (< 255 bytes):
   /// `<destDigest64>.<runGroupDigest64>.<segIndex>.<entryDigest64>.seg`
   public var stageFileName: String {
-    let entryDigest = RangeDownloadLogic.sha256Hex("okrd-stage-v2|\(encode())")
+    let entryDigest = RangeDownloadLogic.sha256Hex("okrd-stage-v3|\(encode())")
     return "\(destDigest).\(runGroupDigest).\(segIndex).\(entryDigest).seg"
   }
 }
 
 public enum RangeColdResumeManifest {
+  public static let currentVersion = 2
   public static let maxManifestBytes: Int64 = 1024
 
   private struct Payload: Codable, Equatable {
@@ -860,6 +1091,7 @@ public enum RangeColdResumeManifest {
     taskId: String,
     destFilePath: String,
     urlString: String,
+    finalURLString: String,
     strongETag: String,
     total: Int64,
     segmentCount: Int
@@ -871,6 +1103,8 @@ public enum RangeColdResumeManifest {
           segmentCount > 0,
           let parsedURL = URL(string: urlString),
           parsedURL.scheme?.lowercased() == "https",
+          let parsedFinalURL = URL(string: finalURLString),
+          parsedFinalURL.scheme?.lowercased() == "https",
           let normalizedETag = RangeDownloadLogic.normalizedStrongETag(strongETag) else {
       return nil
     }
@@ -879,9 +1113,10 @@ public enum RangeColdResumeManifest {
       RangeDownloadLogic.canonicalDestinationPath(destFilePath)
     )
     let urlDigest = RangeDownloadLogic.sha256Hex(parsedURL.absoluteString)
+    let finalURLDigest = RangeDownloadLogic.sha256Hex(parsedFinalURL.absoluteString)
     let etagDigest = RangeDownloadLogic.sha256Hex(normalizedETag)
     return RangeDownloadLogic.sha256Hex(
-      "okrd-manifest-v1|\(channel)|\(taskIdDigest)|\(destDigest)|\(urlDigest)|\(etagDigest)|\(total)|\(segmentCount)"
+      "okrd-manifest-v2|\(channel)|\(taskIdDigest)|\(destDigest)|\(urlDigest)|\(finalURLDigest)|\(etagDigest)|\(total)|\(segmentCount)"
     )
   }
 
@@ -895,22 +1130,15 @@ public enum RangeColdResumeManifest {
   }
 
   /// Reads an existing protected `<dest>.cold-resume` manifest and reuses its
-  /// nonce ONLY when it is a regular protected file matching `expectedIdentity`.
-  /// Otherwise removes any existing stale manifest, runs `beforePublish`
-  /// (propagating any failure before creating or publishing a fresh manifest so
-  /// stale direct segments can never be paired with a matching manifest), then
-  /// creates an empty temp file, applies and verifies Class B or stronger
-  /// protection (preserving Class A if the old manifest or temp file was
-  /// already stronger) BEFORE writing the tiny encoded JSON via `FileHandle`,
-  /// closes and re-verifies protection, installs at `<dest>.cold-resume`, and
-  /// re-verifies. If creating, protecting, or moving the new manifest fails
-  /// after cleanup succeeds, removes any partial destination and returns `nil`
-  /// (safe fallback, disabling cold staging without leaving a stale manifest).
+  /// nonce ONLY when it is a regular protected v2 file matching `expectedIdentity`.
+  /// Non-regular entries (directories, symlinks) at `<dest>.cold-resume` are
+  /// never deleted and fail closed with `ArtifactCollisionError`.
   public static func prepareRunNonce(
     destFilePath: String,
     expectedIdentity: String,
     fileManager: FileManager = .default,
     protection: RangeColdProtectionAdapter = DefaultRangeColdProtectionAdapter(),
+    protectedDataAdapter: RangeProtectedDataAdapter = DefaultRangeProtectedDataAdapter(),
     beforePublish: (() throws -> Void)? = nil
   ) throws -> (nonce: String, reused: Bool)? {
     guard RangeDownloadLogic.isLowercaseSHA256Hex(expectedIdentity) else { return nil }
@@ -918,33 +1146,54 @@ public enum RangeColdResumeManifest {
     let url = URL(fileURLWithPath: path)
 
     var existingManifestProt: RangeColdFileProtection? = nil
-    let existingAttrs = try? fileManager.attributesOfItem(atPath: path)
-    if let attrs = existingAttrs,
-       attrs[.type] as? FileAttributeType == .typeRegular {
-      existingManifestProt = try? protection.currentProtection(at: url)
-      if let size = attrs[.size] as? Int64,
-         size > 0, size <= maxManifestBytes,
-         let currentProt = existingManifestProt,
-         currentProt >= .completeUnlessOpen,
-         let data = try? Data(contentsOf: url),
-         let decoded = try? JSONDecoder().decode(Payload.self, from: data),
-         decoded.version == 1,
-         decoded.identityDigest == expectedIdentity,
-         RangeDownloadLogic.isValidColdNonce(decoded.nonce) {
-        return (decoded.nonce, true)
+    let existingInspection = try RangeDownloadLogic.inspectArtifactPath(path, fileManager: fileManager)
+    switch existingInspection {
+    case .nonRegular:
+      throw RangeDownloadLogic.ArtifactCollisionError(
+        path: path,
+        detail: "cold-resume manifest path occupied by non-regular entry"
+      )
+    case let .regularFile(size):
+      do {
+        existingManifestProt = try protection.currentProtection(at: url)
+      } catch {
+        if RangeDownloadLogic.isProtectedDataAccessError(error),
+           !protectedDataAdapter.isProtectedDataAvailable {
+          throw RangeDownloadLogic.ProtectedDataUnavailableError(underlyingError: error)
+        }
       }
+      if size > 0, size <= maxManifestBytes,
+         let currentProt = existingManifestProt,
+         currentProt >= .completeUnlessOpen {
+        let data: Data?
+        do {
+          data = try Data(contentsOf: url)
+        } catch {
+          if RangeDownloadLogic.isProtectedDataAccessError(error),
+             !protectedDataAdapter.isProtectedDataAvailable {
+            throw RangeDownloadLogic.ProtectedDataUnavailableError(underlyingError: error)
+          }
+          data = nil
+        }
+        if let data,
+           let decoded = try? JSONDecoder().decode(Payload.self, from: data),
+           decoded.version == currentVersion,
+           decoded.identityDigest == expectedIdentity,
+           RangeDownloadLogic.isValidColdNonce(decoded.nonce) {
+          return (decoded.nonce, true)
+        }
+      }
+      // Stale/mismatched/v1/unreadable regular manifest (when unlocked): remove
+      // BEFORE running caller cleanup and publishing a fresh manifest.
+      try fileManager.removeItem(at: url)
+    case .absent:
+      break
     }
 
-    // Non-reuse path: remove any stale/mismatched/unreadable manifest and run
-    // caller cleanup BEFORE creating or publishing a fresh manifest. Failures
-    // propagate so the caller fails closed.
-    if existingAttrs != nil {
-      try fileManager.removeItem(at: url)
-    }
     try beforePublish?()
 
     let freshNonce = generateNonce()
-    let payload = Payload(version: 1, identityDigest: expectedIdentity, nonce: freshNonce)
+    let payload = Payload(version: currentVersion, identityDigest: expectedIdentity, nonce: freshNonce)
     guard let encoded = try? JSONEncoder().encode(payload) else { return nil }
 
     let dirURL = url.deletingLastPathComponent()
@@ -991,43 +1240,60 @@ public enum RangeColdResumeManifest {
             verifiedTemp >= .completeUnlessOpen else {
         return nil
       }
-      if (try? fileManager.attributesOfItem(atPath: path)) != nil {
-        try fileManager.removeItem(at: url)
-      }
+      try RangeDownloadLogic.removeCanonicalRegularFileIfPresent(
+        atPath: path,
+        fileManager: fileManager,
+        failOnNonRegular: true
+      )
       try fileManager.moveItem(at: tempURL, to: url)
       guard let verifiedFinal = try protection.currentProtection(at: url),
             verifiedFinal >= targetProt,
             verifiedFinal >= .completeUnlessOpen else {
-        try? fileManager.removeItem(at: url)
+        try? RangeDownloadLogic.removeCanonicalRegularFileIfPresent(
+          atPath: path,
+          fileManager: fileManager,
+          failOnNonRegular: false
+        )
         return nil
       }
       return (freshNonce, false)
     } catch {
-      try? fileManager.removeItem(at: url)
+      try? RangeDownloadLogic.removeCanonicalRegularFileIfPresent(
+        atPath: path,
+        fileManager: fileManager,
+        failOnNonRegular: false
+      )
       return nil
     }
   }
 
   public static func remove(destFilePath: String, fileManager: FileManager = .default) {
-    try? fileManager.removeItem(atPath: manifestPath(forDestFilePath: destFilePath))
+    try? RangeDownloadLogic.removeCanonicalRegularFileIfPresent(
+      atPath: manifestPath(forDestFilePath: destFilePath),
+      fileManager: fileManager,
+      failOnNonRegular: false
+    )
   }
 }
 
 public enum RangeTaskDescription: Equatable {
   case legacy(channel: String, taskId: String, segIndex: Int)
-  case coldV2(RangeColdTaskDescriptor)
+  case incompatibleColdV2(channel: String, taskIdDigest: String, segIndex: Int)
+  case coldV3(RangeColdTaskDescriptor)
 
   public var channel: String {
     switch self {
     case let .legacy(channel, _, _): return channel
-    case let .coldV2(descriptor): return descriptor.channel
+    case let .incompatibleColdV2(channel, _, _): return channel
+    case let .coldV3(descriptor): return descriptor.channel
     }
   }
 
   public var segIndex: Int {
     switch self {
     case let .legacy(_, _, segIndex): return segIndex
-    case let .coldV2(descriptor): return descriptor.segIndex
+    case let .incompatibleColdV2(_, _, segIndex): return segIndex
+    case let .coldV3(descriptor): return descriptor.segIndex
     }
   }
 
@@ -1035,7 +1301,9 @@ public enum RangeTaskDescription: Equatable {
     switch self {
     case let .legacy(c, t, _):
       return c == channel && t == taskId
-    case let .coldV2(descriptor):
+    case let .incompatibleColdV2(c, digest, _):
+      return c == channel && digest == RangeDownloadLogic.sha256Hex(taskId)
+    case let .coldV3(descriptor):
       return descriptor.matches(channel: channel, taskId: taskId)
     }
   }
@@ -1043,7 +1311,17 @@ public enum RangeTaskDescription: Equatable {
   public static func decode(_ raw: String) -> RangeTaskDescription? {
     if raw.hasPrefix("\(RangeColdTaskDescriptor.versionPrefix)|") {
       guard let descriptor = RangeColdTaskDescriptor.decode(raw) else { return nil }
-      return .coldV2(descriptor)
+      return .coldV3(descriptor)
+    }
+    if raw.hasPrefix("\(RangeColdTaskDescriptor.deprecatedV2Prefix)|") {
+      guard let legacyV2 = RangeColdTaskDescriptor.decodeDeprecatedV2Identity(raw) else {
+        return nil
+      }
+      return .incompatibleColdV2(
+        channel: legacyV2.channel,
+        taskIdDigest: legacyV2.taskIdDigest,
+        segIndex: legacyV2.segIndex
+      )
     }
     let parts = raw.components(separatedBy: "|")
     guard parts.count >= 3,
@@ -1052,8 +1330,8 @@ public enum RangeTaskDescription: Equatable {
           segIndex >= 0 else {
       return nil
     }
+    // Preserve prior v1 compatibility for empty and pipe-containing taskIds.
     let taskId = parts[1..<(parts.count - 1)].joined(separator: "|")
-    guard !taskId.isEmpty else { return nil }
     return .legacy(channel: parts[0], taskId: taskId, segIndex: segIndex)
   }
 }
@@ -1240,9 +1518,9 @@ public final class RangeColdStageCache {
   }
 
   private static func isRecognizedStageFileName(_ name: String) -> Bool {
-    // <destDigest64>.<runGroupDigest64>.<segIndex>.<entryDigest64>.seg
+    // <destDigest64>.<runGroupDigest64>.<canonicalSegIndex>.<entryDigest64>.seg
     name.range(
-      of: "^[a-f0-9]{64}\\.[a-f0-9]{64}\\.[0-9]{1,6}\\.[a-f0-9]{64}\\.seg$",
+      of: "^[a-f0-9]{64}\\.[a-f0-9]{64}\\.(?:0|[1-9][0-9]{0,5})\\.[a-f0-9]{64}\\.seg$",
       options: .regularExpression
     ) != nil
   }
@@ -1253,10 +1531,36 @@ public final class RangeColdStageCache {
     let modifiedAt: Date
   }
 
+  /// Shared strict eligibility predicate for both `sweepLocked` and `adopt`.
+  /// Requires canonical stage filename, regular file, size in `1...maxSegmentBytes`
+  /// (and exact `expectedSize` when supplied), and age strictly `< ttlSeconds`.
+  private func eligibleStageEntryLocked(
+    at entryURL: URL,
+    now: Date,
+    expectedSize: Int64? = nil
+  ) -> StageEntry? {
+    let name = entryURL.lastPathComponent
+    guard Self.isRecognizedStageFileName(name),
+          let attrs = try? fileManager.attributesOfItem(atPath: entryURL.path),
+          attrs[.type] as? FileAttributeType == .typeRegular,
+          let size = attrs[.size] as? Int64,
+          size > 0,
+          size <= config.maxSegmentBytes,
+          let modifiedAt = attrs[.modificationDate] as? Date,
+          now.timeIntervalSince(modifiedAt) < config.ttlSeconds else {
+      return nil
+    }
+    if let expectedSize, size != expectedSize {
+      return nil
+    }
+    return StageEntry(url: entryURL, size: size, modifiedAt: modifiedAt)
+  }
+
   /// Enumerates and sweeps `rootURL`. Returns `nil` if `rootURL` is not a real
   /// directory or enumeration fails, so callers fail closed instead of treating
   /// enumeration failure as an empty cache. Unremovable invalid/expired entries
-  /// remain counted toward caps so hard limits cannot be defeated.
+  /// remain counted toward caps so hard limits cannot be defeated, while `adopt`
+  /// re-runs `eligibleStageEntryLocked` so quota-only residue is never adopted.
   private func sweepLocked(now: Date) -> [StageEntry]? {
     guard validatedExistingRootDirectoryLocked() else {
       return nil
@@ -1273,18 +1577,13 @@ public final class RangeColdStageCache {
     }
     var kept: [StageEntry] = []
     for entryURL in entries {
-      let name = entryURL.lastPathComponent
-      let attrs = try? fileManager.attributesOfItem(atPath: entryURL.path)
-      let isRegular = attrs?[.type] as? FileAttributeType == .typeRegular
-      let size = attrs?[.size] as? Int64
-      let modifiedAt = attrs?[.modificationDate] as? Date
-      let isValid = isRegular
-        && Self.isRecognizedStageFileName(name)
-        && (size.map { $0 > 0 && $0 <= config.maxSegmentBytes } ?? false)
-        && (modifiedAt.map { now.timeIntervalSince($0) < config.ttlSeconds } ?? false)
-      if isValid, let size, let modifiedAt {
-        kept.append(StageEntry(url: entryURL, size: size, modifiedAt: modifiedAt))
+      if let eligible = eligibleStageEntryLocked(at: entryURL, now: now) {
+        kept.append(eligible)
       } else {
+        let attrs = try? fileManager.attributesOfItem(atPath: entryURL.path)
+        let isRegular = attrs?[.type] as? FileAttributeType == .typeRegular
+        let size = attrs?[.size] as? Int64
+        let modifiedAt = attrs?[.modificationDate] as? Date
         do {
           try fileManager.removeItem(at: entryURL)
         } catch {
@@ -1460,10 +1759,11 @@ public final class RangeColdStageCache {
       return false
     }
     let stageURL = rootURL.appendingPathComponent(descriptor.stageFileName)
-    guard let attrs = try? fileManager.attributesOfItem(atPath: stageURL.path),
-          attrs[.type] as? FileAttributeType == .typeRegular,
-          let size = attrs[.size] as? Int64,
-          size == descriptor.expectedLength else {
+    guard eligibleStageEntryLocked(
+      at: stageURL,
+      now: now,
+      expectedSize: descriptor.expectedLength
+    ) != nil else {
       try? fileManager.removeItem(at: stageURL)
       return false
     }
@@ -1549,5 +1849,87 @@ public final class RangeColdStageCache {
         try? fileManager.removeItem(at: entryURL)
       }
     }
+  }
+}
+
+/// Adapter observing iOS Data Protection availability so assembly/checksum
+/// reopen failures while locked can wait non-blockingly without downgrading
+/// Class B/A file protection, while remaining deterministically injectable on
+/// macOS test hosts.
+public protocol RangeProtectedDataAdapter: AnyObject {
+  var isProtectedDataAvailable: Bool { get }
+  func observeProtectedDataDidBecomeAvailable(
+    _ handler: @escaping @Sendable () -> Void
+  ) -> @Sendable () -> Void
+}
+
+public final class DefaultRangeProtectedDataAdapter: RangeProtectedDataAdapter {
+  public init() {}
+
+  public var isProtectedDataAvailable: Bool {
+    #if canImport(UIKit) && os(iOS)
+    if Thread.isMainThread {
+      return UIApplication.shared.isProtectedDataAvailable
+    }
+    return DispatchQueue.main.sync {
+      UIApplication.shared.isProtectedDataAvailable
+    }
+    #else
+    return true
+    #endif
+  }
+
+  public func observeProtectedDataDidBecomeAvailable(
+    _ handler: @escaping @Sendable () -> Void
+  ) -> @Sendable () -> Void {
+    #if canImport(UIKit) && os(iOS)
+    final class ObserverBox: @unchecked Sendable {
+      let lock = NSLock()
+      var fired = false
+      var token: NSObjectProtocol?
+    }
+    let box = ObserverBox()
+    let registered = NotificationCenter.default.addObserver(
+      forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+      object: nil,
+      queue: nil
+    ) { _ in
+      let (shouldFire, active): (Bool, NSObjectProtocol?) = {
+        box.lock.lock()
+        defer { box.lock.unlock() }
+        guard !box.fired else { return (false, nil) }
+        box.fired = true
+        let t = box.token
+        box.token = nil
+        return (true, t)
+      }()
+      if let active {
+        NotificationCenter.default.removeObserver(active)
+      }
+      if shouldFire {
+        handler()
+      }
+    }
+    box.lock.lock()
+    if box.fired {
+      box.lock.unlock()
+      NotificationCenter.default.removeObserver(registered)
+    } else {
+      box.token = registered
+      box.lock.unlock()
+    }
+    return {
+      box.lock.lock()
+      let active = box.token
+      box.token = nil
+      box.fired = true
+      box.lock.unlock()
+      if let active {
+        NotificationCenter.default.removeObserver(active)
+      }
+    }
+    #else
+    return {}
+    #endif
   }
 }

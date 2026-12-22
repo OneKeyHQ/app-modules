@@ -375,7 +375,8 @@ extension RangeDownloader {
     // Prepare initial run manifest so a persisted nonce exists before cold relaunch.
     let initialIdentity = RangeColdResumeManifest.identityDigest(
       channel: "bundle", taskId: taskId, destFilePath: destPath,
-      urlString: url.absoluteString, strongETag: strongETag,
+      urlString: url.absoluteString, finalURLString: url.absoluteString,
+      strongETag: strongETag,
       total: 32, segmentCount: 2
     )!
     guard let initialPrepared = try RangeColdResumeManifest.prepareRunNonce(
@@ -392,6 +393,7 @@ extension RangeDownloader {
       end: 15,
       total: 32,
       urlString: url.absoluteString,
+      finalURLString: url.absoluteString,
       strongETag: strongETag,
       destFilePath: destPath,
       nonce: nonce
@@ -433,6 +435,7 @@ extension RangeDownloader {
     state.etag = strongETag
     state.hasValidator = true
     state.url = url
+    state.finalURL = url
     state.ranges = [(0, 15), (16, 31)]
     let key = runKey(channel: .bundle, taskId: taskId)
     downloader.lock.withLockValue { downloader.runs[key] = state }
@@ -464,7 +467,8 @@ extension RangeDownloader {
     let badEtagURL = URL(string: "https://cdn.onekey.so/ota/badetag")!
     let badEtagDesc = RangeColdTaskDescriptor(
       channel: "bundle", taskId: taskId, segIndex: 0, start: 0, end: 15, total: 32,
-      urlString: badEtagURL.absoluteString, strongETag: strongETag, destFilePath: destPath,
+      urlString: badEtagURL.absoluteString, finalURLString: badEtagURL.absoluteString,
+      strongETag: strongETag, destFilePath: destPath,
       nonce: nonce
     )!
     let badEtagTask = try await makeCompletedTask(url: badEtagURL, taskDesc: badEtagDesc.encode())
@@ -491,6 +495,7 @@ extension RangeDownloader {
     freshAfterCancel.etag = strongETag
     freshAfterCancel.hasValidator = true
     freshAfterCancel.url = url
+    freshAfterCancel.finalURL = url
     freshAfterCancel.ranges = [(0, 15), (16, 31)]
     downloader.lock.withLockValue { downloader.runs[key] = freshAfterCancel }
     try downloader.validateSavedSegments(state: freshAfterCancel, ranges: freshAfterCancel.ranges)
@@ -503,7 +508,8 @@ extension RangeDownloader {
     //    late cold completion with secondNonce CANNOT be adopted by next run.
     let secondDesc = RangeColdTaskDescriptor(
       channel: "bundle", taskId: taskId, segIndex: 0, start: 0, end: 15, total: 32,
-      urlString: url.absoluteString, strongETag: strongETag, destFilePath: destPath,
+      urlString: url.absoluteString, finalURLString: url.absoluteString,
+      strongETag: strongETag, destFilePath: destPath,
       nonce: secondNonce
     )!
     let secondTask = try await makeCompletedTask(url: url, taskDesc: secondDesc.encode())
@@ -521,6 +527,7 @@ extension RangeDownloader {
     afterQuickFixState.etag = strongETag
     afterQuickFixState.hasValidator = true
     afterQuickFixState.url = url
+    afterQuickFixState.finalURL = url
     afterQuickFixState.ranges = [(0, 15), (16, 31)]
     downloader.lock.withLockValue { downloader.runs[key] = afterQuickFixState }
     try downloader.validateSavedSegments(state: afterQuickFixState, ranges: afterQuickFixState.ranges)
@@ -532,7 +539,8 @@ extension RangeDownloader {
     // 8. Validator mismatch (new ETag) -> fresh nonce generated -> old staged bytes NOT adopted.
     let thirdDesc = RangeColdTaskDescriptor(
       channel: "bundle", taskId: taskId, segIndex: 0, start: 0, end: 15, total: 32,
-      urlString: url.absoluteString, strongETag: strongETag, destFilePath: destPath,
+      urlString: url.absoluteString, finalURLString: url.absoluteString,
+      strongETag: strongETag, destFilePath: destPath,
       nonce: thirdNonce
     )!
     let thirdTask = try await makeCompletedTask(url: url, taskDesc: thirdDesc.encode())
@@ -549,6 +557,7 @@ extension RangeDownloader {
     newEtagState.etag = "\"etag-new-version\""
     newEtagState.hasValidator = true
     newEtagState.url = url
+    newEtagState.finalURL = url
     newEtagState.ranges = [(0, 15), (16, 31)]
     downloader.lock.withLockValue { downloader.runs[key] = newEtagState }
     try downloader.validateSavedSegments(state: newEtagState, ranges: newEtagState.ranges)
@@ -574,6 +583,7 @@ extension RangeDownloader {
     liveState.etag = "\"etag-live\""
     liveState.hasValidator = true
     liveState.url = liveURL
+    liveState.finalURL = liveURL
     liveState.ranges = [(0, 99)]
     let liveNonce = RangeColdResumeManifest.generateNonce()
     liveState.coldRunNonce = liveNonce
@@ -581,12 +591,14 @@ extension RangeDownloader {
 
     let goodDesc = RangeColdTaskDescriptor(
       channel: "bundle", taskId: taskId, segIndex: 0, start: 0, end: 99, total: 100,
-      urlString: liveURL.absoluteString, strongETag: "\"etag-live\"", destFilePath: destPath,
+      urlString: liveURL.absoluteString, finalURLString: liveURL.absoluteString,
+      strongETag: "\"etag-live\"", destFilePath: destPath,
       nonce: liveNonce
     )!
     let badNonceDesc = RangeColdTaskDescriptor(
       channel: "bundle", taskId: taskId, segIndex: 0, start: 0, end: 99, total: 100,
-      urlString: liveURL.absoluteString, strongETag: "\"etag-live\"", destFilePath: destPath,
+      urlString: liveURL.absoluteString, finalURLString: liveURL.absoluteString,
+      strongETag: "\"etag-live\"", destFilePath: destPath,
       nonce: RangeColdResumeManifest.generateNonce()
     )!
 
@@ -667,7 +679,8 @@ extension RangeDownloader {
     // 1. Seed a valid manifest and direct .seg0 for ETag "v1".
     let idV1 = RangeColdResumeManifest.identityDigest(
       channel: "bundle", taskId: taskId, destFilePath: destPath,
-      urlString: url.absoluteString, strongETag: "\"v1\"",
+      urlString: url.absoluteString, finalURLString: url.absoluteString,
+      strongETag: "\"v1\"",
       total: 32, segmentCount: 2
     )!
     guard let seeded = try RangeColdResumeManifest.prepareRunNonce(
@@ -689,6 +702,7 @@ extension RangeDownloader {
     sameState.etag = "\"v1\""
     sameState.hasValidator = true
     sameState.url = url
+    sameState.finalURL = url
     sameState.ranges = ranges
     downloader.lock.withLockValue { downloader.runs[key] = sameState }
     try downloader.validateSavedSegments(state: sameState, ranges: ranges)
@@ -714,6 +728,7 @@ extension RangeDownloader {
     failState.etag = "\"v2\""
     failState.hasValidator = true
     failState.url = url
+    failState.finalURL = url
     failState.ranges = ranges
     failingDownloader.lock.withLockValue { failingDownloader.runs[key] = failState }
     var threwCleanupError = false
@@ -740,6 +755,7 @@ extension RangeDownloader {
     cleanState.etag = "\"v2\""
     cleanState.hasValidator = true
     cleanState.url = url
+    cleanState.finalURL = url
     cleanState.ranges = ranges
     downloader.lock.withLockValue { downloader.runs[key] = cleanState }
     try downloader.validateSavedSegments(state: cleanState, ranges: ranges)
@@ -795,6 +811,7 @@ extension RangeDownloader {
       state.etag = "\"etag-new\""
       state.hasValidator = true
       state.url = url
+      state.finalURL = url
       state.ranges = [(0, 99)]
       let boundNonce = RangeColdResumeManifest.generateNonce()
       state.coldRunNonce = boundNonce
@@ -851,8 +868,8 @@ extension RangeDownloader {
       let freshTask = allTasks.first { owned.contains($0.taskIdentifier) }
       precondition(freshTask != nil, "fresh v2 task must exist in session")
       let freshDesc = freshTask?.taskDescription ?? ""
-      precondition(freshDesc.hasPrefix("okrd2|"), "fresh task must use v2 taskDescription")
-      precondition(freshDesc.hasSuffix("|\(boundNonce)"), "fresh v2 task must carry current bound coldRunNonce")
+      precondition(freshDesc.hasPrefix("okrd3|"), "fresh task must use v3 taskDescription")
+      precondition(freshDesc.hasSuffix("|\(boundNonce)"), "fresh v3 task must carry current bound coldRunNonce")
       precondition(freshTask?.originalRequest?.value(forHTTPHeaderField: "If-Range") == "\"etag-new\"")
 
       // Simulate a racing didFinishDownloadingTo for the canceled legacy v1 task:
@@ -911,6 +928,924 @@ extension RangeDownloader {
                    "unbound legacy run must not enqueue a duplicate task")
 
       _ = downloader.clearRun(key: key, state: unboundState)
+    }
+  }
+
+  static func auditCanonicalArtifactCollisionsAndZeroPaddedPreservation() async throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("canonical-artifact-audit-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = root.appendingPathComponent("stage", isDirectory: true)
+    let destDir = root.appendingPathComponent("dest", isDirectory: true)
+    try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let downloader = RangeDownloader(coldStageCache: RangeColdStageCache(rootURL: stageRoot))
+    let destPath = destDir.appendingPathComponent("bundle.zip").path
+    let url = URL(string: "https://cdn.onekey.so/ota/v1.zip")!
+    let taskId = "canonical-task"
+    let key = runKey(channel: .bundle, taskId: taskId)
+    let ranges: [(Int64, Int64)] = [(0, 15), (16, 31)]
+
+    // Create zero-padded unrelated file & directory siblings plus ordinary canonical .seg0.
+    let zeroPaddedFile = destPath + ".seg0009"
+    let zeroPaddedDir = destPath + ".seg0010"
+    let zeroPaddedNested = URL(fileURLWithPath: zeroPaddedDir).appendingPathComponent("keep.txt")
+    try Data("keep-file".utf8).write(to: URL(fileURLWithPath: zeroPaddedFile))
+    try FileManager.default.createDirectory(atPath: zeroPaddedDir, withIntermediateDirectories: true)
+    try Data("keep-dir".utf8).write(to: zeroPaddedNested)
+    try Data(repeating: 0x11, count: 16).write(to: URL(fileURLWithPath: destPath + ".seg0"))
+
+    // 1. Mismatch cleanup removes canonical regular .seg0 but preserves zero-padded file & dir.
+    let mismatchState = RunState(
+      channel: .bundle, taskId: taskId, filePath: destPath,
+      segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+      maxSegmentAttempts: 1, deadline: nil
+    )
+    mismatchState.totalSize = 32
+    mismatchState.etag = "\"v1\""
+    mismatchState.hasValidator = true
+    mismatchState.url = url
+    mismatchState.finalURL = url
+    mismatchState.ranges = ranges
+    downloader.lock.withLockValue { downloader.runs[key] = mismatchState }
+    try downloader.validateSavedSegments(state: mismatchState, ranges: ranges)
+    precondition(!FileManager.default.fileExists(atPath: destPath + ".seg0"))
+    precondition(FileManager.default.fileExists(atPath: zeroPaddedFile))
+    precondition(FileManager.default.fileExists(atPath: zeroPaddedNested.path))
+    _ = downloader.clearRun(key: key, state: mismatchState)
+
+    // 2. Canonical directory collision at .seg0 fails safely in BOTH bounded and unbounded modes,
+    //    and is never deleted by validateSavedSegments, cleanupSegments, or discardArtifacts.
+    let canonicalDir = destPath + ".seg0"
+    let canonicalNested = URL(fileURLWithPath: canonicalDir).appendingPathComponent("important.txt")
+    try FileManager.default.createDirectory(atPath: canonicalDir, withIntermediateDirectories: true)
+    try Data("never-delete".utf8).write(to: canonicalNested)
+
+    for maxTotal: Int64? in [nil, 64] {
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil, maxTotalBytes: maxTotal
+      )
+      state.totalSize = 32
+      state.etag = "\"v1\""
+      state.hasValidator = true
+      state.url = url
+      state.finalURL = url
+      state.ranges = ranges
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+      var caughtCollision = false
+      do {
+        try downloader.validateSavedSegments(state: state, ranges: ranges)
+      } catch is RangeDownloadLogic.ArtifactCollisionError {
+        caughtCollision = true
+      }
+      precondition(caughtCollision, "canonical directory collision must fail safely (maxTotalBytes=\(String(describing: maxTotal)))")
+      precondition(FileManager.default.fileExists(atPath: canonicalNested.path), "canonical directory must never be deleted")
+      downloader.cleanupSegments(state: state, ranges: ranges)
+      downloader.discardArtifacts(filePath: destPath)
+      precondition(FileManager.default.fileExists(atPath: canonicalNested.path), "cleanup/discard must never delete canonical directory")
+      _ = downloader.clearRun(key: key, state: state)
+    }
+    try FileManager.default.removeItem(atPath: canonicalDir)
+
+    // 3. Canonical symlink collision at .seg0 and .partial fails safely in bounded/unbounded modes.
+    let realTarget = root.appendingPathComponent("real-target.bin")
+    try Data(repeating: 0x22, count: 16).write(to: realTarget)
+    try FileManager.default.createSymbolicLink(atPath: destPath + ".seg0", withDestinationPath: realTarget.path)
+    for maxTotal: Int64? in [nil, 64] {
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil, maxTotalBytes: maxTotal
+      )
+      state.totalSize = 32
+      state.etag = "\"v1\""
+      state.hasValidator = true
+      state.url = url
+      state.finalURL = url
+      state.ranges = ranges
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+      var caughtSymlink = false
+      do {
+        try downloader.validateSavedSegments(state: state, ranges: ranges)
+      } catch is RangeDownloadLogic.ArtifactCollisionError {
+        caughtSymlink = true
+      }
+      precondition(caughtSymlink, "canonical symlink collision must fail safely")
+      precondition((try? FileManager.default.attributesOfItem(atPath: destPath + ".seg0")) != nil)
+      precondition(FileManager.default.fileExists(atPath: realTarget.path))
+      _ = downloader.clearRun(key: key, state: state)
+    }
+    try FileManager.default.removeItem(atPath: destPath + ".seg0")
+
+    // .partial directory collision fails safely before accepting or writing.
+    let partialDir = destPath + ".partial"
+    try FileManager.default.createDirectory(atPath: partialDir, withIntermediateDirectories: true)
+    let partialState = RunState(
+      channel: .bundle, taskId: taskId, filePath: destPath,
+      segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+      maxSegmentAttempts: 1, deadline: nil
+    )
+    partialState.totalSize = 32
+    partialState.etag = "\"v1\""
+    partialState.hasValidator = true
+    partialState.url = url
+    partialState.finalURL = url
+    partialState.ranges = ranges
+    downloader.lock.withLockValue { downloader.runs[key] = partialState }
+    var caughtPartial = false
+    do {
+      try downloader.validateSavedSegments(state: partialState, ranges: ranges)
+    } catch is RangeDownloadLogic.ArtifactCollisionError {
+      caughtPartial = true
+    }
+    precondition(caughtPartial, "canonical .partial directory collision must fail safely")
+    precondition(FileManager.default.fileExists(atPath: partialDir))
+    _ = downloader.clearRun(key: key, state: partialState)
+  }
+
+  static func auditLegacyEmptyTaskIdCallbacksAndCancel() async throws {
+    final class EmptyTaskIdProtocol: URLProtocol {
+      override class func canInit(with request: URLRequest) -> Bool { true }
+      override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+      override func startLoading() {
+        let resp = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 206,
+          httpVersion: "HTTP/1.1",
+          headerFields: ["Content-Range": "bytes 0-15/16"]
+        )!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 0x42, count: 16))
+        client?.urlProtocolDidFinishLoading(self)
+      }
+      override func stopLoading() {}
+    }
+
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("empty-taskid-audit-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = root.appendingPathComponent("stage", isDirectory: true)
+    let destPath = root.appendingPathComponent("bundle.zip").path
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let downloader = RangeDownloader(coldStageCache: RangeColdStageCache(rootURL: stageRoot))
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [EmptyTaskIdProtocol.self]
+    let session = URLSession(configuration: config, delegate: downloader, delegateQueue: nil)
+    downloader.sessions[sessionIdentifier(for: .bundle)] = session
+    defer { session.invalidateAndCancel() }
+
+    let url = URL(string: "https://cdn.onekey.so/ota/empty-id.zip")!
+    let taskId = ""
+    let key = runKey(channel: .bundle, taskId: taskId)
+    let state = RunState(
+      channel: .bundle, taskId: taskId, filePath: destPath,
+      segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+      maxSegmentAttempts: 1, deadline: nil
+    )
+    state.totalSize = 16
+    state.url = url
+    state.finalURL = url
+    state.ranges = [(0, 15)]
+    downloader.lock.withLockValue { downloader.runs[key] = state }
+
+    var req = URLRequest(url: url)
+    req.setValue("bytes=0-15", forHTTPHeaderField: "Range")
+    let task = session.downloadTask(with: req)
+    let encodedDesc = encodeTaskDescription(channel: .bundle, taskId: taskId, segIndex: 0)
+    precondition(encodedDesc == "bundle||0")
+    task.taskDescription = encodedDesc
+
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+      downloader.lock.withLockValue {
+        state.continuation = cont
+        _ = state.ownedTaskIdentifiers.insert(task.taskIdentifier)
+      }
+      task.resume()
+    }
+    precondition(FileManager.default.fileExists(atPath: destPath + ".seg0"),
+                 "legacy empty taskId callback must stash segment and resume continuation without hanging")
+    await downloader.cancel(channel: .bundle, taskId: taskId, filePath: destPath)
+    precondition(!FileManager.default.fileExists(atPath: destPath + ".seg0"))
+  }
+
+  static func auditFinalRedirectURLBindingLiveAndColdAndDeprecatedV2() async throws {
+    final class RedirectProtocol: URLProtocol {
+      static var targetFinalURL = URL(string: "https://edge-a.onekey.so/v1.zip")!
+      override class func canInit(with request: URLRequest) -> Bool { true }
+      override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+      override func startLoading() {
+        let resp = HTTPURLResponse(
+          url: Self.targetFinalURL,
+          statusCode: 206,
+          httpVersion: "HTTP/1.1",
+          headerFields: [
+            "Content-Range": "bytes 0-15/32",
+            "ETag": "\"same-etag\"",
+          ]
+        )!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 0x66, count: 16))
+        client?.urlProtocolDidFinishLoading(self)
+      }
+      override func stopLoading() {}
+    }
+
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("redirect-binding-audit-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = root.appendingPathComponent("stage", isDirectory: true)
+    let destPath = root.appendingPathComponent("bundle.zip").path
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let stageCache = RangeColdStageCache(rootURL: stageRoot)
+    let downloader = RangeDownloader(coldStageCache: stageCache)
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [RedirectProtocol.self]
+    let session = URLSession(configuration: config, delegate: downloader, delegateQueue: nil)
+    downloader.sessions[sessionIdentifier(for: .bundle)] = session
+    defer { session.invalidateAndCancel() }
+
+    let origURL = URL(string: "https://cdn.onekey.so/latest.zip")!
+    let finalURLA = URL(string: "https://edge-a.onekey.so/v1.zip")!
+    let finalURLB = URL(string: "https://edge-b.onekey.so/v2.zip")!
+    let taskId = "redirect-task"
+    let key = runKey(channel: .bundle, taskId: taskId)
+    let nonce = RangeColdResumeManifest.generateNonce()
+
+    // 1. Cold completion where responseURL redirects to edge-b instead of bound edge-a
+    //    (same original URL, same ETag, same length) MUST NOT stage.
+    RedirectProtocol.targetFinalURL = finalURLB
+    let boundDescA = RangeColdTaskDescriptor(
+      channel: "bundle", taskId: taskId, segIndex: 0, start: 0, end: 15, total: 32,
+      urlString: origURL.absoluteString, finalURLString: finalURLA.absoluteString,
+      strongETag: "\"same-etag\"", destFilePath: destPath, nonce: nonce
+    )!
+    var req = URLRequest(url: origURL)
+    req.setValue("bytes=0-15", forHTTPHeaderField: "Range")
+    req.setValue("\"same-etag\"", forHTTPHeaderField: "If-Range")
+    let coldMismatchTask = session.downloadTask(with: req)
+    coldMismatchTask.taskDescription = boundDescA.encode()
+    coldMismatchTask.resume()
+    for _ in 0..<200 {
+      if coldMismatchTask.response != nil { break }
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    let tmpCold = root.appendingPathComponent("cold-redirect.tmp")
+    try Data(repeating: 0x66, count: 16).write(to: tmpCold)
+    downloader.urlSession(session, downloadTask: coldMismatchTask, didFinishDownloadingTo: tmpCold)
+    precondition(!FileManager.default.fileExists(atPath: stageRoot.appendingPathComponent(boundDescA.stageFileName).path),
+                 "cold completion with changed final redirect URL must not stage")
+
+    // 2. Live didFinishDownloadingTo where responseURL changed to edge-b MUST reject
+    //    before stashing bytes (permanent fallback).
+    let liveState = RunState(
+      channel: .bundle, taskId: taskId, filePath: destPath,
+      segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+      maxSegmentAttempts: 1, deadline: nil
+    )
+    liveState.totalSize = 32
+    liveState.etag = "\"same-etag\""
+    liveState.hasValidator = true
+    liveState.url = origURL
+    liveState.finalURL = finalURLA
+    liveState.coldRunNonce = nonce
+    liveState.ranges = [(0, 15), (16, 31)]
+    downloader.lock.withLockValue {
+      downloader.runs[key] = liveState
+      _ = liveState.ownedTaskIdentifiers.insert(coldMismatchTask.taskIdentifier)
+    }
+    let tmpLive = root.appendingPathComponent("live-redirect.tmp")
+    try Data(repeating: 0x66, count: 16).write(to: tmpLive)
+    downloader.urlSession(session, downloadTask: coldMismatchTask, didFinishDownloadingTo: tmpLive)
+    precondition(downloader.lock.withLockValue({ liveState.fellBack }),
+                 "live response from changed final redirect URL must mark permanent fallback")
+    precondition(!FileManager.default.fileExists(atPath: destPath + ".seg0"),
+                 "live response from changed final redirect URL must not stash bytes")
+    _ = downloader.clearRun(key: key, state: liveState)
+
+    // 3. Deprecated okrd2 task is cancelled during live reconciliation (never adopted).
+    let heldConfig = URLSessionConfiguration.ephemeral
+    heldConfig.protocolClasses = [AuditHeldSegmentProtocol.self]
+    let heldSession = URLSession(configuration: heldConfig, delegate: downloader, delegateQueue: nil)
+    downloader.sessions[sessionIdentifier(for: .bundle)] = heldSession
+    defer { heldSession.invalidateAndCancel() }
+
+    let recState = RunState(
+      channel: .bundle, taskId: taskId, filePath: destPath,
+      segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+      maxSegmentAttempts: 1, deadline: nil
+    )
+    recState.totalSize = 32
+    recState.etag = "\"same-etag\""
+    recState.hasValidator = true
+    recState.url = origURL
+    recState.finalURL = finalURLA
+    recState.coldRunNonce = nonce
+    recState.ranges = [(0, 31)]
+    downloader.lock.withLockValue { downloader.runs[key] = recState }
+
+    let oldV2Desc = "okrd2|bundle|0|0-31/32|\(RangeDownloadLogic.sha256Hex(origURL.absoluteString))|\(RangeDownloadLogic.sha256Hex("\"same-etag\""))|\(RangeDownloadLogic.sha256Hex(RangeDownloadLogic.canonicalDestinationPath(destPath)))|\(RangeDownloadLogic.sha256Hex(taskId))|\(nonce)"
+    var oldReq = URLRequest(url: origURL)
+    oldReq.setValue("bytes=0-31", forHTTPHeaderField: "Range")
+    oldReq.setValue("\"same-etag\"", forHTTPHeaderField: "If-Range")
+    let oldV2Task = heldSession.downloadTask(with: oldReq)
+    oldV2Task.taskDescription = oldV2Desc
+    oldV2Task.resume()
+
+    downloader.reconcileAndStartTasks(state: recState, url: origURL, ranges: recState.ranges)
+    for _ in 0..<200 {
+      if oldV2Task.state != .running { break }
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    precondition(oldV2Task.state != .running, "deprecated okrd2 task must be cancelled during live reconciliation")
+    precondition(!downloader.lock.withLockValue({ recState.ownedTaskIdentifiers.contains(oldV2Task.taskIdentifier) }))
+    _ = downloader.clearRun(key: key, state: recState)
+  }
+
+  static func auditProtectedDataLockedAssemblyWaitRetryCancelAndDeadline() async throws {
+    final class MockProtectedDataAdapter: RangeProtectedDataAdapter, @unchecked Sendable {
+      private let lock = NSLock()
+      private var _available: Bool
+      private var observers: [UUID: @Sendable () -> Void] = [:]
+      var onObserve: (() -> Void)?
+
+      init(available: Bool) {
+        self._available = available
+      }
+
+      var isProtectedDataAvailable: Bool {
+        lock.withLockValue { _available }
+      }
+
+      func observeProtectedDataDidBecomeAvailable(
+        _ handler: @escaping @Sendable () -> Void
+      ) -> @Sendable () -> Void {
+        let id = UUID()
+        let callback = lock.withLockValue { () -> (() -> Void)? in
+          observers[id] = handler
+          return onObserve
+        }
+        callback?()
+        return { [weak self] in
+          self?.lock.withLockValue { _ = self?.observers.removeValue(forKey: id) }
+        }
+      }
+
+      func setAvailable(_ available: Bool) {
+        let handlers: [@Sendable () -> Void] = lock.withLockValue {
+          _available = available
+          guard available else { return [] }
+          let list = Array(observers.values)
+          observers.removeAll()
+          return list
+        }
+        handlers.forEach { $0() }
+      }
+    }
+
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("protected-assembly-audit-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = root.appendingPathComponent("stage", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+      // Restore permissions before cleanup in case a test left a chmod 000 file.
+      if let items = try? FileManager.default.contentsOfDirectory(atPath: root.path) {
+        for item in items {
+          try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: root.appendingPathComponent(item).path
+          )
+        }
+      }
+      try? FileManager.default.removeItem(at: root)
+    }
+
+    let seg0Bytes = Data("0123456789abcdef".utf8)
+    let seg1Bytes = Data("fedcba9876543210".utf8)
+    let fullBytes = seg0Bytes + seg1Bytes
+    let expectedSha = RangeDownloadLogic.sha256Hex(String(data: fullBytes, encoding: .utf8)!)
+    let ranges: [(Int64, Int64)] = [(0, 15), (16, 31)]
+
+    // 1. Locked Class B/A segment (EACCES via chmod 000 while isProtectedDataAvailable == false):
+    //    releases activeFileMutations, waits for unlock, retries assembly + SHA-256, and succeeds!
+    do {
+      let destPath = root.appendingPathComponent("unlock-ok.zip").path
+      let seg0Path = destPath + ".seg0"
+      let seg1Path = destPath + ".seg1"
+      try seg0Bytes.write(to: URL(fileURLWithPath: seg0Path))
+      try seg1Bytes.write(to: URL(fileURLWithPath: seg1Path))
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: seg0Path)
+
+      let adapter = MockProtectedDataAdapter(available: false)
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        protectedDataWaitTimeoutSeconds: 2.0,
+        maxProtectedDataWaitAttempts: 2
+      )
+      let taskId = "unlock-ok"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: Date().addingTimeInterval(5)
+      )
+      state.totalSize = 32
+      state.ranges = ranges
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      var observedZeroMutationsDuringWait = false
+      adapter.onObserve = {
+        observedZeroMutationsDuringWait = downloader.lock.withLockValue { state.activeFileMutations == 0 }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.03) {
+          try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: seg0Path)
+          adapter.setAvailable(true)
+        }
+      }
+
+      try await downloader.assembleAndVerify(
+        state: state, ranges: ranges, expectedSha256: expectedSha, isCancelled: nil
+      )
+      precondition(observedZeroMutationsDuringWait, "must release activeFileMutations while waiting for protected data")
+      let assembledBytes = try Data(contentsOf: URL(fileURLWithPath: destPath))
+      precondition(assembledBytes == fullBytes)
+      _ = downloader.clearRun(key: key, state: state)
+    }
+
+    // 2. Unlocked filesystem error (isProtectedDataAvailable == true, chmod 000):
+    //    must fail immediately WITHOUT waiting!
+    do {
+      let destPath = root.appendingPathComponent("unlocked-err.zip").path
+      let seg0Path = destPath + ".seg0"
+      let seg1Path = destPath + ".seg1"
+      try seg0Bytes.write(to: URL(fileURLWithPath: seg0Path))
+      try seg1Bytes.write(to: URL(fileURLWithPath: seg1Path))
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: seg0Path)
+
+      let adapter = MockProtectedDataAdapter(available: true)
+      var enteredWait = false
+      adapter.onObserve = { enteredWait = true }
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        protectedDataWaitTimeoutSeconds: 5.0
+      )
+      let taskId = "unlocked-err"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil
+      )
+      state.totalSize = 32
+      state.ranges = ranges
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      var threw = false
+      do {
+        try await downloader.assembleAndVerify(
+          state: state, ranges: ranges, expectedSha256: expectedSha, isCancelled: nil
+        )
+      } catch {
+        threw = true
+      }
+      precondition(threw)
+      precondition(!enteredWait, "unlocked filesystem permission error must never wait for protected data")
+      _ = downloader.clearRun(key: key, state: state)
+    }
+
+    // 3. Cancel while waiting for protected data: wakes immediately, returns CancellationError once,
+    //    does NOT delete unrelated sibling file.
+    do {
+      let destPath = root.appendingPathComponent("cancel-wait.zip").path
+      let seg0Path = destPath + ".seg0"
+      let seg1Path = destPath + ".seg1"
+      let unrelatedSibling = destPath + ".seg0009"
+      try seg0Bytes.write(to: URL(fileURLWithPath: seg0Path))
+      try seg1Bytes.write(to: URL(fileURLWithPath: seg1Path))
+      try Data("keep-me".utf8).write(to: URL(fileURLWithPath: unrelatedSibling))
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: seg0Path)
+
+      let adapter = MockProtectedDataAdapter(available: false)
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        protectedDataWaitTimeoutSeconds: 10.0
+      )
+      let cancelSession = URLSession(configuration: .ephemeral, delegate: downloader, delegateQueue: nil)
+      downloader.sessions[sessionIdentifier(for: .bundle)] = cancelSession
+      defer { cancelSession.invalidateAndCancel() }
+      let taskId = "cancel-wait"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil
+      )
+      state.totalSize = 32
+      state.ranges = ranges
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      adapter.onObserve = {
+        Task {
+          try? await Task.sleep(nanoseconds: 20_000_000)
+          await downloader.cancel(channel: .bundle, taskId: taskId, filePath: destPath)
+        }
+      }
+
+      var caughtCancel = false
+      do {
+        try await downloader.assembleAndVerify(
+          state: state, ranges: ranges, expectedSha256: expectedSha, isCancelled: nil
+        )
+      } catch is CancellationError {
+        caughtCancel = true
+      }
+      precondition(caughtCancel, "cancellation during protected-data wait must throw CancellationError")
+      precondition(FileManager.default.fileExists(atPath: unrelatedSibling),
+                   "cancellation must not delete unrelated sibling files")
+    }
+
+    // 4. Wall-clock deadline expiry while locked: returns transient FallbackError and preserves valid .segN!
+    do {
+      let destPath = root.appendingPathComponent("deadline-wait.zip").path
+      let seg0Path = destPath + ".seg0"
+      let seg1Path = destPath + ".seg1"
+      try seg0Bytes.write(to: URL(fileURLWithPath: seg0Path))
+      try seg1Bytes.write(to: URL(fileURLWithPath: seg1Path))
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: seg0Path)
+
+      let adapter = MockProtectedDataAdapter(available: false)
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        protectedDataWaitTimeoutSeconds: 5.0
+      )
+      let taskId = "deadline-wait"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: Date().addingTimeInterval(0.08)
+      )
+      state.totalSize = 32
+      state.ranges = ranges
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      var caughtTransient = false
+      do {
+        try await downloader.assembleAndVerify(
+          state: state, ranges: ranges, expectedSha256: expectedSha, isCancelled: nil
+        )
+      } catch let fb as FallbackError {
+        caughtTransient = (fb.kind.failureClass == .fallbackTransient)
+      }
+      precondition(caughtTransient, "deadline expiry while locked must return transient fallback")
+      precondition((try? FileManager.default.attributesOfItem(atPath: seg0Path)) != nil,
+                   "valid adopted segments must be preserved on locked deadline expiry")
+      precondition((try? FileManager.default.attributesOfItem(atPath: seg1Path)) != nil)
+      _ = downloader.clearRun(key: key, state: state)
+    }
+  }
+
+  static func auditFollowupRacesLiveETagAndLockedManifest() async throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("followup-audit-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = root.appendingPathComponent("stage", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+      if let items = try? FileManager.default.contentsOfDirectory(atPath: root.path) {
+        for item in items {
+          try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: root.appendingPathComponent(item).path
+          )
+        }
+      }
+      try? FileManager.default.removeItem(at: root)
+    }
+
+    let ranges: [(Int64, Int64)] = [(0, 15)]
+    let seg0Bytes = Data(repeating: 0x41, count: 16)
+
+    // 1. Cancel + replacement `.partial` ownership isolation:
+    //    When old run's assembly fails with EACCES while locked, `.partial` cleanup
+    //    must already have happened inside activeFileMutations, so a replacement run
+    //    starting right after release NEVER loses its `.partial`!
+    do {
+      final class ReplacementRaceAdapter: RangeProtectedDataAdapter, @unchecked Sendable {
+        var onAvailabilityCheck: (() -> Void)?
+        var isProtectedDataAvailable: Bool {
+          onAvailabilityCheck?()
+          return false
+        }
+        func observeProtectedDataDidBecomeAvailable(
+          _ handler: @escaping @Sendable () -> Void
+        ) -> @Sendable () -> Void { {} }
+      }
+
+      let destPath = root.appendingPathComponent("replace-partial.zip").path
+      let seg0Path = destPath + ".seg0"
+      let partialPath = destPath + ".partial"
+      try seg0Bytes.write(to: URL(fileURLWithPath: seg0Path))
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: seg0Path)
+
+      let adapter = ReplacementRaceAdapter()
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        protectedDataWaitTimeoutSeconds: 1.0
+      )
+      let taskId = "replace-partial"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      let oldState = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil
+      )
+      oldState.totalSize = 16
+      oldState.ranges = ranges
+      downloader.lock.withLockValue { downloader.runs[key] = oldState }
+
+      let replacementBytes = Data("replacement-run-partial".utf8)
+      var firedReplacement = false
+      adapter.onAvailabilityCheck = {
+        guard !firedReplacement else { return }
+        firedReplacement = true
+        precondition(downloader.lock.withLockValue { oldState.activeFileMutations == 0 })
+        // Old run's incomplete `.partial` was already cleaned up inside activeFileMutations.
+        precondition(!FileManager.default.fileExists(atPath: partialPath))
+        // Simulate cancel completing + replacement run starting and writing its own `.partial`.
+        let replacementState = RunState(
+          channel: .bundle, taskId: taskId, filePath: destPath,
+          segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+          maxSegmentAttempts: 1, deadline: nil
+        )
+        downloader.lock.withLockValue { downloader.runs[key] = replacementState }
+        try! replacementBytes.write(to: URL(fileURLWithPath: partialPath))
+      }
+
+      var caughtCancel = false
+      do {
+        try await downloader.assembleAndVerify(
+          state: oldState, ranges: ranges, expectedSha256: nil, isCancelled: nil
+        )
+      } catch is CancellationError {
+        caughtCancel = true
+      }
+      precondition(caughtCancel, "superseded old run must fail with CancellationError")
+      let survivingPartial = try Data(contentsOf: URL(fileURLWithPath: partialPath))
+      precondition(survivingPartial == replacementBytes,
+                   "old run must never delete replacement run's .partial")
+    }
+
+    // 2. Synchronous / early observer callback & cancel/notification race:
+    //    cleanup closure returned after synchronous firing must run immediately,
+    //    protectedDataWaitCancelHook must be nil (no leak), continuation resumed once.
+    do {
+      final class SyncFiringAdapter: RangeProtectedDataAdapter, @unchecked Sendable {
+        let lock = NSLock()
+        var cleanupCalls = 0
+        var fireSynchronously = true
+        var alsoTriggerCancel: (() -> Void)?
+        var isProtectedDataAvailable: Bool { false }
+
+        func observeProtectedDataDidBecomeAvailable(
+          _ handler: @escaping @Sendable () -> Void
+        ) -> @Sendable () -> Void {
+          if let cancelAction = alsoTriggerCancel {
+            cancelAction()
+          }
+          if fireSynchronously {
+            handler()
+          }
+          return { [weak self] in
+            self?.lock.withLockValue { self?.cleanupCalls += 1 }
+          }
+        }
+      }
+
+      // 2a: Synchronous notification before observer returns cleanup.
+      let syncAdapter = SyncFiringAdapter()
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: syncAdapter,
+        protectedDataWaitTimeoutSeconds: 2.0
+      )
+      let taskId = "sync-observer"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: root.appendingPathComponent("sync.zip").path,
+        segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil
+      )
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      let outcome1 = await downloader.waitForProtectedDataAvailable(state: state, isCancelled: nil)
+      precondition(outcome1 == .available)
+      precondition(syncAdapter.lock.withLockValue { syncAdapter.cleanupCalls == 1 },
+                   "cleanup returned after synchronous observer firing must execute immediately")
+      precondition(downloader.lock.withLockValue { state.protectedDataWaitCancelHook == nil },
+                   "cancel hook must not leak after synchronous observer firing")
+
+      // 2b: Cancel hook invoked concurrently with synchronous observer firing.
+      syncAdapter.lock.withLockValue { syncAdapter.cleanupCalls = 0 }
+      syncAdapter.alsoTriggerCancel = {
+        let hook = downloader.lock.withLockValue { () -> (() -> Void)? in
+          let h = state.protectedDataWaitCancelHook
+          state.protectedDataWaitCancelHook = nil
+          return h
+        }
+        hook?()
+      }
+      let outcome2 = await downloader.waitForProtectedDataAvailable(state: state, isCancelled: nil)
+      precondition(outcome2 == .cancelled)
+      precondition(syncAdapter.lock.withLockValue { syncAdapter.cleanupCalls == 1 },
+                   "cleanup must run when cancel races observer registration")
+      precondition(downloader.lock.withLockValue { state.protectedDataWaitCancelHook == nil })
+      _ = downloader.clearRun(key: key, state: state)
+    }
+
+    // 3. Live didFinishDownloadingTo explicit ETag conflict, bound absent ETag,
+    //    valid HTTPS redirect with matching strong ETag, and unbound legacy compatibility.
+    do {
+      final class LiveETagProtocol: URLProtocol {
+        static var originURL = URL(string: "https://cdn.onekey.so/latest.zip")!
+        static var responseURL = URL(string: "https://edge-a.onekey.so/v1.zip")!
+        static var responseETag: String? = "\"v1\""
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+          if request.url == Self.originURL && Self.originURL != Self.responseURL {
+            let redirectResp = HTTPURLResponse(
+              url: Self.originURL,
+              statusCode: 302,
+              httpVersion: "HTTP/1.1",
+              headerFields: ["Location": Self.responseURL.absoluteString]
+            )!
+            var redirectedReq = request
+            redirectedReq.url = Self.responseURL
+            client?.urlProtocol(self, wasRedirectedTo: redirectedReq, redirectResponse: redirectResp)
+            return
+          }
+          var headers = ["Content-Range": "bytes 0-15/16"]
+          if let etag = Self.responseETag {
+            headers["ETag"] = etag
+          }
+          let resp = HTTPURLResponse(
+            url: request.url ?? Self.responseURL,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+          )!
+          client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+          client?.urlProtocol(self, didLoad: Data(repeating: 0x55, count: 16))
+          client?.urlProtocolDidFinishLoading(self)
+        }
+        override func stopLoading() {}
+      }
+
+      let downloader = RangeDownloader(coldStageCache: RangeColdStageCache(rootURL: stageRoot))
+      let config = URLSessionConfiguration.ephemeral
+      config.protocolClasses = [LiveETagProtocol.self]
+      let session = URLSession(configuration: config, delegate: downloader, delegateQueue: nil)
+      downloader.sessions[sessionIdentifier(for: .bundle)] = session
+      defer { session.invalidateAndCancel() }
+
+      let origURL = URL(string: "https://cdn.onekey.so/latest.zip")!
+      let finalURL = URL(string: "https://edge-a.onekey.so/v1.zip")!
+      LiveETagProtocol.responseURL = finalURL
+
+      func runLiveETagCase(
+        name: String,
+        probedETag: String?,
+        boundNonce: String?,
+        responseETag: String?,
+        expectStash: Bool
+      ) async throws {
+        let destPath = root.appendingPathComponent("\(name).zip").path
+        let taskId = "etag-\(name)"
+        let key = runKey(channel: .bundle, taskId: taskId)
+        let state = RunState(
+          channel: .bundle, taskId: taskId, filePath: destPath,
+          segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+          maxSegmentAttempts: 1, deadline: nil
+        )
+        state.totalSize = 16
+        state.etag = probedETag
+        state.hasValidator = (probedETag != nil)
+        state.url = origURL
+        state.finalURL = finalURL
+        state.coldRunNonce = boundNonce
+        state.ranges = ranges
+        LiveETagProtocol.responseETag = responseETag
+
+        let task = session.downloadTask(with: origURL)
+        task.taskDescription = encodeTaskDescription(channel: .bundle, taskId: taskId, segIndex: 0)
+        // Fetch response before inserting into runs so delegate doesn't auto-stash prematurely.
+        task.resume()
+        for _ in 0..<200 {
+          if task.response != nil { break }
+          try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        precondition(task.response != nil)
+
+        downloader.lock.withLockValue {
+          downloader.runs[key] = state
+          _ = state.ownedTaskIdentifiers.insert(task.taskIdentifier)
+        }
+        let tmp = root.appendingPathComponent("\(name).tmp")
+        try seg0Bytes.write(to: tmp)
+        downloader.urlSession(session, downloadTask: task, didFinishDownloadingTo: tmp)
+        let fellBack = downloader.lock.withLockValue { state.fellBack }
+        let stashed = FileManager.default.fileExists(atPath: destPath + ".seg0")
+        precondition(stashed == expectStash, "case \(name): expected stashed=\(expectStash), got \(stashed)")
+        precondition(fellBack == !expectStash, "case \(name): expected fellBack=\(!expectStash), got \(fellBack)")
+        _ = downloader.clearRun(key: key, state: state)
+      }
+
+      let nonce = RangeColdResumeManifest.generateNonce()
+      // 3a: Bound strong run + explicit conflicting ETag on same finalURL/size -> rejected.
+      try await runLiveETagCase(name: "bound-conflict", probedETag: "\"v1\"", boundNonce: nonce, responseETag: "\"v2\"", expectStash: false)
+      // 3b: Bound strong run + weak ETag -> rejected.
+      try await runLiveETagCase(name: "bound-weak", probedETag: "\"v1\"", boundNonce: nonce, responseETag: "W/\"v1\"", expectStash: false)
+      // 3c: Bound strong run + absent ETag -> rejected (bound nonce requires validator evidence).
+      try await runLiveETagCase(name: "bound-absent", probedETag: "\"v1\"", boundNonce: nonce, responseETag: nil, expectStash: false)
+      // 3d: Bound strong run + valid HTTPS redirect + matching strong ETag -> accepted!
+      try await runLiveETagCase(name: "bound-valid-redirect", probedETag: "\"v1\"", boundNonce: nonce, responseETag: "\"v1\"", expectStash: true)
+      // 3e: Unbound strong run + explicit conflicting ETag -> rejected!
+      try await runLiveETagCase(name: "unbound-conflict", probedETag: "\"v1\"", boundNonce: nil, responseETag: "\"v2\"", expectStash: false)
+      // 3f: Unbound strong run + absent ETag -> compatible!
+      try await runLiveETagCase(name: "unbound-absent", probedETag: "\"v1\"", boundNonce: nil, responseETag: nil, expectStash: true)
+      // 3g: Unbound legacy run with no ETag -> compatible!
+      try await runLiveETagCase(name: "legacy-no-etag", probedETag: nil, boundNonce: nil, responseETag: nil, expectStash: true)
+    }
+
+    // 4. Locked manifest read in validateSavedSegments preserves manifest & valid .seg0.
+    do {
+      final class LockedManifestAdapter: RangeProtectedDataAdapter, @unchecked Sendable {
+        var isProtectedDataAvailable = false
+        func observeProtectedDataDidBecomeAvailable(
+          _ handler: @escaping @Sendable () -> Void
+        ) -> @Sendable () -> Void { {} }
+      }
+
+      let destPath = root.appendingPathComponent("locked-manifest.zip").path
+      let seg0Path = destPath + ".seg0"
+      let manifestPath = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
+      let url = URL(string: "https://cdn.onekey.so/locked.zip")!
+      let taskId = "locked-manifest-task"
+      let key = runKey(channel: .bundle, taskId: taskId)
+
+      let id = RangeColdResumeManifest.identityDigest(
+        channel: "bundle", taskId: taskId, destFilePath: destPath,
+        urlString: url.absoluteString, finalURLString: url.absoluteString,
+        strongETag: "\"v1\"", total: 16, segmentCount: 1
+      )!
+      let seeded = try RangeColdResumeManifest.prepareRunNonce(destFilePath: destPath, expectedIdentity: id)!
+      try seg0Bytes.write(to: URL(fileURLWithPath: seg0Path))
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: manifestPath)
+
+      let adapter = LockedManifestAdapter()
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter
+      )
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil
+      )
+      state.totalSize = 16
+      state.etag = "\"v1\""
+      state.hasValidator = true
+      state.url = url
+      state.finalURL = url
+      state.ranges = ranges
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      var caughtProtected = false
+      do {
+        try downloader.validateSavedSegments(state: state, ranges: ranges)
+      } catch is RangeDownloadLogic.ProtectedDataUnavailableError {
+        caughtProtected = true
+      }
+      precondition(caughtProtected, "locked manifest read must throw ProtectedDataUnavailableError")
+      precondition((try? FileManager.default.attributesOfItem(atPath: manifestPath)) != nil,
+                   "locked manifest must not be deleted")
+      precondition((try? FileManager.default.attributesOfItem(atPath: seg0Path)) != nil,
+                   "valid .seg0 must not be deleted when manifest is locked")
+
+      // Unlock and re-run validateSavedSegments: reuses nonce & preserves .seg0.
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestPath)
+      adapter.isProtectedDataAvailable = true
+      try downloader.validateSavedSegments(state: state, ranges: ranges)
+      precondition(state.coldRunNonce == seeded.nonce)
+      precondition(FileManager.default.fileExists(atPath: seg0Path))
+      _ = downloader.clearRun(key: key, state: state)
     }
   }
 }

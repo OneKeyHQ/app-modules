@@ -770,8 +770,9 @@ final class RangeDownloadLogicTests: XCTestCase {
     XCTAssertNil(RangeDownloadLogic.normalizedStrongETag("\"\(String(repeating: "a", count: 255))\""))
   }
 
-  func testColdTaskDescriptorV2RoundTripAndOpaqueIdentity() {
+  func testColdTaskDescriptorV3RoundTripAndOpaqueIdentity() {
     let secretURL = "https://cdn.onekey.so/private/bundle.zip?token=secret-token-xyz"
+    let finalSecretURL = "https://edge-1.onekey.so/objects/final-bundle.zip?sig=final-secret-999"
     let secretDest = "/var/mobile/Containers/Data/Application/UUID/Caches/my-bundle.zip"
     let nonce = RangeColdResumeManifest.generateNonce()
     let descriptor = RangeColdTaskDescriptor(
@@ -782,60 +783,89 @@ final class RangeDownloadLogicTests: XCTestCase {
       end: 2047,
       total: 8192,
       urlString: secretURL,
+      finalURLString: finalSecretURL,
       strongETag: "\"etag-v1\"",
       destFilePath: secretDest,
       nonce: nonce
     )
     XCTAssertNotNil(descriptor)
     let encoded = descriptor!.encode()
+    XCTAssertTrue(encoded.hasPrefix("okrd3|"))
     XCTAssertLessThanOrEqual(encoded.utf8.count, RangeColdTaskDescriptor.maxEncodedLength)
     XCTAssertLessThan(descriptor!.stageFileName.utf8.count, 255)
-    // Full 64-hex digests (no truncation) and zero raw destination, URL, token, or taskId.
+    // Full 64-hex digests (no truncation) and zero raw destination, URLs, token, or taskId.
     let fileParts = descriptor!.stageFileName.split(separator: ".")
     XCTAssertEqual(fileParts.count, 5)
     XCTAssertEqual(fileParts[0].count, 64)
     XCTAssertEqual(fileParts[1].count, 64)
     XCTAssertEqual(fileParts[3].count, 64)
     XCTAssertFalse(encoded.contains("secret-token"))
+    XCTAssertFalse(encoded.contains("final-secret"))
+    XCTAssertFalse(encoded.contains("edge-1.onekey.so"))
     XCTAssertFalse(encoded.contains("my-bundle.zip"))
     XCTAssertFalse(encoded.contains("ota|task|42"))
     XCTAssertFalse(descriptor!.stageFileName.contains("secret-token"))
+    XCTAssertFalse(descriptor!.stageFileName.contains("final-secret"))
     XCTAssertFalse(descriptor!.stageFileName.contains("my-bundle.zip"))
     XCTAssertFalse(descriptor!.stageFileName.contains("ota"))
 
     let decoded = RangeTaskDescription.decode(encoded)
-    XCTAssertEqual(decoded, .coldV2(descriptor!))
+    XCTAssertEqual(decoded, .coldV3(descriptor!))
     XCTAssertTrue(decoded!.matches(channel: "bundle", taskId: "ota|task|42"))
     XCTAssertFalse(decoded!.matches(channel: "bundle", taskId: "other-task"))
     XCTAssertFalse(decoded!.matches(channel: "apk", taskId: "ota|task|42"))
 
-    // Legacy v1 compatibility.
+    // Legacy v1 compatibility (including pipe-containing and empty taskId).
     let legacy = RangeTaskDescription.decode("bundle|ota|task|42|3")
     XCTAssertEqual(legacy, .legacy(channel: "bundle", taskId: "ota|task|42", segIndex: 3))
     XCTAssertTrue(legacy!.matches(channel: "bundle", taskId: "ota|task|42"))
 
-    // Rejects malformed / non-HTTPS / weak ETag / bad nonce / bad range.
+    let legacyEmpty = RangeTaskDescription.decode("bundle||0")
+    XCTAssertEqual(legacyEmpty, .legacy(channel: "bundle", taskId: "", segIndex: 0))
+    XCTAssertTrue(legacyEmpty!.matches(channel: "bundle", taskId: ""))
+    XCTAssertFalse(legacyEmpty!.matches(channel: "bundle", taskId: "nonempty"))
+
+    // Deprecated v2 descriptor fails closed for coldV3 decode while remaining identifiable for cancel/reconcile.
+    let taskIdDigest = RangeDownloadLogic.sha256Hex("ota|task|42")
+    let oldV2 = "okrd2|bundle|3|1024-2047/8192|\(String(repeating: "a", count: 64))|\(String(repeating: "b", count: 64))|\(String(repeating: "c", count: 64))|\(taskIdDigest)|\(nonce)"
+    XCTAssertNil(RangeColdTaskDescriptor.decode(oldV2))
+    let decodedOldV2 = RangeTaskDescription.decode(oldV2)
+    XCTAssertEqual(decodedOldV2, .incompatibleColdV2(channel: "bundle", taskIdDigest: taskIdDigest, segIndex: 3))
+    XCTAssertTrue(decodedOldV2!.matches(channel: "bundle", taskId: "ota|task|42"))
+
+    // Rejects malformed / non-HTTPS original or final URL / weak ETag / bad nonce / bad range.
     XCTAssertNil(RangeColdTaskDescriptor(
       channel: "bundle", taskId: "t", segIndex: 0, start: 0, end: 9, total: 10,
-      urlString: "http://insecure.example/a.zip", strongETag: "\"e\"", destFilePath: "/tmp/a.zip",
+      urlString: "http://insecure.example/a.zip", finalURLString: "https://secure.example/a.zip",
+      strongETag: "\"e\"", destFilePath: "/tmp/a.zip",
       nonce: nonce
     ))
     XCTAssertNil(RangeColdTaskDescriptor(
       channel: "bundle", taskId: "t", segIndex: 0, start: 0, end: 9, total: 10,
-      urlString: "https://secure.example/a.zip", strongETag: "W/\"e\"", destFilePath: "/tmp/a.zip",
+      urlString: "https://secure.example/a.zip", finalURLString: "http://insecure.example/a.zip",
+      strongETag: "\"e\"", destFilePath: "/tmp/a.zip",
       nonce: nonce
     ))
     XCTAssertNil(RangeColdTaskDescriptor(
       channel: "bundle", taskId: "t", segIndex: 0, start: 0, end: 9, total: 10,
-      urlString: "https://secure.example/a.zip", strongETag: "\"e\"", destFilePath: "/tmp/a.zip",
+      urlString: "https://secure.example/a.zip", finalURLString: "https://secure.example/a.zip",
+      strongETag: "W/\"e\"", destFilePath: "/tmp/a.zip",
+      nonce: nonce
+    ))
+    XCTAssertNil(RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "t", segIndex: 0, start: 0, end: 9, total: 10,
+      urlString: "https://secure.example/a.zip", finalURLString: "https://secure.example/a.zip",
+      strongETag: "\"e\"", destFilePath: "/tmp/a.zip",
       nonce: "bad-nonce"
     ))
-    XCTAssertNil(RangeColdTaskDescriptor.decode("okrd2|bundle|0|10-5/20|\(String(repeating: "a", count: 64))|\(String(repeating: "b", count: 64))|\(String(repeating: "c", count: 64))|\(String(repeating: "d", count: 64))|\(nonce)"))
-    XCTAssertNil(RangeColdTaskDescriptor.decode("okrd2|bundle|0|0-9/10|nothex|b|c|d|\(nonce)"))
+    XCTAssertNil(RangeColdTaskDescriptor.decode("okrd3|bundle|0|10-5/20|\(String(repeating: "a", count: 64))|\(String(repeating: "e", count: 64))|\(String(repeating: "b", count: 64))|\(String(repeating: "c", count: 64))|\(String(repeating: "d", count: 64))|\(nonce)"))
+    XCTAssertNil(RangeColdTaskDescriptor.decode("okrd3|bundle|0|0-9/10|nothex|e|b|c|d|\(nonce)"))
   }
 
   func testValidateColdCompletionAcceptsValidAndRejectsEveryMismatch() {
-    let url = URL(string: "https://cdn.onekey.so/ota/v1.zip")!
+    let origURL = URL(string: "https://cdn.onekey.so/ota/latest.zip")!
+    let finalURL = URL(string: "https://edge-a.onekey.so/releases/v1.zip")!
+    let differentFinalURL = URL(string: "https://edge-b.onekey.so/releases/v2.zip")!
     let descriptor = RangeColdTaskDescriptor(
       channel: "bundle",
       taskId: "task-1",
@@ -843,18 +873,19 @@ final class RangeDownloadLogicTests: XCTestCase {
       start: 100,
       end: 199,
       total: 400,
-      urlString: url.absoluteString,
+      urlString: origURL.absoluteString,
+      finalURLString: finalURL.absoluteString,
       strongETag: "\"strong-1\"",
       destFilePath: "/tmp/dest/v1.zip",
       nonce: RangeColdResumeManifest.generateNonce()
     )!
 
     func runCheck(
-      origURL: URL? = url,
-      currURL: URL? = url,
+      origURL: URL? = origURL,
+      currURL: URL? = finalURL,
       origRange: String? = "bytes=100-199",
       origIfRange: String? = "\"strong-1\"",
-      respURL: URL? = url,
+      respURL: URL? = finalURL,
       status: Int? = 206,
       contentType: String? = "application/octet-stream",
       contentRange: String? = "bytes 100-199/400",
@@ -882,10 +913,15 @@ final class RangeDownloadLogicTests: XCTestCase {
       )
     }
 
+    // Valid HTTPS redirect matching bound original + final URLs.
     XCTAssertEqual(runCheck(), .success(descriptor))
     XCTAssertEqual(runCheck(origURL: URL(string: "https://cdn.onekey.so/ota/other.zip")!), .failure(.urlMismatch))
-    XCTAssertEqual(runCheck(currURL: URL(string: "http://cdn.onekey.so/ota/v1.zip")!), .failure(.nonHTTPSRedirect))
-    XCTAssertEqual(runCheck(respURL: URL(string: "http://cdn.onekey.so/ota/v1.zip")!), .failure(.nonHTTPSRedirect))
+    // Same original URL, same ETag/length, different final redirected HTTPS resource -> rejected!
+    XCTAssertEqual(runCheck(currURL: differentFinalURL, respURL: differentFinalURL), .failure(.finalURLMismatch))
+    XCTAssertEqual(runCheck(respURL: differentFinalURL), .failure(.finalURLMismatch))
+    XCTAssertEqual(runCheck(respURL: nil), .failure(.finalURLMismatch))
+    XCTAssertEqual(runCheck(currURL: URL(string: "http://edge-a.onekey.so/releases/v1.zip")!), .failure(.nonHTTPSRedirect))
+    XCTAssertEqual(runCheck(respURL: URL(string: "http://edge-a.onekey.so/releases/v1.zip")!), .failure(.nonHTTPSRedirect))
     XCTAssertEqual(runCheck(origRange: "bytes=0-99"), .failure(.requestRangeMismatch))
     XCTAssertEqual(runCheck(origIfRange: "\"other\""), .failure(.validatorMismatch))
     XCTAssertEqual(runCheck(origIfRange: "W/\"strong-1\""), .failure(.validatorMismatch))
@@ -894,6 +930,9 @@ final class RangeDownloadLogicTests: XCTestCase {
     XCTAssertEqual(runCheck(contentRange: "bytes 100-198/400"), .failure(.contentRangeMismatch))
     XCTAssertEqual(runCheck(contentRange: "bytes 100-199/401"), .failure(.contentRangeMismatch))
     XCTAssertEqual(runCheck(contentRange: "bytes 100-199/*"), .failure(.contentRangeMismatch))
+    XCTAssertEqual(runCheck(contentRange: "bytes 100-199/999, bytes 0-0/400"), .failure(.contentRangeMismatch))
+    XCTAssertEqual(runCheck(contentRange: "items 100-199/400"), .failure(.contentRangeMismatch))
+    XCTAssertEqual(runCheck(contentRange: "bytes */400"), .failure(.contentRangeMismatch))
     XCTAssertEqual(runCheck(respETag: nil), .failure(.validatorMismatch))
     XCTAssertEqual(runCheck(respETag: "W/\"strong-1\""), .failure(.validatorMismatch))
     XCTAssertEqual(runCheck(respETag: "\"other\""), .failure(.validatorMismatch))
@@ -928,6 +967,7 @@ final class RangeDownloadLogicTests: XCTestCase {
         end: size - 1,
         total: size * 2,
         urlString: "https://cdn.onekey.so/ota/\(taskId).zip",
+        finalURLString: "https://cdn.onekey.so/ota/\(taskId).zip",
         strongETag: "\"etag-\(taskId)\"",
         destFilePath: destDir.appendingPathComponent("\(taskId).zip").path,
         nonce: nonce
@@ -1020,12 +1060,16 @@ final class RangeDownloadLogicTests: XCTestCase {
     let nonce = RangeColdResumeManifest.generateNonce()
     let d0 = RangeColdTaskDescriptor(
       channel: "bundle", taskId: "cap", segIndex: 0, start: 0, end: 49, total: 100,
-      urlString: "https://cdn.onekey.so/ota/cap.zip", strongETag: "\"e\"",
+      urlString: "https://cdn.onekey.so/ota/cap.zip",
+      finalURLString: "https://cdn.onekey.so/ota/cap.zip",
+      strongETag: "\"e\"",
       destFilePath: dir.appendingPathComponent("cap.zip").path, nonce: nonce
     )!
     let d1 = RangeColdTaskDescriptor(
       channel: "bundle", taskId: "cap", segIndex: 1, start: 50, end: 99, total: 100,
-      urlString: "https://cdn.onekey.so/ota/cap.zip", strongETag: "\"e\"",
+      urlString: "https://cdn.onekey.so/ota/cap.zip",
+      finalURLString: "https://cdn.onekey.so/ota/cap.zip",
+      strongETag: "\"e\"",
       destFilePath: dir.appendingPathComponent("cap.zip").path, nonce: nonce
     )!
 
@@ -1105,6 +1149,7 @@ final class RangeDownloadLogicTests: XCTestCase {
       end: 15,
       total: 32,
       urlString: "https://cdn.onekey.so/ota/bfu.zip",
+      finalURLString: "https://cdn.onekey.so/ota/bfu.zip",
       strongETag: "\"etag-bfu\"",
       destFilePath: dir.appendingPathComponent("bfu.zip").path,
       nonce: RangeColdResumeManifest.generateNonce()
@@ -1173,12 +1218,16 @@ final class RangeDownloadLogicTests: XCTestCase {
     let destPath = downloadDir.appendingPathComponent("bundle.zip").path
     let id1 = RangeColdResumeManifest.identityDigest(
       channel: "bundle", taskId: "t1", destFilePath: destPath,
-      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      urlString: "https://cdn.onekey.so/ota/v1.zip",
+      finalURLString: "https://cdn.onekey.so/ota/v1.zip",
+      strongETag: "\"e1\"",
       total: 1000, segmentCount: 4
     )!
     let id2 = RangeColdResumeManifest.identityDigest(
       channel: "bundle", taskId: "t1", destFilePath: destPath,
-      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e2\"",
+      urlString: "https://cdn.onekey.so/ota/v1.zip",
+      finalURLString: "https://cdn.onekey.so/ota/v1.zip",
+      strongETag: "\"e2\"",
       total: 1000, segmentCount: 4
     )!
 
@@ -1239,12 +1288,16 @@ final class RangeDownloadLogicTests: XCTestCase {
     let manifestPath = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
     let id1 = RangeColdResumeManifest.identityDigest(
       channel: "bundle", taskId: "t1", destFilePath: destPath,
-      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      urlString: "https://cdn.onekey.so/ota/v1.zip",
+      finalURLString: "https://cdn.onekey.so/ota/v1.zip",
+      strongETag: "\"e1\"",
       total: 1000, segmentCount: 4
     )!
     let id2 = RangeColdResumeManifest.identityDigest(
       channel: "bundle", taskId: "t1", destFilePath: destPath,
-      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e2\"",
+      urlString: "https://cdn.onekey.so/ota/v1.zip",
+      finalURLString: "https://cdn.onekey.so/ota/v1.zip",
+      strongETag: "\"e2\"",
       total: 1000, segmentCount: 4
     )!
 
@@ -1281,7 +1334,9 @@ final class RangeDownloadLogicTests: XCTestCase {
     let desc = RangeColdTaskDescriptor(
       channel: "bundle", taskId: "t1", segIndex: 0,
       start: 0, end: 15, total: 32,
-      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      urlString: "https://cdn.onekey.so/ota/v1.zip",
+      finalURLString: "https://cdn.onekey.so/ota/v1.zip",
+      strongETag: "\"e1\"",
       destFilePath: destPath, nonce: RangeColdResumeManifest.generateNonce()
     )!
     let tmp = dir.appendingPathComponent("tmp-adopt")
@@ -1345,12 +1400,16 @@ final class RangeDownloadLogicTests: XCTestCase {
     let manifestPath = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
     let id1 = RangeColdResumeManifest.identityDigest(
       channel: "bundle", taskId: "t1", destFilePath: destPath,
-      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      urlString: "https://cdn.onekey.so/ota/v1.zip",
+      finalURLString: "https://cdn.onekey.so/ota/v1.zip",
+      strongETag: "\"e1\"",
       total: 1000, segmentCount: 2
     )!
     let id2 = RangeColdResumeManifest.identityDigest(
       channel: "bundle", taskId: "t1", destFilePath: destPath,
-      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e2\"",
+      urlString: "https://cdn.onekey.so/ota/v1.zip",
+      finalURLString: "https://cdn.onekey.so/ota/v1.zip",
+      strongETag: "\"e2\"",
       total: 1000, segmentCount: 2
     )!
 
@@ -1437,7 +1496,9 @@ final class RangeDownloadLogicTests: XCTestCase {
     let desc = RangeColdTaskDescriptor(
       channel: "bundle", taskId: "t1", segIndex: 0,
       start: 0, end: 15, total: 32,
-      urlString: "https://cdn.onekey.so/ota/v1.zip", strongETag: "\"e1\"",
+      urlString: "https://cdn.onekey.so/ota/v1.zip",
+      finalURLString: "https://cdn.onekey.so/ota/v1.zip",
+      strongETag: "\"e1\"",
       destFilePath: destPath, nonce: RangeColdResumeManifest.generateNonce()
     )!
 
@@ -1476,6 +1537,339 @@ final class RangeDownloadLogicTests: XCTestCase {
     XCTAssertEqual(adoptFM.moveAttempts, 0)
     XCTAssertTrue(FileManager.default.fileExists(atPath: stagedFileURL.path))
     XCTAssertFalse(FileManager.default.fileExists(atPath: segDestPath))
+  }
+
+  func testCanonicalArtifactNamingInspectionAndSafeRemoval() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-canonical-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let destPath = dir.appendingPathComponent("bundle.zip").path
+
+    // Canonical nonnegative indices accepted; zero-padded & unrelated rejected.
+    XCTAssertEqual(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg0", forDestFilePath: destPath), 0)
+    XCTAssertEqual(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg9", forDestFilePath: destPath), 9)
+    XCTAssertEqual(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg12", forDestFilePath: destPath), 12)
+    XCTAssertNil(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg0009", forDestFilePath: destPath))
+    XCTAssertNil(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg00", forDestFilePath: destPath))
+    XCTAssertNil(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg01", forDestFilePath: destPath))
+    XCTAssertNil(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg-1", forDestFilePath: destPath))
+    XCTAssertNil(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg+1", forDestFilePath: destPath))
+    XCTAssertNil(RangeDownloadLogic.canonicalSegmentIndex(fileName: "bundle.zip.seg", forDestFilePath: destPath))
+    XCTAssertNil(RangeDownloadLogic.canonicalSegmentIndex(fileName: "other.zip.seg0", forDestFilePath: destPath))
+
+    // Regular file removed; directory and symlink NEVER deleted and fail safely.
+    let regPath = "\(destPath).seg0"
+    try Data("abc".utf8).write(to: URL(fileURLWithPath: regPath))
+    XCTAssertEqual(try RangeDownloadLogic.inspectArtifactPath(regPath), .regularFile(size: 3))
+    try RangeDownloadLogic.removeCanonicalRegularFileIfPresent(atPath: regPath, failOnNonRegular: true)
+    XCTAssertEqual(try RangeDownloadLogic.inspectArtifactPath(regPath), .absent)
+
+    let dirPath = "\(destPath).seg1"
+    try FileManager.default.createDirectory(atPath: dirPath, withIntermediateDirectories: true)
+    let nestedFile = URL(fileURLWithPath: dirPath).appendingPathComponent("keep.txt")
+    try Data("preserve".utf8).write(to: nestedFile)
+    XCTAssertThrowsError(
+      try RangeDownloadLogic.removeCanonicalRegularFileIfPresent(atPath: dirPath, failOnNonRegular: true)
+    ) { error in
+      XCTAssertTrue(error is RangeDownloadLogic.ArtifactCollisionError)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: nestedFile.path))
+    // Best-effort cleanup mode also preserves directories.
+    try RangeDownloadLogic.removeCanonicalRegularFileIfPresent(atPath: dirPath, failOnNonRegular: false)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: nestedFile.path))
+
+    let targetFile = dir.appendingPathComponent("target.bin")
+    try Data("real".utf8).write(to: targetFile)
+    let symPath = "\(destPath).seg2"
+    try FileManager.default.createSymbolicLink(atPath: symPath, withDestinationPath: targetFile.path)
+    XCTAssertThrowsError(
+      try RangeDownloadLogic.removeCanonicalRegularFileIfPresent(atPath: symPath, failOnNonRegular: true)
+    ) { error in
+      XCTAssertTrue(error is RangeDownloadLogic.ArtifactCollisionError)
+    }
+    XCTAssertNotNil(try? FileManager.default.attributesOfItem(atPath: symPath))
+    try RangeDownloadLogic.removeCanonicalRegularFileIfPresent(atPath: symPath, failOnNonRegular: false)
+    XCTAssertNotNil(try? FileManager.default.attributesOfItem(atPath: symPath))
+
+    // Manifest directory collision fails safely without deleting directory.
+    let manifestDir = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
+    try FileManager.default.createDirectory(atPath: manifestDir, withIntermediateDirectories: true)
+    let id = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/a.zip", finalURLString: "https://cdn.onekey.so/a.zip",
+      strongETag: "\"e1\"", total: 100, segmentCount: 2
+    )!
+    XCTAssertThrowsError(
+      try RangeColdResumeManifest.prepareRunNonce(destFilePath: destPath, expectedIdentity: id)
+    ) { error in
+      XCTAssertTrue(error is RangeDownloadLogic.ArtifactCollisionError)
+    }
+    XCTAssertNotNil(try? FileManager.default.attributesOfItem(atPath: manifestDir))
+  }
+
+  func testExpiredStageResidueWithRemoveFailureCountedForQuotaAndNeverAdopted() throws {
+    final class RemoveFailMoveSucceedFM: FileManager {
+      var failRemovePath: String?
+      var removeAttempts = 0
+      var moveAttempts = 0
+
+      private func norm(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+      }
+
+      override func removeItem(at URL: URL) throws {
+        if let target = failRemovePath, norm(URL) == target {
+          removeAttempts += 1
+          throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        }
+        try super.removeItem(at: URL)
+      }
+
+      override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        moveAttempts += 1
+        try super.moveItem(at: srcURL, to: dstURL)
+      }
+    }
+
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-expired-residue-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = dir.appendingPathComponent("stage", isDirectory: true)
+    let destDir = dir.appendingPathComponent("dest", isDirectory: true)
+    try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let nonce = RangeColdResumeManifest.generateNonce()
+    let d0 = RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "t1", segIndex: 0, start: 0, end: 49, total: 100,
+      urlString: "https://cdn.onekey.so/a.zip", finalURLString: "https://cdn.onekey.so/a.zip",
+      strongETag: "\"e1\"", destFilePath: destDir.appendingPathComponent("a.zip").path, nonce: nonce
+    )!
+    let d1 = RangeColdTaskDescriptor(
+      channel: "bundle", taskId: "t1", segIndex: 1, start: 50, end: 99, total: 100,
+      urlString: "https://cdn.onekey.so/a.zip", finalURLString: "https://cdn.onekey.so/a.zip",
+      strongETag: "\"e1\"", destFilePath: destDir.appendingPathComponent("a.zip").path, nonce: nonce
+    )!
+
+    let fm = RemoveFailMoveSucceedFM()
+    let cache = RangeColdStageCache(
+      rootURL: stageRoot,
+      config: .init(maxSegmentBytes: 60, maxTotalBytes: 60, maxFileCount: 1, ttlSeconds: 60),
+      fileManager: fm
+    )
+
+    let baseTime = Date(timeIntervalSince1970: 1_700_000_000)
+    let tmp0 = dir.appendingPathComponent("tmp0")
+    try Data(repeating: 0xAA, count: 50).write(to: tmp0)
+    XCTAssertTrue(cache.stage(tempFileURL: tmp0, descriptor: d0, now: baseTime))
+
+    let staged0 = stageRoot.appendingPathComponent(d0.stageFileName)
+    fm.failRemovePath = staged0.resolvingSymlinksInPath().standardizedFileURL.path
+
+    // Advance to EXACT TTL boundary (60s == ttlSeconds): removeItem fails, so residue
+    // stays counted toward cap (blocks staging d1), AND adopt() MUST reject it with 0 moves!
+    let exactBoundaryTime = baseTime.addingTimeInterval(60)
+    let tmp1 = dir.appendingPathComponent("tmp1")
+    try Data(repeating: 0xBB, count: 50).write(to: tmp1)
+    XCTAssertFalse(cache.stage(tempFileURL: tmp1, descriptor: d1, now: exactBoundaryTime))
+    XCTAssertGreaterThan(fm.removeAttempts, 0)
+
+    let seg0Dest = destDir.appendingPathComponent("a.zip.seg0").path
+    fm.moveAttempts = 0
+    XCTAssertFalse(try cache.adopt(descriptor: d0, toDestinationPath: seg0Dest, now: exactBoundaryTime))
+    XCTAssertEqual(fm.moveAttempts, 0)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: seg0Dest))
+
+    // Also verify strictly past TTL behaves identically.
+    let expiredTime = baseTime.addingTimeInterval(120)
+    XCTAssertFalse(cache.stage(tempFileURL: tmp1, descriptor: d1, now: expiredTime))
+    XCTAssertFalse(try cache.adopt(descriptor: d0, toDestinationPath: seg0Dest, now: expiredTime))
+    XCTAssertEqual(fm.moveAttempts, 0)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: seg0Dest))
+  }
+
+  func testStrictContentRangeParserRejectsCombinedMalformedAndAcceptsValidAnd416() {
+    // Valid standard 206 ranges
+    XCTAssertEqual(RangeDownloadLogic.parseContentRange("bytes 0-9/100"), .range(start: 0, end: 9, total: 100))
+    XCTAssertEqual(RangeDownloadLogic.parseContentRange("BYTES 0-0/1"), .range(start: 0, end: 0, total: 1))
+    XCTAssertEqual(RangeDownloadLogic.parseContentRange("  bytes 5-9/*  "), .range(start: 5, end: 9, total: nil))
+    let complete = RangeDownloadLogic.parseCompleteByteContentRange("bytes 10-19/20")
+    XCTAssertEqual(complete?.start, 10)
+    XCTAssertEqual(complete?.end, 19)
+    XCTAssertEqual(complete?.total, 20)
+    XCTAssertNil(RangeDownloadLogic.parseCompleteByteContentRange("bytes 5-9/*"))
+
+    // Valid 416 unsatisfied range
+    XCTAssertEqual(RangeDownloadLogic.parseContentRange("bytes */1234"), .unsatisfied(total: 1234))
+    XCTAssertEqual(RangeDownloadLogic.parseContentRange("bytes */0"), .unsatisfied(total: 0))
+    XCTAssertEqual(RangeDownloadLogic.parseContentRangeTotal("bytes */1234"), 1234)
+    XCTAssertNil(RangeDownloadLogic.parseContentRangeBounds("bytes */1234"))
+    XCTAssertNil(RangeDownloadLogic.parseCompleteByteContentRange("bytes */1234"))
+
+    // Malformed combined headers, invalid units, extra slashes, overflow, out-of-range
+    let malformed = [
+      "bytes 0-9/100, bytes 10-19/100",
+      "bytes 0-9/999, foo/100",
+      "items 0-9/100",
+      "bytes 0-9/100/200",
+      "bytes 10-5/100",
+      "bytes 0-100/100",
+      "bytes -1-5/100",
+      "bytes +0-5/100",
+      "bytes 0-0/0",
+      "bytes 0-0/99999999999999999999999",
+      "bytes */*",
+      "bytes */-5",
+      "bytes  0-9/100",
+      "bytes 0-9 / 100",
+    ]
+    for header in malformed {
+      XCTAssertNil(RangeDownloadLogic.parseContentRange(header), "should reject: \(header)")
+      XCTAssertNil(RangeDownloadLogic.parseCompleteByteContentRange(header), "should reject complete: \(header)")
+      XCTAssertNil(RangeDownloadLogic.parseContentRangeTotal(header), "should reject total: \(header)")
+      XCTAssertNil(RangeDownloadLogic.parseContentRangeBounds(header), "should reject bounds: \(header)")
+    }
+  }
+
+  func testManifestV1UpgradeAndFinalURLIdentitySeparation() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-v1-upgrade-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let destPath = dir.appendingPathComponent("bundle.zip").path
+    let manifestPath = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
+
+    // Same original URL + same ETag + same total, different final redirect URL -> distinct identities.
+    let idA = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/latest.zip",
+      finalURLString: "https://edge-a.onekey.so/v1.zip",
+      strongETag: "\"same-etag\"", total: 1000, segmentCount: 2
+    )!
+    let idB = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/latest.zip",
+      finalURLString: "https://edge-b.onekey.so/v2.zip",
+      strongETag: "\"same-etag\"", total: 1000, segmentCount: 2
+    )!
+    XCTAssertNotEqual(idA, idB)
+
+    // Non-HTTPS final URL is rejected.
+    XCTAssertNil(RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/latest.zip",
+      finalURLString: "http://edge-a.onekey.so/v1.zip",
+      strongETag: "\"same-etag\"", total: 1000, segmentCount: 2
+    ))
+
+    // Seed an old version-1 manifest on disk (even with matching identityDigest) -> must invalidate & replace with v2!
+    let oldNonce = RangeColdResumeManifest.generateNonce()
+    let v1JSON = "{\"version\":1,\"identityDigest\":\"\(idA)\",\"nonce\":\"\(oldNonce)\"}"
+    try Data(v1JSON.utf8).write(to: URL(fileURLWithPath: manifestPath))
+
+    var cleaned = false
+    let prepared = try RangeColdResumeManifest.prepareRunNonce(
+      destFilePath: destPath,
+      expectedIdentity: idA,
+      beforePublish: { cleaned = true }
+    )
+    XCTAssertNotNil(prepared)
+    XCTAssertFalse(prepared!.reused)
+    XCTAssertNotEqual(prepared!.nonce, oldNonce)
+    XCTAssertTrue(cleaned)
+    let rawManifest = try String(contentsOfFile: manifestPath, encoding: .utf8)
+    XCTAssertTrue(rawManifest.contains("\"version\":2"))
+    XCTAssertFalse(rawManifest.contains("edge-a.onekey.so"))
+    XCTAssertFalse(rawManifest.contains("cdn.onekey.so"))
+  }
+
+  func testProtectedDataAccessErrorClassifier() {
+    XCTAssertTrue(RangeDownloadLogic.isProtectedDataAccessError(NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))))
+    XCTAssertTrue(RangeDownloadLogic.isProtectedDataAccessError(NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))))
+    XCTAssertTrue(RangeDownloadLogic.isProtectedDataAccessError(NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)))
+    XCTAssertTrue(RangeDownloadLogic.isProtectedDataAccessError(NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)))
+    let wrapped = NSError(
+      domain: NSCocoaErrorDomain,
+      code: NSFileReadUnknownError,
+      userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))]
+    )
+    XCTAssertTrue(RangeDownloadLogic.isProtectedDataAccessError(wrapped))
+    XCTAssertFalse(RangeDownloadLogic.isProtectedDataAccessError(NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))))
+    XCTAssertFalse(RangeDownloadLogic.isProtectedDataAccessError(URLError(.networkConnectionLost)))
+  }
+
+  func testLockedManifestReadPreservesManifestAndSkipsBeforePublish() throws {
+    final class StaticProtectedDataAdapter: RangeProtectedDataAdapter {
+      var isProtectedDataAvailable: Bool
+      init(available: Bool) { self.isProtectedDataAvailable = available }
+      func observeProtectedDataDidBecomeAvailable(
+        _ handler: @escaping @Sendable () -> Void
+      ) -> @Sendable () -> Void { {} }
+    }
+
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("rdlogic-locked-manifest-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let destPath = dir.appendingPathComponent("bundle.zip").path
+    let manifestPath = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
+    defer {
+      try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestPath)
+      try? FileManager.default.removeItem(at: dir)
+    }
+
+    let identity = RangeColdResumeManifest.identityDigest(
+      channel: "bundle", taskId: "t1", destFilePath: destPath,
+      urlString: "https://cdn.onekey.so/a.zip", finalURLString: "https://cdn.onekey.so/a.zip",
+      strongETag: "\"e1\"", total: 100, segmentCount: 2
+    )!
+    let seeded = try RangeColdResumeManifest.prepareRunNonce(
+      destFilePath: destPath, expectedIdentity: identity
+    )
+    XCTAssertNotNil(seeded)
+
+    // Simulate locked device: manifest exists as Class B/A regular file, but read returns EACCES.
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: manifestPath)
+    let lockedAdapter = StaticProtectedDataAdapter(available: false)
+    var beforePublishCalls = 0
+    XCTAssertThrowsError(
+      try RangeColdResumeManifest.prepareRunNonce(
+        destFilePath: destPath,
+        expectedIdentity: identity,
+        protectedDataAdapter: lockedAdapter,
+        beforePublish: { beforePublishCalls += 1 }
+      )
+    ) { error in
+      XCTAssertTrue(error is RangeDownloadLogic.ProtectedDataUnavailableError)
+    }
+    XCTAssertEqual(beforePublishCalls, 0)
+    XCTAssertNotNil(try? FileManager.default.attributesOfItem(atPath: manifestPath))
+
+    // Once unlocked, reading succeeds and reuses the preserved nonce without running beforePublish.
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestPath)
+    lockedAdapter.isProtectedDataAvailable = true
+    let resumed = try RangeColdResumeManifest.prepareRunNonce(
+      destFilePath: destPath,
+      expectedIdentity: identity,
+      protectedDataAdapter: lockedAdapter,
+      beforePublish: { beforePublishCalls += 1 }
+    )
+    XCTAssertEqual(resumed?.nonce, seeded?.nonce)
+    XCTAssertEqual(resumed?.reused, true)
+    XCTAssertEqual(beforePublishCalls, 0)
+
+    // When unlocked (isProtectedDataAvailable == true), an unreadable manifest is NOT treated as locked.
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: manifestPath)
+    let replaced = try RangeColdResumeManifest.prepareRunNonce(
+      destFilePath: destPath,
+      expectedIdentity: identity,
+      protectedDataAdapter: lockedAdapter,
+      beforePublish: { beforePublishCalls += 1 }
+    )
+    XCTAssertNotNil(replaced)
+    XCTAssertEqual(replaced?.reused, false)
+    XCTAssertEqual(beforePublishCalls, 1)
   }
 }
 
