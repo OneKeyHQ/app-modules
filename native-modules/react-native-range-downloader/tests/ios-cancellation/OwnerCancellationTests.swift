@@ -748,4 +748,169 @@ extension RangeDownloader {
     precondition(FileManager.default.fileExists(atPath: manifestPath))
     _ = downloader.clearRun(key: key, state: cleanState)
   }
+
+  static func auditBoundNonceCancelsLegacyV1TasksAndPreservesUnboundV1() async throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("legacy-v1-reconcile-audit-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = root.appendingPathComponent("stage", isDirectory: true)
+    let destDir = root.appendingPathComponent("dest", isDirectory: true)
+    try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let downloader = RangeDownloader(coldStageCache: RangeColdStageCache(rootURL: stageRoot))
+    let url = URL(string: "https://audit.invalid/new")!
+    let destPath = destDir.appendingPathComponent("bundle.zip").path
+    let taskId = "legacy-v1-reconcile"
+    let key = runKey(channel: .bundle, taskId: taskId)
+
+    func makeHeldSession() -> URLSession {
+      let config = URLSessionConfiguration.ephemeral
+      config.protocolClasses = [AuditHeldSegmentProtocol.self]
+      let session = URLSession(configuration: config, delegate: downloader, delegateQueue: nil)
+      downloader.sessions[sessionIdentifier(for: .bundle)] = session
+      return session
+    }
+
+    func fetchAllTasks(in session: URLSession) async -> [URLSessionTask] {
+      await withCheckedContinuation { cont in
+        session.getAllTasks { tasks in cont.resume(returning: tasks) }
+      }
+    }
+
+    // 1 & 2. Both unbounded (maxTotalBytes == nil) and bounded (maxTotalBytes != nil)
+    // strong-ETag runs with a bound coldRunNonce MUST cancel any matching legacy v1
+    // task (even with identical taskId, URL, and Range), without claiming ownership
+    // or marking liveIndexes, enqueue a fresh v2 task, preserve unrelated taskIds,
+    // and reject any racing didFinishDownloadingTo from the canceled legacy task.
+    for maxTotalBytes: Int64? in [nil, 1024] {
+      let session = makeHeldSession()
+      defer { session.invalidateAndCancel() }
+
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil, maxTotalBytes: maxTotalBytes
+      )
+      state.totalSize = 100
+      state.etag = "\"etag-new\""
+      state.hasValidator = true
+      state.url = url
+      state.ranges = [(0, 99)]
+      let boundNonce = RangeColdResumeManifest.generateNonce()
+      state.coldRunNonce = boundNonce
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+      let waiter = Task<Void, Never> {
+        _ = try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+          downloader.lock.withLockValue { state.continuation = cont }
+        }
+      }
+      for _ in 0..<100 {
+        if downloader.lock.withLockValue({ state.continuation != nil }) { break }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+      defer {
+        let pending = downloader.lock.withLockValue { () -> CheckedContinuation<Void, Error>? in
+          let c = state.continuation
+          state.continuation = nil
+          return c
+        }
+        pending?.resume(returning: ())
+        waiter.cancel()
+      }
+
+      var legacyReq = URLRequest(url: url)
+      legacyReq.setValue("bytes=0-99", forHTTPHeaderField: "Range")
+      legacyReq.setValue("\"etag-old\"", forHTTPHeaderField: "If-Range")
+      let legacyTask = session.downloadTask(with: legacyReq)
+      legacyTask.taskDescription = "bundle|\(taskId)|0"
+      legacyTask.resume()
+
+      var unrelatedReq = URLRequest(url: url)
+      unrelatedReq.setValue("bytes=0-99", forHTTPHeaderField: "Range")
+      let unrelatedTask = session.downloadTask(with: unrelatedReq)
+      unrelatedTask.taskDescription = "bundle|unrelated-task|0"
+      unrelatedTask.resume()
+
+      downloader.reconcileAndStartTasks(state: state, url: url, ranges: state.ranges)
+      for _ in 0..<200 {
+        let owned = downloader.lock.withLockValue { state.ownedTaskIdentifiers }
+        if !owned.isEmpty && legacyTask.state != .running {
+          break
+        }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+
+      let owned = downloader.lock.withLockValue { state.ownedTaskIdentifiers }
+      precondition(legacyTask.state != .running, "legacy v1 task must be cancelled when coldRunNonce is bound")
+      precondition(!owned.contains(legacyTask.taskIdentifier), "canceled legacy v1 task must not be owned")
+      precondition(!owned.contains(unrelatedTask.taskIdentifier), "unrelated task must not be owned")
+      precondition(unrelatedTask.state == .running, "unrelated task must remain running")
+      precondition(owned.count == 1, "exactly one fresh v2 task must be enqueued and owned")
+
+      let allTasks = await fetchAllTasks(in: session)
+      let freshTask = allTasks.first { owned.contains($0.taskIdentifier) }
+      precondition(freshTask != nil, "fresh v2 task must exist in session")
+      let freshDesc = freshTask?.taskDescription ?? ""
+      precondition(freshDesc.hasPrefix("okrd2|"), "fresh task must use v2 taskDescription")
+      precondition(freshDesc.hasSuffix("|\(boundNonce)"), "fresh v2 task must carry current bound coldRunNonce")
+      precondition(freshTask?.originalRequest?.value(forHTTPHeaderField: "If-Range") == "\"etag-new\"")
+
+      // Simulate a racing didFinishDownloadingTo for the canceled legacy v1 task:
+      // neither direct .seg0 nor cold stage cache may adopt/copy its stale bytes.
+      let staleTemp = root.appendingPathComponent("stale-v1-\(UUID().uuidString).tmp")
+      try Data(repeating: 0xAA, count: 100).write(to: staleTemp)
+      downloader.urlSession(session, downloadTask: legacyTask, didFinishDownloadingTo: staleTemp)
+      precondition(!FileManager.default.fileExists(atPath: state.segPath(0)),
+                   "racing canceled legacy v1 callback must not write direct segment")
+      let stagedEntries = (try? FileManager.default.contentsOfDirectory(atPath: stageRoot.path)) ?? []
+      precondition(stagedEntries.isEmpty,
+                   "racing canceled legacy v1 callback must not stage bytes")
+
+      _ = downloader.clearRun(key: key, state: state)
+    }
+
+    // 3. Existing unbound v1 behavior (coldRunNonce == nil, both unbounded and bounded):
+    //    matching legacy v1 task is adopted and no duplicate task is enqueued.
+    for maxTotalBytes: Int64? in [nil, 1024] {
+      let session = makeHeldSession()
+      defer { session.invalidateAndCancel() }
+
+      let unboundState = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 1, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: 1, deadline: nil, maxTotalBytes: maxTotalBytes
+      )
+      unboundState.totalSize = 100
+      unboundState.etag = nil
+      unboundState.hasValidator = false
+      unboundState.url = url
+      unboundState.ranges = [(0, 99)]
+      unboundState.coldRunNonce = nil
+      downloader.lock.withLockValue { downloader.runs[key] = unboundState }
+
+      var legacyReq = URLRequest(url: url)
+      legacyReq.setValue("bytes=0-99", forHTTPHeaderField: "Range")
+      let legacyTask = session.downloadTask(with: legacyReq)
+      legacyTask.taskDescription = "bundle|\(taskId)|0"
+      legacyTask.resume()
+
+      downloader.reconcileAndStartTasks(state: unboundState, url: url, ranges: unboundState.ranges)
+      for _ in 0..<200 {
+        let owned = downloader.lock.withLockValue { unboundState.ownedTaskIdentifiers }
+        if !owned.isEmpty { break }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+
+      let owned = downloader.lock.withLockValue { unboundState.ownedTaskIdentifiers }
+      precondition(owned == [legacyTask.taskIdentifier],
+                   "unbound legacy run must still adopt matching v1 task")
+      precondition(legacyTask.state == .running,
+                   "adopted legacy v1 task must remain running")
+      let allTasks = await fetchAllTasks(in: session)
+      precondition(allTasks.count == 1,
+                   "unbound legacy run must not enqueue a duplicate task")
+
+      _ = downloader.clearRun(key: key, state: unboundState)
+    }
+  }
 }

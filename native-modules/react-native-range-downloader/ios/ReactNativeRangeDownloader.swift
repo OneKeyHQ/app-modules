@@ -1285,9 +1285,9 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
         )
         if belongsToThisRun {
           let idx = decoded.segIndex
+          let runNonce = self.lock.withLockValue { state.coldRunNonce }
           if case let .coldV2(descriptor) = decoded {
             let expectedETag = RangeDownloadLogic.normalizedStrongETag(state.etag)
-            let runNonce = self.lock.withLockValue { state.coldRunNonce }
             let reqIfRange = RangeDownloadLogic.normalizedStrongETag(
               t.originalRequest?.value(forHTTPHeaderField: "If-Range")
             )
@@ -1310,6 +1310,13 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
               if self.isActive(state) { t.cancel() }
               continue
             }
+          } else if runNonce != nil {
+            // Current run is bound to a strong-ETag v2 coldRunNonce: a restored
+            // legacy v1 task cannot prove it belongs to the current ETag/run and
+            // may carry stale bytes. Cancel it regardless of maxTotalBytes without
+            // claiming ownership or marking liveIndexes so a fresh v2 task starts.
+            if self.isActive(state) { t.cancel() }
+            continue
           } else if state.maxTotalBytes != nil {
             guard ranges.indices.contains(idx), !liveIndexes.contains(idx),
                   !FileManager.default.fileExists(atPath: state.segPath(idx)),

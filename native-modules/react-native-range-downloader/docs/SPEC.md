@@ -192,6 +192,11 @@ SDK typechecking. Real `nsurlsessiond` cold relaunch and physical-device BFU
     `If-Range` match the exact fresh probe, and the v2 descriptor matches the
     run's URL, strong ETag, total, destination, and `nonce` (even when
     `maxTotalBytes` is `nil`); mismatched or duplicate v2 tasks are cancelled.
+    When the current run has a bound `coldRunNonce`, every matching legacy v1
+    task for the same `(channel, taskId)` is cancelled regardless of
+    `maxTotalBytes` without claiming ownership or marking the segment live, so
+    a fresh v2 request is enqueued; unbound legacy runs (`coldRunNonce == nil`)
+    preserve existing v1 adoption behavior.
 
 ### Protected data and BFU (Before First Unlock)
 

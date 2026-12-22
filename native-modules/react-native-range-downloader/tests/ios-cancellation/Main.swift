@@ -30,6 +30,7 @@ enum RunOwnerCancellationTests {
     try await RangeDownloader.auditObjCBridgeAndBackgroundCompletionLifecycle()
     try await RangeDownloader.auditColdRecoveryStageAdoptAndCancelIsolation()
     try await RangeDownloader.auditDirectSegmentResumeMismatchAndCleanupFailure()
+    try await RangeDownloader.auditBoundNonceCancelsLegacyV1TasksAndPreservesUnboundV1()
     print("PASS 60 production RangeDownloader owner/cancellation checks + ObjC bridge & cold recovery checks")
   }
 }
