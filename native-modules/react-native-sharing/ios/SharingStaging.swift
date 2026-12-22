@@ -104,7 +104,7 @@ internal struct SharingStaging {
     try manager.createDirectory(at: root, withIntermediateDirectories: true)
     let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try manager.createDirectory(at: directory, withIntermediateDirectories: false)
-    let staged = directory.appendingPathComponent(Self.stagedName(source: file, mimeType: mimeType, uti: uti))
+    let staged = directory.appendingPathComponent(Self.stagedName(source: source, mimeType: mimeType, uti: uti))
     do {
       // Preserve the original file's data protection rather than using the cache directory's default.
       let attributes = try manager.attributesOfItem(atPath: file.path)

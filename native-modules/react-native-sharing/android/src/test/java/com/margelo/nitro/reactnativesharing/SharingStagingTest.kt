@@ -43,6 +43,22 @@ class SharingStagingTest {
     }
   }
 
+  @Test fun inRootSymlinkPreservesCallerBasenameAndCopiesTarget() {
+    val sourceRoot = temp.newFolder("files")
+    val target = File(sourceRoot, "blob-123").apply { writeText("synthetic") }
+    val link = File(sourceRoot, "backup.zip")
+    Files.createSymbolicLink(link.toPath(), target.toPath())
+    val store = SharingStaging(File(temp.newFolder("cache").canonicalFile, SharingStaging.DIRECTORY))
+
+    val staged = store.stage(link, listOf(sourceRoot))
+
+    assertEquals("backup.zip", staged.name)
+    assertEquals("synthetic", staged.readText())
+    assertFalse(Files.isSymbolicLink(staged.toPath()))
+    assertTrue(Files.isSymbolicLink(link.toPath()))
+    assertEquals("synthetic", target.readText())
+  }
+
   @Test fun cleanupSkipsUnknownNamesAndSymlinkDirectories() {
     val root = temp.newFolder("cache").canonicalFile
     val outside = File(temp.newFolder("other"), "keep.txt").apply { writeText("keep") }

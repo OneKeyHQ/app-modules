@@ -88,6 +88,29 @@ final class SharingStagingTests: XCTestCase {
     XCTAssertFalse(manager.fileExists(atPath: first.path))
   }
 
+  func testInRootSymlinkPreservesCallerBasenameAndCopiesTarget() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    defer { try? manager.removeItem(at: folder) }
+    let sourceRoot = folder.appendingPathComponent("source")
+    try manager.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+    let target = sourceRoot.appendingPathComponent("blob-123")
+    try Data("synthetic".utf8).write(to: target)
+    let link = sourceRoot.appendingPathComponent("backup.zip")
+    try manager.createSymbolicLink(at: link, withDestinationURL: target)
+    let store = SharingStaging(root: folder.appendingPathComponent("cache"))
+
+    let staged = try store.stage(source: link, allowedRoots: [sourceRoot], mimeType: nil, uti: nil)
+    XCTAssertEqual(staged.lastPathComponent, "backup.zip")
+    XCTAssertEqual(try String(contentsOf: staged, encoding: .utf8), "synthetic")
+    XCTAssertEqual(try staged.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink, false)
+
+    let typed = try store.stage(source: link, allowedRoots: [sourceRoot], mimeType: "application/zip", uti: "public.comma-separated-values-text")
+    XCTAssertEqual(typed.lastPathComponent, "backup.zip.csv")
+    XCTAssertEqual(try link.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink, true)
+    XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "synthetic")
+  }
+
   func testRejectsOutsideFileAndSymlinkEscape() throws {
     let manager = FileManager.default
     let folder = manager.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)

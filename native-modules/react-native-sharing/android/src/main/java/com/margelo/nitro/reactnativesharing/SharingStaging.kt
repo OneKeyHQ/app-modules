@@ -50,7 +50,7 @@ internal class SharingStaging(private val root: File, private val now: () -> Lon
     }
     val directory = File(root, UUID.randomUUID().toString())
     if (!directory.mkdir()) throw IllegalStateException("Unable to stage share file")
-    val staged = File(directory, file.name)
+    val staged = File(directory, source.name)
     try {
       file.copyTo(staged)
       if (!directory.setLastModified(now())) {
