@@ -48,7 +48,10 @@ text, precision, validation and paste policy. The view knows no asset or currenc
   without selecting again. Exiting keypad mode clears the request.
   The caller initializes its own matching selection before native events.
 - On iOS, a single tap in an interactive keypad places the caret at the nearest
-  insertion point. Long press and range selection stay under UIKit control.
+  insertion point in the visible text, including when the text scrolls horizontally.
+  While editing, a tap changes the live caret directly to that point without
+  reporting a provisional word boundary or scheduling a second selection change.
+  Double tap, long press and range selection stay under UIKit control.
   `onKeypadSelection(value, start, end)` reports native selection changes.
   `onKeypadInput(text, paste)` reports external edits for acceptance by the
   caller. Empty text denotes deletion. A paste can be one digit. A rejected key
@@ -126,6 +129,11 @@ in an iOS XCTest target with AutoSizeInput and Reduce Motion off to check
 glyph origins, scaled text, selection, interruption, detach and input views.
 On the simulator, tap inside `0.5029` after the second zero. Inserting `8`
 must give `0.50829`. Backspace must restore the original text and caret.
+While focused, tap several positions in a long fitting number and verify that
+each tap reports only its intended insertion point. With a fixed-width overflowing
+number, tap the visible right edge when scrolled to the end and append a digit.
+Test the visible start, middle and right edge from different scroll positions.
+Verify that native double tap and long press can still select text.
 
 Run the Android `KeypadEditTest` with Robolectric to check Cut with the
 selection toolbar open, reversed ranges, forward deletion, accessibility
