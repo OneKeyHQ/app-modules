@@ -317,13 +317,28 @@ SDK typechecking. Real `nsurlsessiond` cold relaunch and physical-device BFU
     deadline returns `.fallbackTransient` (`.transientNetwork`) with
     `ProtectedDataUnavailableError(timedOut: true)` while preserving valid
     `.segN` segments and `.cold-resume` for retry after unlock.
+- Stall watchdog lifecycle across protected-data deferral:
+  - `runDownloadLifecycle` MUST NOT start the bytes-stalled watchdog before
+    `validateSavedSegments` (including any protected-data manifest deferral)
+    completes.
+  - When missing segments remain after validation, the watchdog MUST start at
+    most once per run, immediately after confirming run ownership and
+    non-cancellation, setting the network continuation, and resetting
+    `lastProgressAt` at network phase start so protected-data lock delay is
+    never charged toward the stall window.
+  - Runs whose segments are already present on disk (assembly-only path) and
+    runs cancelled while awaiting unlock MUST NOT start a stall watchdog or
+    restart network tasks after unlock. Once the network continuation settles
+    or cancellation takes ownership, any pending watchdog tick stops without
+    rescheduling or affecting a replacement run.
 - Verification gap: iOS Simulator does not enforce hardware Data Protection /
   BFU keybag locks. Deterministic unit tests verify pre-move/post-move
   protection upgrades, Class A preservation, Class D / unknown-class rejection,
   hard-cap enforcement on enumeration/deletion failure, manifest/nonce
-  invalidation, and injected protected-data lock/unlock/cancel/deadline
-  assembly retries; physical-device BFU testing after reboot remains required
-  for hardware keybag runtime acceptance.
+  invalidation, injected protected-data lock/unlock/cancel/deadline assembly
+  retries, and post-unlock missing-segment stall watchdog recovery / cancel
+  isolation; physical-device BFU testing after reboot remains required for
+  hardware keybag runtime acceptance.
 
 ## Node entry point
 

@@ -18,6 +18,47 @@ enum AuditEnumeration {
   static let done = DispatchSemaphore(value: 0)
 }
 
+/// No-op URLSessionDownloadDelegate used solely to materialize real
+/// URLSessionDownloadTask fixtures (request/redirect/response metadata) without
+/// racing background callbacks into `RangeDownloader` when a test explicitly
+/// drives `downloader.urlSession(_:downloadTask:didFinishDownloadingTo:)`.
+final class FixtureDownloadSessionDelegate: NSObject, URLSessionDownloadDelegate {
+  private let lock = NSLock()
+  private var waiters: [Int: [() -> Void]] = [:]
+  private var completed = Set<Int>()
+
+  func urlSession(
+    _ session: URLSession,
+    downloadTask: URLSessionDownloadTask,
+    didFinishDownloadingTo location: URL
+  ) {}
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    didCompleteWithError error: Error?
+  ) {
+    let callbacks: [() -> Void] = lock.withLockValue {
+      completed.insert(task.taskIdentifier)
+      return waiters.removeValue(forKey: task.taskIdentifier) ?? []
+    }
+    callbacks.forEach { $0() }
+  }
+
+  func waitUntilCompleted(_ task: URLSessionTask) async {
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      let alreadyDone: Bool = lock.withLockValue {
+        if completed.contains(task.taskIdentifier) {
+          return true
+        }
+        waiters[task.taskIdentifier, default: []].append { cont.resume() }
+        return false
+      }
+      if alreadyDone { cont.resume() }
+    }
+  }
+}
+
 extension RangeDownloader {
   static func auditCancelledOwnerCannotReachReplacement() async throws {
     let downloader = RangeDownloader()
@@ -364,7 +405,8 @@ extension RangeDownloader {
     let downloader = RangeDownloader(coldStageCache: stageCache)
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [ColdSegmentProtocol.self]
-    let session = URLSession(configuration: config, delegate: downloader, delegateQueue: nil)
+    let fixtureDelegate = FixtureDownloadSessionDelegate()
+    let session = URLSession(configuration: config, delegate: fixtureDelegate, delegateQueue: nil)
     downloader.sessions[sessionIdentifier(for: .bundle)] = session
     defer { session.invalidateAndCancel() }
 
@@ -406,10 +448,7 @@ extension RangeDownloader {
       let task = session.downloadTask(with: req)
       task.taskDescription = taskDesc
       task.resume()
-      for _ in 0..<200 {
-        if task.response != nil { break }
-        try await Task.sleep(nanoseconds: 1_000_000)
-      }
+      await fixtureDelegate.waitUntilCompleted(task)
       precondition(task.response != nil)
       return task
     }
@@ -1164,7 +1203,8 @@ extension RangeDownloader {
     let downloader = RangeDownloader(coldStageCache: stageCache)
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [RedirectProtocol.self]
-    let session = URLSession(configuration: config, delegate: downloader, delegateQueue: nil)
+    let fixtureDelegate = FixtureDownloadSessionDelegate()
+    let session = URLSession(configuration: config, delegate: fixtureDelegate, delegateQueue: nil)
     downloader.sessions[sessionIdentifier(for: .bundle)] = session
     defer { session.invalidateAndCancel() }
 
@@ -1189,10 +1229,8 @@ extension RangeDownloader {
     let coldMismatchTask = session.downloadTask(with: req)
     coldMismatchTask.taskDescription = boundDescA.encode()
     coldMismatchTask.resume()
-    for _ in 0..<200 {
-      if coldMismatchTask.response != nil { break }
-      try await Task.sleep(nanoseconds: 1_000_000)
-    }
+    await fixtureDelegate.waitUntilCompleted(coldMismatchTask)
+    precondition(coldMismatchTask.response != nil)
     let tmpCold = root.appendingPathComponent("cold-redirect.tmp")
     try Data(repeating: 0x66, count: 16).write(to: tmpCold)
     downloader.urlSession(session, downloadTask: coldMismatchTask, didFinishDownloadingTo: tmpCold)
@@ -1714,7 +1752,8 @@ extension RangeDownloader {
       let downloader = RangeDownloader(coldStageCache: RangeColdStageCache(rootURL: stageRoot))
       let config = URLSessionConfiguration.ephemeral
       config.protocolClasses = [LiveETagProtocol.self]
-      let session = URLSession(configuration: config, delegate: downloader, delegateQueue: nil)
+      let fixtureDelegate = FixtureDownloadSessionDelegate()
+      let session = URLSession(configuration: config, delegate: fixtureDelegate, delegateQueue: nil)
       downloader.sessions[sessionIdentifier(for: .bundle)] = session
       defer { session.invalidateAndCancel() }
 
@@ -1748,12 +1787,10 @@ extension RangeDownloader {
 
         let task = session.downloadTask(with: origURL)
         task.taskDescription = encodeTaskDescription(channel: .bundle, taskId: taskId, segIndex: 0)
-        // Fetch response before inserting into runs so delegate doesn't auto-stash prematurely.
+        // Materialize response/redirect metadata on the fixture delegate before manually
+        // driving production didFinishDownloadingTo.
         task.resume()
-        for _ in 0..<200 {
-          if task.response != nil { break }
-          try await Task.sleep(nanoseconds: 1_000_000)
-        }
+        await fixtureDelegate.waitUntilCompleted(task)
         precondition(task.response != nil)
 
         downloader.lock.withLockValue {
@@ -2257,6 +2294,518 @@ extension RangeDownloader {
       let survivingReplacement = try Data(contentsOf: URL(fileURLWithPath: largeSeg0))
       precondition(survivingReplacement == replacementMarker)
       _ = downloader.clearRun(key: largeKey, state: replacementState)
+    }
+  }
+
+  static func auditStallWatchdogDeferredUntilMissingSegmentNetworkPhase() async throws {
+    final class WatchdogProtectedAdapter: RangeProtectedDataAdapter, @unchecked Sendable {
+      private let lock = NSLock()
+      private var _available: Bool
+      private var _observeCount = 0
+      private var observers: [UUID: @Sendable () -> Void] = [:]
+
+      init(available: Bool) { self._available = available }
+
+      var isProtectedDataAvailable: Bool {
+        lock.withLockValue { _available }
+      }
+
+      var observeCount: Int {
+        lock.withLockValue { _observeCount }
+      }
+
+      func observeProtectedDataDidBecomeAvailable(
+        _ handler: @escaping @Sendable () -> Void
+      ) -> @Sendable () -> Void {
+        let id = UUID()
+        lock.withLockValue {
+          _observeCount += 1
+          observers[id] = handler
+        }
+        return { [weak self] in
+          self?.lock.withLockValue { _ = self?.observers.removeValue(forKey: id) }
+        }
+      }
+
+      func setAvailable(_ available: Bool) {
+        let handlers: [@Sendable () -> Void] = lock.withLockValue {
+          _available = available
+          guard available else { return [] }
+          let list = Array(observers.values)
+          observers.removeAll()
+          return list
+        }
+        handlers.forEach { $0() }
+      }
+    }
+
+    final class WatchdogSchedulerBox: @unchecked Sendable {
+      private let lock = NSLock()
+      private var _scheduleCount = 0
+      private var _recordedIntervals: [TimeInterval] = []
+      private var pendingWork: [() -> Void] = []
+      var onSchedule: ((Int, TimeInterval) -> Void)?
+
+      var scheduleCount: Int { lock.withLockValue { _scheduleCount } }
+      var recordedIntervals: [TimeInterval] { lock.withLockValue { _recordedIntervals } }
+      var pendingCount: Int { lock.withLockValue { pendingWork.count } }
+
+      func schedule(_ delay: TimeInterval, _ work: @escaping () -> Void) {
+        let (count, cb) = lock.withLockValue { () -> (Int, ((Int, TimeInterval) -> Void)?) in
+          _scheduleCount += 1
+          _recordedIntervals.append(delay)
+          pendingWork.append(work)
+          return (_scheduleCount, onSchedule)
+        }
+        cb?(count, delay)
+      }
+
+      @discardableResult
+      func firePendingTicks() -> Int {
+        let batch: [() -> Void] = lock.withLockValue {
+          let copy = pendingWork
+          pendingWork.removeAll()
+          return copy
+        }
+        for work in batch { work() }
+        return batch.count
+      }
+    }
+
+    final class StallRetryProtocol: URLProtocol {
+      private static let stateLock = NSLock()
+      private static var _requestCount = 0
+      private static var _cancelledStalledCount = 0
+      private static var _stallRequestCount = 1
+      private static var _payload = Data()
+      private static var _contentRange = "bytes 16-31/32"
+      private static var _etag = "\"v1\""
+
+      private let instanceLock = NSLock()
+      private var finishedNormally = false
+
+      static func reset(
+        stallRequestCount: Int,
+        payload: Data,
+        contentRange: String,
+        etag: String = "\"v1\""
+      ) {
+        stateLock.withLockValue {
+          _requestCount = 0
+          _cancelledStalledCount = 0
+          _stallRequestCount = stallRequestCount
+          _payload = payload
+          _contentRange = contentRange
+          _etag = etag
+        }
+      }
+
+      static var requestCount: Int { stateLock.withLockValue { _requestCount } }
+      static var cancelledStalledCount: Int { stateLock.withLockValue { _cancelledStalledCount } }
+
+      override class func canInit(with request: URLRequest) -> Bool { true }
+      override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+      override func startLoading() {
+        let (attempt, stallLimit, payload, contentRange, etag) = Self.stateLock.withLockValue {
+          Self._requestCount += 1
+          return (
+            Self._requestCount,
+            Self._stallRequestCount,
+            Self._payload,
+            Self._contentRange,
+            Self._etag
+          )
+        }
+        let response = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 206,
+          httpVersion: "HTTP/1.1",
+          headerFields: [
+            "Content-Range": contentRange,
+            "ETag": etag,
+          ]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if attempt <= stallLimit {
+          // Stall indefinitely with zero body bytes until cancelled by watchdog or cancel().
+          return
+        }
+        client?.urlProtocol(self, didLoad: payload)
+        instanceLock.withLockValue { finishedNormally = true }
+        client?.urlProtocolDidFinishLoading(self)
+      }
+
+      override func stopLoading() {
+        let wasFinished = instanceLock.withLockValue { finishedNormally }
+        if !wasFinished {
+          Self.stateLock.withLockValue { Self._cancelledStalledCount += 1 }
+        }
+      }
+    }
+
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("watchdog-deferral-\(UUID().uuidString)", isDirectory: true)
+    let stageRoot = root.appendingPathComponent("stage", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+      if let items = try? FileManager.default.contentsOfDirectory(atPath: root.path) {
+        for item in items {
+          try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: root.appendingPathComponent(item).path
+          )
+        }
+      }
+      try? FileManager.default.removeItem(at: root)
+    }
+
+    let seg0Bytes = Data("0123456789abcdef".utf8)
+    let seg1Bytes = Data("fedcba9876543210".utf8)
+    let fullBytes = seg0Bytes + seg1Bytes
+    let expectedSha = RangeDownloadLogic.sha256Hex(String(decoding: fullBytes, as: UTF8.self))
+    let ranges: [(Int64, Int64)] = [(0, 15), (16, 31)]
+    let url = URL(string: "https://cdn.onekey.so/watchdog-deferral.zip")!
+
+    func makeSession(delegate: RangeDownloader) -> URLSession {
+      let cfg = URLSessionConfiguration.ephemeral
+      cfg.protocolClasses = [StallRetryProtocol.self]
+      return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    }
+
+    func seedLockedManifest(destPath: String, taskId: String) throws -> String {
+      let manifestPath = RangeColdResumeManifest.manifestPath(forDestFilePath: destPath)
+      let id = RangeColdResumeManifest.identityDigest(
+        channel: "bundle", taskId: taskId, destFilePath: destPath,
+        urlString: url.absoluteString, finalURLString: url.absoluteString,
+        strongETag: "\"v1\"", total: Int64(fullBytes.count), segmentCount: 2
+      )!
+      _ = try RangeColdResumeManifest.prepareRunNonce(destFilePath: destPath, expectedIdentity: id)!
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: manifestPath)
+      return manifestPath
+    }
+
+    func makeState(destPath: String, taskId: String, maxSegmentAttempts: Int = 2) -> RunState {
+      let state = RunState(
+        channel: .bundle, taskId: taskId, filePath: destPath,
+        segmentCount: 2, sessionIdentifier: sessionIdentifier(for: .bundle),
+        maxSegmentAttempts: maxSegmentAttempts, deadline: nil
+      )
+      state.totalSize = Int64(fullBytes.count)
+      state.etag = "\"v1\""
+      state.hasValidator = true
+      state.url = url
+      state.finalURL = url
+      state.ranges = ranges
+      state.segmentWritten = [0, 0]
+      return state
+    }
+
+    // 1. Long manifest deferral (> stallSeconds) + unlock + missing segment 1 +
+    //    actual stalled network task: watchdog MUST NOT start during lock wait,
+    //    MUST start once after unlock with continuation set and lastProgressAt
+    //    reset (so lock delay is not falsely charged), and MUST cancel the stalled
+    //    task to trigger the existing in-place retry path to completion.
+    do {
+      let destPath = root.appendingPathComponent("defer-unlock-stall-retry.zip").path
+      let taskId = "watchdog-defer-retry"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      try seg0Bytes.write(to: URL(fileURLWithPath: destPath + ".seg0"))
+      let manifestPath = try seedLockedManifest(destPath: destPath, taskId: taskId)
+
+      StallRetryProtocol.reset(
+        stallRequestCount: 1,
+        payload: seg1Bytes,
+        contentRange: "bytes 16-31/32"
+      )
+      let adapter = WatchdogProtectedAdapter(available: false)
+      let scheduler = WatchdogSchedulerBox()
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        protectedDataWaitTimeoutSeconds: 5.0,
+        stallWatchdogScheduler: scheduler.schedule
+      )
+      let session = makeSession(delegate: downloader)
+      downloader.sessions[sessionIdentifier(for: .bundle)] = session
+      defer { session.invalidateAndCancel() }
+
+      let state = makeState(destPath: destPath, taskId: taskId, maxSegmentAttempts: 2)
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      let probeLock = NSLock()
+      var continuationSetAtFirstSchedule = false
+      var lastProgressAtFirstSchedule: Date?
+      scheduler.onSchedule = { count, _ in
+        if count == 1 {
+          let snapshot: (Bool, Date) = downloader.lock.withLockValue {
+            (state.continuation != nil, state.lastProgressAt)
+          }
+          probeLock.withLockValue {
+            continuationSetAtFirstSchedule = snapshot.0
+            lastProgressAtFirstSchedule = snapshot.1
+          }
+        }
+      }
+
+      let stallSeconds = 0.20
+      let runTask = Task {
+        await downloader.runDownloadLifecycle(
+          state: state, url: url, expectedSha256: expectedSha,
+          stallSeconds: stallSeconds, isCancelled: nil
+        )
+      }
+
+      // Wait until manifest deferral is parked on protectedDataDidBecomeAvailable,
+      // then remain locked longer than stallSeconds.
+      for _ in 0..<2000 {
+        if adapter.observeCount == 1 { break }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+      precondition(adapter.observeCount == 1, "expected run to park on locked manifest deferral")
+      try await Task.sleep(nanoseconds: 240_000_000) // > stallSeconds (200ms)
+      precondition(scheduler.scheduleCount == 0,
+                   "stall watchdog must not start before protected-data deferral finishes")
+      precondition(StallRetryProtocol.requestCount == 0,
+                   "network tasks must not start before unlock")
+
+      // Unlock protected data and let missing segment 1 enter the network phase.
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestPath)
+      let unlockedAt = Date()
+      adapter.setAvailable(true)
+
+      for _ in 0..<2000 {
+        if scheduler.scheduleCount == 1 && StallRetryProtocol.requestCount == 1 { break }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+      precondition(scheduler.scheduleCount == 1,
+                   "exactly one stall watchdog must start on missing-segment network phase")
+      precondition(scheduler.recordedIntervals == [5.0],
+                   "production watchdog interval formula must remain unchanged")
+      precondition(StallRetryProtocol.requestCount == 1,
+                   "expected stalled network attempt 1 for missing segment 1")
+      let (contSet, firstProgressAt) = probeLock.withLockValue {
+        (continuationSetAtFirstSchedule, lastProgressAtFirstSchedule)
+      }
+      precondition(contSet, "continuation must be installed before watchdog starts")
+      precondition(firstProgressAt != nil && firstProgressAt! >= unlockedAt,
+                   "lastProgressAt must reset at network phase start so lock wait is not charged")
+
+      // Early tick right after unlock (< stallSeconds) must NOT falsely cancel attempt 1,
+      // and must keep the watchdog alive by rescheduling.
+      precondition(scheduler.firePendingTicks() == 1)
+      try await Task.sleep(nanoseconds: 20_000_000)
+      precondition(scheduler.pendingCount == 1, "watchdog must reschedule while network task is active")
+      precondition(StallRetryProtocol.cancelledStalledCount == 0,
+                   "lock delay must not falsely charge stall window on early tick")
+      precondition(downloader.lock.withLockValue({ state.stallCancelledIndexes.isEmpty }))
+
+      // Now let attempt 1 genuinely stall past stallSeconds, then fire the next tick.
+      try await Task.sleep(nanoseconds: 230_000_000)
+      precondition(scheduler.firePendingTicks() == 1)
+
+      let (klass, outPath, reason, kind, err) = await runTask.value
+      precondition(klass == .completed && outPath == destPath && reason == nil && kind == nil && err == nil,
+                   "stalled segment retry after unlock must complete cleanly, got \(klass) \(String(describing: reason))")
+      precondition(StallRetryProtocol.cancelledStalledCount == 1,
+                   "watchdog must cancel the stalled network task once")
+      precondition(StallRetryProtocol.requestCount == 2,
+                   "expected stalled attempt 1 followed by retried attempt 2")
+      precondition(downloader.lock.withLockValue({ state.segmentAttempts[1] == 1 }),
+                   "stalled task cancellation must route through retrySegmentIfUnderBudget")
+      let assembled = try Data(contentsOf: URL(fileURLWithPath: destPath))
+      precondition(assembled == fullBytes, "assembled payload must match seg0 + retried seg1")
+
+      // Any tick already scheduled before completion must observe cleared continuation and stop.
+      _ = scheduler.firePendingTicks()
+      precondition(scheduler.pendingCount == 0, "watchdog must stop after run completion")
+    }
+
+    // 2. Cancelled while awaiting unlock: no watchdog, no network tasks, and
+    //    a subsequent unlock MUST NOT restart anything.
+    do {
+      let destPath = root.appendingPathComponent("cancel-awaiting-unlock.zip").path
+      let taskId = "watchdog-cancel-locked"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      try seg0Bytes.write(to: URL(fileURLWithPath: destPath + ".seg0"))
+      let manifestPath = try seedLockedManifest(destPath: destPath, taskId: taskId)
+
+      StallRetryProtocol.reset(
+        stallRequestCount: 1,
+        payload: seg1Bytes,
+        contentRange: "bytes 16-31/32"
+      )
+      let adapter = WatchdogProtectedAdapter(available: false)
+      let scheduler = WatchdogSchedulerBox()
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        protectedDataWaitTimeoutSeconds: 5.0,
+        stallWatchdogScheduler: scheduler.schedule
+      )
+      let session = makeSession(delegate: downloader)
+      downloader.sessions[sessionIdentifier(for: .bundle)] = session
+      defer { session.invalidateAndCancel() }
+
+      let state = makeState(destPath: destPath, taskId: taskId)
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      let runTask = Task {
+        await downloader.runDownloadLifecycle(
+          state: state, url: url, expectedSha256: expectedSha,
+          stallSeconds: 0.20, isCancelled: nil
+        )
+      }
+
+      for _ in 0..<2000 {
+        if adapter.observeCount == 1 { break }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+      precondition(adapter.observeCount == 1)
+      precondition(scheduler.scheduleCount == 0)
+      precondition(StallRetryProtocol.requestCount == 0)
+
+      await downloader.cancel(channel: .bundle, taskId: taskId, filePath: destPath)
+      let (klass, _, reason, kind, err) = await runTask.value
+      precondition(klass == .fallbackTransient && kind == .transientNetwork)
+      precondition(reason == "cancelled" && err is CancellationError)
+
+      // Later unlock must not restart watchdog or network tasks.
+      try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestPath)
+      adapter.setAvailable(true)
+      try await Task.sleep(nanoseconds: 30_000_000)
+      precondition(scheduler.scheduleCount == 0,
+                   "cancelled run awaiting unlock must never start a watchdog")
+      precondition(StallRetryProtocol.requestCount == 0,
+                   "cancelled run awaiting unlock must never start network tasks after unlock")
+      precondition(downloader.lock.withLockValue({ downloader.runs[key] == nil }))
+    }
+
+    // 3. All segments already on disk (post-unlock assembly-only path):
+    //    no stall watchdog is ever started.
+    do {
+      let destPath = root.appendingPathComponent("all-on-disk-no-watchdog.zip").path
+      let taskId = "watchdog-all-on-disk"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      try seg0Bytes.write(to: URL(fileURLWithPath: destPath + ".seg0"))
+      try seg1Bytes.write(to: URL(fileURLWithPath: destPath + ".seg1"))
+      let manifestPath = try seedLockedManifest(destPath: destPath, taskId: taskId)
+
+      StallRetryProtocol.reset(
+        stallRequestCount: 0,
+        payload: seg1Bytes,
+        contentRange: "bytes 16-31/32"
+      )
+      let adapter = WatchdogProtectedAdapter(available: false)
+      let scheduler = WatchdogSchedulerBox()
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        protectedDataWaitTimeoutSeconds: 5.0,
+        stallWatchdogScheduler: scheduler.schedule
+      )
+      let state = makeState(destPath: destPath, taskId: taskId)
+      downloader.lock.withLockValue { downloader.runs[key] = state }
+
+      let runTask = Task {
+        await downloader.runDownloadLifecycle(
+          state: state, url: url, expectedSha256: expectedSha,
+          stallSeconds: 0.20, isCancelled: nil
+        )
+      }
+      for _ in 0..<2000 {
+        if adapter.observeCount == 1 { break }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+      precondition(adapter.observeCount == 1)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestPath)
+      adapter.setAvailable(true)
+
+      let (klass, outPath, reason, kind, err) = await runTask.value
+      precondition(klass == .completed && outPath == destPath && reason == nil && kind == nil && err == nil)
+      precondition(scheduler.scheduleCount == 0,
+                   "all-segments-on-disk assembly path must not start a stall watchdog")
+      precondition(StallRetryProtocol.requestCount == 0)
+    }
+
+    // 4. Cancellation during network phase + replacement run: old watchdog tick
+    //    stops immediately without rescheduling and never cancels replacement tasks.
+    do {
+      let destPath = root.appendingPathComponent("cancel-network-owner-isolation.zip").path
+      let taskId = "watchdog-owner-isolation"
+      let key = runKey(channel: .bundle, taskId: taskId)
+      try seg0Bytes.write(to: URL(fileURLWithPath: destPath + ".seg0"))
+      let manifestPath = try seedLockedManifest(destPath: destPath, taskId: taskId)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestPath)
+
+      StallRetryProtocol.reset(
+        stallRequestCount: 2,
+        payload: seg1Bytes,
+        contentRange: "bytes 16-31/32"
+      )
+      let adapter = WatchdogProtectedAdapter(available: true)
+      let scheduler = WatchdogSchedulerBox()
+      let downloader = RangeDownloader(
+        coldStageCache: RangeColdStageCache(rootURL: stageRoot),
+        protectedDataAdapter: adapter,
+        stallWatchdogScheduler: scheduler.schedule
+      )
+      let session = makeSession(delegate: downloader)
+      downloader.sessions[sessionIdentifier(for: .bundle)] = session
+      defer { session.invalidateAndCancel() }
+
+      let oldState = makeState(destPath: destPath, taskId: taskId)
+      downloader.lock.withLockValue { downloader.runs[key] = oldState }
+
+      let runTask = Task {
+        await downloader.runDownloadLifecycle(
+          state: oldState, url: url, expectedSha256: expectedSha,
+          stallSeconds: 0.05, isCancelled: nil
+        )
+      }
+      for _ in 0..<2000 {
+        if scheduler.scheduleCount == 1 && StallRetryProtocol.requestCount == 1 { break }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+      precondition(scheduler.scheduleCount == 1 && StallRetryProtocol.requestCount == 1)
+
+      await downloader.cancel(channel: .bundle, taskId: taskId, filePath: destPath)
+      let (klass, _, reason, kind, err) = await runTask.value
+      precondition(klass == .fallbackTransient && kind == .transientNetwork)
+      precondition(reason == "cancelled" && err is CancellationError)
+
+      // Register a replacement run with its own running task under the same key.
+      let replacementState = makeState(destPath: destPath, taskId: taskId)
+      let replacementTask = session.downloadTask(with: url)
+      replacementTask.taskDescription = encodeTaskDescription(
+        channel: .bundle, taskId: taskId, segIndex: 1
+      )
+      downloader.lock.withLockValue {
+        oldState.lastProgressAt = Date().addingTimeInterval(-60)
+        replacementState.lastProgressAt = Date().addingTimeInterval(-60)
+        replacementState.ownedTaskIdentifiers.insert(replacementTask.taskIdentifier)
+        downloader.runs[key] = replacementState
+      }
+      replacementTask.resume()
+      for _ in 0..<2000 {
+        if StallRetryProtocol.requestCount == 2 { break }
+        try await Task.sleep(nanoseconds: 1_000_000)
+      }
+      precondition(StallRetryProtocol.requestCount == 2)
+      precondition(replacementTask.state == .running)
+
+      // Fire the cancelled old run's pending watchdog tick: must stop and leave
+      // replacement run completely untouched.
+      precondition(scheduler.firePendingTicks() == 1)
+      try await Task.sleep(nanoseconds: 30_000_000)
+      precondition(scheduler.pendingCount == 0,
+                   "cancelled run's watchdog must stop without rescheduling")
+      precondition(replacementTask.state == .running,
+                   "cancelled run's watchdog must never cancel replacement run's task")
+      precondition(downloader.lock.withLockValue({ replacementState.stallCancelledIndexes.isEmpty }))
+
+      replacementTask.cancel()
+      _ = downloader.clearRun(key: key, state: replacementState)
     }
   }
 }

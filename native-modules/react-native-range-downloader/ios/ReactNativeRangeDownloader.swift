@@ -397,6 +397,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
   private let protectedDataAdapter: RangeProtectedDataAdapter
   private let protectedDataWaitTimeoutSeconds: TimeInterval
   private let maxProtectedDataWaitAttempts: Int
+  private let stallWatchdogScheduler: (TimeInterval, @escaping () -> Void) -> Void
 
   /// Lazy per-channel background sessions, cached by identifier.
   private var sessions: [String: URLSession] = [:]
@@ -528,7 +529,10 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     manifestProtection: RangeColdProtectionAdapter = DefaultRangeColdProtectionAdapter(),
     protectedDataAdapter: RangeProtectedDataAdapter = DefaultRangeProtectedDataAdapter(),
     protectedDataWaitTimeoutSeconds: TimeInterval = RangeDownloader.defaultProtectedDataWaitTimeoutSeconds,
-    maxProtectedDataWaitAttempts: Int = RangeDownloader.defaultMaxProtectedDataWaitAttempts
+    maxProtectedDataWaitAttempts: Int = RangeDownloader.defaultMaxProtectedDataWaitAttempts,
+    stallWatchdogScheduler: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
+      DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: work)
+    }
   ) {
     self.coldStageCache = coldStageCache
     self.fileManager = fileManager
@@ -536,6 +540,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     self.protectedDataAdapter = protectedDataAdapter
     self.protectedDataWaitTimeoutSeconds = max(0.05, protectedDataWaitTimeoutSeconds)
     self.maxProtectedDataWaitAttempts = max(1, maxProtectedDataWaitAttempts)
+    self.stallWatchdogScheduler = stallWatchdogScheduler
     super.init()
     NotificationCenter.default.addObserver(
       self,
@@ -933,12 +938,6 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
       emit(channel: channel, taskId: taskId, type: "start", progress: 0, message: "")
     }
 
-    // §5.4: start the bytes-stalled watchdog for this run. It cancels a stalled
-    // segment task so didCompleteWithError routes it through the in-place retry
-    // path. It only counts foreground/active wall time toward the stall window so
-    // a legitimately suspended background transfer (§5.10) is never false-cancelled.
-    startStallWatchdog(state: state, stallSeconds: stallSeconds)
-
     do {
       try await runWithProtectedDataDeferral(
         state: state,
@@ -953,14 +952,21 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
           self.lock.lock()
           guard self.runs[key] === state,
-                self.cancellationWaiters[key] == nil else {
+                self.cancellationWaiters[key] == nil,
+                isCancelled?() != true else {
             self.lock.unlock()
             cont.resume(throwing: CancellationError())
             return
           }
           state.continuation = cont
+          state.lastProgressAt = Date()
           self.lock.unlock()
-          reconcileAndStartTasks(state: state, url: url, ranges: ranges)
+          // §5.4: start the bytes-stalled watchdog only once the run enters the
+          // missing-segment network phase (after protected-data deferral and
+          // ownership/cancel check, with continuation installed and
+          // lastProgressAt reset so lock-wait time is not charged as stall).
+          self.startStallWatchdog(state: state, stallSeconds: stallSeconds)
+          self.reconcileAndStartTasks(state: state, url: url, ranges: ranges)
         }
       }
       // Single unified async assembly + SHA-256 verification boundary for both
@@ -1709,7 +1715,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
   /// itself is also suspended with the app.
   private func startStallWatchdog(state: RunState, stallSeconds: Double) {
     let interval = max(5.0, stallSeconds / 2.0)
-    DispatchQueue.global().asyncAfter(deadline: .now() + interval) { [weak self, weak state] in
+    stallWatchdogScheduler(interval) { [weak self, weak state] in
       guard let state = state else { return }
       self?.stallWatchdogTick(state: state, stallSeconds: stallSeconds, interval: interval)
     }
@@ -1746,7 +1752,7 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
       lock.lock(); state.lastProgressAt = Date(); lock.unlock()
     }
     // Reschedule.
-    DispatchQueue.global().asyncAfter(deadline: .now() + interval) { [weak self, weak state] in
+    stallWatchdogScheduler(interval) { [weak self, weak state] in
       guard let state = state else { return }
       self?.stallWatchdogTick(state: state, stallSeconds: stallSeconds, interval: interval)
     }
