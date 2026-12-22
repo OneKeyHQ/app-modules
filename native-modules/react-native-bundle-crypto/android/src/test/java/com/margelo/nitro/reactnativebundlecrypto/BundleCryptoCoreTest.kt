@@ -1,8 +1,26 @@
 package com.margelo.nitro.reactnativebundlecrypto
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.security.KeyPairGenerator
+import java.security.SecureRandom
+import java.util.Date
+import org.bouncycastle.bcpg.ArmoredOutputStream
+import org.bouncycastle.bcpg.HashAlgorithmTags
+import org.bouncycastle.bcpg.PublicKeyAlgorithmTags
+import org.bouncycastle.bcpg.sig.KeyFlags
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.bouncycastle.openpgp.PGPKeyPair
+import org.bouncycastle.openpgp.PGPKeyRingGenerator
+import org.bouncycastle.openpgp.PGPPublicKey
+import org.bouncycastle.openpgp.PGPSignature
+import org.bouncycastle.openpgp.PGPSignatureGenerator
+import org.bouncycastle.openpgp.PGPSignatureSubpacketGenerator
+import org.bouncycastle.openpgp.operator.jcajce.JcaPGPContentSignerBuilder
+import org.bouncycastle.openpgp.operator.jcajce.JcaPGPDigestCalculatorProviderBuilder
+import org.bouncycastle.openpgp.operator.jcajce.JcaPGPKeyPair
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -336,5 +354,299 @@ XHxbRRW2slQi8HEQtq1BY3MPmO0G9Q==
     val actual = BundleCryptoCore.sha256OfFile(largeFile.absolutePath)
     assertNull(actual.failureReason)
     assertEquals(expected, actual.sha256)
+    assertEquals(expected, BundleCryptoCore.sha256OfBytes(payload))
+  }
+
+  @Test
+  fun extractedPathSafetyFailsClosedOnMissingNonDirSymlinkRootAndUnreadableDir() {
+    val missing = File(temporaryFolder.root, "does-not-exist")
+    assertFalse(BundleCryptoCore.validateExtractedPathSafety(missing.absolutePath, JvmBundleFileSystem))
+
+    val regularFile = temporaryFolder.newFile("plain.txt").apply { writeText("hi") }
+    assertFalse(BundleCryptoCore.validateExtractedPathSafety(regularFile.absolutePath, JvmBundleFileSystem))
+
+    val validDir = temporaryFolder.newFolder("valid-bundle")
+    File(validDir, "index.js").writeText("ok")
+    val symlinkRoot = File(temporaryFolder.root, "bundle-symlink")
+    Files.createSymbolicLink(symlinkRoot.toPath(), validDir.toPath())
+    assertFalse(BundleCryptoCore.validateExtractedPathSafety(symlinkRoot.absolutePath, JvmBundleFileSystem))
+
+    val danglingRoot = File(temporaryFolder.root, "dangling-symlink")
+    Files.createSymbolicLink(danglingRoot.toPath(), File(temporaryFolder.root, "absent").toPath())
+    assertFalse(BundleCryptoCore.validateExtractedPathSafety(danglingRoot.absolutePath, JvmBundleFileSystem))
+
+    // Unreadable directory: listFiles() returns null -> must fail closed (false).
+    val unreadableDir = temporaryFolder.newFolder("unreadable-bundle")
+    File(unreadableDir, "secret.js").writeText("data")
+    if (unreadableDir.setReadable(false, false)) {
+      try {
+        if (unreadableDir.listFiles() == null) {
+          assertFalse(BundleCryptoCore.validateExtractedPathSafety(unreadableDir.absolutePath, JvmBundleFileSystem))
+        }
+      } finally {
+        unreadableDir.setReadable(true, false)
+      }
+    }
+  }
+
+  @Test
+  fun safeRenameDoesNotFollowSymlinksWhenReplacingTarget() {
+    val root = temporaryFolder.newFolder("safe-rename-symlinks")
+    val outsideDir = File(root, "outside").apply { mkdir() }
+    val outsideFile = File(outsideDir, "precious.txt").apply { writeText("do-not-delete") }
+
+    // 1. Target itself is a symlink to an outside directory.
+    val staging1 = File(root, "staging1").apply { mkdir() }
+    File(staging1, "metadata.json").writeText("new-1")
+    val targetSymlink = File(root, "target-symlink")
+    Files.createSymbolicLink(targetSymlink.toPath(), outsideDir.toPath())
+    BundleCryptoCore.safeRename(staging1.absolutePath, targetSymlink.absolutePath, JvmBundleFileSystem)
+    assertTrue(outsideFile.exists())
+    assertEquals("do-not-delete", outsideFile.readText())
+    assertEquals("new-1", File(targetSymlink, "metadata.json").readText())
+
+    // 2. Target is a directory containing a nested symlink to outsideDir.
+    val staging2 = File(root, "staging2").apply { mkdir() }
+    File(staging2, "metadata.json").writeText("new-2")
+    val targetDir = File(root, "target-dir").apply { mkdir() }
+    Files.createSymbolicLink(File(targetDir, "escape").toPath(), outsideDir.toPath())
+    BundleCryptoCore.safeRename(staging2.absolutePath, targetDir.absolutePath, JvmBundleFileSystem)
+    assertTrue(outsideFile.exists())
+    assertEquals("do-not-delete", outsideFile.readText())
+    assertEquals("new-2", File(targetDir, "metadata.json").readText())
+
+    // 3. Target is a dangling symlink.
+    val staging3 = File(root, "staging3").apply { mkdir() }
+    File(staging3, "metadata.json").writeText("new-3")
+    val danglingTarget = File(root, "dangling-target")
+    Files.createSymbolicLink(danglingTarget.toPath(), File(root, "missing-target").toPath())
+    BundleCryptoCore.safeRename(staging3.absolutePath, danglingTarget.absolutePath, JvmBundleFileSystem)
+    assertEquals("new-3", File(danglingTarget, "metadata.json").readText())
+  }
+
+  private fun generateRsaKeyPair(createdAt: Date): PGPKeyPair {
+    val kpg = KeyPairGenerator.getInstance("RSA", BouncyCastleProvider())
+    kpg.initialize(2048, SecureRandom())
+    return JcaPGPKeyPair(PublicKeyAlgorithmTags.RSA_GENERAL, kpg.generateKeyPair(), createdAt)
+  }
+
+  private fun armorPublicKeyRing(pubRingBytes: ByteArray): String {
+    val out = ByteArrayOutputStream()
+    ArmoredOutputStream(out).use { it.write(pubRingBytes) }
+    return out.toString(Charsets.UTF_8.name())
+  }
+
+  private fun signCleartextMessage(
+    body: String,
+    signingKeyPair: PGPKeyPair,
+    createdAt: Date,
+    signatureExpirationSeconds: Long = 0L,
+  ): String {
+    val provider = BouncyCastleProvider()
+    val sigGen = PGPSignatureGenerator(
+      JcaPGPContentSignerBuilder(signingKeyPair.publicKey.algorithm, HashAlgorithmTags.SHA256).setProvider(provider)
+    )
+    sigGen.init(PGPSignature.CANONICAL_TEXT_DOCUMENT, signingKeyPair.privateKey)
+    val subGen = PGPSignatureSubpacketGenerator()
+    subGen.setSignatureCreationTime(false, createdAt)
+    if (signatureExpirationSeconds > 0L) {
+      subGen.setSignatureExpirationTime(false, signatureExpirationSeconds)
+    }
+    sigGen.setHashedSubpackets(subGen.generate())
+
+    // Canonicalize lines for signature calculation (RFC 4880 §7.1) and dash-escape armor body.
+    val rawLines = body.lines()
+    val canonical = rawLines.joinToString("\r\n") { it.trimEnd(' ', '\t') }
+    sigGen.update(canonical.toByteArray(Charsets.UTF_8))
+    val sig = sigGen.generate()
+
+    val armoredSigOut = ByteArrayOutputStream()
+    ArmoredOutputStream(armoredSigOut).use { sig.encode(it) }
+    val dashEscapedBody = rawLines.joinToString("\n") { line ->
+      if (line.startsWith("-")) "- $line" else line
+    }
+    return buildString {
+      append("-----BEGIN PGP SIGNED MESSAGE-----\n")
+      append("Hash: SHA256\n\n")
+      append(dashEscapedBody)
+      append("\n")
+      append(armoredSigOut.toString(Charsets.UTF_8.name()).trim())
+    }
+  }
+
+  @Test
+  fun pgpCleartextHardeningArmorFramingJsonTypesDashEscapeAndExpiration() {
+    val provider = BouncyCastleProvider()
+    val baseTimeMs = 1_700_000_000_000L
+    val createdAt = Date(baseTimeMs)
+
+    // 1. Reject leading/trailing garbage outside armor, while tolerating trailing blank newline.
+    assertTrue(BundleCryptoCore.verifyGpgCleartext(signedMetadata + "\n").valid)
+    val leadingGarbage = "INJECTED HEADER\n$signedMetadata"
+    assertEquals("INVALID_FORMAT", BundleCryptoCore.verifyGpgCleartext(leadingGarbage).reason)
+    val trailingGarbage = "$signedMetadata\nTRAILING GARBAGE"
+    assertEquals("INVALID_FORMAT", BundleCryptoCore.verifyGpgCleartext(trailingGarbage).reason)
+    assertEquals("INVALID_FORMAT", BundleCryptoCore.verifyDetachedAsc(trailingGarbage).reason)
+    val duplicateArmor = "$signedMetadata\n$signedMetadata"
+    assertEquals("INVALID_FORMAT", BundleCryptoCore.verifyGpgCleartext(duplicateArmor).reason)
+
+    // 2. Reject expired release key (OneKey release key expires ~2030).
+    val year2040Ms = 2_210_000_000_000L
+    val expiredRelease = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = signedMetadata,
+      publicKeyArmored = run {
+        val coreFile = File("android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleCryptoCore.kt")
+        Regex("-----BEGIN PGP PUBLIC KEY BLOCK-----[\\s\\S]*?-----END PGP PUBLIC KEY BLOCK-----")
+          .find(coreFile.readText())!!.value
+      },
+      nowMs = year2040Ms,
+    )
+    assertFalse(expiredRelease.valid)
+    assertEquals("KEY_EXPIRED", expiredRelease.reason)
+
+    // 3. Build a fresh master key (expires after 60s), a signing subkey, and an encryption-only subkey.
+    val masterPair = generateRsaKeyPair(createdAt)
+    val signSubPair = generateRsaKeyPair(createdAt)
+    val encSubPair = generateRsaKeyPair(createdAt)
+
+    val masterSubpackets = PGPSignatureSubpacketGenerator().apply {
+      setKeyFlags(false, KeyFlags.CERTIFY_OTHER or KeyFlags.SIGN_DATA)
+      setKeyExpirationTime(false, 60L)
+    }
+    val keyRingGen = PGPKeyRingGenerator(
+      PGPSignature.POSITIVE_CERTIFICATION,
+      masterPair,
+      "test@onekey.so",
+      JcaPGPDigestCalculatorProviderBuilder().setProvider(provider).build().get(HashAlgorithmTags.SHA256),
+      masterSubpackets.generate(),
+      null,
+      JcaPGPContentSignerBuilder(masterPair.publicKey.algorithm, HashAlgorithmTags.SHA256).setProvider(provider),
+      null,
+    )
+    keyRingGen.addSubKey(
+      signSubPair,
+      PGPSignatureSubpacketGenerator().apply {
+        setKeyFlags(false, KeyFlags.SIGN_DATA)
+      }.generate(),
+      null,
+    )
+    keyRingGen.addSubKey(
+      encSubPair,
+      PGPSignatureSubpacketGenerator().apply {
+        setKeyFlags(false, KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE)
+      }.generate(),
+      null,
+    )
+    val pubRing = keyRingGen.generatePublicKeyRing()
+    val pubKeyArmored = armorPublicKeyRing(pubRing.encoded)
+
+    val validHash = "c".repeat(64)
+    val validJson = """{"fileName":"metadata.json","sha256":"$validHash","appVersion":"6.9.0","bundleVersion":"20260402","appType":"android"}"""
+
+    // 3a. Valid signing subkey accepted before expiration.
+    val subSigned = signCleartextMessage(validJson, signSubPair, createdAt)
+    val subVerified = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = subSigned,
+      expectedAppVersion = "6.9.0",
+      expectedBundleVersion = "20260402",
+      expectedAppType = "android",
+      publicKeyArmored = pubKeyArmored,
+      nowMs = baseTimeMs + 10_000L,
+    )
+    assertTrue("signing subkey should verify, got reason=${subVerified.reason}", subVerified.valid)
+    assertEquals(validHash, subVerified.sha256)
+
+    // 3b. Expired master key rejects both master and subkey signatures after expiration.
+    val expiredKeyRes = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = subSigned,
+      expectedAppVersion = "6.9.0",
+      expectedBundleVersion = "20260402",
+      expectedAppType = "android",
+      publicKeyArmored = pubKeyArmored,
+      nowMs = baseTimeMs + 120_000L,
+    )
+    assertFalse(expiredKeyRes.valid)
+    assertEquals("KEY_EXPIRED", expiredKeyRes.reason)
+
+    // 3c. Encryption-only subkey (no KeyFlags.SIGN_DATA) is rejected.
+    val encSubSigned = signCleartextMessage(validJson, encSubPair, createdAt)
+    val encSubRes = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = encSubSigned,
+      expectedAppVersion = "6.9.0",
+      expectedBundleVersion = "20260402",
+      expectedAppType = "android",
+      publicKeyArmored = pubKeyArmored,
+      nowMs = baseTimeMs + 10_000L,
+    )
+    assertFalse(encSubRes.valid)
+    assertEquals("KEY_CANNOT_SIGN", encSubRes.reason)
+
+    // 3d. Expired signature is rejected even while the key is still valid.
+    val expSigMsg = signCleartextMessage(validJson, masterPair, createdAt, signatureExpirationSeconds = 15L)
+    val expSigRes = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = expSigMsg,
+      expectedAppVersion = "6.9.0",
+      expectedBundleVersion = "20260402",
+      expectedAppType = "android",
+      publicKeyArmored = pubKeyArmored,
+      nowMs = baseTimeMs + 30_000L,
+    )
+    assertFalse(expSigRes.valid)
+    assertEquals("SIGNATURE_EXPIRED", expSigRes.reason)
+
+    // 3e. Non-string JSON fields are NOT coerced into strings by parseMetadataJsonFields.
+    val numericAppVersionJson = """{"fileName":"metadata.json","sha256":"$validHash","appVersion":690,"bundleVersion":true}"""
+    val numericSigned = signCleartextMessage(numericAppVersionJson, masterPair, createdAt)
+    val numericRes = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = numericSigned,
+      expectedAppVersion = "690",
+      publicKeyArmored = pubKeyArmored,
+      nowMs = baseTimeMs + 10_000L,
+    )
+    assertFalse(numericRes.valid)
+    assertEquals("METADATA_APPVERSION_MISMATCH", numericRes.reason)
+
+    val numericShaJson = """{"fileName":"metadata.json","sha256":123456}"""
+    val numericShaSigned = signCleartextMessage(numericShaJson, masterPair, createdAt)
+    val numericShaRes = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = numericShaSigned,
+      publicKeyArmored = pubKeyArmored,
+      nowMs = baseTimeMs + 10_000L,
+    )
+    assertFalse(numericShaRes.valid)
+    assertEquals("NO_SHA256_FIELD", numericShaRes.reason)
+
+    // 3f. Dash-escaped cleartext line is parsed from the verified canonicalized/unescaped cleartext.
+    // A negative number on its own line in pretty JSON is valid JSON ONLY after RFC 4880 dash-unescaping!
+    val dashEscapedJson = "{\n  \"fileName\": \"metadata.json\",\n  \"sha256\": \"$validHash\",\n  \"offset\":\n-1\n}"
+    val dashSigned = signCleartextMessage(dashEscapedJson, masterPair, createdAt)
+    assertTrue("test precondition: armor contains dash-escaped '- -1'", dashSigned.contains("\n- -1\n"))
+    val dashRes = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = dashSigned,
+      publicKeyArmored = pubKeyArmored,
+      nowMs = baseTimeMs + 10_000L,
+    )
+    assertTrue("canonicalized dash-unescaped JSON must verify & parse, got ${dashRes.reason}", dashRes.valid)
+    assertEquals(validHash, dashRes.sha256)
+
+    // 3g. Revoked master key is rejected with KEY_REVOKED.
+    val revSigGen = PGPSignatureGenerator(
+      JcaPGPContentSignerBuilder(masterPair.publicKey.algorithm, HashAlgorithmTags.SHA256).setProvider(provider)
+    )
+    revSigGen.init(PGPSignature.KEY_REVOCATION, masterPair.privateKey)
+    val revSig = revSigGen.generateCertification(masterPair.publicKey)
+    val revokedMaster = PGPPublicKey.addCertification(pubRing.publicKey, revSig)
+    val revokedRing = org.bouncycastle.openpgp.PGPPublicKeyRing.insertPublicKey(pubRing, revokedMaster)
+    val revokedArmored = armorPublicKeyRing(revokedRing.encoded)
+    val revokedRes = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = subSigned,
+      expectedAppVersion = "6.9.0",
+      expectedBundleVersion = "20260402",
+      expectedAppType = "android",
+      publicKeyArmored = revokedArmored,
+      nowMs = baseTimeMs + 10_000L,
+    )
+    assertFalse(revokedRes.valid)
+    assertEquals("KEY_REVOKED", revokedRes.reason)
   }
 }

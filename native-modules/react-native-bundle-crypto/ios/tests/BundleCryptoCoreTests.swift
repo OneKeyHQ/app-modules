@@ -231,12 +231,33 @@ final class BundleCryptoCoreTests: XCTestCase {
       try "inside".write(to: destination.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
       XCTAssertTrue(BundleCryptoCore.validateExtractedPathSafety(destination.path))
 
+      // Fail closed for missing path, regular file, symlinked root, and dangling symlink root.
+      XCTAssertFalse(BundleCryptoCore.validateExtractedPathSafety(root.appendingPathComponent("missing").path))
+      XCTAssertFalse(BundleCryptoCore.validateExtractedPathSafety(outside.path))
+      let symlinkRoot = root.appendingPathComponent("bundle-link")
+      try FileManager.default.createSymbolicLink(at: symlinkRoot, withDestinationURL: destination)
+      XCTAssertFalse(BundleCryptoCore.validateExtractedPathSafety(symlinkRoot.path))
+      let danglingRoot = root.appendingPathComponent("dangling-root")
+      try FileManager.default.createSymbolicLink(at: danglingRoot, withDestinationURL: root.appendingPathComponent("absent"))
+      XCTAssertFalse(BundleCryptoCore.validateExtractedPathSafety(danglingRoot.path))
+
       try FileManager.default.createSymbolicLink(
         at: destination.appendingPathComponent("escape"),
         withDestinationURL: outside
       )
       XCTAssertFalse(BundleCryptoCore.validateExtractedPathSafety(destination.path))
     }
+  }
+
+  func testSha256OfDataMatchesKnownVectors() {
+    XCTAssertEqual(
+      BundleCryptoCore.sha256OfData(Data()),
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
+    XCTAssertEqual(
+      BundleCryptoCore.sha256OfData(Data("abc".utf8)),
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )
   }
 
   func testDirectoryHashesRejectExpectedPathsOutsideBundle() throws {

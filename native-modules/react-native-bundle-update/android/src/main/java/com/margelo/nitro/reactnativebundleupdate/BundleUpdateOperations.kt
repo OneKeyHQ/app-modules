@@ -46,6 +46,10 @@ internal class BundleUpdateOperations {
         operation.stopped.countDown()
     }
 
+    fun <T> withActiveKeys(block: (clearing: Boolean, activeKeys: Set<String>) -> T): T = synchronized(lock) {
+        block(clearing, active.keys.toSet())
+    }
+
     fun cleanup(timeout: Long, unit: TimeUnit, delete: () -> Unit): Boolean = synchronized(cleanupLock) {
         val operations = synchronized(lock) {
             clearing = true

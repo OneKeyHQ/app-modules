@@ -165,4 +165,23 @@ final class BundleDiffZipExtractorTests: XCTestCase {
             ))
         }
     }
+
+    func testRejectsNonRootDirectoryPayloadAndCaseCollidingDirectories() throws {
+        try withArchive(entries: [("assets/", Data([1])), ("chunk", Data([2]))]) { archive, staging in
+            XCTAssertEqual(BundleDiffZipExtractor.extract(
+                archivePath: archive.path, destination: staging.path, maxBytes: 16, maxEntries: 4
+            ), .securityRejected)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        }
+        try withArchive(entries: [("Assets/one.js", Data([1])), ("assets/two.js", Data([2]))]) { archive, staging in
+            let url = staging.deletingLastPathComponent()
+            let caseSensitive = (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? false
+            if !caseSensitive {
+                XCTAssertEqual(BundleDiffZipExtractor.extract(
+                    archivePath: archive.path, destination: staging.path, maxBytes: 16, maxEntries: 4
+                ), .invalidArchive)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+            }
+        }
+    }
 }

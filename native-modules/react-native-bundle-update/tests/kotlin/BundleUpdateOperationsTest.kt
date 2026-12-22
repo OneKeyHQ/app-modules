@@ -50,6 +50,8 @@ fun main() {
         admission.finish(timedOut)
 
         val success = admission.start("release-A") { error("already published operation must not be cancelled") }
+        val activeSnapshot = admission.withActiveKeys { isClearing, keys -> isClearing to keys }
+        expect(!activeSnapshot.first && activeSnapshot.second == setOf("release-A"), "withActiveKeys exposes active operation keys")
         admission.publish(success) { promoted = true }
         expect(promoted, "an active operation can publish")
         expect(!admission.cleanup(0, TimeUnit.NANOSECONDS) { error("deleted before the run stopped") }, "cleanup also waits for a published operation to exit")

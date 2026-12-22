@@ -458,6 +458,24 @@ public enum BundleCryptoCore {
     return (Self.encodeHexLowercase(hash), nil)
   }
 
+  public static func sha256OfData(_ data: Data) -> String {
+    var context = CC_SHA256_CTX()
+    CC_SHA256_Init(&context)
+    data.withUnsafeBytes { rawBuf in
+      guard let base = rawBuf.baseAddress else { return }
+      var offset = 0
+      let total = rawBuf.count
+      while offset < total {
+        let chunk = min(total - offset, Int(CC_LONG.max))
+        CC_SHA256_Update(&context, base.advanced(by: offset), CC_LONG(chunk))
+        offset += chunk
+      }
+    }
+    var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+    CC_SHA256_Final(&hash, &context)
+    return Self.encodeHexLowercase(hash)
+  }
+
   public static func sha256OfFile(_ filePath: String) -> (sha256: String?, failureReason: String?) {
     let fm = FileManager.default
     if !fm.fileExists(atPath: filePath) {
@@ -595,14 +613,38 @@ public enum BundleCryptoCore {
 
   public static func validateExtractedPathSafety(_ destination: String) -> Bool {
     let fm = FileManager.default
+    guard let destAttrs = try? fm.attributesOfItem(atPath: destination) else {
+      OneKeyLog.error("BundleCrypto", "validateExtractedPathSafety: failed to stat destination: \(destination)")
+      return false
+    }
+    let destType = destAttrs[.type] as? FileAttributeType
+    if destType == .typeSymbolicLink {
+      OneKeyLog.error("BundleCrypto", "Symlink detected at extracted bundle root: \(destination)")
+      return false
+    }
+    guard destType == .typeDirectory else {
+      OneKeyLog.error("BundleCrypto", "Extracted bundle root is not a directory: \(destination)")
+      return false
+    }
     let resolvedDestination = (destination as NSString).resolvingSymlinksInPath
 
-    guard let enumerator = fm.enumerator(atPath: destination) else { return true }
+    guard let enumerator = fm.enumerator(atPath: destination) else {
+      OneKeyLog.error("BundleCrypto", "validateExtractedPathSafety: failed to enumerate destination: \(destination)")
+      return false
+    }
     while let file = enumerator.nextObject() as? String {
       let fullPath = (destination as NSString).appendingPathComponent(file)
-      if let attrs = enumerator.fileAttributes,
-         attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+      guard let attrs = try? fm.attributesOfItem(atPath: fullPath) else {
+        OneKeyLog.error("BundleCrypto", "validateExtractedPathSafety: failed to stat entry: \(file)")
+        return false
+      }
+      let fileType = attrs[.type] as? FileAttributeType
+      if fileType == .typeSymbolicLink {
         OneKeyLog.error("BundleCrypto", "Symlink detected in extracted bundle: \(file)")
+        return false
+      }
+      if fileType != .typeRegular && fileType != .typeDirectory {
+        OneKeyLog.error("BundleCrypto", "Unsupported entry type in extracted bundle: \(file)")
         return false
       }
       let resolvedPath = (fullPath as NSString).resolvingSymlinksInPath

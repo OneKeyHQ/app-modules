@@ -378,23 +378,36 @@ internal object BundleDiffReconstruction {
         }
     }
 
-    private fun deleteEntryWithoutFollowingLinks(entry: File, fileSystem: BundleFileSystem) {
-        try {
+    internal fun deleteEntryWithoutFollowingLinks(entry: File, fileSystem: BundleFileSystem): Boolean {
+        return try {
+            val rootStat = fileSystem.lstat(entry) ?: return true
+            if (rootStat.type != BundleFileType.DIRECTORY) {
+                return entry.delete() || fileSystem.lstat(entry) == null
+            }
             // Walk without following links, including an abandoned symlink entry.
             val pending = ArrayDeque<Pair<File, Boolean>>()
             pending.addLast(entry to false)
+            var allDeleted = true
             while (pending.isNotEmpty()) {
                 val (file, visited) = pending.removeLast()
-                if (!visited && fileSystem.lstat(file)?.type == BundleFileType.DIRECTORY) {
-                    val children = file.listFiles() ?: continue
+                val stat = fileSystem.lstat(file) ?: continue
+                if (!visited && stat.type == BundleFileType.DIRECTORY) {
+                    val children = file.listFiles()
+                    if (children == null) {
+                        allDeleted = false
+                        continue
+                    }
                     pending.addLast(file to true)
                     for (child in children) pending.addLast(child to false)
                 } else {
-                    file.delete()
+                    if (!file.delete() && fileSystem.lstat(file) != null) {
+                        allDeleted = false
+                    }
                 }
             }
+            allDeleted && fileSystem.lstat(entry) == null
         } catch (_: IOException) {
-            // Missing entries and cleanup failures are safe to retry at the next sweep.
+            false
         }
     }
 
@@ -406,16 +419,30 @@ internal object BundleDiffReconstruction {
         maxEntries: Int = MAX_BUNDLE_ENTRIES,
     ) {
         val destDir = File(destDirectory)
-        if (!destDir.exists()) destDir.mkdirs()
+        val destStat = fileSystem.lstat(destDir)
+        if (destStat?.type == BundleFileType.SYMLINK) {
+            throw SecurityException("Zip extraction destination is a symlink")
+        }
+        if (destStat == null && !destDir.mkdirs() && !destDir.isDirectory) {
+            throw IOException("Failed to create zip destination directory")
+        }
 
         val canonicalDestDir = destDir.canonicalPath
         val destDirPrefix = canonicalDestDir.trimEnd(File.separatorChar) + File.separator
         var totalBytesWritten = 0L
         var entryCount = 0
+        var fileCount = 0
+        val seenFilePaths = HashSet<String>()
+        val seenExplicitEntries = HashSet<String>()
         val zipStream = object : ZipInputStream(FileInputStream(zipFilePath)) {
             override fun createZipEntry(name: String): ZipEntry {
                 // Android 14 checks these paths after creating the entry and reports a generic ZipException.
-                if (name.startsWith('/') || name.split('/').any { it == ".." }) {
+                if (name.isEmpty() ||
+                    name.contains('\u0000') ||
+                    name.contains('\\') ||
+                    name.startsWith('/') ||
+                    name.split('/').any { it == ".." }
+                ) {
                     throw SecurityException("Unsafe zip entry path")
                 }
                 return super.createZipEntry(name)
@@ -429,17 +456,81 @@ internal object BundleDiffReconstruction {
                 if (entryCount > maxEntries) {
                     throw SecurityException("Zip entry count exceeds maximum allowed ($maxEntries)")
                 }
-                val outFile = File(destDir, entry.name)
-                if (fileSystem.isSymbolicLink(outFile)) {
-                    throw SecurityException("Symlink detected at zip entry destination: ${entry.name}")
+                val rawName = entry.name
+                if (rawName.isEmpty() || rawName.contains('\u0000') || rawName.contains('\\') || rawName.startsWith('/')) {
+                    throw SecurityException("Unsafe zip entry path: $rawName")
                 }
+                var strippedName = rawName
+                while (strippedName.startsWith("./")) {
+                    strippedName = strippedName.substring(2)
+                }
+                val isRootMarker = strippedName.isEmpty() && rawName.startsWith("./")
+                if (isRootMarker) {
+                    if (!entry.isDirectory || zipIn.read() != -1) {
+                        throw SecurityException("Zip root directory entry contains payload data")
+                    }
+                    if (!seenExplicitEntries.add("./")) {
+                        throw SecurityException("Duplicate zip entry: $rawName")
+                    }
+                    zipIn.closeEntry()
+                    entry = zipIn.nextEntry
+                    continue
+                }
+
+                val isDirectory = entry.isDirectory || strippedName.endsWith('/')
+                val normalizedRel = if (isDirectory) strippedName.removeSuffix("/") else strippedName
+                if (normalizedRel.isEmpty()) {
+                    throw SecurityException("Unsafe zip entry path: $rawName")
+                }
+                val components = normalizedRel.split('/')
+                for (component in components) {
+                    if (component.isEmpty() || component == "." || component == "..") {
+                        throw SecurityException("Unsafe zip entry path: $rawName")
+                    }
+                }
+
+                val explicitKey = if (isDirectory) "$normalizedRel/" else normalizedRel
+                if (!seenExplicitEntries.add(explicitKey)) {
+                    throw SecurityException("Duplicate zip entry: $rawName")
+                }
+
+                // Check directory payload BEFORE creating any directories on disk.
+                if (isDirectory && zipIn.read() != -1) {
+                    throw SecurityException("Zip directory entry contains payload data")
+                }
+
+                // Walk intermediate parent directories and destination checking for symlinks/conflicts.
+                var current = destDir
+                for (idx in components.indices) {
+                    current = File(current, components[idx])
+                    val stat = fileSystem.lstat(current)
+                    if (stat?.type == BundleFileType.SYMLINK) {
+                        throw SecurityException("Symlink detected along zip entry path: $rawName")
+                    }
+                    val isIntermediateDir = idx < components.size - 1 || isDirectory
+                    if (isIntermediateDir) {
+                        if (stat != null && stat.type != BundleFileType.DIRECTORY) {
+                            throw SecurityException("Zip entry conflicts with existing non-directory: $rawName")
+                        }
+                        if (stat == null && !current.mkdir() && fileSystem.lstat(current)?.type != BundleFileType.DIRECTORY) {
+                            throw IOException("Failed to create zip directory: $rawName")
+                        }
+                    } else {
+                        if (!seenFilePaths.add(normalizedRel) || stat != null) {
+                            throw SecurityException("Duplicate or conflicting zip entry: $rawName")
+                        }
+                    }
+                }
+
+                val outFile = current
                 val outPath = outFile.canonicalPath
-                val isConfined = if (outPath == canonicalDestDir) entry.isDirectory else outPath.startsWith(destDirPrefix)
+                val isConfined = if (outPath == canonicalDestDir) isDirectory else outPath.startsWith(destDirPrefix)
                 if (!isConfined) {
-                    throw SecurityException("Entry is outside of the target dir: ${entry.name}")
+                    throw SecurityException("Entry is outside of the target dir: $rawName")
                 }
-                if (!entry.isDirectory) {
-                    outFile.parentFile?.mkdirs()
+
+                if (!isDirectory) {
+                    fileCount++
                     FileOutputStream(outFile).use { fos ->
                         var length: Int
                         while (zipIn.read(buffer).also { length = it } > 0) {
@@ -450,15 +541,13 @@ internal object BundleDiffReconstruction {
                             fos.write(buffer, 0, length)
                         }
                     }
-                } else {
-                    if (zipIn.read() != -1) {
-                        throw SecurityException("Zip directory entry contains payload data")
-                    }
-                    outFile.mkdirs()
                 }
                 zipIn.closeEntry()
                 entry = zipIn.nextEntry
             }
+        }
+        if (entryCount == 0 || fileCount == 0) {
+            throw IOException("Zip archive is empty or not a valid ZIP stream")
         }
     }
 
@@ -539,7 +628,7 @@ internal object BundleDiffReconstruction {
     }
 
     fun isSafeVersionComponent(version: String): Boolean {
-        if (version.isEmpty() || version.startsWith(".") || version.endsWith(".")) {
+        if (version.isEmpty() || version.startsWith(".") || version.endsWith(".") || version.contains("..")) {
             return false
         }
         return version.all { it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' }
@@ -701,13 +790,23 @@ internal object BundleDiffReconstruction {
         verifySignatureAndExtractMetadataSha256: (String) -> String?,
     ): String? {
         val normalizedFull = normalizeSha256(suppliedFullSha256) ?: return null
-        if (inMemoryVerified?.matches(normalizedFull, suppliedDiffSha256) == true) {
-            normalizeSha256(inMemoryVerified.metadataSha256)?.let { return it }
+        if (descriptor != null &&
+            resolveExpectedDiffSha256ForPackageVerify(normalizedFull, suppliedDiffSha256, descriptor) == null
+        ) {
+            return null
         }
-        if (resolveExpectedDiffSha256ForPackageVerify(normalizedFull, suppliedDiffSha256, descriptor) == null) return null
+        if (inMemoryVerified != null &&
+            constantTimeEqualHex(inMemoryVerified.fullSha256, normalizedFull)
+        ) {
+            val expectedDiff = suppliedDiffSha256 ?: descriptor?.diffSha256
+            if (expectedDiff == null || normalizeSha256(expectedDiff) == inMemoryVerified.diffSha256) {
+                normalizeSha256(inMemoryVerified.metadataSha256)?.let { return it }
+            }
+        }
+        if (descriptor == null) return null
         val candidateSignatures = listOfNotNull(
             suppliedSignature?.takeIf { it.isNotEmpty() },
-            descriptor?.signature?.takeIf { it.isNotEmpty() },
+            descriptor.signature?.takeIf { it.isNotEmpty() },
             persistedAscSignature?.takeIf { it.isNotEmpty() },
         )
         for (sig in candidateSignatures) {
@@ -766,19 +865,21 @@ internal object BundleDiffReconstruction {
         return true
     }
 
+    private val RESERVED_CONTROL_NAMES = listOf("metadata.json", "diff-manifest.json", PATCHES_DIR_NAME)
+
     fun isSafeRelativeBundlePath(relPath: String): Boolean {
         if (relPath.isEmpty() || relPath.startsWith("/") || relPath.contains('\\') || relPath.contains('\u0000')) {
             return false
         }
-        if (relPath == "metadata.json" ||
-            relPath == "diff-manifest.json" ||
-            relPath == PATCHES_DIR_NAME ||
-            relPath.startsWith("$PATCHES_DIR_NAME/")
+        val components = relPath.split('/')
+        if (components.isEmpty()) return false
+        val firstLower = components[0].lowercase(java.util.Locale.ROOT)
+        if (firstLower == "metadata.json" ||
+            firstLower == "diff-manifest.json" ||
+            firstLower == PATCHES_DIR_NAME
         ) {
             return false
         }
-        val components = relPath.split('/')
-        if (components.isEmpty()) return false
         for (component in components) {
             if (component.isEmpty() || component == "." || component == "..") {
                 return false
@@ -1617,7 +1718,19 @@ internal object BundleDiffReconstruction {
         caseInsensitive: Boolean = false,
     ) {
         val total = manifest.changedFiles.size + manifest.reusedFiles.size + manifest.patchedFiles.size
-        val normalized = ArrayList<String>(total)
+        val normalized = ArrayList<String>(total + RESERVED_CONTROL_NAMES.size)
+        for (control in RESERVED_CONTROL_NAMES) {
+            val canonical = java.text.Normalizer.normalize(control, java.text.Normalizer.Form.NFC)
+            val key = if (caseInsensitive) {
+                java.text.Normalizer.normalize(
+                    canonical.lowercase(java.util.Locale.ROOT),
+                    java.text.Normalizer.Form.NFC,
+                )
+            } else {
+                canonical
+            }
+            normalized.add(key)
+        }
         val addAll: (Set<String>) -> Unit = { paths ->
             for (relPath in paths) {
                 if (!isSafeRelativeBundlePath(relPath)) {
@@ -2396,7 +2509,12 @@ internal object BundleDiffReconstruction {
     }
 
     private class StrictJsonParser(private val input: String) {
+        private companion object {
+            const val MAX_DEPTH = 32
+        }
+
         private var pos = 0
+        private var depth = 0
 
         fun parseRootObject(): Map<String, Any?> {
             skipWhitespace()
@@ -2424,51 +2542,67 @@ internal object BundleDiffReconstruction {
         }
 
         private fun parseObject(): Map<String, Any?> {
-            expect('{')
-            skipWhitespace()
-            val map = LinkedHashMap<String, Any?>()
-            if (peek() == '}') {
-                pos++
-                return map
+            if (depth >= MAX_DEPTH) {
+                throw IllegalArgumentException("JSON nesting depth exceeds maximum ($MAX_DEPTH)")
             }
-            while (true) {
+            depth++
+            try {
+                expect('{')
                 skipWhitespace()
-                val key = parseString()
-                skipWhitespace()
-                expect(':')
-                val value = parseValue()
-                map[key] = value
-                skipWhitespace()
-                when (peek()) {
-                    ',' -> pos++
-                    '}' -> {
-                        pos++
-                        return map
-                    }
-                    else -> throw IllegalArgumentException("Expected , or } at $pos")
+                val map = LinkedHashMap<String, Any?>()
+                if (peek() == '}') {
+                    pos++
+                    return map
                 }
+                while (true) {
+                    skipWhitespace()
+                    val key = parseString()
+                    skipWhitespace()
+                    expect(':')
+                    val value = parseValue()
+                    map[key] = value
+                    skipWhitespace()
+                    when (peek()) {
+                        ',' -> pos++
+                        '}' -> {
+                            pos++
+                            return map
+                        }
+                        else -> throw IllegalArgumentException("Expected , or } at $pos")
+                    }
+                }
+            } finally {
+                depth--
             }
         }
 
         private fun parseArray(): List<Any?> {
-            expect('[')
-            skipWhitespace()
-            val list = ArrayList<Any?>()
-            if (peek() == ']') {
-                pos++
-                return list
+            if (depth >= MAX_DEPTH) {
+                throw IllegalArgumentException("JSON nesting depth exceeds maximum ($MAX_DEPTH)")
             }
-            while (true) {
-                list.add(parseValue())
+            depth++
+            try {
+                expect('[')
                 skipWhitespace()
-                when (peek()) {
-                    ',' -> pos++
-                    ']' -> {
-                        pos++
-                        return list
-                    }
-                    else -> throw IllegalArgumentException("Expected , or ] at $pos")
+                val list = ArrayList<Any?>()
+                if (peek() == ']') {
+                    pos++
+                    return list
                 }
+                while (true) {
+                    list.add(parseValue())
+                    skipWhitespace()
+                    when (peek()) {
+                        ',' -> pos++
+                        ']' -> {
+                            pos++
+                            return list
+                        }
+                        else -> throw IllegalArgumentException("Expected , or ] at $pos")
+                    }
+                }
+            } finally {
+                depth--
             }
         }
 
@@ -2549,8 +2683,11 @@ internal object BundleDiffReconstruction {
         }
 
         private fun skipWhitespace() {
-            while (pos < input.length && input[pos] in charArrayOf(' ', '\t', '\n', '\r')) {
-                pos++
+            while (pos < input.length) {
+                when (input[pos]) {
+                    ' ', '\t', '\n', '\r' -> pos++
+                    else -> return
+                }
             }
         }
 

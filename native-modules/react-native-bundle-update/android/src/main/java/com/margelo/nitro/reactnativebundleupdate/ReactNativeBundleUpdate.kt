@@ -167,8 +167,7 @@ object BundleUpdateStoreAndroid {
     fun writeSignatureFile(context: Context, version: String, signature: String) {
         val file = File(getSignatureFilePath(context, version))
         val existed = file.exists()
-        file.parentFile?.mkdirs()
-        file.writeText(signature, Charsets.UTF_8)
+        BundleCryptoCore.atomicWriteFile(file.absolutePath, signature, AndroidBundleFileSystem)
         OneKeyLog.info("BundleUpdate", "writeSignatureFile: version=$version, existed=$existed, size=${file.length()}, path=${file.absolutePath}")
     }
 
@@ -486,13 +485,28 @@ object BundleUpdateStoreAndroid {
                 }
 
                 val skipGPG = BuildConfig.ALLOW_SKIP_GPG_VERIFICATION && isDevSettingsEnabled(context) && isSkipGPGEnabled(context)
-                if (!skipGPG && !validateMetadataFileSha256(context, folderName, signature, appVersion, bundleVersion)) {
-                    OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: GPG signature verification failed for $folderName")
-                    failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Bundle signature verification failed")
+                val metaRead = try {
+                    readBoundedRegularFileWithSha256(metadataFile)
+                } catch (e: Exception) {
+                    OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: failed to read bounded metadata.json for $folderName: ${e.message}")
+                    failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Failed to read metadata.json")
                     return
                 }
+                if (!skipGPG) {
+                    val expectedMetaSha = readMetadataFileSha256(
+                        signature,
+                        expectedAppVersion = appVersion,
+                        expectedBundleVersion = bundleVersion,
+                        expectedAppType = "android",
+                    )
+                    if (expectedMetaSha.isNullOrEmpty() || !secureCompare(metaRead.sha256.lowercase(), expectedMetaSha.lowercase())) {
+                        OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: GPG signature verification failed for $folderName")
+                        failPendingTask(mmkv, taskObj, "ERR_VERIFY_FAILED:Bundle signature verification failed")
+                        return
+                    }
+                }
 
-                val metadata = parseMetadataJson(readFileContent(metadataFile))
+                val metadata = parseMetadataJson(String(metaRead.bytes, Charsets.UTF_8))
                 val verified = validateAllFilesInDir(context, bundleDirPath.absolutePath, metadata, appVersion, bundleVersion)
                 if (!verified) {
                     OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: extracted file verification failed for $folderName")
@@ -572,6 +586,39 @@ object BundleUpdateStoreAndroid {
         return result.sha256
     }
 
+    internal data class BoundedFileRead(val bytes: ByteArray, val sha256: String)
+
+    internal fun readBoundedRegularFileWithSha256(
+        file: File,
+        maxBytes: Long = BundleDiffReconstruction.MAX_CONTROL_JSON_BYTES,
+        fileSystem: com.margelo.nitro.reactnativebundlecrypto.BundleFileSystem = AndroidBundleFileSystem,
+    ): BoundedFileRead {
+        val stat = fileSystem.lstat(file)
+            ?: throw java.io.FileNotFoundException("File not found: ${file.name}")
+        if (stat.type != BundleFileType.REGULAR) {
+            throw SecurityException("Expected regular file: ${file.name}")
+        }
+        if (stat.size < 0L || stat.size > maxBytes) {
+            throw SecurityException("File exceeds maximum allowed size ($maxBytes bytes): ${file.name}")
+        }
+        val out = java.io.ByteArrayOutputStream(stat.size.toInt().coerceAtLeast(0))
+        val buf = ByteArray(65536)
+        var total = 0L
+        java.io.FileInputStream(file).use { fis ->
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                total += n.toLong()
+                if (total > maxBytes) {
+                    throw SecurityException("File grew past maximum allowed size ($maxBytes bytes): ${file.name}")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        val bytes = out.toByteArray()
+        return BoundedFileRead(bytes = bytes, sha256 = BundleCryptoCore.sha256OfBytes(bytes))
+    }
+
     fun getMetadataFilePath(context: Context, currentBundleVersion: String?): String? {
         if (currentBundleVersion == null) return null
         val file = File(File(getBundleDir(context), currentBundleVersion), "metadata.json")
@@ -580,7 +627,11 @@ object BundleUpdateStoreAndroid {
 
     fun getMetadataFileContent(context: Context, currentBundleVersion: String?): String? {
         val path = getMetadataFilePath(context, currentBundleVersion) ?: return null
-        return readFileContent(File(path))
+        return try {
+            String(readBoundedRegularFileWithSha256(File(path)).bytes, Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun parseMetadataJson(jsonContent: String): Map<String, String> {
@@ -590,14 +641,15 @@ object BundleUpdateStoreAndroid {
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
-                // Only accept string-valued entries. Any nested object / array
-                // / numeric value is silently skipped so the metadata can carry
-                // non-string scalars (e.g. runtimeGraphVersion) or future V2
-                // descriptors without breaking file-level SHA verification.
+                // Only accept string-valued entries for file hashes. Reserved
+                // control keys may legitimately carry boolean/numeric scalars
+                // (e.g. requiresCommonBundle, backgroundProtocolVersion); all
+                // other non-string values are skipped so non-string metadata
+                // scalars cannot be coerced into bogus file hash entries.
                 val value = obj.opt(key)
                 if (value is String) {
                     metadata[key] = value
-                } else if (value is Boolean || value is Number) {
+                } else if (isReservedMetadataKey(key) && (value is Boolean || value is Number)) {
                     metadata[key] = value.toString()
                 }
             }
@@ -1010,16 +1062,27 @@ object BundleUpdateStoreAndroid {
                 OneKeyLog.warn("BundleUpdate", "Startup SHA256 validation skipped (DevSettings + skip-GPG enabled)")
             }
             val currentBundleRelease = bundleVersionInFolder(currentBundleVersion, currentAppVersion) ?: return null
-            if (!skipGPG && !validateMetadataFileSha256(context, currentBundleVersion, signature, currentAppVersion, currentBundleRelease)) {
-                OneKeyLog.warn("BundleUpdate", "getJsBundlePath: validateMetadataFileSha256 failed, signatureLength=${signature.length}")
+            val metadataFile = File(bundleDir, "metadata.json")
+            val metaRead = try {
+                readBoundedRegularFileWithSha256(metadataFile)
+            } catch (e: Exception) {
+                OneKeyLog.warn("BundleUpdate", "getJsBundlePath: failed to read bounded metadata.json: ${e.message}")
                 return null
+            }
+            if (!skipGPG) {
+                val expectedMetaSha = readMetadataFileSha256(
+                    signature,
+                    expectedAppVersion = currentAppVersion,
+                    expectedBundleVersion = currentBundleRelease,
+                    expectedAppType = "android",
+                )
+                if (expectedMetaSha.isNullOrEmpty() || !secureCompare(metaRead.sha256.lowercase(), expectedMetaSha.lowercase())) {
+                    OneKeyLog.warn("BundleUpdate", "getJsBundlePath: validateMetadataFileSha256 failed, signatureLength=${signature.length}")
+                    return null
+                }
             }
 
-            val metadataContent = getMetadataFileContent(context, currentBundleVersion) ?: run {
-                OneKeyLog.warn("BundleUpdate", "getJsBundlePath: getMetadataFileContent returned null")
-                return null
-            }
-            val metadata = parseMetadataJson(metadataContent)
+            val metadata = parseMetadataJson(String(metaRead.bytes, Charsets.UTF_8))
 
             // Startup hot path: only verify entry-bundle SHA-256
             // (main + common + background as required by metadata flags). The
@@ -1228,22 +1291,11 @@ object BundleUpdateStoreAndroid {
     }
 
     /**
-     * Recursively deletes [directory], returning true only when nothing is left
-     * behind. An already-missing entry counts as success (tolerates concurrent
-     * removal); a child that fails to delete makes the whole call return false
-     * so callers never report a half-deleted tree as a clean delete.
+     * Recursively deletes [directory] without following symlinks, returning true
+     * only when nothing is left behind.
      */
     private fun deleteDirectory(directory: File): Boolean {
-        if (!directory.exists()) return true
-        var allDeleted = true
-        directory.listFiles()?.forEach { file ->
-            val ok = if (file.isDirectory) deleteDirectory(file) else (!file.exists() || file.delete())
-            if (!ok) allDeleted = false
-        }
-        // delete() on a non-empty dir returns false, so a child failure above
-        // naturally propagates here too.
-        val dirDeleted = !directory.exists() || directory.delete()
-        return allDeleted && dirDeleted
+        return BundleDiffReconstruction.deleteEntryWithoutFollowingLinks(directory, AndroidBundleFileSystem)
     }
 
     fun deleteDir(dir: File): Boolean = deleteDirectory(dir)
@@ -1268,6 +1320,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         private val diffFallbackDigests = ConcurrentHashMap<ReleaseIdentity, String>()
         private val fullBundleParamsByRelease = ConcurrentHashMap<ReleaseIdentity, FullBundleParams>()
         private val diffVerifiedMetadataByRelease = ConcurrentHashMap<ReleaseIdentity, BundleDiffReconstruction.VerifiedDiffMetadata>()
+        private val verifiedBundleSignatures = ConcurrentHashMap<ReleaseIdentity, String>()
     }
 
     private data class ReleaseIdentity(val appVersion: String, val bundleVersion: String) {
@@ -1887,16 +1940,22 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         operation.ensureActive()
 
         val metadataFile = File(verificationDir, "metadata.json")
-        if (!metadataFile.isFile) throw BundleUpdateError("PACKAGE_MISSING", "verifyASC")
+        val metaRead = try {
+            BundleUpdateStoreAndroid.readBoundedRegularFileWithSha256(metadataFile)
+        } catch (_: java.io.FileNotFoundException) {
+            throw BundleUpdateError("PACKAGE_MISSING", "verifyASC")
+        } catch (_: SecurityException) {
+            throw BundleUpdateError("SECURITY_REJECTED", "verifyASC")
+        } catch (_: Exception) {
+            throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
+        }
         if (expectedMetadataSha != null) {
-            val actualMetadataSha = BundleUpdateStoreAndroid.calculateSHA256(metadataFile.absolutePath)
-                ?: throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
-            if (!BundleUpdateStoreAndroid.secureCompare(actualMetadataSha, expectedMetadataSha)) {
+            if (!BundleUpdateStoreAndroid.secureCompare(metaRead.sha256.lowercase(), expectedMetadataSha.lowercase())) {
                 throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
             }
         }
 
-        val metadata = BundleUpdateStoreAndroid.parseMetadataJson(BundleUpdateStoreAndroid.readFileContent(metadataFile))
+        val metadata = BundleUpdateStoreAndroid.parseMetadataJson(String(metaRead.bytes, Charsets.UTF_8))
         if (!BundleUpdateStoreAndroid.validateAllFilesInDir(
                 context, verificationPath, metadata, release.appVersion, release.bundleVersion, allowStaging = !isInstalled,
             )
@@ -2217,11 +2276,11 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         }
 
         // a. Verify .diff.zip SHA-256 before checking isInstalled so a corrupted
-        // managed diff archive cannot pass ASC verification.
+        // managed diff archive cannot pass ASC verification (even when skipGPG is true).
         if (File(resolvedDiffZipPath).length() > BundleDiffReconstruction.MAX_BUNDLE_ARCHIVE_BYTES) {
             throw BundleUpdateError("SECURITY_REJECTED", "verifyASC")
         }
-        if (!skipGPG) {
+        run {
             val zipVerifyT0 = BundleDiffPerfTelemetry.nowNs()
             val actualDiffZipSha = BundleUpdateStoreAndroid.calculateSHA256(resolvedDiffZipPath)
             telemetry.addZipVerify(zipVerifyT0)
@@ -2232,16 +2291,20 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
 
         if (isInstalled) {
             val finalT0 = BundleDiffPerfTelemetry.nowNs()
-            if (!skipGPG && !BundleUpdateStoreAndroid.validateMetadataFileSha256(context, folderName, signature, appVersion, bundleVersion)) {
+            val destination = destinationDir.canonicalPath
+            val installedMetaFile = File(destination, "metadata.json")
+            val installedMetaRead = try {
+                BundleUpdateStoreAndroid.readBoundedRegularFileWithSha256(installedMetaFile)
+            } catch (_: Exception) {
                 telemetry.addFinalVerify(finalT0)
                 throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
             }
-            val destination = destinationDir.canonicalPath
-            val installedMetaFile = File(destination, "metadata.json")
-            val installedMetaSha = BundleUpdateStoreAndroid.calculateSHA256(installedMetaFile.absolutePath)
-                ?: throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
+            if (!skipGPG && (expectedMetadataSha256 == null || !BundleUpdateStoreAndroid.secureCompare(installedMetaRead.sha256.lowercase(), expectedMetadataSha256.lowercase()))) {
+                telemetry.addFinalVerify(finalT0)
+                throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
+            }
             val metadata = BundleUpdateStoreAndroid.parseMetadataJson(
-                BundleUpdateStoreAndroid.readFileContent(installedMetaFile)
+                String(installedMetaRead.bytes, Charsets.UTF_8)
             )
             if (!BundleUpdateStoreAndroid.validateAllFilesInDir(context, destination, metadata, appVersion, bundleVersion) ||
                 !BundleUpdateStoreAndroid.validateBundlePairCompatibility(context, destination, metadata)
@@ -2250,7 +2313,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
             }
             telemetry.addFinalVerify(finalT0)
-            return installedMetaSha.lowercase()
+            return installedMetaRead.sha256.lowercase()
         }
 
         // b. Extract .diff.zip into isolated staging directory (enforces entry count, size, symlink, traversal checks)
@@ -2274,25 +2337,30 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         }
         telemetry.addUnzip(unzipT0)
 
-        // c, d & e. Verify & parse diff-manifest.json and metadata.json
+        // c, d & e. Verify & parse diff-manifest.json and metadata.json from bounded in-memory bytes
         val manifestT0 = BundleDiffPerfTelemetry.nowNs()
         val diffManifestFile = File(stagingDir, "diff-manifest.json")
-        if (!diffManifestFile.exists() || !diffManifestFile.isFile) {
-            throw BundleDiffReconstructionException.FallbackRequired("diff-manifest.json missing")
-        }
-        if (diffManifestFile.length() > BundleDiffReconstruction.MAX_CONTROL_JSON_BYTES) {
-            throw BundleDiffReconstructionException.SecurityRejected("diff-manifest.json exceeds size cap")
-        }
-        if (!skipGPG && expectedDiffManifestSha256 != null) {
-            val d0 = BundleDiffPerfTelemetry.nowNs()
-            val actualManifestSha = BundleUpdateStoreAndroid.calculateSHA256(diffManifestFile.absolutePath)
+        val d0 = BundleDiffPerfTelemetry.nowNs()
+        val manifestRead = try {
+            BundleUpdateStoreAndroid.readBoundedRegularFileWithSha256(
+                diffManifestFile,
+                BundleDiffReconstruction.MAX_CONTROL_JSON_BYTES,
+            )
+        } catch (_: SecurityException) {
             telemetry.addDigest(d0)
-            if (actualManifestSha == null || !BundleDiffReconstruction.constantTimeEqualHex(actualManifestSha, expectedDiffManifestSha256)) {
+            throw BundleDiffReconstructionException.SecurityRejected("diff-manifest.json exceeds size cap or is unsafe")
+        } catch (_: Exception) {
+            telemetry.addDigest(d0)
+            throw BundleDiffReconstructionException.FallbackRequired("diff-manifest.json missing or unreadable")
+        }
+        telemetry.addDigest(d0)
+        if (!skipGPG && expectedDiffManifestSha256 != null) {
+            if (!BundleDiffReconstruction.constantTimeEqualHex(manifestRead.sha256, expectedDiffManifestSha256)) {
                 throw BundleDiffReconstructionException.IntegrityFailed("diff-manifest.json sha256 mismatch")
             }
         }
 
-        val manifestContent = BundleUpdateStoreAndroid.readFileContent(diffManifestFile)
+        val manifestContent = String(manifestRead.bytes, Charsets.UTF_8)
         val manifest = BundleDiffReconstruction.parseAndValidateManifest(
             jsonContent = manifestContent,
             expectedAppType = "android",
@@ -2301,18 +2369,21 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         )
 
         val stagedMetadataFile = File(stagingDir, "metadata.json")
-        if (!stagedMetadataFile.exists() || !stagedMetadataFile.isFile) {
-            throw BundleDiffReconstructionException.FallbackRequired("staged metadata.json missing")
-        }
-        if (stagedMetadataFile.length() > BundleDiffReconstruction.MAX_CONTROL_JSON_BYTES) {
-            throw BundleDiffReconstructionException.SecurityRejected("staged metadata.json exceeds size cap")
-        }
         val d1 = BundleDiffPerfTelemetry.nowNs()
-        val actualMetadataSha = BundleUpdateStoreAndroid.calculateSHA256(stagedMetadataFile.absolutePath)?.lowercase()
-        telemetry.addDigest(d1)
-        if (actualMetadataSha == null) {
-            throw BundleDiffReconstructionException.FallbackRequired("failed to hash staged metadata.json")
+        val stagedMetaRead = try {
+            BundleUpdateStoreAndroid.readBoundedRegularFileWithSha256(
+                stagedMetadataFile,
+                BundleDiffReconstruction.MAX_CONTROL_JSON_BYTES,
+            )
+        } catch (_: SecurityException) {
+            telemetry.addDigest(d1)
+            throw BundleDiffReconstructionException.SecurityRejected("staged metadata.json exceeds size cap or is unsafe")
+        } catch (_: Exception) {
+            telemetry.addDigest(d1)
+            throw BundleDiffReconstructionException.FallbackRequired("staged metadata.json missing or unreadable")
         }
+        telemetry.addDigest(d1)
+        val actualMetadataSha = stagedMetaRead.sha256.lowercase()
         if (!skipGPG && expectedMetadataSha256 != null) {
             if (!BundleDiffReconstruction.constantTimeEqualHex(actualMetadataSha, expectedMetadataSha256)) {
                 throw BundleDiffReconstructionException.IntegrityFailed("metadata.json gpg sha256 mismatch")
@@ -2324,7 +2395,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
 
         val targetMetadata = try {
             BundleUpdateStoreAndroid.parseMetadataJson(
-                BundleUpdateStoreAndroid.readFileContent(stagedMetadataFile),
+                String(stagedMetaRead.bytes, Charsets.UTF_8),
             )
         } catch (e: Exception) {
             throw BundleDiffReconstructionException.FallbackRequired("failed to parse staged metadata.json: ${e.message}")
@@ -2483,6 +2554,9 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         }
                         diffMetaFile.delete()
                         diffVerifiedMetadataByRelease.remove(release)
+                        if (!skipGPG && signature.isNotEmpty()) {
+                            verifiedBundleSignatures[release] = signature
+                        }
                     }
                     if (downloadedFallback) sendEvent("update/complete")
                 }
@@ -2622,6 +2696,9 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                                     diffSha256 = normalizedDiffSha,
                                     metadataSha256 = metadataSha,
                                 )
+                                if (signature.isNotEmpty()) {
+                                    verifiedBundleSignatures[release] = signature
+                                }
                             }
                         }
                         diffTelemetry.addPromote(promoteT0)
@@ -2798,20 +2875,21 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                     if (metadataSize > BundleDiffReconstruction.MAX_CONTROL_JSON_BYTES) {
                         throw BundleUpdateError("SECURITY_REJECTED", "verifyPackage")
                     }
-                    val liveRecord = diffVerifiedMetadataByRelease[release]
-                    val matchingDescriptor = descriptor?.takeIf {
-                        BundleDiffReconstruction.resolveExpectedDiffSha256ForPackageVerify(sha256, params.diffSha256, it) != null
-                    }
-                    if (liveRecord?.matches(sha256, params.diffSha256) != true && matchingDescriptor == null) {
+                    val metaRead = try {
+                        BundleUpdateStoreAndroid.readBoundedRegularFileWithSha256(metadataFile)
+                    } catch (_: SecurityException) {
+                        throw BundleUpdateError("SECURITY_REJECTED", "verifyPackage")
+                    } catch (_: Exception) {
                         throw BundleUpdateError("INTEGRITY_FAILED", "verifyPackage")
                     }
+                    val liveRecord = diffVerifiedMetadataByRelease[release]
                     if (!skipGPG) {
                         val expectedMetaSha = BundleDiffReconstruction.resolveTrustedMetadataSha256ForPackageVerify(
                             suppliedFullSha256 = sha256,
                             suppliedSignature = params.signature,
                             suppliedDiffSha256 = params.diffSha256,
                             inMemoryVerified = liveRecord,
-                            descriptor = matchingDescriptor,
+                            descriptor = descriptor,
                             persistedAscSignature = BundleUpdateStoreAndroid.readSignatureFile(context, folderName),
                             verifySignatureAndExtractMetadataSha256 = { sig ->
                                 BundleUpdateStoreAndroid.readMetadataFileSha256(
@@ -2826,13 +2904,17 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                             OneKeyLog.error("BundleUpdate", "verifyBundle: missing or invalid trust anchor for reconstructed bundle $folderName")
                             throw BundleUpdateError("INTEGRITY_FAILED", "verifyPackage")
                         }
-                        val actualMetaSha = BundleUpdateStoreAndroid.calculateSHA256(metadataFile.absolutePath)
-                        if (actualMetaSha == null || !BundleDiffReconstruction.constantTimeEqualHex(actualMetaSha, expectedMetaSha)) {
+                        if (!BundleDiffReconstruction.constantTimeEqualHex(metaRead.sha256, expectedMetaSha)) {
                             throw BundleUpdateError("INTEGRITY_FAILED", "verifyPackage")
                         }
+                    } else if (BundleDiffReconstruction.resolveExpectedDiffSha256ForPackageVerify(
+                            sha256, params.diffSha256, descriptor,
+                        ) == null
+                    ) {
+                        throw BundleUpdateError("INTEGRITY_FAILED", "verifyPackage")
                     }
                     val metadata = BundleUpdateStoreAndroid.parseMetadataJson(
-                        BundleUpdateStoreAndroid.readFileContent(metadataFile)
+                        String(metaRead.bytes, Charsets.UTF_8)
                     )
                     if (!BundleCryptoCore.validateExtractedPathSafety(bundleDirPath.canonicalPath) ||
                         !BundleUpdateStoreAndroid.validateAllFilesInDir(context, bundleDirPath.canonicalPath, metadata, appVersion, bundleVersion)
@@ -2888,6 +2970,11 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             }
 
             val context = getContext()
+            val runningAppVersion = BundleUpdateStoreAndroid.getAppVersion(context) ?: ""
+            if (runningAppVersion.isEmpty() || appVersion != runningAppVersion) {
+                OneKeyLog.error("BundleUpdate", "installBundle: appVersion ($appVersion) != runningAppVersion ($runningAppVersion)")
+                throw BundleUpdateError("INCOMPATIBLE", "install")
+            }
             OneKeyLog.info("BundleUpdate", "installBundle: appVersion=$appVersion, bundleVersion=$bundleVersion, signatureLength=${signature.length}")
 
             // GPG verification skipped only when both DevSettings and skip-GPG toggle are enabled
@@ -2922,14 +3009,30 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 throw BundleUpdateError("PACKAGE_MISSING", "install")
             }
 
+            val metaRead = try {
+                BundleUpdateStoreAndroid.readBoundedRegularFileWithSha256(metadataFile)
+            } catch (_: java.io.FileNotFoundException) {
+                throw BundleUpdateError("PACKAGE_MISSING", "install")
+            } catch (_: SecurityException) {
+                throw BundleUpdateError("SECURITY_REJECTED", "install")
+            } catch (_: Exception) {
+                throw BundleUpdateError("INTEGRITY_FAILED", "install")
+            }
+
             if (!skipGPG) {
-                if (signature.isEmpty() || !BundleUpdateStoreAndroid.validateMetadataFileSha256(context, folderName, signature, appVersion, bundleVersion)) {
+                val expectedMetaSha = if (signature.isEmpty()) null else BundleUpdateStoreAndroid.readMetadataFileSha256(
+                    signature,
+                    expectedAppVersion = appVersion,
+                    expectedBundleVersion = bundleVersion,
+                    expectedAppType = "android",
+                )
+                if (expectedMetaSha.isNullOrEmpty() || !BundleUpdateStoreAndroid.secureCompare(metaRead.sha256.lowercase(), expectedMetaSha.lowercase())) {
                     OneKeyLog.error("BundleUpdate", "installBundle: GPG signature verification failed for $folderName")
                     throw BundleUpdateError("INTEGRITY_FAILED", "install")
                 }
             }
 
-            val metadata = BundleUpdateStoreAndroid.parseMetadataJson(BundleUpdateStoreAndroid.readFileContent(metadataFile))
+            val metadata = BundleUpdateStoreAndroid.parseMetadataJson(String(metaRead.bytes, Charsets.UTF_8))
             if (!BundleUpdateStoreAndroid.validateAllFilesInDir(context, bundleDirPath.absolutePath, metadata, appVersion, bundleVersion)) {
                 OneKeyLog.error("BundleUpdate", "installBundle: extracted file verification failed for $folderName")
                 throw BundleUpdateError("INTEGRITY_FAILED", "install")
@@ -2994,7 +3097,10 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         val cleared = operations.cleanup(65, TimeUnit.SECONDS) {
             diffFallbackDigests.clear()
             fullBundleParamsByRelease.clear()
-            if (includeInstalled) diffVerifiedMetadataByRelease.clear()
+            if (includeInstalled) {
+                diffVerifiedMetadataByRelease.clear()
+                verifiedBundleSignatures.clear()
+            }
 
             val downloadDir = File(BundleUpdateStoreAndroid.getDownloadBundleDir(context))
             if (downloadDir.exists() && !BundleUpdateStoreAndroid.deleteDir(downloadDir)) {
@@ -3109,52 +3215,63 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             }
 
             // 2. onekey-bundle-download/* stages (zip / partial / progress / resume) and .diff/* stages
-            val downloadDir = File(BundleUpdateStoreAndroid.getDownloadBundleDir(context))
-            if (downloadDir.exists() && downloadDir.isDirectory) {
-                downloadDir.listFiles()?.forEach { file ->
-                    val name = file.name
-                    if (name == BundleDiffReconstruction.DIFF_DOWNLOAD_DIR_NAME) {
-                        val type = try {
-                            AndroidBundleFileSystem.lstat(file)?.type
-                        } catch (e: IOException) {
-                            OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to inspect diff directory: ${e.message}")
-                            return@forEach
-                        }
-                        if (type != BundleFileType.DIRECTORY) return@forEach
-                        file.listFiles()?.forEach { diffFile ->
+            // Guard against concurrent downloads, verifications, or cleanups (matching iOS).
+            synchronized(BundleUpdateStoreAndroid.activationLock) {
+                val activeInstalled = BundleUpdateStoreAndroid.getCurrentBundleVersion(context)
+                operations.withActiveKeys { clearing, activeKeys ->
+                    if (clearing) return@withActiveKeys
+                    val protectedStems = HashSet<String>(activeKeys)
+                    if (!activeInstalled.isNullOrEmpty()) {
+                        protectedStems.add(activeInstalled)
+                    }
+                    fun shouldKeepDownload(stem: String): Boolean {
+                        return stem in protectedStems || shouldKeep(stem)
+                    }
+
+                    val downloadDir = File(BundleUpdateStoreAndroid.getDownloadBundleDir(context))
+                    if (downloadDir.exists() && downloadDir.isDirectory) {
+                        downloadDir.listFiles()?.forEach { file ->
+                            val name = file.name
+                            if (name == BundleDiffReconstruction.DIFF_DOWNLOAD_DIR_NAME) {
+                                val type = try {
+                                    AndroidBundleFileSystem.lstat(file)?.type
+                                } catch (e: IOException) {
+                                    OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to inspect diff directory: ${e.message}")
+                                    return@forEach
+                                }
+                                if (type != BundleFileType.DIRECTORY) return@forEach
+                                file.listFiles()?.forEach { diffFile ->
+                                    try {
+                                        BundleDiffReconstruction.pruneDiffDownload(diffFile, AndroidBundleFileSystem, ::shouldKeepDownload)
+                                    } catch (e: Exception) {
+                                        OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete diff download ${diffFile.name}: ${e.message}")
+                                    }
+                                }
+                                return@forEach
+                            }
+                            // Strip the trailing extension chain to recover the
+                            // "{appV}-{bV}" stem (e.g. "6.3.0-123.zip.partial").
+                            var stem = name
+                            // Concurrent segment files end in ".segN" — peel that off
+                            // first so the rest of the chain strips as usual.
+                            stem = stem.replace(Regex("""\.seg\d+$"""), "")
+                            for (suffix in listOf(".resume", ".progress", ".partial", ".zip")) {
+                                if (stem.endsWith(suffix)) {
+                                    stem = stem.substring(0, stem.length - suffix.length)
+                                }
+                            }
+                            if (shouldKeepDownload(stem)) return@forEach
                             try {
-                                BundleDiffReconstruction.pruneDiffDownload(diffFile, AndroidBundleFileSystem, ::shouldKeep)
+                                val deleted = BundleUpdateStoreAndroid.deleteDir(file)
+                                if (deleted) {
+                                    OneKeyLog.info("BundleUpdate", "pruneStaleAppVersionBundles: deleted stale download $name")
+                                } else {
+                                    OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete download $name")
+                                }
                             } catch (e: Exception) {
-                                OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete diff download ${diffFile.name}: ${e.message}")
+                                OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete download $name: ${e.message}")
                             }
                         }
-                        return@forEach
-                    }
-                    // Strip the trailing extension chain to recover the
-                    // "{appV}-{bV}" stem (e.g. "6.3.0-123.zip.partial").
-                    var stem = name
-                    // Concurrent segment files end in ".segN" — peel that off
-                    // first so the rest of the chain strips as usual.
-                    stem = stem.replace(Regex("""\.seg\d+$"""), "")
-                    for (suffix in listOf(".resume", ".progress", ".partial", ".zip")) {
-                        if (stem.endsWith(suffix)) {
-                            stem = stem.substring(0, stem.length - suffix.length)
-                        }
-                    }
-                    if (shouldKeep(stem)) return@forEach
-                    try {
-                        val deleted = if (file.isDirectory) {
-                            BundleUpdateStoreAndroid.deleteDir(file)
-                        } else {
-                            !file.exists() || file.delete()
-                        }
-                        if (deleted) {
-                            OneKeyLog.info("BundleUpdate", "pruneStaleAppVersionBundles: deleted stale download $name")
-                        } else {
-                            OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete download $name")
-                        }
-                    } catch (e: Exception) {
-                        OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete download $name: ${e.message}")
                     }
                 }
             }
@@ -3253,6 +3370,11 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             }
 
             val context = getContext()
+            val runningAppVersion = BundleUpdateStoreAndroid.getAppVersion(context) ?: ""
+            if (runningAppVersion.isEmpty() || params.appVersion != runningAppVersion) {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: appVersion (${params.appVersion}) != runningAppVersion ($runningAppVersion)")
+                throw BundleUpdateError("INCOMPATIBLE", "install")
+            }
             val bundleVersion = "${params.appVersion}-${params.bundleVersion}"
             OneKeyLog.info("BundleUpdate", "setCurrentUpdateBundleData: switching to $bundleVersion")
 
@@ -3279,12 +3401,31 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 throw BundleUpdateError("PACKAGE_MISSING", "install")
             }
 
+            val metadataFile = File(bundleDirPath, "metadata.json")
+            val metaRead = try {
+                BundleUpdateStoreAndroid.readBoundedRegularFileWithSha256(metadataFile)
+            } catch (_: java.io.FileNotFoundException) {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: metadata.json not found in ${bundleDirPath.absolutePath}")
+                throw BundleUpdateError("PACKAGE_MISSING", "install")
+            } catch (_: SecurityException) {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: metadata.json exceeds size cap or is unsafe")
+                throw BundleUpdateError("SECURITY_REJECTED", "install")
+            } catch (_: Exception) {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: failed to read metadata.json")
+                throw BundleUpdateError("INTEGRITY_FAILED", "install")
+            }
+
             // Verify GPG signature is valid (skipped when both DevSettings and skip-GPG toggle are enabled)
             val skipGPGSwitch = BuildConfig.ALLOW_SKIP_GPG_VERIFICATION && isDevSettingsEnabled() && isSkipGPGEnabled()
             OneKeyLog.info("BundleUpdate", "setCurrentUpdateBundleData: GPG check: skipGPG=$skipGPGSwitch")
             if (!skipGPGSwitch) {
-                if (params.signature.isEmpty() ||
-                    !BundleUpdateStoreAndroid.validateMetadataFileSha256(context, bundleVersion, params.signature, params.appVersion, params.bundleVersion)) {
+                val expectedMetaSha = if (params.signature.isEmpty()) null else BundleUpdateStoreAndroid.readMetadataFileSha256(
+                    params.signature,
+                    expectedAppVersion = params.appVersion,
+                    expectedBundleVersion = params.bundleVersion,
+                    expectedAppType = "android",
+                )
+                if (expectedMetaSha.isNullOrEmpty() || !BundleUpdateStoreAndroid.secureCompare(metaRead.sha256.lowercase(), expectedMetaSha.lowercase())) {
                     OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: GPG signature verification failed")
                     throw BundleUpdateError("INTEGRITY_FAILED", "install")
                 }
@@ -3293,12 +3434,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 OneKeyLog.warn("BundleUpdate", "setCurrentUpdateBundleData: GPG signature verification skipped (DevSettings + skip-GPG enabled)")
             }
 
-            val metadataFile = File(bundleDirPath, "metadata.json")
-            if (!metadataFile.exists()) {
-                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: metadata.json not found in ${bundleDirPath.absolutePath}")
-                throw BundleUpdateError("PACKAGE_MISSING", "install")
-            }
-            val metadata = BundleUpdateStoreAndroid.parseMetadataJson(BundleUpdateStoreAndroid.readFileContent(metadataFile))
+            val metadata = BundleUpdateStoreAndroid.parseMetadataJson(String(metaRead.bytes, Charsets.UTF_8))
             if (!BundleUpdateStoreAndroid.validateAllFilesInDir(context, bundleDirPath.absolutePath, metadata, params.appVersion, params.bundleVersion)) {
                 OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: extracted file verification failed")
                 throw BundleUpdateError("INTEGRITY_FAILED", "install")
@@ -3467,6 +3603,14 @@ n2DMz6gqk326W6SFynYtvuiXo7wG4Cmn3SuIU8xfv9rJqunpZGYchMd7nZektmEJ
     }
 
     override fun verifyExtractedBundle(appVersion: String, bundleVersion: String): Promise<Unit> {
+        return verifyExtractedBundleInternal(appVersion, bundleVersion, signature = null)
+    }
+
+    internal fun verifyExtractedBundleInternal(
+        appVersion: String,
+        bundleVersion: String,
+        signature: String? = null,
+    ): Promise<Unit> {
         return updatePromise("verifyPackage") {
             OneKeyLog.info("BundleUpdate", "verifyExtractedBundle: appVersion=$appVersion, bundleVersion=$bundleVersion")
             if (!isSafeVersionString(appVersion) || !isSafeVersionString(bundleVersion)) {
@@ -3477,22 +3621,90 @@ n2DMz6gqk326W6SFynYtvuiXo7wG4Cmn3SuIU8xfv9rJqunpZGYchMd7nZektmEJ
             val folderName = "$appVersion-$bundleVersion"
             val baseBundleDir = File(BundleUpdateStoreAndroid.getBundleDir(context)).canonicalPath
             val bundlePath = File(BundleUpdateStoreAndroid.getBundleDir(context), folderName)
-            if (!bundlePath.canonicalPath.startsWith(baseBundleDir + File.separator)) {
+            if (AndroidBundleFileSystem.isSymbolicLink(bundlePath) ||
+                !bundlePath.canonicalPath.startsWith(baseBundleDir + File.separator)
+            ) {
                 throw BundleUpdateError("SECURITY_REJECTED", "verifyPackage")
             }
             if (!bundlePath.exists()) {
                 OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: bundle directory not found: ${bundlePath.absolutePath}")
                 throw BundleUpdateError("PACKAGE_MISSING", "verifyPackage")
             }
+            if (!BundleCryptoCore.validateExtractedPathSafety(bundlePath.canonicalPath)) {
+                OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: unsafe path or symlink in ${bundlePath.absolutePath}")
+                throw BundleUpdateError("SECURITY_REJECTED", "verifyPackage")
+            }
             val metadataFile = File(bundlePath, "metadata.json")
-            if (!metadataFile.exists()) {
+            val metaRead = try {
+                BundleUpdateStoreAndroid.readBoundedRegularFileWithSha256(
+                    metadataFile,
+                    BundleDiffReconstruction.MAX_CONTROL_JSON_BYTES,
+                )
+            } catch (_: java.io.FileNotFoundException) {
                 OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: metadata.json not found in ${bundlePath.absolutePath}")
                 throw BundleUpdateError("PACKAGE_MISSING", "verifyPackage")
+            } catch (_: SecurityException) {
+                OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: metadata.json exceeds 16 MiB cap or is unsafe")
+                throw BundleUpdateError("SECURITY_REJECTED", "verifyPackage")
+            } catch (_: Exception) {
+                OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: failed to read metadata.json")
+                throw BundleUpdateError("INTEGRITY_FAILED", "verifyPackage")
+            }
+
+            val skipGPG = BuildConfig.ALLOW_SKIP_GPG_VERIFICATION && isDevSettingsEnabled() && isSkipGPGEnabled()
+            if (!skipGPG) {
+                val candidateSignatures = ArrayList<String>()
+                if (signature != null) {
+                    if (signature.isNotEmpty()) {
+                        candidateSignatures.add(signature)
+                    }
+                } else {
+                    val release = ReleaseIdentity(appVersion, bundleVersion)
+                    verifiedBundleSignatures[release]?.takeIf { it.isNotEmpty() }?.let { candidateSignatures.add(it) }
+                    val persistedAsc = BundleUpdateStoreAndroid.readSignatureFile(context, folderName)
+                    if (persistedAsc.isNotEmpty() && persistedAsc !in candidateSignatures) {
+                        candidateSignatures.add(persistedAsc)
+                    }
+                    for (entry in BundleUpdateStoreAndroid.readFallbackUpdateBundleDataFile(context)) {
+                        if (entry["appVersion"] == appVersion && entry["bundleVersion"] == bundleVersion) {
+                            val fbSig = entry["signature"]
+                            if (!fbSig.isNullOrEmpty() && fbSig !in candidateSignatures) {
+                                candidateSignatures.add(fbSig)
+                            }
+                        }
+                    }
+                    val diffDir = File(BundleUpdateStoreAndroid.getDownloadBundleDir(context), BundleDiffReconstruction.DIFF_DOWNLOAD_DIR_NAME)
+                    val diffMetaFile = File(diffDir, "$folderName${BundleDiffReconstruction.DIFF_META_EXTENSION}")
+                    val desc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
+                    desc?.signature?.takeIf { it.isNotEmpty() && it !in candidateSignatures }?.let {
+                        candidateSignatures.add(it)
+                    }
+                }
+
+                var signatureVerified = false
+                for (candidateSig in candidateSignatures) {
+                    val expectedMetaSha = BundleUpdateStoreAndroid.readMetadataFileSha256(
+                        candidateSig,
+                        expectedAppVersion = appVersion,
+                        expectedBundleVersion = bundleVersion,
+                        expectedAppType = "android",
+                        expectedFileName = "metadata.json",
+                    )
+                    if (!expectedMetaSha.isNullOrEmpty() &&
+                        BundleUpdateStoreAndroid.secureCompare(metaRead.sha256.lowercase(), expectedMetaSha.lowercase())
+                    ) {
+                        signatureVerified = true
+                        break
+                    }
+                }
+                if (!signatureVerified) {
+                    OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: GPG signature verification failed or missing for $folderName")
+                    throw BundleUpdateError("INTEGRITY_FAILED", "verifyPackage")
+                }
             }
 
             OneKeyLog.info("BundleUpdate", "verifyExtractedBundle: parsing metadata and validating files...")
-            val metadataContent = BundleUpdateStoreAndroid.readFileContent(metadataFile)
-            val metadata = BundleUpdateStoreAndroid.parseMetadataJson(metadataContent)
+            val metadata = BundleUpdateStoreAndroid.parseMetadataJson(String(metaRead.bytes, Charsets.UTF_8))
             if (!BundleUpdateStoreAndroid.validateAllFilesInDir(context, bundlePath.absolutePath, metadata, appVersion, bundleVersion)) {
                 OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: file integrity check failed")
                 throw BundleUpdateError("INTEGRITY_FAILED", "verifyPackage")

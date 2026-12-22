@@ -1710,6 +1710,249 @@ fun main() {
                 "validateDestinationPathsDisjoint catches NFC vs NFD duplicate filename conflict",
             )
         }
+
+        // =========================================================================
+        // 14. Security regressions: StrictJsonParser depth cap, case-insensitive
+        //     reserved control files, version "..", resolveTrustedMetadataSha256
+        //     fallback order, unzipFile hardening, symlink-safe delete
+        // =========================================================================
+        run {
+            // 14a. StrictJsonParser rejects deeply nested JSON with IllegalArgumentException (not StackOverflowError)
+            val deepObjectJson = buildString {
+                repeat(128) { append("{\"a\":") }
+                append("1")
+                repeat(128) { append('}') }
+            }
+            val deepObjErr = runCatching {
+                BundleDiffReconstruction.parseAndValidateManifest(
+                    jsonContent = deepObjectJson,
+                    expectedAppType = "android",
+                    expectedAppVersion = "6.9.0",
+                    expectedBundleVersion = "20260402",
+                )
+            }.exceptionOrNull()
+            expect(
+                deepObjErr is BundleDiffReconstructionException.FallbackRequired,
+                "StrictJsonParser rejects deeply nested JSON objects cleanly without StackOverflowError",
+            )
+
+            val deepArrayJson = buildString {
+                append("{\"x\":")
+                repeat(128) { append('[') }
+                append("1")
+                repeat(128) { append(']') }
+                append('}')
+            }
+            val deepArrErr = runCatching {
+                BundleDiffReconstruction.parseAndValidateManifest(
+                    jsonContent = deepArrayJson,
+                    expectedAppType = "android",
+                    expectedAppVersion = "6.9.0",
+                    expectedBundleVersion = "20260402",
+                )
+            }.exceptionOrNull()
+            expect(
+                deepArrErr is BundleDiffReconstructionException.FallbackRequired,
+                "StrictJsonParser rejects deeply nested JSON arrays cleanly without StackOverflowError",
+            )
+
+            val deepDescFile = File(tempRoot, "deep-descriptor.json").apply { writeText(deepObjectJson) }
+            expect(
+                BundleDiffReconstruction.readDescriptor(deepDescFile, "6.9.0", "20260402") == null,
+                "readDescriptor returns null on deeply nested JSON without StackOverflowError",
+            )
+
+            // 14b. Case-insensitive reserved control files & isSafeVersionComponent ".."
+            for (badPath in listOf(
+                "metadata.json",
+                "Metadata.json",
+                "METADATA.JSON",
+                "metadata.json/evil",
+                "Metadata.json/evil",
+                "diff-manifest.json",
+                "Diff-Manifest.json",
+                "DIFF-MANIFEST.JSON/sub",
+                ".patches",
+                ".Patches",
+                ".PATCHES/1.bsdiff",
+            )) {
+                expect(
+                    !BundleDiffReconstruction.isSafeRelativeBundlePath(badPath),
+                    "isSafeRelativeBundlePath rejects reserved control path $badPath",
+                )
+            }
+            expect(
+                BundleDiffReconstruction.isSafeRelativeBundlePath("assets/metadata.json"),
+                "isSafeRelativeBundlePath still allows nested assets/metadata.json",
+            )
+
+            val dummyHash = "b".repeat(64)
+            for (badPath in listOf("Metadata.json", "Diff-Manifest.json", ".Patches/p.bsdiff")) {
+                val manifest = BundleDiffManifest(
+                    schemaVersion = 1,
+                    patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
+                    appType = "android",
+                    appVersion = "6.9.0",
+                    baseAppVersion = "6.9.0",
+                    baseMetadataSha256 = dummyHash,
+                    targetBundleVersion = "20260402",
+                    targetMetadataSha256 = dummyHash,
+                    hashAlgorithm = "sha256",
+                    changedFiles = mapOf(badPath to dummyHash),
+                    reusedFiles = emptyMap(),
+                    reuseSources = emptyMap(),
+                    patchedFiles = emptyMap(),
+                    deletedFiles = emptyList(),
+                )
+                val err = runCatching {
+                    BundleDiffReconstruction.validateDestinationPathsDisjoint(manifest, caseInsensitive = true)
+                }.exceptionOrNull()
+                expect(
+                    err is BundleDiffReconstructionException.SecurityRejected,
+                    "validateDestinationPathsDisjoint rejects $badPath",
+                )
+            }
+
+            for (badVer in listOf("..", "1..2", "a..b", ".1", "1.", "")) {
+                expect(
+                    !BundleDiffReconstruction.isSafeVersionComponent(badVer),
+                    "isSafeVersionComponent rejects $badVer",
+                )
+            }
+            expect(
+                BundleDiffReconstruction.isSafeVersionComponent("6.9.0-rc_1"),
+                "isSafeVersionComponent accepts valid version",
+            )
+
+            // 14c. resolveTrustedMetadataSha256ForPackageVerify checks descriptor.fallbackRequired BEFORE inMemoryVerified
+            val fullSha = "1".repeat(64)
+            val diffSha = "2".repeat(64)
+            val metaSha = "3".repeat(64)
+            val inMem = BundleDiffReconstruction.VerifiedDiffMetadata(
+                fullSha256 = fullSha,
+                diffSha256 = diffSha,
+                metadataSha256 = metaSha,
+            )
+            val fallbackDesc = BundleDiffReconstruction.DiffArchiveDescriptor(
+                appVersion = "6.9.0",
+                bundleVersion = "20260402",
+                downloadUrl = "https://cdn.onekey.so/bundle.zip",
+                fileSize = 100.0,
+                sha256 = fullSha,
+                diffSha256 = diffSha,
+                signature = "SIG",
+                fallbackRequired = true,
+            )
+            expect(
+                BundleDiffReconstruction.resolveTrustedMetadataSha256ForPackageVerify(
+                    suppliedFullSha256 = fullSha,
+                    suppliedSignature = "SIG",
+                    inMemoryVerified = inMem,
+                    descriptor = fallbackDesc,
+                    persistedAscSignature = "SIG",
+                    suppliedDiffSha256 = diffSha,
+                    verifySignatureAndExtractMetadataSha256 = { metaSha },
+                ) == null,
+                "resolveTrustedMetadataSha256ForPackageVerify rejects fallbackRequired descriptor even when inMemoryVerified matches",
+            )
+            expect(
+                BundleDiffReconstruction.resolveTrustedMetadataSha256ForPackageVerify(
+                    suppliedFullSha256 = fullSha,
+                    suppliedSignature = null,
+                    inMemoryVerified = inMem,
+                    descriptor = fallbackDesc.copy(fallbackRequired = false),
+                    persistedAscSignature = null,
+                    suppliedDiffSha256 = diffSha,
+                    verifySignatureAndExtractMetadataSha256 = { null },
+                ) == metaSha,
+                "resolveTrustedMetadataSha256ForPackageVerify returns inMemoryVerified when descriptor is valid and not fallbackRequired",
+            )
+
+            // 14d. unzipFile rejects backslashes, NUL bytes, duplicate entries, empty/non-ZIP streams, and intermediate symlink parents
+            val backslashZip = File(tempRoot, "backslash.zip")
+            java.util.zip.ZipOutputStream(backslashZip.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("assets\\evil.js"))
+                zos.write("x".toByteArray())
+                zos.closeEntry()
+            }
+            val backslashErr = runCatching {
+                BundleDiffReconstruction.unzipFile(backslashZip.path, File(tempRoot, "out-backslash").path, JvmBundleFileSystem)
+            }.exceptionOrNull()
+            expect(backslashErr is SecurityException, "unzipFile rejects backslash path entries")
+
+            val nulZip = File(tempRoot, "nul.zip")
+            java.util.zip.ZipOutputStream(nulZip.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("assets/bad\u0000name.js"))
+                zos.write("x".toByteArray())
+                zos.closeEntry()
+            }
+            val nulErr = runCatching {
+                BundleDiffReconstruction.unzipFile(nulZip.path, File(tempRoot, "out-nul").path, JvmBundleFileSystem)
+            }.exceptionOrNull()
+            expect(nulErr is SecurityException, "unzipFile rejects NUL byte in entry names")
+
+            // Build a raw ZIP with two duplicate "dup.txt" entries (ZipOutputStream forbids duplicate names natively).
+            val dupZip = File(tempRoot, "dup.zip")
+            val singleZip = File(tempRoot, "single.zip")
+            java.util.zip.ZipOutputStream(singleZip.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("dup.txt"))
+                zos.write("first".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("alt.txt"))
+                zos.write("second".toByteArray())
+                zos.closeEntry()
+            }
+            val patchedBytes = singleZip.readBytes()
+            val needle = "alt.txt".toByteArray(Charsets.US_ASCII)
+            val repl = "dup.txt".toByteArray(Charsets.US_ASCII)
+            for (i in 0..(patchedBytes.size - needle.size)) {
+                if (needle.indices.all { j -> patchedBytes[i + j] == needle[j] }) {
+                    System.arraycopy(repl, 0, patchedBytes, i, repl.size)
+                }
+            }
+            dupZip.writeBytes(patchedBytes)
+            val dupErr = runCatching {
+                BundleDiffReconstruction.unzipFile(dupZip.path, File(tempRoot, "out-dup").path, JvmBundleFileSystem)
+            }.exceptionOrNull()
+            expect(dupErr is SecurityException, "unzipFile rejects duplicate zip entries")
+
+            val notAZip = File(tempRoot, "not-a-zip.bin").apply { writeText("definitely not a zip stream") }
+            val nonZipErr = runCatching {
+                BundleDiffReconstruction.unzipFile(notAZip.path, File(tempRoot, "out-nonzip").path, JvmBundleFileSystem)
+            }.exceptionOrNull()
+            expect(nonZipErr is java.io.IOException, "unzipFile rejects empty or non-ZIP streams")
+
+            val parentSymlinkZip = File(tempRoot, "parent-symlink.zip")
+            java.util.zip.ZipOutputStream(parentSymlinkZip.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("sub/escape.js"))
+                zos.write("pwn".toByteArray())
+                zos.closeEntry()
+            }
+            val outsideEscapeDir = File(tempRoot, "outside-escape-dir").apply { mkdirs() }
+            val symlinkParentDest = File(tempRoot, "out-parent-symlink").apply { mkdirs() }
+            Files.createSymbolicLink(File(symlinkParentDest, "sub").toPath(), outsideEscapeDir.toPath())
+            val parentSymlinkErr = runCatching {
+                BundleDiffReconstruction.unzipFile(parentSymlinkZip.path, symlinkParentDest.path, JvmBundleFileSystem)
+            }.exceptionOrNull()
+            expect(
+                parentSymlinkErr is SecurityException && !File(outsideEscapeDir, "escape.js").exists(),
+                "unzipFile rejects intermediate parent directory symlinks before creating files",
+            )
+
+            // 14e. deleteEntryWithoutFollowingLinks does not follow symlinks
+            val protectedOutside = File(tempRoot, "protected-outside").apply { mkdirs() }
+            val protectedFile = File(protectedOutside, "keep.txt").apply { writeText("intact") }
+            val victimDir = File(tempRoot, "victim-dir").apply { mkdirs() }
+            Files.createSymbolicLink(File(victimDir, "link-to-outside").toPath(), protectedOutside.toPath())
+            Files.createSymbolicLink(File(victimDir, "dangling-link").toPath(), File(tempRoot, "never-existed").toPath())
+            expect(
+                BundleDiffReconstruction.deleteEntryWithoutFollowingLinks(victimDir, JvmBundleFileSystem),
+                "deleteEntryWithoutFollowingLinks succeeds cleanly on directories with symlinks",
+            )
+            expect(!victimDir.exists() && protectedFile.exists() && protectedFile.readText() == "intact",
+                "deleteEntryWithoutFollowingLinks never deletes through symlinks",
+            )
+        }
     } finally {
         tempRoot.deleteRecursively()
     }

@@ -57,10 +57,32 @@ BundleDiffZipExtractionResult extractFile(unzFile archive, NSString *path,
     return result;
 }
 
+BOOL isCaseInsensitiveVolume(NSString *dirPath) {
+    NSURL *url = [NSURL fileURLWithPath:dirPath];
+    NSNumber *caseSensitive = nil;
+    if ([url getResourceValue:&caseSensitive
+                       forKey:NSURLVolumeSupportsCaseSensitiveNamesKey
+                        error:nil] && caseSensitive != nil) {
+        return !caseSensitive.boolValue;
+    }
+    // Conservative Darwin default: iOS APFS volumes are case-insensitive.
+    return YES;
+}
+
+NSString *normalizedPathKey(NSString *path, BOOL caseInsensitive) {
+    NSString *canonical = [path precomposedStringWithCanonicalMapping];
+    if (caseInsensitive) {
+        return [[canonical lowercaseString] precomposedStringWithCanonicalMapping];
+    }
+    return canonical;
+}
+
 BundleDiffZipExtractionResult extractEntries(unzFile archive, NSString *destination,
                                               uint64_t maxBytes, NSUInteger maxEntries) {
     NSFileManager *fileManager = NSFileManager.defaultManager;
-    NSMutableSet<NSString *> *directories = [NSMutableSet set];
+    const BOOL caseInsensitive = isCaseInsensitiveVolume(destination);
+    NSMutableDictionary<NSString *, NSString *> *directories = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *stagedFiles = [NSMutableSet set];
     NSUInteger archiveEntries = 0;
     NSUInteger stagedEntries = 0;
     uint64_t remainingDeclaredBytes = maxBytes;
@@ -129,6 +151,21 @@ BundleDiffZipExtractionResult extractEntries(unzFile archive, NSString *destinat
             if (pathStart > 0) name = [name substringFromIndex:pathStart];
 
             BOOL isDirectory = [name hasSuffix:@"/"];
+            if (isDirectory) {
+                if (info.uncompressed_size != 0 || info.compressed_size != 0) {
+                    return BundleDiffZipExtractionResultSecurityRejected;
+                }
+                if (unzOpenCurrentFile(archive) != UNZ_OK) {
+                    return BundleDiffZipExtractionResultInvalidArchive;
+                }
+                uint8_t byte;
+                int count = unzReadCurrentFile(archive, &byte, 1);
+                int closeStatus = unzCloseCurrentFile(archive);
+                if (count > 0) return BundleDiffZipExtractionResultSecurityRejected;
+                if (count < 0 || closeStatus != UNZ_OK) {
+                    return BundleDiffZipExtractionResultInvalidArchive;
+                }
+            }
             NSString *relativePath = isDirectory ? [name substringToIndex:name.length - 1] : name;
             NSArray<NSString *> *components = [relativePath componentsSeparatedByString:@"/"];
             for (NSString *component in components) {
@@ -142,8 +179,24 @@ BundleDiffZipExtractionResult extractEntries(unzFile archive, NSString *destinat
                 NSString *path = destination;
                 for (NSUInteger index = 0; index < components.count; index += 1) {
                     path = [path stringByAppendingPathComponent:components[index]];
+                    NSString *pathKey = normalizedPathKey(path, caseInsensitive);
                     BOOL createDirectory = isDirectory || index < components.count - 1;
-                    if (createDirectory && [directories containsObject:path]) continue;
+                    if (createDirectory) {
+                        NSString *existingDir = directories[pathKey];
+                        if (existingDir != nil) {
+                            if ([existingDir isEqualToString:path]) {
+                                continue;
+                            }
+                            return BundleDiffZipExtractionResultInvalidArchive;
+                        }
+                        if ([stagedFiles containsObject:pathKey]) {
+                            return BundleDiffZipExtractionResultInvalidArchive;
+                        }
+                    } else {
+                        if (directories[pathKey] != nil || [stagedFiles containsObject:pathKey]) {
+                            return BundleDiffZipExtractionResultInvalidArchive;
+                        }
+                    }
                     if (stagedEntries == maxEntries) {
                         return BundleDiffZipExtractionResultSecurityRejected;
                     }
@@ -158,10 +211,11 @@ BundleDiffZipExtractionResult extractEntries(unzFile archive, NSString *destinat
                             }
                             return BundleDiffZipExtractionResultStorageError;
                         }
-                        [directories addObject:path];
+                        directories[pathKey] = path;
                     } else {
                         auto result = extractFile(archive, path, info.uncompressed_size, remainingActualBytes);
                         if (result != BundleDiffZipExtractionResultSuccess) return result;
+                        [stagedFiles addObject:pathKey];
                     }
                 }
             }
