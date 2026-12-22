@@ -2,14 +2,14 @@
 
 # OneKey App Modules
 
-**The native layer of the OneKey wallet: 32 Nitro modules and 13 Fabric views for iOS, Android and Web, shipped in one synchronized version.**
+**The native layer of the OneKey wallet: 33 Nitro modules and 13 Fabric views for iOS, Android and Web, shipped in one synchronized version.**
 
 [![Stable](https://img.shields.io/npm/v/%40onekeyfe%2Freact-native-native-list/latest?label=stable&color=4D6BFE&logo=npm)](https://www.npmjs.com/package/@onekeyfe/react-native-native-list?activeTab=versions)
 [![Test](https://img.shields.io/npm/v/%40onekeyfe%2Freact-native-native-list/next?label=test&color=4D6BFE&logo=npm)](https://www.npmjs.com/package/@onekeyfe/react-native-native-list?activeTab=versions)
 ![license](https://img.shields.io/badge/license-MIT-4D6BFE)
 ![React Native](https://img.shields.io/badge/React_Native-0.88-61DAFB?logo=react&logoColor=white)
 ![Nitro Modules](https://img.shields.io/badge/Nitro_Modules-0.37-4D6BFE)
-![packages](https://img.shields.io/badge/packages-45-4D6BFE)
+![packages](https://img.shields.io/badge/packages-46-4D6BFE)
 
 [Packages](#packages) · [Getting started](#getting-started) · [Development](#development) · [Releases](docs/RELEASE.md) · [Changelog](CHANGELOG.md)
 
@@ -34,7 +34,7 @@ The stable and test badges above follow the npm `latest` and `next` dist-tags of
 
 ## Packages
 
-### Native modules (32)
+### Native modules (33)
 
 | Package | What it does | Spec |
 | --- | --- | :-: |
@@ -64,6 +64,7 @@ The stable and test badges above follow the npm `latest` and `next` dist-tags of
 | [react-native-photo-library](native-modules/react-native-photo-library/README.md) | Add-only photo saving without whole-library read access. | [✓](native-modules/react-native-photo-library/docs/SPEC.md) |
 | [react-native-ping](native-modules/react-native-ping/README.md) | One-shot ICMP ping that resolves the round-trip time in milliseconds. | — |
 | [react-native-range-downloader](native-modules/react-native-range-downloader/README.md) | Resumable multi-connection HTTP range downloads with typed fallback outcomes and firmware artifact staging. | [✓](native-modules/react-native-range-downloader/docs/SPEC.md) |
+| [react-native-sharing](native-modules/react-native-sharing/README.md) | Outbound native file sharing on iOS and Android with temporary staged copies, 24-hour cleanup eligibility and isolated Android share tasks. | [✓](native-modules/react-native-sharing/docs/SPEC.md) |
 | [react-native-sni-connect](native-modules/react-native-sni-connect/README.md) | HTTPS requests to a pinned IP that keep real-hostname SNI and certificate validation. | [✓](native-modules/react-native-sni-connect/docs/SPEC.md) |
 | [react-native-splash-screen](native-modules/react-native-splash-screen/README.md) | Retains and hides the legacy Android splash overlay until startup is ready; iOS is a no-op. | — |
 | [react-native-split-bundle-loader](native-modules/react-native-split-bundle-loader/README.md) | Resolve, verify and evaluate split JS bundle segments in the running runtime. | — |
@@ -128,7 +129,7 @@ links packages through autolinking; iOS needs `pod install`.
 
 ```text
 app-modules/
-├── native-modules/        # 32 Nitro modules (headless native APIs)
+├── native-modules/        # 33 Nitro modules (headless native APIs)
 ├── native-views/          # 13 Fabric views (native UI)
 ├── chain-runtimes/        # Rust Zcash and Monero runtimes, built separately
 ├── example/react-native/  # example app consuming every package via workspace:*
