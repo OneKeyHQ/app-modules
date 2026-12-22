@@ -3,6 +3,7 @@ import CommonCrypto
 #endif
 import Foundation
 import XCTest
+import zlib
 @testable import BundleDiffReconstruction
 
 final class BundleDiffReconstructionTests: XCTestCase {
@@ -224,6 +225,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
         let validJson = """
         {
           "schemaVersion": 1,
+          "patchAlgorithm": "bsdiff-zlib-1",
           "appType": "ios",
           "appVersion": "6.8.0",
           "baseAppVersion": "6.8.0",
@@ -237,6 +239,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
           "reusedFiles": {
             "segments/chunk.seg.hbc": "\(hashB)"
           },
+          "patchedFiles": {},
           "deletedFiles": ["segments/old.seg.hbc"]
         }
         """.data(using: .utf8)!
@@ -317,9 +320,9 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 changed: [String: String] = [:], reused: [String: String] = [:], deleted: [String] = []
             ) throws -> BundleDiffManifest {
                 let input: [String: Any] = [
-                    "schemaVersion": 1, "appType": "ios", "appVersion": "6.8.0",
+                    "schemaVersion": 1, "patchAlgorithm": "bsdiff-zlib-1", "appType": "ios", "appVersion": "6.8.0",
                     "targetBundleVersion": "42", "targetMetadataSha256": digest, "hashAlgorithm": "sha256",
-                    "changedFiles": changed, "reusedFiles": reused, "deletedFiles": deleted,
+                    "changedFiles": changed, "reusedFiles": reused, "patchedFiles": [:], "deletedFiles": deleted,
                 ]
                 return try BundleDiffReconstruction.parseAndValidateManifest(
                     jsonData: JSONSerialization.data(withJSONObject: input),
@@ -329,7 +332,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
             func reconstruct(_ manifest: BundleDiffManifest) throws {
                 try BundleDiffReconstruction.reconstruct(
                     stagingDir: staging.path, manifest: manifest, candidateBundleDirs: [base.path],
-                    sha256OfFile: sha256OfFile, builtinCopy: { _, _, _ in false }
+                    sha256OfFile: sha256OfFile, builtinCopy: { _, _, _, _ in false }
                 )
             }
 
@@ -405,6 +408,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
 
             let manifest = BundleDiffManifest(
                 schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
                 appType: "ios",
                 appVersion: "6.8.0",
                 baseAppVersion: "6.8.0",
@@ -417,6 +421,8 @@ final class BundleDiffReconstructionTests: XCTestCase {
                     "segments/a.seg.hbc": segHash,
                     "common.bundle": commonHash,
                 ],
+                reuseSources: [:],
+                patchedFiles: [:],
                 deletedFiles: []
             )
 
@@ -425,7 +431,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 manifest: manifest,
                 candidateBundleDirs: [activeOta.path, olderOta.path],
                 sha256OfFile: { self.sha256OfFile($0) },
-                builtinCopy: { relPath, destPath, expectedHash in
+                builtinCopy: { relPath, _, destPath, expectedHash in
                     let src = builtin.appendingPathComponent(relPath)
                     guard let h = self.sha256OfFile(src.path), h == expectedHash else { return false }
                     try? fm.copyItem(at: src, to: URL(fileURLWithPath: destPath))
@@ -439,6 +445,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
             // Missing reused file triggers fallbackRequired
             let missingManifest = BundleDiffManifest(
                 schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
                 appType: "ios",
                 appVersion: "6.8.0",
                 baseAppVersion: "6.8.0",
@@ -448,6 +455,8 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 hashAlgorithm: "sha256",
                 changedFiles: ["main.jsbundle.hbc": changedHash],
                 reusedFiles: ["missing.bundle": String(repeating: "f", count: 64)],
+                reuseSources: [:],
+                patchedFiles: [:],
                 deletedFiles: []
             )
             XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
@@ -455,7 +464,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 manifest: missingManifest,
                 candidateBundleDirs: [activeOta.path, olderOta.path],
                 sha256OfFile: { self.sha256OfFile($0) },
-                builtinCopy: { _, _, _ in false }
+                builtinCopy: { _, _, _, _ in false }
             )) { error in
                 XCTAssertEqual(
                     error as? BundleDiffReconstructionError,
@@ -510,6 +519,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
 
             let manifest = BundleDiffManifest(
                 schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
                 appType: "ios",
                 appVersion: "6.8.0",
                 baseAppVersion: "6.8.0",
@@ -519,6 +529,8 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 hashAlgorithm: "sha256",
                 changedFiles: changedFiles,
                 reusedFiles: reusedFiles,
+                reuseSources: [:],
+                patchedFiles: [:],
                 deletedFiles: ["segments/removed.seg.hbc"]
             )
 
@@ -549,7 +561,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 manifest: manifest,
                 candidateBundleDirs: [],
                 sha256OfFile: { self.sha256OfFile($0) },
-                builtinCopy: { relPath, destPath, expectedHash in
+                builtinCopy: { relPath, _, destPath, expectedHash in
                     let candidates = relPath == "main.jsbundle.hbc" ? [relPath, "main.jsbundle"] : [relPath]
                     for candidate in candidates {
                         let src = builtin.appendingPathComponent(candidate)
@@ -686,6 +698,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
 
             let manifest = BundleDiffManifest(
                 schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
                 appType: "ios",
                 appVersion: "6.8.0",
                 baseAppVersion: "6.8.0",
@@ -698,6 +711,8 @@ final class BundleDiffReconstructionTests: XCTestCase {
                     "common.bundle": hashA,
                     "background.bundle": hashA,
                 ],
+                reuseSources: [:],
+                patchedFiles: [:],
                 deletedFiles: []
             )
 
@@ -707,7 +722,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 manifest: manifest,
                 candidateBundleDirs: [candidate.path],
                 sha256OfFile: { self.sha256OfFile($0) },
-                builtinCopy: { _, _, _ in false },
+                builtinCopy: { _, _, _, _ in false },
                 maxEntries: 2,
                 maxTotalBytes: 1024 * 1024
             )) { error in
@@ -723,7 +738,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 manifest: manifest,
                 candidateBundleDirs: [candidate.path],
                 sha256OfFile: { self.sha256OfFile($0) },
-                builtinCopy: { _, _, _ in false },
+                builtinCopy: { _, _, _, _ in false },
                 maxEntries: 10,
                 maxTotalBytes: 20
             )) { error in
@@ -742,7 +757,7 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 manifest: manifest,
                 candidateBundleDirs: [candidate.path, secondCandidate.path],
                 sha256OfFile: { self.sha256OfFile($0) },
-                builtinCopy: { _, _, _ in false },
+                builtinCopy: { _, _, _, _ in false },
                 maxEntries: 10,
                 maxTotalBytes: 40
             )
@@ -924,6 +939,685 @@ final class BundleDiffReconstructionTests: XCTestCase {
                 BundleDiffReconstruction.rangeTaskId(forFilePath: "/tmp/onekey-bundle-download/6.8.0-42.diff.zip"),
                 fullTask42Diff
             )
+        }
+    }
+
+    private func zlibCompress(_ data: [UInt8]) -> [UInt8] {
+        let bound = compressBound(uLong(data.count))
+        var out = [UInt8](repeating: 0, count: Int(bound) + 16)
+        var destLen = uLongf(out.count)
+        let rc: Int32 = data.withUnsafeBufferPointer { srcPtr in
+            out.withUnsafeMutableBufferPointer { dstPtr in
+                compress2(dstPtr.baseAddress, &destLen, srcPtr.baseAddress, uLong(data.count), Z_BEST_COMPRESSION)
+            }
+        }
+        XCTAssertEqual(rc, Z_OK)
+        return Array(out.prefix(Int(destLen)))
+    }
+
+    private func encodeUInt64LE(_ value: UInt64) -> [UInt8] {
+        (0..<8).map { UInt8((value >> UInt64($0 * 8)) & 0xFF) }
+    }
+
+    private func encodeSignMag64LE(_ value: Int64) -> [UInt8] {
+        var mag = value < 0 ? UInt64(-value) : UInt64(value)
+        if value < 0 {
+            mag |= (UInt64(1) << 63)
+        }
+        return encodeUInt64LE(mag)
+    }
+
+    private func buildPatch(
+        ctrlTriples: [(Int64, Int64, Int64)],
+        diffBytes: [UInt8],
+        extraBytes: [UInt8],
+        newSize: UInt64,
+        ctrlSuffix: [UInt8] = [],
+        diffSuffix: [UInt8] = [],
+        extraSuffix: [UInt8] = []
+    ) -> Data {
+        var ctrlRaw: [UInt8] = []
+        for (a, c, s) in ctrlTriples {
+            ctrlRaw.append(contentsOf: encodeSignMag64LE(a))
+            ctrlRaw.append(contentsOf: encodeSignMag64LE(c))
+            ctrlRaw.append(contentsOf: encodeSignMag64LE(s))
+        }
+        let ctrlComp = zlibCompress(ctrlRaw) + ctrlSuffix
+        let diffComp = zlibCompress(diffBytes) + diffSuffix
+        let extraComp = zlibCompress(extraBytes) + extraSuffix
+        var patch = [UInt8]("BSDIFFZ1".utf8)
+        patch.append(contentsOf: encodeUInt64LE(UInt64(ctrlComp.count)))
+        patch.append(contentsOf: encodeUInt64LE(UInt64(diffComp.count)))
+        patch.append(contentsOf: encodeUInt64LE(newSize))
+        patch.append(contentsOf: ctrlComp)
+        patch.append(contentsOf: diffComp)
+        patch.append(contentsOf: extraComp)
+        return Data(patch)
+    }
+
+    func testBsPatchStreamingFileAndSecurityBounds() throws {
+        try withTempDir { root in
+            // Multi-chunk (> 128 KiB) payload to exercise streaming chunk boundaries and negative seeks.
+            let chunkLen = 140_000
+            let oldBytes = (0..<chunkLen).map { UInt8(($0 * 31 + 7) & 0xFF) }
+            let prefixDiff = (0..<70_000).map { UInt8(($0 % 5 == 0) ? 3 : 0) }
+            let insertedExtra = [UInt8]("--MIDDLE-INSERT--".utf8)
+            let suffixStart = 20_000
+            let suffixLen = 65_000
+            let suffixDiff = (0..<suffixLen).map { UInt8(($0 % 7 == 0) ? 1 : 0) }
+
+            var expectedNew: [UInt8] = []
+            for i in 0..<prefixDiff.count {
+                expectedNew.append(oldBytes[i] &+ prefixDiff[i])
+            }
+            expectedNew.append(contentsOf: insertedExtra)
+            for i in 0..<suffixLen {
+                expectedNew.append(oldBytes[suffixStart + i] &+ suffixDiff[i])
+            }
+
+            let seekDelta = Int64(suffixStart) - Int64(prefixDiff.count) // negative seek!
+            let patchData = buildPatch(
+                ctrlTriples: [
+                    (Int64(prefixDiff.count), Int64(insertedExtra.count), seekDelta),
+                    (Int64(suffixLen), 0, 0),
+                ],
+                diffBytes: prefixDiff + suffixDiff,
+                extraBytes: insertedExtra,
+                newSize: UInt64(expectedNew.count)
+            )
+
+            // 1. In-memory apply
+            let memResult = try BundleBsPatch.apply(
+                oldData: Data(oldBytes),
+                patchData: patchData,
+                expectedNewSize: expectedNew.count
+            )
+            XCTAssertEqual(memResult, Data(expectedNew))
+
+            // 2. Real file-to-file streaming applyToFile
+            let oldFile = root.appendingPathComponent("old.bin")
+            let patchFile = root.appendingPathComponent("patch.bsdiff")
+            let outFile = root.appendingPathComponent("out.bin")
+            try Data(oldBytes).write(to: oldFile)
+            try patchData.write(to: patchFile)
+            let written = try BundleBsPatch.applyToFile(
+                oldFilePath: oldFile.path,
+                patchFilePath: patchFile.path,
+                destinationPath: outFile.path,
+                expectedNewSize: expectedNew.count
+            )
+            XCTAssertEqual(written, expectedNew.count)
+            XCTAssertEqual(try Data(contentsOf: outFile), Data(expectedNew))
+
+            // 3. Upfront header newSize != expectedNewSize fails before creating destination file
+            let mismatchOut = root.appendingPathComponent("mismatch.bin")
+            XCTAssertThrowsError(try BundleBsPatch.applyToFile(
+                oldFilePath: oldFile.path,
+                patchFilePath: patchFile.path,
+                destinationPath: mismatchOut.path,
+                expectedNewSize: expectedNew.count + 1
+            )) { error in
+                guard case .fallbackRequired = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected fallbackRequired, got \(error)")
+                    return
+                }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: mismatchOut.path))
+
+            // 4. Reject trailing garbage and concatenated second zlib frame on ctrl, diff, and extra
+            let secondFrame = zlibCompress([UInt8]("second-frame".utf8))
+            let garbage = [UInt8]("junk".utf8)
+            let tamperedPatches: [Data] = [
+                buildPatch(ctrlTriples: [(1, 0, 0)], diffBytes: [0], extraBytes: [], newSize: 1, ctrlSuffix: garbage),
+                buildPatch(ctrlTriples: [(1, 0, 0)], diffBytes: [0], extraBytes: [], newSize: 1, ctrlSuffix: secondFrame),
+                buildPatch(ctrlTriples: [(1, 0, 0)], diffBytes: [0], extraBytes: [], newSize: 1, diffSuffix: garbage),
+                buildPatch(ctrlTriples: [(1, 0, 0)], diffBytes: [0], extraBytes: [], newSize: 1, diffSuffix: secondFrame),
+                buildPatch(ctrlTriples: [(1, 0, 0)], diffBytes: [0], extraBytes: [], newSize: 1, extraSuffix: garbage),
+                buildPatch(ctrlTriples: [(1, 0, 0)], diffBytes: [0], extraBytes: [], newSize: 1, extraSuffix: secondFrame),
+            ]
+            for (idx, badPatch) in tamperedPatches.enumerated() {
+                XCTAssertThrowsError(try BundleBsPatch.apply(oldData: Data([42]), patchData: badPatch), "in-memory case \(idx)")
+                let badPatchFile = root.appendingPathComponent("bad-\(idx).bsdiff")
+                let badOutFile = root.appendingPathComponent("bad-out-\(idx).bin")
+                try badPatch.write(to: badPatchFile)
+                XCTAssertThrowsError(try BundleBsPatch.applyToFile(
+                    oldFilePath: oldFile.path,
+                    patchFilePath: badPatchFile.path,
+                    destinationPath: badOutFile.path
+                ), "file case \(idx)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: badOutFile.path))
+            }
+
+            // 5. Zlib bomb (inflated output exceeds newSize) -> securityRejected
+            let bombPatch = buildPatch(
+                ctrlTriples: [(1, 0, 0)],
+                diffBytes: [UInt8](repeating: 0, count: 1024),
+                extraBytes: [],
+                newSize: 1
+            )
+            XCTAssertThrowsError(try BundleBsPatch.apply(oldData: Data([42]), patchData: bombPatch)) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for zlib bomb, got \(error)")
+                    return
+                }
+            }
+
+            // 5b. Empty target (newSize == 0) roundtrip and bomb rejection
+            let emptyTargetPatch = buildPatch(ctrlTriples: [], diffBytes: [], extraBytes: [], newSize: 0)
+            XCTAssertEqual(
+                try BundleBsPatch.apply(oldData: Data(oldBytes), patchData: emptyTargetPatch, expectedNewSize: 0),
+                Data()
+            )
+            let emptyPatchFile = root.appendingPathComponent("empty-target.bsdiff")
+            let emptyOutFile = root.appendingPathComponent("empty-target.bin")
+            try emptyTargetPatch.write(to: emptyPatchFile)
+            XCTAssertEqual(
+                try BundleBsPatch.applyToFile(
+                    oldFilePath: oldFile.path,
+                    patchFilePath: emptyPatchFile.path,
+                    destinationPath: emptyOutFile.path,
+                    expectedNewSize: 0
+                ),
+                0
+            )
+            XCTAssertEqual(try Data(contentsOf: emptyOutFile), Data())
+            let emptyTargetBomb = buildPatch(ctrlTriples: [], diffBytes: [1], extraBytes: [], newSize: 0)
+            XCTAssertThrowsError(try BundleBsPatch.apply(oldData: Data(oldBytes), patchData: emptyTargetBomb, expectedNewSize: 0)) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for empty-target bomb, got \(error)")
+                    return
+                }
+            }
+
+            // 6. Full manifest + patchedFiles + reuseSources + .patches cleanup end-to-end
+            let staging = root.appendingPathComponent("staging-patch", isDirectory: true)
+            let builtin = root.appendingPathComponent("builtin-patch", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging.appendingPathComponent(".patches"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: builtin, withIntermediateDirectories: true)
+
+            try Data(oldBytes).write(to: builtin.appendingPathComponent("main.jsbundle"))
+            try patchData.write(to: staging.appendingPathComponent(".patches/p0000.bsdiff"))
+            let targetHash = sha256Hex(data: Data(expectedNew))
+            let baseHash = sha256Hex(data: Data(oldBytes))
+            let patchHash = sha256Hex(data: patchData)
+            let manifestJson: [String: Any] = [
+                "schemaVersion": 1,
+                "patchAlgorithm": BundleBsPatch.patchAlgorithm,
+                "appType": "ios",
+                "appVersion": "6.9.0",
+                "targetBundleVersion": "30382002",
+                "targetMetadataSha256": targetHash,
+                "hashAlgorithm": "sha256",
+                "changedFiles": [:],
+                "reusedFiles": [:],
+                "patchedFiles": [
+                    "main.jsbundle.hbc": [
+                        "hash": targetHash,
+                        "basePath": "main.jsbundle.hbc",
+                        "baseSha256": baseHash,
+                        "baseSize": oldBytes.count,
+                        "baseSourcePaths": ["main.jsbundle"],
+                        "patchPath": ".patches/p0000.bsdiff",
+                        "patchSha256": patchHash,
+                        "patchSize": patchData.count,
+                        "targetSize": expectedNew.count,
+                    ],
+                ],
+                "deletedFiles": [],
+            ]
+            let parsedManifest = try BundleDiffReconstruction.parseAndValidateManifest(
+                jsonData: JSONSerialization.data(withJSONObject: manifestJson),
+                expectedAppType: "ios",
+                expectedAppVersion: "6.9.0",
+                expectedBundleVersion: "30382002"
+            )
+            try BundleDiffReconstruction.validateManifestAgainstTargetMetadata(
+                manifest: parsedManifest,
+                targetFileEntries: ["main.jsbundle.hbc": targetHash]
+            )
+            try BundleDiffReconstruction.reconstruct(
+                stagingDir: staging.path,
+                manifest: parsedManifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false },
+                builtinLocateBase: { _, _, hints, expectedSha, expectedSize in
+                    for hint in hints {
+                        let p = builtin.appendingPathComponent(hint).path
+                        if let attrs = try? FileManager.default.attributesOfItem(atPath: p),
+                           let sz = attrs[.size] as? UInt64,
+                           sz == UInt64(expectedSize),
+                           self.sha256OfFile(p) == expectedSha {
+                            return p
+                        }
+                    }
+                    return nil
+                }
+            )
+            try BundleDiffReconstruction.removePatchesDirectory(in: staging.path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.appendingPathComponent(".patches").path))
+            XCTAssertEqual(sha256OfFile(staging.appendingPathComponent("main.jsbundle.hbc").path), targetHash)
+
+            // 7. Regression: Int.max (9223372036854775807) in baseSize/patchSize/targetSize must not trap
+            for sizeField in ["baseSize", "patchSize", "targetSize"] {
+                let rawJson = """
+                {
+                  "schemaVersion": 1,
+                  "patchAlgorithm": "\(BundleBsPatch.patchAlgorithm)",
+                  "appType": "ios",
+                  "appVersion": "6.9.0",
+                  "targetBundleVersion": "30382002",
+                  "targetMetadataSha256": "\(targetHash)",
+                  "hashAlgorithm": "sha256",
+                  "changedFiles": {},
+                  "reusedFiles": {},
+                  "patchedFiles": {
+                    "main.jsbundle.hbc": {
+                      "hash": "\(targetHash)",
+                      "basePath": "main.jsbundle.hbc",
+                      "baseSha256": "\(baseHash)",
+                      "baseSize": \(sizeField == "baseSize" ? "9223372036854775807" : "100"),
+                      "patchPath": ".patches/p0000.bsdiff",
+                      "patchSha256": "\(patchHash)",
+                      "patchSize": \(sizeField == "patchSize" ? "9223372036854775807" : "64"),
+                      "targetSize": \(sizeField == "targetSize" ? "9223372036854775807" : "100")
+                    }
+                  },
+                  "deletedFiles": []
+                }
+                """
+                XCTAssertThrowsError(try BundleDiffReconstruction.parseAndValidateManifest(
+                    jsonData: Data(rawJson.utf8),
+                    expectedAppType: "ios",
+                    expectedAppVersion: "6.9.0",
+                    expectedBundleVersion: "30382002"
+                ), "Expected controlled error for Int.max in \(sizeField)") { error in
+                    guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                        XCTFail("Expected securityRejected for \(sizeField)=Int.max, got \(error)")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    func testDestinationPathCollisionRejection() throws {
+        try withTempDir { tempDir in
+            let dummyHash = sha256Hex(data: Data("collision".utf8))
+            let caseManifest = BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: "",
+                targetBundleVersion: "30382003",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [:],
+                reusedFiles: ["assets/Icon.png": dummyHash, "assets/icon.png": dummyHash],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+            // Case-sensitive mode allows distinct-case paths without false collision
+            XCTAssertNoThrow(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+                manifest: caseManifest,
+                caseInsensitive: false
+            ))
+            // Case-insensitive mode rejects distinct-case collisions
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: tempDir.appendingPathComponent("case-collision").path,
+                manifest: caseManifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false },
+                caseInsensitivePaths: true
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for case collision, got \(error)")
+                    return
+                }
+            }
+
+            let prefixManifest = BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: "",
+                targetBundleVersion: "30382003",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [:],
+                reusedFiles: ["assets/sub": dummyHash, "assets/sub/file.png": dummyHash],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: tempDir.appendingPathComponent("prefix-collision").path,
+                manifest: prefixManifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false }
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for prefix conflict, got \(error)")
+                    return
+                }
+            }
+        }
+    }
+
+    func testDualWorkerReuseAtomicBudgetBarrierAndTelemetry() throws {
+        try withTempDir { tempDir in
+            let fm = FileManager.default
+            let historyDir = tempDir.appendingPathComponent("history", isDirectory: true)
+            try fm.createDirectory(at: historyDir.appendingPathComponent("assets"), withIntermediateDirectories: true)
+
+            var reused: [String: String] = [:]
+            var payloads: [String: Data] = [:]
+            for i in 0..<8 {
+                let rel = "assets/item-\(i).bin"
+                let data = Data((0..<256).map { UInt8((i * 31 + $0) & 0xFF) })
+                payloads[rel] = data
+                reused[rel] = sha256Hex(data: data)
+                try data.write(to: historyDir.appendingPathComponent(rel))
+            }
+
+            let manifest = BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleBsPatch.patchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: "",
+                targetBundleVersion: "30382003",
+                targetMetadataSha256: reused["assets/item-0.bin"]!,
+                hashAlgorithm: "sha256",
+                changedFiles: [:],
+                reusedFiles: reused,
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+
+            // 1. Happy path dual-worker reuse + telemetry contract check
+            let staging = tempDir.appendingPathComponent("staging-ok", isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            let telemetry = BundleDiffPerfTelemetry()
+            try BundleDiffReconstruction.reconstruct(
+                stagingDir: staging.path,
+                manifest: manifest,
+                candidateBundleDirs: [historyDir.path],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false },
+                reuseConcurrency: 2,
+                telemetry: telemetry
+            )
+            for (rel, expectedHash) in reused {
+                XCTAssertEqual(sha256OfFile(staging.appendingPathComponent(rel).path), expectedHash)
+            }
+            let logLine = telemetry.formatLogLine(
+                platform: "ios",
+                appVersion: "6.9.0",
+                bundleVersion: "30382003",
+                outcome: "success",
+                fallback: false
+            )
+            XCTAssertTrue(logLine.hasPrefix("[ota-diff-perf] {"))
+            XCTAssertFalse(logLine.contains(tempDir.path), "telemetry must not leak filesystem paths")
+            for hashVal in reused.values {
+                XCTAssertFalse(logLine.contains(hashVal), "telemetry must not leak file hashes")
+            }
+            let jsonPart = String(logLine.dropFirst("[ota-diff-perf] ".count))
+            let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(jsonPart.utf8)) as? [String: Any])
+            XCTAssertEqual(obj["platform"] as? String, "ios")
+            XCTAssertEqual(obj["outcome"] as? String, "success")
+            XCTAssertEqual(obj["fallback"] as? Bool, false)
+            XCTAssertEqual(obj["workers"] as? Int, 2)
+            let counts = try XCTUnwrap(obj["counts"] as? [String: Any])
+            XCTAssertEqual(counts["reused"] as? Int, 8)
+            XCTAssertEqual(counts["reuseHitHistory"] as? Int, 8)
+            XCTAssertEqual(counts["reusedBytes"] as? Int, 2048)
+
+            // 2. Atomic byte budget rejected under dual-worker concurrency (history & builtin)
+            let budgetStaging = tempDir.appendingPathComponent("staging-budget-history", isDirectory: true)
+            try fm.createDirectory(at: budgetStaging, withIntermediateDirectories: true)
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: budgetStaging.path,
+                manifest: manifest,
+                candidateBundleDirs: [historyDir.path],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false },
+                maxTotalBytes: 1000,
+                reuseConcurrency: 2
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for history budget overflow, got \(error)")
+                    return
+                }
+            }
+
+            let builtinBudgetStaging = tempDir.appendingPathComponent("staging-budget-builtin", isDirectory: true)
+            try fm.createDirectory(at: builtinBudgetStaging, withIntermediateDirectories: true)
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: builtinBudgetStaging.path,
+                manifest: manifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { rel, _, dest, _ in
+                    guard let data = payloads[rel] else { return false }
+                    return (try? data.write(to: URL(fileURLWithPath: dest))) != nil
+                },
+                maxTotalBytes: 1000,
+                reuseConcurrency: 2
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for builtin budget overflow, got \(error)")
+                    return
+                }
+            }
+
+            // 2b. Pre-write built-in budget reservation prevents writing > maxTotalBytes to disk
+            let preWriteStaging = tempDir.appendingPathComponent("staging-prewrite-builtin", isDirectory: true)
+            try fm.createDirectory(at: preWriteStaging, withIntermediateDirectories: true)
+            let bytesLock = NSLock()
+            var totalBytesWritten: UInt64 = 0
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: preWriteStaging.path,
+                manifest: manifest,
+                candidateBundleDirs: [],
+                sha256OfFile: sha256OfFile,
+                builtinCopy: { _, _, _, _ in false },
+                maxTotalBytes: 600,
+                reuseConcurrency: 2,
+                builtinCopyWithBudget: { rel, _, dest, _, reserveBytes, _ in
+                    guard let data = payloads[rel] else { return nil }
+                    let sz = UInt64(data.count)
+                    guard reserveBytes(sz) else {
+                        throw BundleDiffReconstructionError.securityRejected("pre-write budget exceeded")
+                    }
+                    try data.write(to: URL(fileURLWithPath: dest))
+                    bytesLock.lock()
+                    totalBytesWritten += sz
+                    bytesLock.unlock()
+                    return sz
+                }
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for pre-write builtin budget overflow, got \(error)")
+                    return
+                }
+            }
+            bytesLock.lock()
+            let writtenSnapshot = totalBytesWritten
+            bytesLock.unlock()
+            XCTAssertLessThanOrEqual(writtenSnapshot, 600, "pre-write reservation must prevent writing more than maxTotalBytes")
+
+            // 3. Fail-fast cancellation waits for ALL active workers to finish before returning
+            let cancelLock = NSLock()
+            var activeWorkers = 0
+            var calls = 0
+            var cancelled = false
+            let cancelStaging = tempDir.appendingPathComponent("staging-cancel", isDirectory: true)
+            try fm.createDirectory(at: cancelStaging, withIntermediateDirectories: true)
+            XCTAssertThrowsError(try BundleDiffReconstruction.reconstruct(
+                stagingDir: cancelStaging.path,
+                manifest: manifest,
+                candidateBundleDirs: [historyDir.path],
+                sha256OfFile: { path in
+                    cancelLock.lock()
+                    activeWorkers += 1
+                    calls += 1
+                    if calls == 1 { cancelled = true }
+                    cancelLock.unlock()
+                    Thread.sleep(forTimeInterval: 0.03)
+                    let res = self.sha256OfFile(path)
+                    cancelLock.lock()
+                    activeWorkers -= 1
+                    cancelLock.unlock()
+                    return res
+                },
+                builtinCopy: { _, _, _, _ in false },
+                reuseConcurrency: 2,
+                isCancelled: {
+                    cancelLock.lock()
+                    let c = cancelled
+                    cancelLock.unlock()
+                    return c
+                }
+            )) { error in
+                guard case .fallbackRequired = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected fallbackRequired on cancel, got \(error)")
+                    return
+                }
+            }
+            cancelLock.lock()
+            let remainingActive = activeWorkers
+            cancelLock.unlock()
+            XCTAssertEqual(remainingActive, 0, "all dual workers must finish before reconstruct() returns")
+        }
+    }
+
+    func testValidateDestinationPathsDisjointComponentOrderAndDeepPath() throws {
+        let dummyHash = String(repeating: "d", count: 64)
+        let makeManifest: ([String: String]) -> BundleDiffManifest = { changed in
+            BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleDiffReconstruction.expectedPatchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: dummyHash,
+                targetBundleVersion: "20260402",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: changed,
+                reusedFiles: [:],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+        }
+
+        // Plain ASCII sort puts "a-b" between "a" and "a/c" because '-' (45) < '/' (47);
+        // component-wise sort must still detect the "a" vs "a/c" conflict.
+        XCTAssertThrowsError(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: makeManifest([
+                "a": dummyHash,
+                "a-b": dummyHash,
+                "a/c": dummyHash,
+            ]),
+            caseInsensitive: false
+        )) { error in
+            guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                XCTFail("Expected securityRejected for a vs a/c with a-b present, got \(error)")
+                return
+            }
+        }
+
+        // Deep 2000-segment path must validate in O(N) memory without quadratic prefix sets.
+        let deepPrefix = Array(repeating: "d", count: 2000).joined(separator: "/")
+        XCTAssertNoThrow(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: makeManifest([
+                "\(deepPrefix)/leaf1.bin": dummyHash,
+                "\(deepPrefix)/leaf2.bin": dummyHash,
+            ]),
+            caseInsensitive: false
+        ))
+
+        XCTAssertThrowsError(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: makeManifest([
+                deepPrefix: dummyHash,
+                "\(deepPrefix)/leaf1.bin": dummyHash,
+            ]),
+            caseInsensitive: false
+        )) { error in
+            guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                XCTFail("Expected securityRejected for deep prefix conflict, got \(error)")
+                return
+            }
+        }
+
+        // Unicode canonical equivalence (NFC vs NFD) must be rejected on Darwin even when caseInsensitive is false.
+        XCTAssertThrowsError(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleDiffReconstruction.expectedPatchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: dummyHash,
+                targetBundleVersion: "20260402",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [:],
+                reusedFiles: [
+                    "assets/caf\u{00E9}": dummyHash,
+                    "assets/cafe\u{0301}/icon.png": dummyHash,
+                ],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            ),
+            caseInsensitive: false
+        )) { error in
+            guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                XCTFail("Expected securityRejected for NFC vs NFD file/directory conflict, got \(error)")
+                return
+            }
+        }
+
+        XCTAssertThrowsError(try BundleDiffReconstruction.validateDestinationPathsDisjoint(
+            manifest: BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleDiffReconstruction.expectedPatchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: dummyHash,
+                targetBundleVersion: "20260402",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [
+                    "assets/caf\u{00E9}": dummyHash,
+                ],
+                reusedFiles: [
+                    "assets/cafe\u{0301}": dummyHash,
+                ],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            ),
+            caseInsensitive: false
+        )) { error in
+            guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                XCTFail("Expected securityRejected for NFC vs NFD duplicate filename conflict, got \(error)")
+                return
+            }
         }
     }
 }

@@ -20,7 +20,7 @@ Pod::Spec.new do |s|
   ]
 
   s.public_header_files = "ios/BundleDiffZipExtractor.h"
-  s.pod_target_xcconfig = {
+  pod_xcconfig = {
     'HEADER_SEARCH_PATHS' => '"$(PODS_ROOT)/SSZipArchive/SSZipArchive/minizip"',
   }
 
@@ -28,11 +28,12 @@ Pod::Spec.new do |s|
   # enable the ALLOW_SKIP_GPG_VERIFICATION Swift compilation condition.
   # Without this flag, all skip-GPG code paths are compiled out (dead code elimination).
   if ENV['ONEKEY_ALLOW_SKIP_GPG_VERIFICATION'] && ENV['ONEKEY_ALLOW_SKIP_GPG_VERIFICATION'] != '' && ENV['ONEKEY_ALLOW_SKIP_GPG_VERIFICATION'] != 'false'
-    s.pod_target_xcconfig = s.pod_target_xcconfig.merge(
-      'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited) ALLOW_SKIP_GPG_VERIFICATION'
-    )
+    pod_xcconfig['SWIFT_ACTIVE_COMPILATION_CONDITIONS'] = '$(inherited) ALLOW_SKIP_GPG_VERIFICATION'
   end
 
+  s.pod_target_xcconfig = pod_xcconfig
+
+  s.libraries    = 'z'
   s.dependency 'React-jsi'
   s.dependency 'React-callinvoker'
   s.dependency 'ReactNativeNativeLogger'

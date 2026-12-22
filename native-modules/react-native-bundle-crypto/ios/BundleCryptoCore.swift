@@ -405,6 +405,59 @@ public enum BundleCryptoCore {
   // + lastSHA256FailureReason. failureReason taxonomy preserved verbatim
   // (FILE_NOT_FOUND / FILE_DISAPPEARED / IO_<code>).
 
+  private static let hashReadChunkSize = 65536
+  private static let hashMinChunkSize = 4096
+  private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+  private static func encodeHexLowercase(_ bytes: [UInt8]) -> String {
+    var out = [UInt8]()
+    out.reserveCapacity(bytes.count * 2)
+    for b in bytes {
+      out.append(hexDigits[Int(b >> 4)])
+      out.append(hexDigits[Int(b & 0x0f)])
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+
+  private static func hashChunkSizeForDescriptor(_ fd: Int32) -> Int {
+    var st = stat()
+    if fstat(fd, &st) == 0 && st.st_size > 0 {
+      let size = Int(min(st.st_size, Int64(hashReadChunkSize)))
+      return max(hashMinChunkSize, size)
+    }
+    return hashReadChunkSize
+  }
+
+  private static func streamFileSHA256(fd: Int32) -> (sha256: String?, errnoCode: Int32?) {
+    var context = CC_SHA256_CTX()
+    CC_SHA256_Init(&context)
+    let bufSize = hashChunkSizeForDescriptor(fd)
+    var buffer = [UInt8](repeating: 0, count: bufSize)
+    var readError: Int32?
+    buffer.withUnsafeMutableBytes { rawBuf in
+      guard let base = rawBuf.baseAddress else { return }
+      while true {
+        let n = Darwin.read(fd, base, bufSize)
+        if n > 0 {
+          CC_SHA256_Update(&context, base, CC_LONG(n))
+        } else if n == 0 {
+          break
+        } else {
+          let err = errno
+          if err == EINTR { continue }
+          readError = err
+          break
+        }
+      }
+    }
+    if let err = readError {
+      return (nil, err)
+    }
+    var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+    CC_SHA256_Final(&hash, &context)
+    return (Self.encodeHexLowercase(hash), nil)
+  }
+
   public static func sha256OfFile(_ filePath: String) -> (sha256: String?, failureReason: String?) {
     let fm = FileManager.default
     if !fm.fileExists(atPath: filePath) {
@@ -417,46 +470,13 @@ public enum BundleCryptoCore {
     }
     defer { fileHandle.closeFile() }
 
-    var context = CC_SHA256_CTX()
-    CC_SHA256_Init(&context)
-    var threwError: Error?
-    // safeRead routes reads through FileHandle.read(upToCount:) on iOS 13.4+,
-    // surfacing disk failures as throwing NSError. On pre-13.4 OS versions the
-    // fallback raises NSFileHandleOperationException (uncatchable in Swift) —
-    // accepted on the floor since 13.4+ is the long-standing deployment target.
-    while autoreleasepool(invoking: {
-      do {
-        let data = try Self.safeRead(fileHandle: fileHandle, length: 8192)
-        if data.count > 0 {
-          data.withUnsafeBytes { CC_SHA256_Update(&context, $0.baseAddress, CC_LONG(data.count)) }
-          return true
-        }
-        return false
-      } catch {
-        threwError = error
-        return false
-      }
-    }) {}
-    if let err = threwError {
-      let nsErr = err as NSError
+    let (hex, errCode) = Self.streamFileSHA256(fd: fileHandle.fileDescriptor)
+    if let err = errCode {
       // Keep failure tag low-cardinality (`IO_<code>`); full detail logged locally.
-      OneKeyLog.error("BundleCrypto", "sha256OfFile: read failed: \(nsErr.domain) \(nsErr.code) \(nsErr.localizedDescription)")
-      return (nil, "IO_\(nsErr.code)")
+      OneKeyLog.error("BundleCrypto", "sha256OfFile: read failed: POSIX \(err)")
+      return (nil, "IO_\(err)")
     }
-    var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-    CC_SHA256_Final(&hash, &context)
-    let hex = hash.map { String(format: "%02x", $0) }.joined()
     return (hex, nil)
-  }
-
-  /// Throwing wrapper around FileHandle.read(upToCount:) so disk I/O failures
-  /// become catchable Swift errors rather than NSFileHandleOperationException.
-  private static func safeRead(fileHandle: FileHandle, length: Int) throws -> Data {
-    if #available(iOS 13.4, macOS 10.15.4, *) {
-      return try fileHandle.read(upToCount: length) ?? Data()
-    } else {
-      return fileHandle.readData(ofLength: length)
-    }
   }
 
   // MARK: - Constant-time hex compare — ported from String.secureCompare.
@@ -483,26 +503,8 @@ public enum BundleCryptoCore {
     guard fm.fileExists(atPath: filePath),
           let fileHandle = FileHandle(forReadingAtPath: filePath) else { return nil }
     defer { fileHandle.closeFile() }
-    var context = CC_SHA256_CTX()
-    CC_SHA256_Init(&context)
-    var threwError: Error?
-    while autoreleasepool(invoking: {
-      do {
-        let data = try Self.safeRead(fileHandle: fileHandle, length: 8192)
-        if data.count > 0 {
-          data.withUnsafeBytes { CC_SHA256_Update(&context, $0.baseAddress, CC_LONG(data.count)) }
-          return true
-        }
-        return false
-      } catch {
-        threwError = error
-        return false
-      }
-    }) {}
-    if threwError != nil { return nil }
-    var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-    CC_SHA256_Final(&hash, &context)
-    return hash.map { String(format: "%02x", $0) }.joined()
+    let (hex, errCode) = Self.streamFileSHA256(fd: fileHandle.fileDescriptor)
+    return errCode == nil ? hex : nil
   }
 
   // MARK: - Per-entry directory hash verification — ported from

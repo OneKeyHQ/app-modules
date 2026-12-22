@@ -2,6 +2,7 @@ package com.margelo.nitro.reactnativebundleupdate
 
 import com.margelo.nitro.reactnativebundlecrypto.BundleFileSystem
 import com.margelo.nitro.reactnativebundlecrypto.JvmBundleFileSystem
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -9,6 +10,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.zip.Deflater
 
 // Dependency-free JVM tests compile the shipping BundleDiffReconstruction.kt directly.
 fun main() {
@@ -74,6 +76,7 @@ fun main() {
     val validJson = """
         {
           "schemaVersion": 1,
+          "patchAlgorithm": "bsdiff-zlib-1",
           "appType": "android",
           "appVersion": "6.8.0",
           "baseAppVersion": "6.8.0",
@@ -87,6 +90,7 @@ fun main() {
           "reusedFiles": {
             "segments/chunk.seg.hbc": "$hashB"
           },
+          "patchedFiles": {},
           "deletedFiles": ["segments/old.seg.hbc"]
         }
     """.trimIndent()
@@ -157,6 +161,7 @@ fun main() {
 
         val manifest = BundleDiffManifest(
             schemaVersion = 1,
+            patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
             appType = "android",
             appVersion = "6.8.0",
             baseAppVersion = "6.8.0",
@@ -169,6 +174,8 @@ fun main() {
                 "segments/a.seg.hbc" to segHash,
                 "common.bundle" to commonHash,
             ),
+            reuseSources = emptyMap(),
+            patchedFiles = emptyMap(),
             deletedFiles = emptyList(),
         )
 
@@ -180,7 +187,7 @@ fun main() {
             candidateBundleDirs = listOf(oldOta, activeOta, olderOta),
             sha256OfFile = ::sha256OfFile,
             fileSystem = JvmBundleFileSystem,
-            builtinCopy = { relPath, destFile, expectedHash ->
+            builtinCopy = { relPath, _, destFile, expectedHash ->
                 val src = File(builtin, relPath)
                 if (!src.exists() || sha256OfFile(src.absolutePath) != expectedHash) {
                     false
@@ -207,7 +214,7 @@ fun main() {
                 candidateBundleDirs = listOf(activeOta, olderOta),
                 sha256OfFile = ::sha256OfFile,
                 fileSystem = JvmBundleFileSystem,
-                builtinCopy = { _, _, _ -> false },
+                builtinCopy = { _, _, _, _ -> false },
             )
         }.exceptionOrNull()
         expect(missingErr is BundleDiffReconstructionException.FallbackRequired, "missing reused file -> FallbackRequired")
@@ -289,7 +296,7 @@ fun main() {
                 candidateBundleDirs = listOf(activeOta, olderOta),
                 sha256OfFile = ::sha256OfFile,
                 fileSystem = JvmBundleFileSystem,
-                builtinCopy = { _, _, _ -> false },
+                builtinCopy = { _, _, _, _ -> false },
                 maxEntries = 2,
                 maxTotalBytes = 1024L * 1024L,
             )
@@ -306,7 +313,7 @@ fun main() {
                 candidateBundleDirs = listOf(activeOta, olderOta),
                 sha256OfFile = ::sha256OfFile,
                 fileSystem = JvmBundleFileSystem,
-                builtinCopy = { _, _, _ -> false },
+                builtinCopy = { _, _, _, _ -> false },
                 maxEntries = 10,
                 maxTotalBytes = 15L,
             )
@@ -324,7 +331,7 @@ fun main() {
             candidateBundleDirs = listOf(activeOta, olderOta),
             sha256OfFile = ::sha256OfFile,
             fileSystem = JvmBundleFileSystem,
-            builtinCopy = { relPath, destFile, expectedHash ->
+            builtinCopy = { relPath, _, destFile, expectedHash ->
                 val src = File(builtin, relPath)
                 if (!src.exists() || sha256OfFile(src.absolutePath) != expectedHash) {
                     false
@@ -720,6 +727,989 @@ fun main() {
             BundleDiffReconstruction.unzipFile(zip.path, File(tempRoot, "over-entries").path, JvmBundleFileSystem, maxEntries = 1)
         }
         expect(overEntryLimit.exceptionOrNull() is SecurityException, "extraction entry limit raises a terminal security error")
+
+        // 10. Streaming BSDIFFZ1 bspatch + trailing-byte rejection + ApkAssetIndex + patchedFiles reconstruction
+        fun zlibCompress(input: ByteArray): ByteArray {
+            val deflater = Deflater(Deflater.BEST_COMPRESSION)
+            deflater.setInput(input)
+            deflater.finish()
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                if (n > 0) out.write(buf, 0, n)
+            }
+            deflater.end()
+            return out.toByteArray()
+        }
+        fun encodeUInt64LE(v: Long): ByteArray = ByteArray(8) { i -> ((v ushr (i * 8)) and 0xFFL).toByte() }
+        fun encodeSignMag64LE(v: Long): ByteArray {
+            var mag = if (v < 0L) -v else v
+            if (v < 0L) mag = mag or Long.MIN_VALUE
+            return encodeUInt64LE(mag)
+        }
+        fun buildPatch(
+            triples: List<Triple<Long, Long, Long>>,
+            diffBytes: ByteArray,
+            extraBytes: ByteArray,
+            newSize: Long,
+            ctrlSuffix: ByteArray = ByteArray(0),
+            diffSuffix: ByteArray = ByteArray(0),
+            extraSuffix: ByteArray = ByteArray(0),
+        ): ByteArray {
+            val ctrlRaw = ByteArrayOutputStream()
+            for ((a, c, s) in triples) {
+                ctrlRaw.write(encodeSignMag64LE(a))
+                ctrlRaw.write(encodeSignMag64LE(c))
+                ctrlRaw.write(encodeSignMag64LE(s))
+            }
+            val ctrlComp = zlibCompress(ctrlRaw.toByteArray()) + ctrlSuffix
+            val diffComp = zlibCompress(diffBytes) + diffSuffix
+            val extraComp = zlibCompress(extraBytes) + extraSuffix
+            val out = ByteArrayOutputStream()
+            out.write("BSDIFFZ1".toByteArray(Charsets.US_ASCII))
+            out.write(encodeUInt64LE(ctrlComp.size.toLong()))
+            out.write(encodeUInt64LE(diffComp.size.toLong()))
+            out.write(encodeUInt64LE(newSize))
+            out.write(ctrlComp)
+            out.write(diffComp)
+            out.write(extraComp)
+            return out.toByteArray()
+        }
+
+        val chunkLen = 140_000
+        val oldBin = ByteArray(chunkLen) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        val prefixDiff = ByteArray(70_000) { i -> if (i % 5 == 0) 3.toByte() else 0.toByte() }
+        val insertedExtra = "--MIDDLE-INSERT--".toByteArray()
+        val suffixStart = 20_000
+        val suffixLen = 65_000
+        val suffixDiff = ByteArray(suffixLen) { i -> if (i % 7 == 0) 1.toByte() else 0.toByte() }
+        val expectedNewOut = ByteArrayOutputStream()
+        for (i in prefixDiff.indices) expectedNewOut.write((oldBin[i].toInt() + prefixDiff[i].toInt()) and 0xFF)
+        expectedNewOut.write(insertedExtra)
+        for (i in 0 until suffixLen) expectedNewOut.write((oldBin[suffixStart + i].toInt() + suffixDiff[i].toInt()) and 0xFF)
+        val expectedNew = expectedNewOut.toByteArray()
+
+        val validPatch = buildPatch(
+            triples = listOf(
+                Triple(prefixDiff.size.toLong(), insertedExtra.size.toLong(), (suffixStart - prefixDiff.size).toLong()),
+                Triple(suffixLen.toLong(), 0L, 0L),
+            ),
+            diffBytes = prefixDiff + suffixDiff,
+            extraBytes = insertedExtra,
+            newSize = expectedNew.size.toLong(),
+        )
+        expect(
+            BundleBsPatch.apply(oldBin, validPatch, expectedNewSize = expectedNew.size).contentEquals(expectedNew),
+            "BundleBsPatch.apply multi-chunk negative-seek roundtrip",
+        )
+        val oldFile = File(tempRoot, "old.bin").apply { writeBytes(oldBin) }
+        val patchFile = File(tempRoot, "patch.bsdiff").apply { writeBytes(validPatch) }
+        val outFile = File(tempRoot, "patched.bin")
+        val written = BundleBsPatch.applyToFile(oldFile, patchFile, outFile, expectedNewSize = expectedNew.size)
+        expect(written == expectedNew.size && outFile.readBytes().contentEquals(expectedNew), "BundleBsPatch.applyToFile roundtrip")
+
+        val mismatchOut = File(tempRoot, "mismatch.bin")
+        val mismatchErr = runCatching {
+            BundleBsPatch.applyToFile(oldFile, patchFile, mismatchOut, expectedNewSize = expectedNew.size + 1)
+        }.exceptionOrNull()
+        expect(mismatchErr is BundleDiffReconstructionException.FallbackRequired && !mismatchOut.exists(), "upfront newSize mismatch fails before creating dest")
+
+        val junk = "junk".toByteArray()
+        val secondFrame = zlibCompress("second".toByteArray())
+        val tamperedList = listOf(
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, ctrlSuffix = junk),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, ctrlSuffix = secondFrame),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, diffSuffix = junk),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, diffSuffix = secondFrame),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, extraSuffix = junk),
+            buildPatch(listOf(Triple(1L, 0L, 0L)), byteArrayOf(0), ByteArray(0), 1L, extraSuffix = secondFrame),
+        )
+        for ((idx, tampered) in tamperedList.withIndex()) {
+            expect(
+                runCatching { BundleBsPatch.apply(byteArrayOf(42), tampered) }.exceptionOrNull() is BundleDiffReconstructionException.FallbackRequired,
+                "reject trailing bytes in-memory case $idx",
+            )
+            val badPatchFile = File(tempRoot, "bad-$idx.bsdiff").apply { writeBytes(tampered) }
+            val badOut = File(tempRoot, "bad-out-$idx.bin")
+            expect(
+                runCatching { BundleBsPatch.applyToFile(oldFile, badPatchFile, badOut) }.exceptionOrNull() is BundleDiffReconstructionException.FallbackRequired,
+                "reject trailing bytes file case $idx",
+            )
+            expect(!badOut.exists(), "failed file patch leaves no output case $idx")
+        }
+
+        val bombPatch = buildPatch(listOf(Triple(1L, 0L, 0L)), ByteArray(1024), ByteArray(0), 1L)
+        expect(
+            runCatching { BundleBsPatch.apply(byteArrayOf(42), bombPatch) }.exceptionOrNull() is BundleDiffReconstructionException.SecurityRejected,
+            "zlib bomb rejected as SecurityRejected",
+        )
+
+        val emptyTargetPatch = buildPatch(emptyList(), ByteArray(0), ByteArray(0), 0L)
+        expect(
+            BundleBsPatch.apply(oldBin, emptyTargetPatch, expectedNewSize = 0).isEmpty(),
+            "empty target (newSize=0) in-memory roundtrip",
+        )
+        val emptyPatchFile = File(tempRoot, "empty-target.bsdiff").apply { writeBytes(emptyTargetPatch) }
+        val emptyOutFile = File(tempRoot, "empty-target.bin")
+        expect(
+            BundleBsPatch.applyToFile(oldFile, emptyPatchFile, emptyOutFile, expectedNewSize = 0) == 0 && emptyOutFile.length() == 0L,
+            "empty target (newSize=0) applyToFile roundtrip",
+        )
+        val emptyTargetBomb = buildPatch(emptyList(), byteArrayOf(1), ByteArray(0), 0L)
+        expect(
+            runCatching { BundleBsPatch.apply(oldBin, emptyTargetBomb, expectedNewSize = 0) }.exceptionOrNull() is BundleDiffReconstructionException.SecurityRejected,
+            "empty target bomb rejected as SecurityRejected",
+        )
+
+        // ApkAssetIndex: renamed AAPT2 resource (res/VT.mp4) + split APK + BSDiff patched PNG from APK
+        val renamedRawBytes = "renamed-aapt2-mp4-bytes".toByteArray()
+        val renamedRawHash = sha256Hex(renamedRawBytes)
+        val apkWithAssets = File(tempRoot, "app-base.apk")
+        java.util.zip.ZipOutputStream(apkWithAssets.outputStream()).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("res/VT.mp4"))
+            zos.write(renamedRawBytes)
+            zos.closeEntry()
+            zos.putNextEntry(java.util.zip.ZipEntry("assets/index.android.bundle"))
+            zos.write(oldBin)
+            zos.closeEntry()
+        }
+        val apkIndex = BundleDiffReconstruction.ApkAssetIndex(listOf(apkWithAssets.absolutePath, splitXhdpiApk.absolutePath))
+        val patchStaging = File(tempRoot, "staging-bsdiff").apply { mkdirs() }
+        File(patchStaging, ".patches").mkdirs()
+        File(patchStaging, ".patches/p0000.bsdiff").writeBytes(validPatch)
+
+        val targetMainHash = sha256Hex(expectedNew)
+        val baseMainHash = sha256Hex(oldBin)
+        val patchMainHash = sha256Hex(validPatch)
+        val bsdiffManifestJson = """
+            {
+              "schemaVersion": 1,
+              "patchAlgorithm": "bsdiff-zlib-1",
+              "appType": "android",
+              "appVersion": "6.9.0",
+              "targetBundleVersion": "30382002",
+              "targetMetadataSha256": "$targetMainHash",
+              "hashAlgorithm": "sha256",
+              "changedFiles": {},
+              "reusedFiles": {
+                "assets/raw/video.mp4": "$renamedRawHash",
+                "assets/drawable-xhdpi/icon.png": "$iconHash"
+              },
+              "reuseSources": {
+                "assets/raw/video.mp4": ["res/VT.mp4"]
+              },
+              "patchedFiles": {
+                "main.jsbundle.hbc": {
+                  "hash": "$targetMainHash",
+                  "basePath": "main.jsbundle.hbc",
+                  "baseSha256": "$baseMainHash",
+                  "baseSize": ${oldBin.size},
+                  "baseSourcePaths": ["assets/index.android.bundle"],
+                  "patchPath": ".patches/p0000.bsdiff",
+                  "patchSha256": "$patchMainHash",
+                  "patchSize": ${validPatch.size},
+                  "targetSize": ${expectedNew.size}
+                }
+              },
+              "deletedFiles": []
+            }
+        """.trimIndent()
+        val parsedBsdiff = BundleDiffReconstruction.parseAndValidateManifest(bsdiffManifestJson, "android", "6.9.0", "30382002")
+        BundleDiffReconstruction.validateManifestAgainstTargetMetadata(
+            parsedBsdiff,
+            mapOf(
+                "assets/raw/video.mp4" to renamedRawHash,
+                "assets/drawable-xhdpi/icon.png" to iconHash,
+                "main.jsbundle.hbc" to targetMainHash,
+            ),
+        )
+        BundleDiffReconstruction.reconstruct(
+            stagingDir = patchStaging,
+            manifest = parsedBsdiff,
+            candidateBundleDirs = emptyList(),
+            sha256OfFile = ::sha256OfFile,
+            fileSystem = JvmBundleFileSystem,
+            builtinCopy = { relPath, hints, dest, expectedHash ->
+                apkIndex.copyMatchingEntry(
+                    candidateEntryNames = hints + BundleDiffReconstruction.builtinCandidateApkResZipEntries(relPath),
+                    destinationFile = dest,
+                    expectedHash = expectedHash,
+                    expectedSize = null,
+                    sha256OfFile = ::sha256OfFile,
+                )
+            },
+            builtinExtractBase = { basePath, _, hints, dest, expectedSha, expectedSize ->
+                apkIndex.copyMatchingEntry(
+                    candidateEntryNames = hints + BundleDiffReconstruction.builtinCandidateApkResZipEntries(basePath),
+                    destinationFile = dest,
+                    expectedHash = expectedSha,
+                    expectedSize = expectedSize.toLong(),
+                    sha256OfFile = ::sha256OfFile,
+                )
+            },
+        )
+        BundleDiffReconstruction.removePatchesDirectory(patchStaging, JvmBundleFileSystem)
+        expect(!File(patchStaging, ".patches").exists(), ".patches directory removed after reconstruction")
+        expect(sha256OfFile(File(patchStaging, "assets/raw/video.mp4").absolutePath) == renamedRawHash, "renamed AAPT2 raw asset reconstructed")
+        expect(sha256OfFile(File(patchStaging, "assets/drawable-xhdpi/icon.png").absolutePath) == iconHash, "split APK drawable reconstructed")
+        expect(sha256OfFile(File(patchStaging, "main.jsbundle.hbc").absolutePath) == targetMainHash, "BSDIFFZ1 patched main.jsbundle.hbc reconstructed")
+
+        // Verify lazy content-hash fallback works even WITHOUT reuseSources hint
+        val hashFallbackDest = File(tempRoot, "hash-fallback-video.mp4")
+        expect(
+            apkIndex.copyMatchingEntry(
+                candidateEntryNames = emptyList(),
+                destinationFile = hashFallbackDest,
+                expectedHash = renamedRawHash,
+                expectedSize = null,
+                sha256OfFile = ::sha256OfFile,
+            ) && sha256OfFile(hashFallbackDest.absolutePath) == renamedRawHash,
+            "lazy APK content-hash index finds renamed AAPT2 resource without explicit hint",
+        )
+
+        // Regression: patchPath literally named .patches/.base.tmp must NOT collide with APK base temp extraction
+        val collisionStaging = File(tempRoot, "patch-collision-staging").apply { mkdirs() }
+        File(collisionStaging, ".patches").mkdirs()
+        File(collisionStaging, ".patches/.base.tmp").writeBytes(validPatch)
+        val collisionManifestJson = """
+            {
+              "schemaVersion": 1,
+              "patchAlgorithm": "${BundleBsPatch.PATCH_ALGORITHM}",
+              "appType": "android",
+              "appVersion": "6.9.0",
+              "targetBundleVersion": "30382002",
+              "targetMetadataSha256": "$targetMainHash",
+              "hashAlgorithm": "sha256",
+              "changedFiles": {},
+              "reusedFiles": {},
+              "patchedFiles": {
+                "main.jsbundle.hbc": {
+                  "hash": "$targetMainHash",
+                  "basePath": "main.jsbundle.hbc",
+                  "baseSha256": "$baseMainHash",
+                  "baseSize": ${oldBin.size},
+                  "baseSourcePaths": ["assets/index.android.bundle"],
+                  "patchPath": ".patches/.base.tmp",
+                  "patchSha256": "$patchMainHash",
+                  "patchSize": ${validPatch.size},
+                  "targetSize": ${expectedNew.size}
+                }
+              },
+              "deletedFiles": []
+            }
+        """.trimIndent()
+        val parsedCollision = BundleDiffReconstruction.parseAndValidateManifest(
+            collisionManifestJson,
+            "android",
+            "6.9.0",
+            "30382002",
+        )
+        BundleDiffReconstruction.reconstruct(
+            stagingDir = collisionStaging,
+            manifest = parsedCollision,
+            candidateBundleDirs = emptyList(),
+            sha256OfFile = ::sha256OfFile,
+            fileSystem = JvmBundleFileSystem,
+            builtinCopy = { _, _, _, _ -> false },
+            builtinExtractBase = { basePath, _, hints, dest, expectedSha, expectedSize ->
+                apkIndex.copyMatchingEntry(
+                    candidateEntryNames = hints + BundleDiffReconstruction.builtinCandidateApkResZipEntries(basePath),
+                    destinationFile = dest,
+                    expectedHash = expectedSha,
+                    expectedSize = expectedSize.toLong(),
+                    sha256OfFile = ::sha256OfFile,
+                )
+            },
+        )
+        expect(
+            sha256OfFile(File(collisionStaging, "main.jsbundle.hbc").absolutePath) == targetMainHash,
+            "patchPath .patches/.base.tmp does not collide with unique APK base temp file",
+        )
+
+        // =========================================================================
+        // 8. Destination path collision rejection (case-insensitive & file/dir)
+        // =========================================================================
+        val dummyBytes = "collision-test".toByteArray()
+        val dummyHash = sha256Hex(dummyBytes)
+        val caseCollisionManifest = BundleDiffManifest(
+            schemaVersion = 1,
+            patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
+            appType = "android",
+            appVersion = "6.9.0",
+            baseAppVersion = "6.9.0",
+            baseMetadataSha256 = "",
+            targetBundleVersion = "30382003",
+            targetMetadataSha256 = dummyHash,
+            hashAlgorithm = "sha256",
+            changedFiles = emptyMap(),
+            reusedFiles = linkedMapOf("assets/Icon.png" to dummyHash, "assets/icon.png" to dummyHash),
+            reuseSources = emptyMap(),
+            patchedFiles = emptyMap(),
+            deletedFiles = emptyList(),
+        )
+        // Android default (case-sensitive FS): distinct-case files are valid (not rejected as collision)
+        BundleDiffReconstruction.validateDestinationPathsDisjoint(caseCollisionManifest)
+        // Case-insensitive FS mode: distinct-case files collide -> SecurityRejected
+        var caseCollisionCaught = false
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = File(tempRoot, "case-collision").apply { mkdirs() },
+                manifest = caseCollisionManifest,
+                candidateBundleDirs = emptyList(),
+                sha256OfFile = ::sha256OfFile,
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ -> false },
+                caseInsensitivePaths = true,
+            )
+        } catch (_: BundleDiffReconstructionException.SecurityRejected) {
+            caseCollisionCaught = true
+        }
+        expect(caseCollisionCaught, "case-insensitive destination path collision throws SecurityRejected when enabled")
+
+        val prefixCollisionManifest = caseCollisionManifest.copy(
+            reusedFiles = linkedMapOf("assets/sub" to dummyHash, "assets/sub/file.png" to dummyHash),
+        )
+        var prefixCollisionCaught = false
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = File(tempRoot, "prefix-collision").apply { mkdirs() },
+                manifest = prefixCollisionManifest,
+                candidateBundleDirs = emptyList(),
+                sha256OfFile = ::sha256OfFile,
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ -> false },
+            )
+        } catch (_: BundleDiffReconstructionException.SecurityRejected) {
+            prefixCollisionCaught = true
+        }
+        expect(prefixCollisionCaught, "file-vs-directory prefix conflict throws SecurityRejected")
+
+        // =========================================================================
+        // 9. Explicit APK hint priority + historical fallback on miss
+        // =========================================================================
+        val hintDir = File(tempRoot, "hint-priority-history").apply { mkdirs() }
+        val hintStaging = File(tempRoot, "hint-priority-staging").apply { mkdirs() }
+        val hintBytesA = "apk-hint-file-a".toByteArray()
+        val hintBytesB = "apk-hint-file-b".toByteArray()
+        val hintHashA = sha256Hex(hintBytesA)
+        val hintHashB = sha256Hex(hintBytesB)
+        File(hintDir, "assets/raw").mkdirs()
+        File(hintDir, "assets/raw/a.bin").writeBytes(hintBytesA)
+        File(hintDir, "assets/raw/b.bin").writeBytes(hintBytesB)
+
+        val callOrder = java.util.Collections.synchronizedList(ArrayList<String>())
+        val hintTelemetry = BundleDiffPerfTelemetry()
+        val hintManifest = BundleDiffManifest(
+            schemaVersion = 1,
+            patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
+            appType = "android",
+            appVersion = "6.9.0",
+            baseAppVersion = "6.9.0",
+            baseMetadataSha256 = "",
+            targetBundleVersion = "30382003",
+            targetMetadataSha256 = hintHashA,
+            hashAlgorithm = "sha256",
+            changedFiles = emptyMap(),
+            reusedFiles = linkedMapOf(
+                "assets/raw/a.bin" to hintHashA,
+                "assets/raw/b.bin" to hintHashB,
+            ),
+            reuseSources = linkedMapOf(
+                "assets/raw/a.bin" to listOf("res/a_.bin"),
+                "assets/raw/b.bin" to listOf("res/b_.bin"),
+            ),
+            patchedFiles = emptyMap(),
+            deletedFiles = emptyList(),
+        )
+        BundleDiffReconstruction.reconstruct(
+            stagingDir = hintStaging,
+            manifest = hintManifest,
+            candidateBundleDirs = listOf(hintDir),
+            sha256OfFile = { p ->
+                if (p.startsWith(hintDir.absolutePath)) callOrder.add("history:${File(p).name}")
+                sha256OfFile(p)
+            },
+            fileSystem = JvmBundleFileSystem,
+            builtinCopy = { relPath, _, dest, _ ->
+                callOrder.add("builtin:$relPath")
+                if (relPath == "assets/raw/a.bin") {
+                    dest.writeBytes(hintBytesA)
+                    true
+                } else {
+                    false // Force fallback to historical OTA dir for b.bin
+                }
+            },
+            reuseConcurrency = 1,
+            telemetry = hintTelemetry,
+        )
+        expect(
+            !callOrder.contains("history:a.bin") && callOrder.contains("builtin:assets/raw/a.bin"),
+            "explicit APK hint tries builtin BEFORE history and skips history scan on hit",
+        )
+        expect(
+            callOrder.indexOf("builtin:assets/raw/b.bin") < callOrder.indexOf("history:b.bin"),
+            "explicit APK hint miss cleanly falls back to historical candidateBundleDirs",
+        )
+        val hintLogLine = hintTelemetry.formatLogLine(
+            platform = "android",
+            appVersion = "6.9.0",
+            bundleVersion = "30382003",
+            outcome = "success",
+            fallback = false,
+        )
+        expect(hintLogLine.startsWith("[ota-diff-perf] {"), "telemetry log line has [ota-diff-perf] JSON prefix")
+        expect(hintLogLine.contains("\"reuseHitHintFirst\":1"), "telemetry records reuseHitHintFirst=1")
+        expect(hintLogLine.contains("\"reuseHitBuiltin\":1"), "telemetry records reuseHitBuiltin=1")
+        expect(hintLogLine.contains("\"reuseHitHistory\":1"), "telemetry records reuseHitHistory=1")
+        expect(!hintLogLine.contains(tempRoot.absolutePath), "telemetry log line contains no filesystem paths")
+        expect(!hintLogLine.contains(hintHashA) && !hintLogLine.contains(hintHashB), "telemetry log line contains no file hashes")
+
+        // =========================================================================
+        // 10. Dual-worker reuse + atomic byte budget + built-in byte limit
+        // =========================================================================
+        val multiHistory = File(tempRoot, "dual-history").apply { mkdirs() }
+        val multiStaging = File(tempRoot, "dual-staging").apply { mkdirs() }
+        val multiReused = LinkedHashMap<String, String>()
+        val multiPayloads = HashMap<String, ByteArray>()
+        for (i in 0 until 8) {
+            val rel = "assets/item-$i.bin"
+            val bytes = ByteArray(256) { ((i * 31 + it) and 0xFF).toByte() }
+            multiPayloads[rel] = bytes
+            multiReused[rel] = sha256Hex(bytes)
+            val f = File(multiHistory, rel)
+            f.parentFile?.mkdirs()
+            f.writeBytes(bytes)
+        }
+        val dualManifest = hintManifest.copy(reusedFiles = multiReused, reuseSources = emptyMap())
+        val dualTelemetry = BundleDiffPerfTelemetry()
+        BundleDiffReconstruction.reconstruct(
+            stagingDir = multiStaging,
+            manifest = dualManifest,
+            candidateBundleDirs = listOf(multiHistory),
+            sha256OfFile = ::sha256OfFile,
+            fileSystem = JvmBundleFileSystem,
+            builtinCopy = { _, _, _, _ -> false },
+            reuseConcurrency = 2,
+            telemetry = dualTelemetry,
+        )
+        for ((rel, expectedHash) in multiReused) {
+            expect(
+                sha256OfFile(File(multiStaging, rel).absolutePath) == expectedHash,
+                "dual-worker reused $rel matches expected hash",
+            )
+        }
+        val dualLog = dualTelemetry.formatLogLine("android", "6.9.0", "30382003", "success", false)
+        expect(dualLog.contains("\"workers\":2") && dualLog.contains("\"reused\":8"), "dual-worker telemetry reports workers=2, reused=8")
+
+        // Atomic byte budget exceeded under dual-worker history reuse -> SecurityRejected
+        var historyBudgetRejected = false
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = File(tempRoot, "dual-budget-history").apply { mkdirs() },
+                manifest = dualManifest,
+                candidateBundleDirs = listOf(multiHistory),
+                sha256OfFile = ::sha256OfFile,
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ -> false },
+                maxTotalBytes = 1000L, // 8 * 256 = 2048 > 1000
+                reuseConcurrency = 2,
+            )
+        } catch (_: BundleDiffReconstructionException.SecurityRejected) {
+            historyBudgetRejected = true
+        }
+        expect(historyBudgetRejected, "dual-worker atomic byte budget rejects oversized history reuse")
+
+        // Built-in reuse exceeding maxTotalBytes -> SecurityRejected & destination cleaned up
+        val builtinBudgetStaging = File(tempRoot, "dual-budget-builtin").apply { mkdirs() }
+        var builtinBudgetRejected = false
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = builtinBudgetStaging,
+                manifest = dualManifest,
+                candidateBundleDirs = emptyList(),
+                sha256OfFile = ::sha256OfFile,
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { relPath, _, dest, _ ->
+                    val payload = multiPayloads[relPath] ?: return@reconstruct false
+                    dest.writeBytes(payload)
+                    true
+                },
+                maxTotalBytes = 1000L,
+                reuseConcurrency = 2,
+            )
+        } catch (_: BundleDiffReconstructionException.SecurityRejected) {
+            builtinBudgetRejected = true
+        }
+        expect(builtinBudgetRejected, "dual-worker atomic byte budget rejects oversized builtin reuse")
+
+        // Pre-write built-in reservation: stops BEFORE writing file bytes when budget is exceeded,
+        // and releases reservation when candidate is discarded.
+        val preWriteStaging = File(tempRoot, "prewrite-builtin-budget").apply { mkdirs() }
+        val preWriteBytesWritten = java.util.concurrent.atomic.AtomicInteger(0)
+        var preWriteRejected = false
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = preWriteStaging,
+                manifest = dualManifest,
+                candidateBundleDirs = emptyList(),
+                sha256OfFile = ::sha256OfFile,
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ -> false },
+                maxTotalBytes = 600L, // fits at most 2 * 256 = 512 bytes
+                reuseConcurrency = 2,
+                builtinCopyWithBudget = { relPath, _, dest, _, reserveBytes, _ ->
+                    val payload = multiPayloads[relPath] ?: return@reconstruct false
+                    if (!reserveBytes(payload.size.toLong())) {
+                        throw BundleDiffReconstructionException.SecurityRejected("pre-write budget exceeded")
+                    }
+                    dest.writeBytes(payload)
+                    preWriteBytesWritten.addAndGet(payload.size)
+                    true
+                },
+            )
+        } catch (_: BundleDiffReconstructionException.SecurityRejected) {
+            preWriteRejected = true
+        }
+        expect(preWriteRejected, "pre-write built-in budget rejects oversized write before touching disk")
+        expect(
+            preWriteBytesWritten.get() <= 600,
+            "pre-write built-in reservation never writes more than maxTotalBytes (${preWriteBytesWritten.get()} <= 600)",
+        )
+
+        // Regression (PRRT_kwDOQmw97c7G7N3i): oversized UNMATCHED APK candidate must NOT throw SecurityRejected
+        // or block a smaller matching candidate; oversized MATCHING APK candidate MUST throw SecurityRejected without writing.
+        val budgetApk = File(tempRoot, "budget-candidates.apk")
+        val oversizedUnmatched = ByteArray(500) { 0x55 }
+        val smallMatching = ByteArray(100) { 0x33 }
+        val smallMatchingHash = sha256Hex(smallMatching)
+        val oversizedMatching = ByteArray(500) { 0x77 }
+        val oversizedMatchingHash = sha256Hex(oversizedMatching)
+        java.util.zip.ZipOutputStream(java.io.FileOutputStream(budgetApk)).use { zos ->
+            for ((name, bytes) in listOf(
+                "res/wrong_big.bin" to oversizedUnmatched,
+                "res/good_small.bin" to smallMatching,
+                "res/match_big.bin" to oversizedMatching,
+            )) {
+                zos.putNextEntry(java.util.zip.ZipEntry(name))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+        val destSkipBig = File(tempRoot, "dest-skip-big.bin")
+        var remainingA = 200L
+        val skippedOk = BundleDiffReconstruction.copyMatchingZipEntryFromApks(
+            apkPaths = listOf(budgetApk.absolutePath),
+            candidateEntryNames = listOf("res/wrong_big.bin", "res/good_small.bin"),
+            destinationFile = destSkipBig,
+            expectedHash = smallMatchingHash,
+            sha256OfFile = ::sha256OfFile,
+            reserveBytes = { bytes ->
+                if (bytes > remainingA) false else { remainingA -= bytes; true }
+            },
+            releaseBytes = { bytes -> remainingA += bytes },
+        )
+        expect(
+            skippedOk && sha256OfFile(destSkipBig.absolutePath) == smallMatchingHash && remainingA == 100L,
+            "oversized unmatched APK candidate is skipped without SecurityRejected so smaller matching candidate succeeds",
+        )
+
+        val destRejectBigMatch = File(tempRoot, "dest-reject-big-match.bin")
+        var remainingB = 200L
+        var bigMatchRejected = false
+        try {
+            BundleDiffReconstruction.copyMatchingZipEntryFromApks(
+                apkPaths = listOf(budgetApk.absolutePath),
+                candidateEntryNames = listOf("res/match_big.bin"),
+                destinationFile = destRejectBigMatch,
+                expectedHash = oversizedMatchingHash,
+                sha256OfFile = ::sha256OfFile,
+                reserveBytes = { bytes ->
+                    if (bytes > remainingB) false else { remainingB -= bytes; true }
+                },
+                releaseBytes = { bytes -> remainingB += bytes },
+            )
+        } catch (_: BundleDiffReconstructionException.SecurityRejected) {
+            bigMatchRejected = true
+        }
+        expect(
+            bigMatchRejected && !destRejectBigMatch.exists() && remainingB == 200L,
+            "oversized matching APK candidate throws SecurityRejected without writing to staging",
+        )
+
+        // =========================================================================
+        // 11. Regression: Dual-worker callback exceptions caught, joined, propagated
+        // =========================================================================
+        // 11a. sha256OfFile throws IllegalStateException in one worker while another is active
+        val activeWorkersA = java.util.concurrent.atomic.AtomicInteger(0)
+        val shaCallsA = java.util.concurrent.atomic.AtomicInteger(0)
+        var shaExceptionPropagated = false
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = File(tempRoot, "dual-exc-sha").apply { mkdirs() },
+                manifest = dualManifest,
+                candidateBundleDirs = listOf(multiHistory),
+                sha256OfFile = { p ->
+                    activeWorkersA.incrementAndGet()
+                    try {
+                        val n = shaCallsA.incrementAndGet()
+                        if (n == 1) {
+                            throw IllegalStateException("injected-sha256-boom")
+                        }
+                        Thread.sleep(25)
+                        sha256OfFile(p)
+                    } finally {
+                        activeWorkersA.decrementAndGet()
+                    }
+                },
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ -> false },
+                reuseConcurrency = 2,
+            )
+        } catch (e: BundleDiffReconstructionException.FallbackRequired) {
+            shaExceptionPropagated = e.message?.contains("injected-sha256-boom") == true
+        }
+        expect(shaExceptionPropagated, "dual-worker sha256 callback exception surfaces as recoverable FallbackRequired")
+        expect(activeWorkersA.get() == 0, "all dual workers joined before sha256 exception returns")
+
+        // 11b. builtinCopy throws SecurityRejected while another worker throws RuntimeException -> SecurityRejected wins
+        val activeWorkersB = java.util.concurrent.atomic.AtomicInteger(0)
+        val startedLatchB = java.util.concurrent.CountDownLatch(2)
+        val builtinCallsB = java.util.concurrent.atomic.AtomicInteger(0)
+        var secExceptionWon = false
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = File(tempRoot, "dual-exc-builtin").apply { mkdirs() },
+                manifest = dualManifest,
+                candidateBundleDirs = emptyList(),
+                sha256OfFile = ::sha256OfFile,
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ ->
+                    activeWorkersB.incrementAndGet()
+                    try {
+                        val n = builtinCallsB.incrementAndGet()
+                        startedLatchB.countDown()
+                        startedLatchB.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                        if (n == 1) {
+                            throw RuntimeException("secondary-runtime-error")
+                        } else {
+                            Thread.sleep(15)
+                            throw BundleDiffReconstructionException.SecurityRejected("injected-security-rejected")
+                        }
+                    } finally {
+                        activeWorkersB.decrementAndGet()
+                    }
+                },
+                reuseConcurrency = 2,
+            )
+        } catch (e: BundleDiffReconstructionException.SecurityRejected) {
+            secExceptionWon = e.message == "injected-security-rejected"
+        }
+        expect(secExceptionWon, "SecurityRejected from dual-worker builtinCopy takes precedence over RuntimeException")
+        expect(activeWorkersB.get() == 0, "all dual workers joined before builtinCopy exception returns")
+
+        // 11c. fileSystem.lstat throws IOException during worker reuse
+        val activeWorkersC = java.util.concurrent.atomic.AtomicInteger(0)
+        val lstatCallsC = java.util.concurrent.atomic.AtomicInteger(0)
+        var fsExceptionPropagated = false
+        val throwingFs = object : BundleFileSystem by JvmBundleFileSystem {
+            override fun lstat(file: File): com.margelo.nitro.reactnativebundlecrypto.BundleFileStat? {
+                if (file.absolutePath.startsWith(multiHistory.absolutePath)) {
+                    activeWorkersC.incrementAndGet()
+                    try {
+                        if (lstatCallsC.incrementAndGet() == 1) {
+                            throw java.io.IOException("injected-fs-io-error")
+                        }
+                        Thread.sleep(20)
+                        return JvmBundleFileSystem.lstat(file)
+                    } finally {
+                        activeWorkersC.decrementAndGet()
+                    }
+                }
+                return JvmBundleFileSystem.lstat(file)
+            }
+        }
+        try {
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = File(tempRoot, "dual-exc-fs").apply { mkdirs() },
+                manifest = dualManifest,
+                candidateBundleDirs = listOf(multiHistory),
+                sha256OfFile = ::sha256OfFile,
+                fileSystem = throwingFs,
+                builtinCopy = { _, _, _, _ -> false },
+                reuseConcurrency = 2,
+            )
+        } catch (e: BundleDiffReconstructionException.FallbackRequired) {
+            fsExceptionPropagated = e.message?.contains("injected-fs-io-error") == true
+        }
+        expect(fsExceptionPropagated, "dual-worker fileSystem IOException surfaces as recoverable FallbackRequired")
+        expect(activeWorkersC.get() == 0, "all dual workers joined before fileSystem exception returns")
+
+        // =========================================================================
+        // 12. Regression: Tentative built-in reservation must not cause false
+        //     SecurityRejected on concurrent history/built-in worker
+        // =========================================================================
+        run {
+            val tentHistory = File(tempRoot, "tent-history").apply { mkdirs() }
+            val p1 = ByteArray(100) { 0x11 }
+            val p2 = ByteArray(200) { 0x22 }
+            val p3 = ByteArray(200) { 0x33 }
+            val p4 = ByteArray(200) { 0x44 }
+            val h1 = sha256Hex(p1)
+            val h2 = sha256Hex(p2)
+            val h3 = sha256Hex(p3)
+            val h4 = sha256Hex(p4)
+            File(tentHistory, "h2.bin").writeBytes(p2)
+            File(tentHistory, "h3.bin").writeBytes(p3)
+            File(tentHistory, "h4.bin").writeBytes(p4)
+
+            val tentManifest = BundleDiffManifest(
+                schemaVersion = 1,
+                patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
+                appType = "android",
+                appVersion = "6.9.0",
+                baseAppVersion = "6.9.0",
+                baseMetadataSha256 = h1,
+                targetBundleVersion = "20260401",
+                targetMetadataSha256 = h1,
+                hashAlgorithm = "sha256",
+                changedFiles = emptyMap(),
+                reusedFiles = linkedMapOf(
+                    "hint.bin" to h1,
+                    "h2.bin" to h2,
+                    "h3.bin" to h3,
+                    "h4.bin" to h4,
+                ),
+                reuseSources = mapOf("hint.bin" to listOf("res/hint.bin")),
+                patchedFiles = emptyMap(),
+                deletedFiles = emptyList(),
+            )
+
+            // 12a. Worker A holds 900 tentative bytes (unmatched candidate) out of 1000 maxTotalBytes
+            //      while Worker B tries to reserve 200 bytes for a verified history file -> Worker B
+            //      waits until Worker A releases its tentative 900 bytes, and all 4 items succeed (700 <= 1000).
+            val tentativeHeldLatch = CountDownLatch(1)
+            val workerBReachedHistoryLatch = CountDownLatch(1)
+            val tentStagingA = File(tempRoot, "tent-staging-a").apply { mkdirs() }
+            BundleDiffReconstruction.reconstruct(
+                stagingDir = tentStagingA,
+                manifest = tentManifest,
+                candidateBundleDirs = listOf(tentHistory),
+                sha256OfFile = { path ->
+                    if (path.startsWith(tentHistory.absolutePath)) {
+                        tentativeHeldLatch.await(3, TimeUnit.SECONDS)
+                        workerBReachedHistoryLatch.countDown()
+                    }
+                    sha256OfFile(path)
+                },
+                fileSystem = JvmBundleFileSystem,
+                builtinCopy = { _, _, _, _ -> false },
+                maxTotalBytes = 1000L,
+                reuseConcurrency = 2,
+                builtinCopyWithBudget = { relPath, _, destFile, _, reserveBytes, releaseBytes ->
+                    if (relPath != "hint.bin") return@reconstruct false
+                    // First simulate an unverified 900-byte APK candidate holding tentative budget.
+                    check(reserveBytes(900L)) { "expected initial 900-byte tentative reservation to succeed" }
+                    tentativeHeldLatch.countDown()
+                    workerBReachedHistoryLatch.await(3, TimeUnit.SECONDS)
+                    // Give Worker B time to enter reserveTentative(200) and block on budgetLock.
+                    Thread.sleep(40)
+                    // Candidate hash mismatches -> release tentative 900 bytes.
+                    releaseBytes(900L)
+                    // Next candidate is the real 100-byte match.
+                    check(reserveBytes(100L)) { "expected 100-byte reservation to succeed" }
+                    destFile.writeBytes(p1)
+                    true
+                },
+            )
+            expect(
+                sha256OfFile(File(tentStagingA, "hint.bin").absolutePath) == h1 &&
+                    sha256OfFile(File(tentStagingA, "h2.bin").absolutePath) == h2 &&
+                    sha256OfFile(File(tentStagingA, "h3.bin").absolutePath) == h3 &&
+                    sha256OfFile(File(tentStagingA, "h4.bin").absolutePath) == h4,
+                "tentative unmatched reservation released cleanly without false SecurityRejected on peer worker",
+            )
+
+            // 12b. When Worker A's 900-byte candidate DOES match & commit, Worker B wakes up and
+            //      rejects with SecurityRejected because committed 900 + 200 > 1000.
+            val pBig = ByteArray(900) { 0x55 }
+            val hBig = sha256Hex(pBig)
+            val overflowManifest = tentManifest.copy(
+                reusedFiles = linkedMapOf(
+                    "hint.bin" to hBig,
+                    "h2.bin" to h2,
+                    "h3.bin" to h3,
+                    "h4.bin" to h4,
+                ),
+            )
+            val heldCommitLatch = CountDownLatch(1)
+            val peerWaitingLatch = CountDownLatch(1)
+            val tentStagingB = File(tempRoot, "tent-staging-b").apply { mkdirs() }
+            val commitOverflowErr = runCatching {
+                BundleDiffReconstruction.reconstruct(
+                    stagingDir = tentStagingB,
+                    manifest = overflowManifest,
+                    candidateBundleDirs = listOf(tentHistory),
+                    sha256OfFile = { path ->
+                        if (path.startsWith(tentHistory.absolutePath)) {
+                            heldCommitLatch.await(3, TimeUnit.SECONDS)
+                            peerWaitingLatch.countDown()
+                        }
+                        sha256OfFile(path)
+                    },
+                    fileSystem = JvmBundleFileSystem,
+                    builtinCopy = { _, _, _, _ -> false },
+                    maxTotalBytes = 1000L,
+                    reuseConcurrency = 2,
+                    builtinCopyWithBudget = { relPath, _, destFile, _, reserveBytes, _ ->
+                        if (relPath != "hint.bin") return@reconstruct false
+                        check(reserveBytes(900L)) { "expected 900-byte tentative reservation" }
+                        heldCommitLatch.countDown()
+                        peerWaitingLatch.await(3, TimeUnit.SECONDS)
+                        Thread.sleep(40)
+                        destFile.writeBytes(pBig)
+                        true
+                    },
+                )
+            }.exceptionOrNull()
+            expect(
+                commitOverflowErr is BundleDiffReconstructionException.SecurityRejected,
+                "committed 900-byte file + 200-byte peer still rejects with SecurityRejected",
+            )
+
+            // 12c. External cancellation while Worker B waits for tentative budget returns FallbackRequired,
+            //      never spurious SecurityRejected.
+            val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+            val heldCancelLatch = CountDownLatch(1)
+            val peerCancelLatch = CountDownLatch(1)
+            val tentStagingC = File(tempRoot, "tent-staging-c").apply { mkdirs() }
+            val cancelErr = runCatching {
+                BundleDiffReconstruction.reconstruct(
+                    stagingDir = tentStagingC,
+                    manifest = tentManifest,
+                    candidateBundleDirs = listOf(tentHistory),
+                    sha256OfFile = { path ->
+                        if (path.startsWith(tentHistory.absolutePath)) {
+                            heldCancelLatch.await(3, TimeUnit.SECONDS)
+                            peerCancelLatch.countDown()
+                        }
+                        sha256OfFile(path)
+                    },
+                    fileSystem = JvmBundleFileSystem,
+                    builtinCopy = { _, _, _, _ -> false },
+                    maxTotalBytes = 1000L,
+                    reuseConcurrency = 2,
+                    isCancelled = { cancelFlag.get() },
+                    builtinCopyWithBudget = { relPath, _, _, _, reserveBytes, releaseBytes ->
+                        if (relPath != "hint.bin") return@reconstruct false
+                        check(reserveBytes(900L))
+                        heldCancelLatch.countDown()
+                        peerCancelLatch.await(3, TimeUnit.SECONDS)
+                        Thread.sleep(40)
+                        cancelFlag.set(true)
+                        Thread.sleep(80)
+                        releaseBytes(900L)
+                        false
+                    },
+                )
+            }.exceptionOrNull()
+            expect(
+                cancelErr is BundleDiffReconstructionException.FallbackRequired,
+                "cancellation while waiting for tentative budget surfaces FallbackRequired (not SecurityRejected)",
+            )
+        }
+
+        // =========================================================================
+        // 13. Regression: O(N) validateDestinationPathsDisjoint handles '-' < '/'
+        //     component order and deep paths without quadratic prefix sets
+        // =========================================================================
+        run {
+            val dummyHash = "d".repeat(64)
+            val hyphenTrapManifest = BundleDiffManifest(
+                schemaVersion = 1,
+                patchAlgorithm = BundleBsPatch.PATCH_ALGORITHM,
+                appType = "android",
+                appVersion = "6.9.0",
+                baseAppVersion = "6.9.0",
+                baseMetadataSha256 = dummyHash,
+                targetBundleVersion = "20260402",
+                targetMetadataSha256 = dummyHash,
+                hashAlgorithm = "sha256",
+                changedFiles = mapOf(
+                    "a" to dummyHash,
+                    "a-b" to dummyHash,
+                    "a/c" to dummyHash,
+                ),
+                reusedFiles = emptyMap(),
+                reuseSources = emptyMap(),
+                patchedFiles = emptyMap(),
+                deletedFiles = emptyList(),
+            )
+            val hyphenConflict = runCatching {
+                BundleDiffReconstruction.validateDestinationPathsDisjoint(hyphenTrapManifest)
+            }.exceptionOrNull()
+            expect(
+                hyphenConflict is BundleDiffReconstructionException.SecurityRejected,
+                "validateDestinationPathsDisjoint catches a vs a/c even when a-b sits between them in ASCII",
+            )
+
+            val deepPrefix = (1..2000).joinToString("/") { "d" }
+            val deepOkManifest = hyphenTrapManifest.copy(
+                changedFiles = mapOf(
+                    "$deepPrefix/leaf1.bin" to dummyHash,
+                    "$deepPrefix/leaf2.bin" to dummyHash,
+                ),
+            )
+            BundleDiffReconstruction.validateDestinationPathsDisjoint(deepOkManifest)
+            assertions += 1
+
+            val deepConflictManifest = hyphenTrapManifest.copy(
+                changedFiles = mapOf(
+                    deepPrefix to dummyHash,
+                    "$deepPrefix/leaf1.bin" to dummyHash,
+                ),
+            )
+            val deepConflict = runCatching {
+                BundleDiffReconstruction.validateDestinationPathsDisjoint(deepConflictManifest)
+            }.exceptionOrNull()
+            expect(
+                deepConflict is BundleDiffReconstructionException.SecurityRejected,
+                "validateDestinationPathsDisjoint catches 2000-level deep prefix collision in O(N) memory",
+            )
+
+            // Unicode canonical equivalence (NFC vs NFD) must be rejected even when caseInsensitive=false.
+            val nfcNfdDirConflict = runCatching {
+                BundleDiffReconstruction.validateDestinationPathsDisjoint(
+                    hyphenTrapManifest.copy(
+                        changedFiles = mapOf(
+                            "assets/caf\u00E9" to dummyHash,
+                            "assets/cafe\u0301/icon.png" to dummyHash,
+                        ),
+                    ),
+                    caseInsensitive = false,
+                )
+            }.exceptionOrNull()
+            expect(
+                nfcNfdDirConflict is BundleDiffReconstructionException.SecurityRejected,
+                "validateDestinationPathsDisjoint catches NFC vs NFD file/directory conflict",
+            )
+
+            val nfcNfdSameConflict = runCatching {
+                BundleDiffReconstruction.validateDestinationPathsDisjoint(
+                    hyphenTrapManifest.copy(
+                        changedFiles = mapOf(
+                            "assets/caf\u00E9" to dummyHash,
+                            "assets/cafe\u0301" to dummyHash,
+                        ),
+                    ),
+                    caseInsensitive = false,
+                )
+            }.exceptionOrNull()
+            expect(
+                nfcNfdSameConflict is BundleDiffReconstructionException.SecurityRejected,
+                "validateDestinationPathsDisjoint catches NFC vs NFD duplicate filename conflict",
+            )
+        }
     } finally {
         tempRoot.deleteRecursively()
     }

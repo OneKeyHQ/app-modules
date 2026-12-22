@@ -5,7 +5,17 @@ export {
   MAX_BUNDLE_ENTRY_COUNT,
   MAX_BUNDLE_UNCOMPRESSED_BYTES,
   MAX_CONTROL_JSON_BYTES,
+  PATCHES_DIR_NAME,
 } from './bundleUpdate.js';
+export {
+  applyBsdiffZ1Patch,
+  applyBsdiffZ1PatchToFile,
+  BsPatchError,
+  MAX_PATCH_FILE_BYTES,
+  MAX_PATCH_INPUT_BYTES,
+  MAX_PATCH_OUTPUT_BYTES,
+  PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+} from './bspatch.js';
 export {
   downloadNodeFile,
   classifyNodeError,

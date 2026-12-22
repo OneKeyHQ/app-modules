@@ -6,6 +6,15 @@ import AdmZip from 'adm-zip';
 import semver from 'semver';
 import { ArchiveSizeError, hashArchive } from '@onekeyfe/react-native-range-downloader/node';
 
+import {
+  applyBsdiffZ1PatchToFile,
+  BsPatchError,
+  BSDIFFZ1_HEADER_BYTES,
+  MAX_PATCH_FILE_BYTES,
+  MAX_PATCH_INPUT_BYTES,
+  MAX_PATCH_OUTPUT_BYTES,
+  PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+} from './bspatch.js';
 import { downloadNodeFile, stripSensitiveHeaders } from './download.js';
 import {
   EUpdateErrorCode,
@@ -37,6 +46,8 @@ export const MAX_BUNDLE_ENTRY_COUNT = 4096;
 export const MAX_CONTROL_JSON_BYTES = 16 * 1024 * 1024;
 export const DIFF_DOWNLOAD_DIR_NAME = '.diff';
 export const DIFF_STAGING_DIR_NAME = '.diff-staging';
+export const PATCHES_DIR_NAME = '.patches';
+const MAX_SOURCE_PATH_HINTS = 16;
 
 // Keep the download boundary limited to the shared updater payload.
 function wrapDownloadError(error: unknown) {
@@ -127,6 +138,43 @@ function isSafeRelativeManifestPath(relPath: unknown): relPath is string {
   return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
 }
 
+function isSafeSourceHintPath(relPath: unknown): relPath is string {
+  if (typeof relPath !== 'string' || !relPath || relPath.startsWith('/')) {
+    return false;
+  }
+  if (
+    relPath.includes('\\') ||
+    relPath.includes('\0') ||
+    path.isAbsolute(relPath)
+  ) {
+    return false;
+  }
+  const segments = relPath.split('/');
+  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+function isSafePatchRelativePath(relPath: unknown): relPath is string {
+  if (
+    typeof relPath !== 'string' ||
+    !relPath.startsWith(`${PATCHES_DIR_NAME}/`)
+  ) {
+    return false;
+  }
+  if (
+    relPath.includes('\\') ||
+    relPath.includes('\0') ||
+    path.isAbsolute(relPath)
+  ) {
+    return false;
+  }
+  const segments = relPath.split('/');
+  return (
+    segments.length >= 2 &&
+    segments[0] === PATCHES_DIR_NAME &&
+    segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..')
+  );
+}
+
 function hasSymlinkOnPathWithinRoot(
   rootDir: string,
   targetPath: string
@@ -189,6 +237,308 @@ function normalizePositiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? value
     : undefined;
+}
+
+function isCaseInsensitiveStagingDir(stagingDir: string): boolean {
+  const token = crypto.randomBytes(12).toString('hex');
+  const lowerProbe = path.join(stagingDir, `.ota-case-probe-${token}-a`);
+  const upperProbe = path.join(stagingDir, `.ota-case-probe-${token}-A`);
+  let created = false;
+  try {
+    const fd = fs.openSync(lowerProbe, 'wx');
+    created = true;
+    let lowerStat: fs.Stats;
+    try {
+      lowerStat = fs.fstatSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const upperStat = fs.lstatSync(upperProbe, { throwIfNoEntry: false });
+    if (!upperStat) {
+      return false;
+    }
+    return upperStat.dev === lowerStat.dev && upperStat.ino === lowerStat.ino;
+  } catch {
+    // Keep case folding enabled when the filesystem probe is inconclusive.
+    return true;
+  } finally {
+    if (created) {
+      try {
+        fs.rmSync(lowerProbe, { force: true });
+      } catch {
+        // Ignore best-effort probe cleanup failure.
+      }
+    }
+  }
+}
+
+function comparePathComponents(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const slashA = a.indexOf('/', i);
+    const slashB = b.indexOf('/', j);
+    const endA = slashA === -1 ? a.length : slashA;
+    const endB = slashB === -1 ? b.length : slashB;
+    const segA = a.slice(i, endA);
+    const segB = b.slice(j, endB);
+    if (segA !== segB) {
+      return segA < segB ? -1 : 1;
+    }
+    i = slashA === -1 ? a.length : slashA + 1;
+    j = slashB === -1 ? b.length : slashB + 1;
+  }
+  if (i === a.length && j === b.length) return 0;
+  return i === a.length ? -1 : 1;
+}
+
+function validateDestinationPathsDisjoint(
+  allPaths: string[],
+  step: TUpdateErrorStep,
+  caseInsensitive: boolean
+) {
+  const normalized: string[] = [];
+  for (const relPath of allPaths) {
+    if (!isSafeRelativeManifestPath(relPath)) {
+      throw createUpdateError({
+        code: EUpdateErrorCode.securityRejected,
+        step,
+      });
+    }
+    const canonical = relPath.normalize('NFC');
+    normalized.push(
+      caseInsensitive ? canonical.toLowerCase().normalize('NFC') : canonical
+    );
+  }
+  normalized.sort(comparePathComponents);
+  for (let idx = 1; idx < normalized.length; idx += 1) {
+    const prev = normalized[idx - 1]!;
+    const curr = normalized[idx]!;
+    if (
+      curr === prev ||
+      (curr.length > prev.length &&
+        curr.startsWith(prev) &&
+        curr.charCodeAt(prev.length) === 47)
+    ) {
+      throw createUpdateError({
+        code: EUpdateErrorCode.securityRejected,
+        step,
+      });
+    }
+  }
+}
+
+class BundleDiffPerfTelemetry {
+  private readonly startMonotonicNs = process.hrtime.bigint();
+  private readonly startCpu = process.cpuUsage();
+
+  private gpgNs = 0n;
+  private zipVerifyNs = 0n;
+  private unzipNs = 0n;
+  private manifestNs = 0n;
+  private changedNs = 0n;
+  private reuseNs = 0n;
+  private patchNs = 0n;
+  private bspatchNs = 0n;
+  private digestNs = 0n;
+  private copyNs = 0n;
+  private cleanupNs = 0n;
+  private finalVerifyNs = 0n;
+  private promoteNs = 0n;
+
+  private changedCount = 0;
+  private reusedCount = 0;
+  private patchedCount = 0;
+  private workers = 1;
+  private candidateDirs = 0;
+
+  private reuseHitHistory = 0;
+  private reuseHitBuiltin = 0;
+  private reuseHitHintFirst = 0;
+  private patchBaseHitHistory = 0;
+  private patchBaseHitBuiltin = 0;
+  private digestCalls = 0;
+  private changedBytes = 0;
+  private reusedBytes = 0;
+  private patchedBytes = 0;
+
+  static nowNs(): bigint {
+    return process.hrtime.bigint();
+  }
+
+  private static nsToMs(ns: bigint): number {
+    const safe = ns > 0n ? ns : 0n;
+    return Math.round(Number(safe) / 100_000) / 10;
+  }
+
+  private static round1(val: number): number {
+    return Math.round(Math.max(0, val) * 10) / 10;
+  }
+
+  addGpg(sinceNs: bigint) {
+    this.gpgNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addZipVerify(sinceNs: bigint) {
+    this.zipVerifyNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addUnzip(sinceNs: bigint) {
+    this.unzipNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addManifest(sinceNs: bigint) {
+    this.manifestNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addChanged(sinceNs: bigint) {
+    this.changedNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addReuse(sinceNs: bigint) {
+    this.reuseNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addPatch(sinceNs: bigint) {
+    this.patchNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addBsPatch(sinceNs: bigint) {
+    this.bspatchNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addDigest(sinceNs: bigint) {
+    this.digestNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+    this.digestCalls += 1;
+  }
+  addCopy(sinceNs: bigint) {
+    this.copyNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addCleanup(sinceNs: bigint) {
+    this.cleanupNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addFinalVerify(sinceNs: bigint) {
+    this.finalVerifyNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+  addPromote(sinceNs: bigint) {
+    this.promoteNs += BundleDiffPerfTelemetry.nowNs() - sinceNs;
+  }
+
+  setPlan(plan: {
+    changed: number;
+    reused: number;
+    patched: number;
+    workers: number;
+    candidateDirs: number;
+  }) {
+    this.changedCount = plan.changed;
+    this.reusedCount = plan.reused;
+    this.patchedCount = plan.patched;
+    this.workers = plan.workers;
+    this.candidateDirs = plan.candidateDirs;
+  }
+
+  recordChangedBytes(bytes: number) {
+    if (bytes > 0) this.changedBytes += bytes;
+  }
+
+  recordReuseHit(fromBuiltin: boolean, bytes: number, hintFirst = false) {
+    if (fromBuiltin) this.reuseHitBuiltin += 1;
+    else this.reuseHitHistory += 1;
+    if (hintFirst) this.reuseHitHintFirst += 1;
+    if (bytes > 0) this.reusedBytes += bytes;
+  }
+
+  recordPatchBaseHit(fromBuiltin: boolean) {
+    if (fromBuiltin) this.patchBaseHitBuiltin += 1;
+    else this.patchBaseHitHistory += 1;
+  }
+
+  recordPatchedBytes(bytes: number) {
+    if (bytes > 0) this.patchedBytes += bytes;
+  }
+
+  formatLogLine({
+    platform,
+    appVersion,
+    bundleVersion,
+    outcome,
+    fallback,
+    errorCode = 'none',
+  }: {
+    platform: string;
+    appVersion: string;
+    bundleVersion: string;
+    outcome: string;
+    fallback: boolean;
+    errorCode?: string;
+  }): string {
+    const totalNs = BundleDiffPerfTelemetry.nowNs() - this.startMonotonicNs;
+    let cpuUserMs = -1;
+    let cpuSysMs = -1;
+    try {
+      const cpuDelta = process.cpuUsage(this.startCpu);
+      cpuUserMs = BundleDiffPerfTelemetry.round1(cpuDelta.user / 1000);
+      cpuSysMs = BundleDiffPerfTelemetry.round1(cpuDelta.system / 1000);
+    } catch {
+      // Best-effort CPU sampling.
+    }
+    let rssPeakKb = -1;
+    try {
+      const ru = process.resourceUsage();
+      if (typeof ru?.maxRSS === 'number' && ru.maxRSS >= 0) {
+        rssPeakKb = Math.round(ru.maxRSS);
+      }
+    } catch {
+      // Best-effort peak RSS sampling.
+    }
+    let rssEndKb = -1;
+    try {
+      const mem = process.memoryUsage();
+      if (typeof mem?.rss === 'number' && mem.rss >= 0) {
+        rssEndKb = Math.round(mem.rss / 1024);
+      }
+    } catch {
+      // Best-effort end RSS sampling.
+    }
+    const payload = {
+      appVersion,
+      bspatchMs: BundleDiffPerfTelemetry.nsToMs(this.bspatchNs),
+      bundleVersion,
+      candidateDirs: this.candidateDirs,
+      changedMs: BundleDiffPerfTelemetry.nsToMs(this.changedNs),
+      cleanupMs: BundleDiffPerfTelemetry.nsToMs(this.cleanupNs),
+      copyMs: BundleDiffPerfTelemetry.nsToMs(this.copyNs),
+      counts: {
+        changed: this.changedCount,
+        changedBytes: this.changedBytes,
+        digestCalls: this.digestCalls,
+        patchBaseHitBuiltin: this.patchBaseHitBuiltin,
+        patchBaseHitHistory: this.patchBaseHitHistory,
+        patched: this.patchedCount,
+        patchedBytes: this.patchedBytes,
+        reuseHitBuiltin: this.reuseHitBuiltin,
+        reuseHitHintFirst: this.reuseHitHintFirst,
+        reuseHitHistory: this.reuseHitHistory,
+        reused: this.reusedCount,
+        reusedBytes: this.reusedBytes,
+      },
+      digestMs: BundleDiffPerfTelemetry.nsToMs(this.digestNs),
+      errorCode,
+      fallback,
+      finalVerifyMs: BundleDiffPerfTelemetry.nsToMs(this.finalVerifyNs),
+      gpgMs: BundleDiffPerfTelemetry.nsToMs(this.gpgNs),
+      manifestMs: BundleDiffPerfTelemetry.nsToMs(this.manifestNs),
+      outcome,
+      patchMs: BundleDiffPerfTelemetry.nsToMs(this.patchNs),
+      platform,
+      promoteMs: BundleDiffPerfTelemetry.nsToMs(this.promoteNs),
+      resources: {
+        cpuSysMs,
+        cpuUserMs,
+        rssEndKb,
+        rssPeakKb,
+      },
+      reuseMs: BundleDiffPerfTelemetry.nsToMs(this.reuseNs),
+      totalMs: BundleDiffPerfTelemetry.nsToMs(totalNs),
+      unzipMs: BundleDiffPerfTelemetry.nsToMs(this.unzipNs),
+      workers: this.workers,
+      zipVerifyMs: BundleDiffPerfTelemetry.nsToMs(this.zipVerifyNs),
+    };
+    return `[ota-diff-perf] ${JSON.stringify(payload)}`;
+  }
 }
 
 function readBundleIdentity(
@@ -269,8 +619,21 @@ function planFallbackBundles(
   return { retained, evicted };
 }
 
+interface IDiffPatchedFileEntry {
+  hash: string;
+  basePath: string;
+  baseSha256: string;
+  baseSize: number;
+  baseSourcePaths?: string[];
+  patchPath: string;
+  patchSha256: string;
+  patchSize: number;
+  targetSize: number;
+}
+
 interface IDiffManifest {
   schemaVersion: number;
+  patchAlgorithm: string;
   appType: string;
   appVersion: string;
   targetBundleVersion: string;
@@ -278,6 +641,8 @@ interface IDiffManifest {
   targetMetadataSha256: string;
   changedFiles: Record<string, string>;
   reusedFiles: Record<string, string>;
+  reuseSources?: Record<string, string[]>;
+  patchedFiles: Record<string, IDiffPatchedFileEntry>;
   deletedFiles?: string[];
 }
 
@@ -1357,13 +1722,26 @@ export class BundleUpdateNode {
   private findMatchingLocalFile(
     candidateBuildDirs: string[],
     relPath: string,
+    sourceHints: string[] | undefined,
     expectedSha512: string,
-    remainingBytes: number
-  ): { sourcePath: string; size: number } | null {
+    remainingBytes: number,
+    telemetry?: BundleDiffPerfTelemetry
+  ): { sourcePath: string; size: number; fromBuiltin: boolean } | null {
     if (!isSafeRelativeManifestPath(relPath)) {
       return null;
     }
-    const checkCandidate = (rootDir: string, candidateRelPath: string) => {
+    const builtInBuildDir = this.options.builtInBuildDir?.();
+    const resolvedBuiltInDir = builtInBuildDir
+      ? path.resolve(builtInBuildDir)
+      : '';
+    const checkCandidate = (
+      rootDir: string,
+      candidateRelPath: string,
+      fromBuiltin: boolean
+    ) => {
+      if (!isSafeSourceHintPath(candidateRelPath)) {
+        return null;
+      }
       const resolvedRoot = path.resolve(rootDir);
       const candidatePath = path.resolve(resolvedRoot, candidateRelPath);
       if (!candidatePath.startsWith(`${resolvedRoot}${path.sep}`)) {
@@ -1377,7 +1755,10 @@ export class BundleUpdateNode {
       // Verify SHA-512 match BEFORE enforcing the remaining byte budget so
       // an oversized unmatched candidate in an earlier directory is skipped
       // instead of blocking a smaller matching file in a later candidate.
-      if (!checkFileSha512(candidatePath, expectedSha512)) {
+      const digestT0 = BundleDiffPerfTelemetry.nowNs();
+      const matchedHash = checkFileSha512(candidatePath, expectedSha512);
+      telemetry?.addDigest(digestT0);
+      if (!matchedHash) {
         return null;
       }
       if (stat.size > remainingBytes) {
@@ -1386,22 +1767,116 @@ export class BundleUpdateNode {
           step: 'verifyASC',
         });
       }
-      return { sourcePath: candidatePath, size: stat.size };
+      return { sourcePath: candidatePath, size: stat.size, fromBuiltin };
     };
 
     for (const buildDir of candidateBuildDirs) {
-      const matched = checkCandidate(buildDir, relPath);
+      const isBuiltin =
+        Boolean(resolvedBuiltInDir) &&
+        path.resolve(buildDir) === resolvedBuiltInDir;
+      const matched = checkCandidate(buildDir, relPath, isBuiltin);
       if (matched) {
         return matched;
       }
     }
-    const resourcesPath = this.options.resourcesDir?.() ?? '';
-    if (resourcesPath) {
-      for (const extraRel of this.getExtraResourceCandidateRelPaths(relPath)) {
-        const matched = checkCandidate(resourcesPath, extraRel);
+    if (builtInBuildDir && sourceHints?.length) {
+      for (const hint of sourceHints) {
+        const matched = checkCandidate(builtInBuildDir, hint, true);
         if (matched) {
           return matched;
         }
+      }
+    }
+    const resourcesPath = this.options.resourcesDir?.() ?? '';
+    if (resourcesPath) {
+      const extraPaths = [
+        ...(sourceHints ?? []),
+        ...this.getExtraResourceCandidateRelPaths(relPath),
+      ];
+      for (const extraRel of extraPaths) {
+        const matched = checkCandidate(resourcesPath, extraRel, true);
+        if (matched) {
+          return matched;
+        }
+      }
+    }
+    return null;
+  }
+
+  private findMatchingBaseFilePath(
+    candidateBuildDirs: string[],
+    basePath: string,
+    targetRelPath: string,
+    baseSourcePaths: string[] | undefined,
+    expectedBaseSha256: string,
+    expectedBaseSize: number,
+    telemetry?: BundleDiffPerfTelemetry
+  ): { sourcePath: string; fromBuiltin: boolean } | null {
+    if (!isSafeRelativeManifestPath(basePath)) {
+      return null;
+    }
+    if (expectedBaseSize < 0 || expectedBaseSize > MAX_PATCH_INPUT_BYTES) {
+      return null;
+    }
+    const builtInBuildDir = this.options.builtInBuildDir?.();
+    const resolvedBuiltInDir = builtInBuildDir
+      ? path.resolve(builtInBuildDir)
+      : '';
+    const checkCandidate = (
+      rootDir: string,
+      candidateRelPath: string,
+      fromBuiltin: boolean
+    ): { sourcePath: string; fromBuiltin: boolean } | null => {
+      if (!isSafeSourceHintPath(candidateRelPath)) {
+        return null;
+      }
+      const resolvedRoot = path.resolve(rootDir);
+      const candidatePath = path.resolve(resolvedRoot, candidateRelPath);
+      if (!candidatePath.startsWith(`${resolvedRoot}${path.sep}`)) {
+        return null;
+      }
+      if (hasSymlinkOnPathWithinRoot(resolvedRoot, candidatePath)) {
+        return null;
+      }
+      const stat = fs.statSync(candidatePath, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size !== expectedBaseSize) {
+        return null;
+      }
+      const digestT0 = BundleDiffPerfTelemetry.nowNs();
+      const matchedHash = verifySha256(candidatePath, expectedBaseSha256);
+      telemetry?.addDigest(digestT0);
+      if (!matchedHash) {
+        return null;
+      }
+      return { sourcePath: candidatePath, fromBuiltin };
+    };
+
+    const candidateRelPaths =
+      basePath === targetRelPath ? [basePath] : [basePath, targetRelPath];
+    for (const buildDir of candidateBuildDirs) {
+      const isBuiltin =
+        Boolean(resolvedBuiltInDir) &&
+        path.resolve(buildDir) === resolvedBuiltInDir;
+      for (const rel of candidateRelPaths) {
+        const matched = checkCandidate(buildDir, rel, isBuiltin);
+        if (matched) return matched;
+      }
+    }
+    if (builtInBuildDir && baseSourcePaths?.length) {
+      for (const hint of baseSourcePaths) {
+        const matched = checkCandidate(builtInBuildDir, hint, true);
+        if (matched) return matched;
+      }
+    }
+    const resourcesPath = this.options.resourcesDir?.() ?? '';
+    if (resourcesPath) {
+      const extraPaths = [
+        ...(baseSourcePaths ?? []),
+        ...this.getExtraResourceCandidateRelPaths(basePath),
+      ];
+      for (const extraRel of extraPaths) {
+        const matched = checkCandidate(resourcesPath, extraRel, true);
+        if (matched) return matched;
       }
     }
     return null;
@@ -1419,6 +1894,7 @@ export class BundleUpdateNode {
     diffSignature,
     isInstalled,
     signal,
+    telemetry,
   }: {
     appVersion: string;
     bundleVersion: string;
@@ -1431,6 +1907,7 @@ export class BundleUpdateNode {
     diffSignature?: string;
     isInstalled?: boolean;
     signal?: AbortSignal;
+    telemetry?: BundleDiffPerfTelemetry;
   }) {
     const throwIfAborted = () => {
       if (signal?.aborted) {
@@ -1444,42 +1921,49 @@ export class BundleUpdateNode {
     let signedDiffManifestSha256 = '';
     let signedMetadataSha256 = '';
     if (!allowSkipGPG) {
-      if (!diffSignature) {
-        throw createUpdateError({
-          code: EUpdateErrorCode.invalidArgument,
-          step: 'verifyASC',
-        });
-      }
+      const gpgT0 = BundleDiffPerfTelemetry.nowNs();
       try {
-        signedDiffManifestSha256 = await this.readMetadataFileSha256(
-          diffSignature,
-          {
+        if (!diffSignature) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.invalidArgument,
+            step: 'verifyASC',
+          });
+        }
+        try {
+          signedDiffManifestSha256 = await this.readMetadataFileSha256(
+            diffSignature,
+            {
+              appVersion,
+              bundleVersion,
+              fileName: 'diff-manifest.json',
+            }
+          );
+          if (!signedDiffManifestSha256) {
+            throw new SignedMetadataError(
+              'Invalid signed diff-manifest sha256'
+            );
+          }
+        } catch (error) {
+          const wrapped = wrapSignedMetadataError(error, 'verifyASC');
+          diffGpgErrors.add(wrapped);
+          throw wrapped;
+        }
+        try {
+          signedMetadataSha256 = await this.readMetadataFileSha256(signature!, {
             appVersion,
             bundleVersion,
-            fileName: 'diff-manifest.json',
+            fileName: 'metadata.json',
+          });
+          if (!signedMetadataSha256) {
+            throw new SignedMetadataError('Invalid signed metadata sha256');
           }
-        );
-        if (!signedDiffManifestSha256) {
-          throw new SignedMetadataError('Invalid signed diff-manifest sha256');
+        } catch (error) {
+          const wrapped = wrapSignedMetadataError(error, 'verifyASC');
+          diffGpgErrors.add(wrapped);
+          throw wrapped;
         }
-      } catch (error) {
-        const wrapped = wrapSignedMetadataError(error, 'verifyASC');
-        diffGpgErrors.add(wrapped);
-        throw wrapped;
-      }
-      try {
-        signedMetadataSha256 = await this.readMetadataFileSha256(signature!, {
-          appVersion,
-          bundleVersion,
-          fileName: 'metadata.json',
-        });
-        if (!signedMetadataSha256) {
-          throw new SignedMetadataError('Invalid signed metadata sha256');
-        }
-      } catch (error) {
-        const wrapped = wrapSignedMetadataError(error, 'verifyASC');
-        diffGpgErrors.add(wrapped);
-        throw wrapped;
+      } finally {
+        telemetry?.addGpg(gpgT0);
       }
     }
     throwIfAborted();
@@ -1490,15 +1974,22 @@ export class BundleUpdateNode {
         step: 'verifyASC',
       });
     }
-    await this.verifyArchiveSha256(
-      diffZipPath,
-      diffSha256,
-      'verifyASC',
-      signal
-    );
+    const zipVerifyT0 = BundleDiffPerfTelemetry.nowNs();
+    let zip: AdmZip;
+    let entries: AdmZip.IZipEntry[];
+    try {
+      await this.verifyArchiveSha256(
+        diffZipPath,
+        diffSha256,
+        'verifyASC',
+        signal
+      );
 
-    const zip = new AdmZip(diffZipPath);
-    const entries = this.validateAndGetZipEntries(zip, stagingDir, 'verifyASC');
+      zip = new AdmZip(diffZipPath);
+      entries = this.validateAndGetZipEntries(zip, stagingDir, 'verifyASC');
+    } finally {
+      telemetry?.addZipVerify(zipVerifyT0);
+    }
     const diffManifestEntry = entries.find(
       (e) =>
         !e.isDirectory &&
@@ -1526,11 +2017,17 @@ export class BundleUpdateNode {
       });
     }
 
-    fs.rmSync(stagingDir, { recursive: true, force: true });
-    fs.mkdirSync(stagingDir, { recursive: true });
-    zip.extractAllTo(stagingDir, true);
+    const unzipT0 = BundleDiffPerfTelemetry.nowNs();
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+      fs.mkdirSync(stagingDir, { recursive: true });
+      zip.extractAllTo(stagingDir, true);
+    } finally {
+      telemetry?.addUnzip(unzipT0);
+    }
     throwIfAborted();
 
+    const manifestT0 = BundleDiffPerfTelemetry.nowNs();
     const diffManifestPath = path.join(stagingDir, 'diff-manifest.json');
     const metadataPath = path.join(stagingDir, 'metadata.json');
     if (
@@ -1539,6 +2036,7 @@ export class BundleUpdateNode {
       !fs.existsSync(metadataPath) ||
       fs.lstatSync(metadataPath).isSymbolicLink()
     ) {
+      telemetry?.addManifest(manifestT0);
       throw createUpdateError({
         code: EUpdateErrorCode.packageMissing,
         step: 'verifyASC',
@@ -1550,12 +2048,14 @@ export class BundleUpdateNode {
       diffManifestStat.size > MAX_CONTROL_JSON_BYTES ||
       metadataStat.size > MAX_CONTROL_JSON_BYTES
     ) {
+      telemetry?.addManifest(manifestT0);
       throw createUpdateError({
         code: EUpdateErrorCode.securityRejected,
         step: 'verifyASC',
       });
     }
     if (diffManifestStat.size <= 0 || metadataStat.size <= 0) {
+      telemetry?.addManifest(manifestT0);
       throw createUpdateError({
         code: EUpdateErrorCode.integrityFailed,
         step: 'verifyASC',
@@ -1566,6 +2066,7 @@ export class BundleUpdateNode {
         !verifySha256(diffManifestPath, signedDiffManifestSha256) ||
         !verifySha256(metadataPath, signedMetadataSha256)
       ) {
+        telemetry?.addManifest(manifestT0);
         const error = createUpdateError({
           code: EUpdateErrorCode.integrityFailed,
           step: 'verifyASC',
@@ -1581,6 +2082,7 @@ export class BundleUpdateNode {
     const actualMetadataSha256 = calculateSHA256(metadataPath);
     if (
       diffManifest?.schemaVersion !== 1 ||
+      diffManifest.patchAlgorithm !== PATCH_ALGORITHM_BSDIFF_ZLIB_1 ||
       diffManifest.appType !== 'electron' ||
       diffManifest.appVersion !== appVersion ||
       diffManifest.targetBundleVersion !== bundleVersion ||
@@ -1594,9 +2096,17 @@ export class BundleUpdateNode {
       !diffManifest.reusedFiles ||
       typeof diffManifest.reusedFiles !== 'object' ||
       Array.isArray(diffManifest.reusedFiles) ||
+      !diffManifest.patchedFiles ||
+      typeof diffManifest.patchedFiles !== 'object' ||
+      Array.isArray(diffManifest.patchedFiles) ||
+      (diffManifest.reuseSources !== undefined &&
+        (typeof diffManifest.reuseSources !== 'object' ||
+          diffManifest.reuseSources === null ||
+          Array.isArray(diffManifest.reuseSources))) ||
       (diffManifest.deletedFiles !== undefined &&
         !Array.isArray(diffManifest.deletedFiles))
     ) {
+      telemetry?.addManifest(manifestT0);
       throw createUpdateError({
         code: EUpdateErrorCode.integrityFailed,
         step: 'verifyASC',
@@ -1611,6 +2121,7 @@ export class BundleUpdateNode {
       typeof targetMetadata !== 'object' ||
       Array.isArray(targetMetadata)
     ) {
+      telemetry?.addManifest(manifestT0);
       throw createUpdateError({
         code: EUpdateErrorCode.integrityFailed,
         step: 'verifyASC',
@@ -1618,32 +2129,41 @@ export class BundleUpdateNode {
     }
 
     if (isInstalled && fs.existsSync(extractDir)) {
-      if (!allowSkipGPG) {
-        const metadataFilePath = path.join(extractDir, 'metadata.json');
-        this.assertExtractedMetadataPath(metadataFilePath, 'verifyASC');
-        if (!verifySha256(metadataFilePath, signedMetadataSha256)) {
-          const error = createUpdateError({
-            code: EUpdateErrorCode.integrityFailed,
-            step: 'verifyASC',
-          });
-          diffGpgErrors.add(error);
-          throw error;
+      telemetry?.addManifest(manifestT0);
+      const finalT0 = BundleDiffPerfTelemetry.nowNs();
+      try {
+        if (!allowSkipGPG) {
+          const metadataFilePath = path.join(extractDir, 'metadata.json');
+          this.assertExtractedMetadataPath(metadataFilePath, 'verifyASC');
+          if (!verifySha256(metadataFilePath, signedMetadataSha256)) {
+            const error = createUpdateError({
+              code: EUpdateErrorCode.integrityFailed,
+              step: 'verifyASC',
+            });
+            diffGpgErrors.add(error);
+            throw error;
+          }
         }
+        this.verifyExtractedFiles(extractDir, 'verifyASC');
+      } finally {
+        telemetry?.addFinalVerify(finalT0);
       }
-      this.verifyExtractedFiles(extractDir, 'verifyASC');
       return false;
     }
 
     const changedEntries = Object.entries(diffManifest.changedFiles);
     const reusedEntries = Object.entries(diffManifest.reusedFiles);
+    const patchedEntries = Object.entries(diffManifest.patchedFiles);
     const targetEntries = Object.entries(targetMetadata);
-    if (changedEntries.length + reusedEntries.length > MAX_BUNDLE_ENTRY_COUNT) {
+    const totalDeclaredCount =
+      changedEntries.length + reusedEntries.length + patchedEntries.length;
+    if (totalDeclaredCount > MAX_BUNDLE_ENTRY_COUNT) {
       throw createUpdateError({
         code: EUpdateErrorCode.securityRejected,
         step: 'verifyASC',
       });
     }
-    if (changedEntries.length + reusedEntries.length !== targetEntries.length) {
+    if (totalDeclaredCount !== targetEntries.length) {
       throw createUpdateError({
         code: EUpdateErrorCode.integrityFailed,
         step: 'verifyASC',
@@ -1666,6 +2186,10 @@ export class BundleUpdateNode {
             diffManifest.reusedFiles,
             deletedPath
           ) ||
+          Object.prototype.hasOwnProperty.call(
+            diffManifest.patchedFiles,
+            deletedPath
+          ) ||
           Object.prototype.hasOwnProperty.call(targetMetadata, deletedPath)
         ) {
           throw createUpdateError({
@@ -1673,6 +2197,41 @@ export class BundleUpdateNode {
             step: 'verifyASC',
           });
         }
+      }
+    }
+    const reuseSourcesMap: Record<string, string[]> = {};
+    if (diffManifest.reuseSources) {
+      for (const [relPath, hints] of Object.entries(
+        diffManifest.reuseSources
+      )) {
+        if (!isSafeRelativeManifestPath(relPath)) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        if (
+          !Object.prototype.hasOwnProperty.call(
+            diffManifest.reusedFiles,
+            relPath
+          ) ||
+          !Array.isArray(hints) ||
+          hints.length > MAX_SOURCE_PATH_HINTS
+        ) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        }
+        for (const hint of hints) {
+          if (!isSafeSourceHintPath(hint)) {
+            throw createUpdateError({
+              code: EUpdateErrorCode.securityRejected,
+              step: 'verifyASC',
+            });
+          }
+        }
+        reuseSourcesMap[relPath] = hints;
       }
     }
     for (const [relPath, expectedSha512] of changedEntries) {
@@ -1686,6 +2245,10 @@ export class BundleUpdateNode {
         !isValidSha512Hex(expectedSha512) ||
         Object.prototype.hasOwnProperty.call(
           diffManifest.reusedFiles,
+          relPath
+        ) ||
+        Object.prototype.hasOwnProperty.call(
+          diffManifest.patchedFiles,
           relPath
         ) ||
         !Object.prototype.hasOwnProperty.call(targetMetadata, relPath) ||
@@ -1708,6 +2271,10 @@ export class BundleUpdateNode {
       }
       if (
         !isValidSha512Hex(expectedSha512) ||
+        Object.prototype.hasOwnProperty.call(
+          diffManifest.patchedFiles,
+          relPath
+        ) ||
         !Object.prototype.hasOwnProperty.call(targetMetadata, relPath) ||
         typeof targetMetadata[relPath] !== 'string' ||
         targetMetadata[relPath].trim().toLowerCase() !==
@@ -1719,91 +2286,379 @@ export class BundleUpdateNode {
         });
       }
     }
-
-    const stagingBuildDir = path.resolve(stagingDir, 'build');
-    let totalReconstructedBytes = 0;
-    for (const [relPath, expectedSha512] of changedEntries) {
-      throwIfAborted();
-      const filePath = path.resolve(stagingBuildDir, relPath);
+    const seenPatchPaths = new Set<string>();
+    for (const [relPath, entry] of patchedEntries) {
+      if (!isSafeRelativeManifestPath(relPath)) {
+        throw createUpdateError({
+          code: EUpdateErrorCode.securityRejected,
+          step: 'verifyASC',
+        });
+      }
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw createUpdateError({
+          code: EUpdateErrorCode.integrityFailed,
+          step: 'verifyASC',
+        });
+      }
       if (
-        !isSafeRelativeManifestPath(relPath) ||
-        !filePath.startsWith(`${stagingBuildDir}${path.sep}`) ||
-        hasSymlinkOnPathWithinRoot(stagingDir, filePath)
+        !isSafeRelativeManifestPath(entry.basePath) ||
+        !isSafePatchRelativePath(entry.patchPath)
       ) {
         throw createUpdateError({
           code: EUpdateErrorCode.securityRejected,
           step: 'verifyASC',
         });
       }
+      if (entry.baseSourcePaths !== undefined) {
+        if (
+          !Array.isArray(entry.baseSourcePaths) ||
+          entry.baseSourcePaths.length > MAX_SOURCE_PATH_HINTS
+        ) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        }
+        for (const hint of entry.baseSourcePaths) {
+          if (!isSafeSourceHintPath(hint)) {
+            throw createUpdateError({
+              code: EUpdateErrorCode.securityRejected,
+              step: 'verifyASC',
+            });
+          }
+        }
+      }
       if (
-        !fs.existsSync(filePath) ||
-        !checkFileSha512(filePath, expectedSha512)
+        !Number.isInteger(entry.baseSize) ||
+        entry.baseSize < 0 ||
+        !Number.isInteger(entry.targetSize) ||
+        entry.targetSize < 0 ||
+        !Number.isInteger(entry.patchSize) ||
+        entry.patchSize < BSDIFFZ1_HEADER_BYTES
       ) {
         throw createUpdateError({
           code: EUpdateErrorCode.integrityFailed,
           step: 'verifyASC',
         });
       }
-      const stat = fs.statSync(filePath);
-      totalReconstructedBytes += stat.size;
-      if (totalReconstructedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
-        throw createUpdateError({
-          code: EUpdateErrorCode.securityRejected,
-          step: 'verifyASC',
-        });
-      }
-    }
-
-    const candidateBuildDirs = this.getDiffCandidateBuildDirs(
-      appVersion,
-      bundleVersion
-    );
-    for (const [relPath, expectedSha512] of reusedEntries) {
-      throwIfAborted();
-      const destFilePath = path.resolve(stagingBuildDir, relPath);
       if (
-        !isSafeRelativeManifestPath(relPath) ||
-        !destFilePath.startsWith(`${stagingBuildDir}${path.sep}`) ||
-        hasSymlinkOnPathWithinRoot(stagingDir, destFilePath)
+        entry.baseSize > MAX_PATCH_INPUT_BYTES ||
+        entry.targetSize > MAX_PATCH_OUTPUT_BYTES ||
+        entry.patchSize > MAX_PATCH_FILE_BYTES
       ) {
         throw createUpdateError({
           code: EUpdateErrorCode.securityRejected,
           step: 'verifyASC',
         });
       }
-      const remainingBytes =
-        MAX_BUNDLE_UNCOMPRESSED_BYTES - totalReconstructedBytes;
-      const matched = this.findMatchingLocalFile(
-        candidateBuildDirs,
-        relPath,
-        expectedSha512,
-        remainingBytes
-      );
-      if (!matched) {
+      if (
+        seenPatchPaths.has(entry.patchPath) ||
+        !isValidSha512Hex(entry.hash) ||
+        !isValidSha256Hex(entry.baseSha256) ||
+        !isValidSha256Hex(entry.patchSha256) ||
+        !Object.prototype.hasOwnProperty.call(targetMetadata, relPath) ||
+        typeof targetMetadata[relPath] !== 'string' ||
+        targetMetadata[relPath].trim().toLowerCase() !==
+          entry.hash.trim().toLowerCase()
+      ) {
         throw createUpdateError({
-          code: EUpdateErrorCode.packageMissing,
+          code: EUpdateErrorCode.integrityFailed,
           step: 'verifyASC',
         });
       }
-      totalReconstructedBytes += matched.size;
-      if (totalReconstructedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
-        throw createUpdateError({
-          code: EUpdateErrorCode.securityRejected,
-          step: 'verifyASC',
-        });
-      }
-      fs.mkdirSync(path.dirname(destFilePath), { recursive: true });
-      if (hasSymlinkOnPathWithinRoot(stagingDir, destFilePath)) {
-        throw createUpdateError({
-          code: EUpdateErrorCode.securityRejected,
-          step: 'verifyASC',
-        });
-      }
-      fs.copyFileSync(matched.sourcePath, destFilePath);
+      seenPatchPaths.add(entry.patchPath);
     }
 
-    fs.rmSync(diffManifestPath, { force: true });
-    this.verifyAllExtractedFiles(stagingDir, targetMetadata, 'verifyASC');
+    validateDestinationPathsDisjoint(
+      [
+        ...changedEntries.map(([p]) => p),
+        ...reusedEntries.map(([p]) => p),
+        ...patchedEntries.map(([p]) => p),
+      ],
+      'verifyASC',
+      isCaseInsensitiveStagingDir(stagingDir)
+    );
+    telemetry?.addManifest(manifestT0);
+
+    const candidateBuildDirs = this.getDiffCandidateBuildDirs(
+      appVersion,
+      bundleVersion
+    );
+    telemetry?.setPlan({
+      changed: changedEntries.length,
+      reused: reusedEntries.length,
+      patched: patchedEntries.length,
+      workers: 1,
+      candidateDirs: candidateBuildDirs.length,
+    });
+
+    const stagingBuildDir = path.resolve(stagingDir, 'build');
+    let totalReconstructedBytes = metadataStat.size;
+    if (totalReconstructedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
+      throw createUpdateError({
+        code: EUpdateErrorCode.securityRejected,
+        step: 'verifyASC',
+      });
+    }
+    const changedT0 = BundleDiffPerfTelemetry.nowNs();
+    try {
+      for (const [relPath, expectedSha512] of changedEntries) {
+        throwIfAborted();
+        const filePath = path.resolve(stagingBuildDir, relPath);
+        if (
+          !isSafeRelativeManifestPath(relPath) ||
+          !filePath.startsWith(`${stagingBuildDir}${path.sep}`) ||
+          hasSymlinkOnPathWithinRoot(stagingDir, filePath)
+        ) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        if (!fs.existsSync(filePath)) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        }
+        const digestT0 = BundleDiffPerfTelemetry.nowNs();
+        const hashOk = checkFileSha512(filePath, expectedSha512);
+        telemetry?.addDigest(digestT0);
+        if (!hashOk) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        }
+        const stat = fs.statSync(filePath);
+        totalReconstructedBytes += stat.size;
+        if (totalReconstructedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        telemetry?.recordChangedBytes(stat.size);
+      }
+    } finally {
+      telemetry?.addChanged(changedT0);
+    }
+
+    const reuseT0 = BundleDiffPerfTelemetry.nowNs();
+    try {
+      for (const [relPath, expectedSha512] of reusedEntries) {
+        throwIfAborted();
+        const destFilePath = path.resolve(stagingBuildDir, relPath);
+        if (
+          !isSafeRelativeManifestPath(relPath) ||
+          !destFilePath.startsWith(`${stagingBuildDir}${path.sep}`) ||
+          hasSymlinkOnPathWithinRoot(stagingDir, destFilePath)
+        ) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        const remainingBytes =
+          MAX_BUNDLE_UNCOMPRESSED_BYTES - totalReconstructedBytes;
+        const matched = this.findMatchingLocalFile(
+          candidateBuildDirs,
+          relPath,
+          reuseSourcesMap[relPath],
+          expectedSha512,
+          remainingBytes,
+          telemetry
+        );
+        if (!matched) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.packageMissing,
+            step: 'verifyASC',
+          });
+        }
+        totalReconstructedBytes += matched.size;
+        if (totalReconstructedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        fs.mkdirSync(path.dirname(destFilePath), { recursive: true });
+        if (hasSymlinkOnPathWithinRoot(stagingDir, destFilePath)) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        const copyT0 = BundleDiffPerfTelemetry.nowNs();
+        fs.copyFileSync(matched.sourcePath, destFilePath);
+        telemetry?.addCopy(copyT0);
+        telemetry?.recordReuseHit(matched.fromBuiltin, matched.size);
+      }
+    } finally {
+      telemetry?.addReuse(reuseT0);
+    }
+
+    const resolvedStagingDir = path.resolve(stagingDir);
+    const patchT0 = BundleDiffPerfTelemetry.nowNs();
+    try {
+      for (const [relPath, entry] of patchedEntries) {
+        throwIfAborted();
+        const destFilePath = path.resolve(stagingBuildDir, relPath);
+        const stagedPatchPath = path.resolve(
+          resolvedStagingDir,
+          entry.patchPath
+        );
+        if (
+          !isSafeRelativeManifestPath(relPath) ||
+          !destFilePath.startsWith(`${stagingBuildDir}${path.sep}`) ||
+          hasSymlinkOnPathWithinRoot(stagingDir, destFilePath) ||
+          !isSafePatchRelativePath(entry.patchPath) ||
+          !stagedPatchPath.startsWith(`${resolvedStagingDir}${path.sep}`) ||
+          hasSymlinkOnPathWithinRoot(stagingDir, stagedPatchPath)
+        ) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        const patchStat = fs.lstatSync(stagedPatchPath, {
+          throwIfNoEntry: false,
+        });
+        if (!patchStat?.isFile()) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        }
+        if (patchStat.size > MAX_PATCH_FILE_BYTES) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        const patchDigestT0 = BundleDiffPerfTelemetry.nowNs();
+        const patchHashOk =
+          patchStat.size === entry.patchSize &&
+          verifySha256(stagedPatchPath, entry.patchSha256);
+        telemetry?.addDigest(patchDigestT0);
+        if (!patchHashOk) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        }
+        const remainingBytes =
+          MAX_BUNDLE_UNCOMPRESSED_BYTES - totalReconstructedBytes;
+        if (entry.targetSize > remainingBytes) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        const baseMatch = this.findMatchingBaseFilePath(
+          candidateBuildDirs,
+          entry.basePath,
+          relPath,
+          entry.baseSourcePaths,
+          entry.baseSha256,
+          entry.baseSize,
+          telemetry
+        );
+        if (!baseMatch) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.packageMissing,
+            step: 'verifyASC',
+          });
+        }
+        telemetry?.recordPatchBaseHit(baseMatch.fromBuiltin);
+        fs.mkdirSync(path.dirname(destFilePath), { recursive: true });
+        if (hasSymlinkOnPathWithinRoot(stagingDir, destFilePath)) {
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        let writtenSize: number;
+        const bsT0 = BundleDiffPerfTelemetry.nowNs();
+        try {
+          writtenSize = await applyBsdiffZ1PatchToFile(
+            baseMatch.sourcePath,
+            stagedPatchPath,
+            destFilePath,
+            {
+              maxPatchBytes: MAX_PATCH_FILE_BYTES,
+              maxInputBytes: MAX_PATCH_INPUT_BYTES,
+              maxOutputBytes: Math.min(MAX_PATCH_OUTPUT_BYTES, remainingBytes),
+              expectedNewSize: entry.targetSize,
+            }
+          );
+        } catch (error) {
+          fs.rmSync(destFilePath, { force: true });
+          if (error instanceof BsPatchError && error.kind === 'security') {
+            throw createUpdateError({
+              code: EUpdateErrorCode.securityRejected,
+              step: 'verifyASC',
+            });
+          }
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        } finally {
+          telemetry?.addBsPatch(bsT0);
+        }
+        if (writtenSize !== entry.targetSize) {
+          fs.rmSync(destFilePath, { force: true });
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        }
+        totalReconstructedBytes += writtenSize;
+        if (totalReconstructedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
+          fs.rmSync(destFilePath, { force: true });
+          throw createUpdateError({
+            code: EUpdateErrorCode.securityRejected,
+            step: 'verifyASC',
+          });
+        }
+        const outDigestT0 = BundleDiffPerfTelemetry.nowNs();
+        const outHashOk = checkFileSha512(destFilePath, entry.hash);
+        telemetry?.addDigest(outDigestT0);
+        if (!outHashOk) {
+          fs.rmSync(destFilePath, { force: true });
+          throw createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+        }
+        telemetry?.recordPatchedBytes(writtenSize);
+      }
+    } finally {
+      telemetry?.addPatch(patchT0);
+    }
+
+    const cleanupT0 = BundleDiffPerfTelemetry.nowNs();
+    try {
+      fs.rmSync(diffManifestPath, { force: true });
+      const patchesDir = path.join(stagingDir, PATCHES_DIR_NAME);
+      const patchesStat = fs.lstatSync(patchesDir, { throwIfNoEntry: false });
+      if (patchesStat?.isSymbolicLink()) {
+        throw createUpdateError({
+          code: EUpdateErrorCode.securityRejected,
+          step: 'verifyASC',
+        });
+      }
+      fs.rmSync(patchesDir, { recursive: true, force: true });
+    } finally {
+      telemetry?.addCleanup(cleanupT0);
+    }
+    const finalT0 = BundleDiffPerfTelemetry.nowNs();
+    try {
+      this.verifyAllExtractedFiles(stagingDir, targetMetadata, 'verifyASC');
+    } finally {
+      telemetry?.addFinalVerify(finalT0);
+    }
     throwIfAborted();
     return true;
   }
@@ -1956,6 +2811,10 @@ export class BundleUpdateNode {
           appVersion,
           bundleVersion
         );
+        const diffTelemetry = new BundleDiffPerfTelemetry();
+        let diffOutcome = 'error';
+        let diffFallback = false;
+        let diffErrorCode = 'unknown';
         try {
           const shouldPromote = await this.reconstructDiffBundle({
             appVersion,
@@ -1969,6 +2828,7 @@ export class BundleUpdateNode {
             diffSignature,
             isInstalled,
             signal,
+            telemetry: diffTelemetry,
           });
           throwIfCancelled(signal, step);
           if (!allowSkipGPG) {
@@ -1994,21 +2854,37 @@ export class BundleUpdateNode {
               step
             );
           }
-          if (shouldPromote) this.promoteBundle(stagingDir, extractDir);
+          if (shouldPromote) {
+            const promoteT0 = BundleDiffPerfTelemetry.nowNs();
+            try {
+              this.promoteBundle(stagingDir, extractDir);
+            } finally {
+              diffTelemetry.addPromote(promoteT0);
+            }
+          }
           if (!allowSkipGPG && signature) {
             this.verifiedBundleSignatures.set(
               this.getBundleSignatureCacheKey(appVersion, bundleVersion),
               signature
             );
           }
+          diffOutcome = shouldPromote ? 'success' : 'already_installed';
+          diffErrorCode = 'none';
           return;
         } catch (error) {
-          throwIfCancelled(signal, step);
-          const code = getUpdateError(error, step).code;
+          const code = signal.aborted
+            ? EUpdateErrorCode.cancelled
+            : getUpdateError(error, step).code;
+          diffErrorCode = code.toLowerCase();
+          if (signal.aborted || code === EUpdateErrorCode.cancelled) {
+            diffOutcome = 'cancelled';
+            throwIfCancelled(signal, step);
+          }
           if (
             code === EUpdateErrorCode.storageError ||
             code === EUpdateErrorCode.incompatible
           ) {
+            diffOutcome = 'error';
             throw error;
           }
           if (
@@ -2016,6 +2892,12 @@ export class BundleUpdateNode {
             code === EUpdateErrorCode.securityRejected ||
             code === EUpdateErrorCode.cancelled
           ) {
+            diffOutcome =
+              code === EUpdateErrorCode.securityRejected
+                ? 'security_rejected'
+                : code === EUpdateErrorCode.cancelled
+                  ? 'cancelled'
+                  : 'integrity_failed';
             const writer = this.inflightDownloads.get(downloadedFile);
             if (
               code !== EUpdateErrorCode.cancelled &&
@@ -2029,6 +2911,8 @@ export class BundleUpdateNode {
             }
             throw error;
           }
+          diffOutcome = 'fallback';
+          diffFallback = true;
           this.options.logger?.warn(
             'bundle-verifyASC',
             'Diff bundle reconstruction failed, falling back to full bundle',
@@ -2036,6 +2920,16 @@ export class BundleUpdateNode {
           );
         } finally {
           fs.rmSync(stagingDir, { recursive: true, force: true });
+          this.options.logger?.info(
+            diffTelemetry.formatLogLine({
+              platform: 'electron',
+              appVersion,
+              bundleVersion,
+              outcome: diffOutcome,
+              fallback: diffFallback,
+              errorCode: diffErrorCode,
+            })
+          );
         }
       }
 

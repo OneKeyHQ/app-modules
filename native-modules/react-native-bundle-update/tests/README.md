@@ -50,7 +50,8 @@ kotlinc ../react-native-bundle-crypto/android/src/main/java/com/margelo/nitro/re
   -include-runtime -d /tmp/bundle-verification-path-tests.jar
 java -jar /tmp/bundle-verification-path-tests.jar
 
-kotlinc android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleDiffReconstruction.kt \
+kotlinc android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleBsPatch.kt \
+  android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleDiffReconstruction.kt \
   ../react-native-bundle-crypto/android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleFileSystem.kt \
   ../react-native-bundle-crypto/android/src/test/java/com/margelo/nitro/reactnativebundlecrypto/JvmBundleFileSystem.kt \
   tests/kotlin/BundleDiffReconstructionTest.kt \
