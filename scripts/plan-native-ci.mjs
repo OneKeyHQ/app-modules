@@ -15,6 +15,7 @@ const androidUnitModules = {
   "react-native-network-throttle": "native-modules",
   "react-native-range-downloader": "native-modules",
   "react-native-sni-connect": "native-modules",
+  "react-native-sharing": "native-modules",
   "react-native-auto-size-input": "native-views",
   "react-native-image": "native-views",
   "react-native-native-list": "native-views",

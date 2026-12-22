@@ -62,6 +62,7 @@ target 'example' do
   pod 'ReactNativeBundleUpdate', :path => '../../../node_modules/@onekeyfe/react-native-bundle-update', :testspecs => ['Tests']
   pod 'ReactNativeCaptureProtection', :path => '../../../node_modules/@onekeyfe/react-native-capture-protection', :testspecs => ['Tests']
   pod 'ReactNativePhotoLibrary', :path => '../../../node_modules/@onekeyfe/react-native-photo-library', :testspecs => ['Tests']
+  pod 'ReactNativeSharing', :path => '../../../node_modules/@onekeyfe/react-native-sharing', :testspecs => ['Tests']
   pod 'ReactNativeImageCropPicker', :path => '../../../node_modules/@onekeyfe/react-native-image-crop-picker', :testspecs => ['Tests']
   pod 'ReactNativeJpush', :path => '../../../node_modules/@onekeyfe/react-native-jpush', :testspecs => ['Tests']
   pod 'QrScanner', :path => '../../../node_modules/@onekeyfe/react-native-qr-scanner', :testspecs => ['Tests']

@@ -1,0 +1,17 @@
+{
+  "cxxNamespace": ["reactnativesharing"],
+  "ios": {
+    "iosModuleName": "ReactNativeSharing"
+  },
+  "android": {
+    "androidNamespace": ["reactnativesharing"],
+    "androidCxxLibName": "reactnativesharing"
+  },
+  "autolinking": {
+    "ReactNativeSharing": {
+      "swift": "ReactNativeSharing",
+      "kotlin": "ReactNativeSharing"
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}
