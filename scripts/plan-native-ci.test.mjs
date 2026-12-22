@@ -145,6 +145,9 @@ test("shared Nitro interfaces have both native targets in the plan", () => {
   const autoSize = planFor("native-views/react-native-auto-size-input/src/AutoSizeInput.nitro.ts");
   assert.deepEqual(autoSize.ios.services.buildTargets, ["AutoSizeInput"]);
   assert.deepEqual(autoSize.android.gradleTasks, [":onekeyfe_react-native-auto-size-input:testDebugUnitTest"]);
+  const sharing = planFor("native-modules/react-native-sharing/src/ReactNativeSharing.nitro.ts");
+  assert.deepEqual(sharing.android.gradleTasks, [":onekeyfe_react-native-sharing:testDebugUnitTest"]);
+  assert.deepEqual(sharing.ios.services.testSchemes, ["ReactNativeSharing-Unit-Tests"]);
   const depthBar = planFor("native-views/react-native-perp-depth-bar/src/PerpDepthBars.nitro.ts");
   assert.deepEqual(depthBar.ios.services.testSchemes, ["PerpDepthBar-Unit-Tests"]);
   assert.deepEqual(depthBar.android.gradleTasks, [":onekeyfe_react-native-perp-depth-bar:compileDebugKotlin"]);
@@ -239,7 +242,7 @@ test("full CI retains the registered native suites and Android test reports", ()
   }));
   assert.equal(full.mode, "full");
   assert.deepEqual(scheduledJobs(full), ["native-overlay-package", "ios-native", "device-utils-store", "android-unit", "native-linux"]);
-  assert.equal(full.ios.ui.testSchemes.length + full.ios.services.testSchemes.length, 14);
+  assert.equal(full.ios.ui.testSchemes.length + full.ios.services.testSchemes.length, 15);
   assert.deepEqual(full.ios.services.buildTargets, [
     "ReactNativeLiteCard", "NativeOverlay", "AutoSizeInput", "ReactNativeNetworkThrottle",
     "ReactNativeBundleUpdate", "ReactNativeRangeDownloader",
@@ -261,6 +264,7 @@ test("full CI retains the registered native suites and Android test reports", ()
       ":onekeyfe_react-native-network-throttle:testDebugUnitTest",
       ":onekeyfe_react-native-range-downloader:testDebugUnitTest",
       ":onekeyfe_react-native-sni-connect:testDebugUnitTest",
+      ":onekeyfe_react-native-sharing:testDebugUnitTest",
       ":onekeyfe_react-native-auto-size-input:testDebugUnitTest",
       ":onekeyfe_react-native-image:testDebugUnitTest",
       ":onekeyfe_react-native-native-list:testDebugUnitTest",
@@ -283,6 +287,7 @@ test("full CI retains the registered native suites and Android test reports", ()
       "native-modules/react-native-network-throttle/android/build",
       "native-modules/react-native-range-downloader/android/build",
       "native-modules/react-native-sni-connect/android/build",
+      "native-modules/react-native-sharing/android/build",
       "native-views/react-native-auto-size-input/android/build",
       "native-views/react-native-image/android/build",
       "native-views/react-native-native-list/android/build",

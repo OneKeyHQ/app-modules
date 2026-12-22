@@ -21,7 +21,7 @@ const expectedSchemes = [
   "react-native-native-list-Unit-Tests", "PerpDepthBar-Unit-Tests", "ReactNativeBundleCrypto-Unit-Tests",
   "ReactNativeBundleUpdate-Unit-Tests", "ReactNativeImageCropPicker-Unit-Tests", "ReactNativeCaptureProtection-Unit-Tests",
   "ReactNativeDeviceUtils-Unit-Tests",
-  "ReactNativePhotoLibrary-Unit-Tests", "ReactNativeJpush-Unit-Tests", "QrScanner-Unit-Tests",
+  "ReactNativePhotoLibrary-Unit-Tests", "ReactNativeSharing-Unit-Tests", "ReactNativeJpush-Unit-Tests", "QrScanner-Unit-Tests",
   "react-native-bottom-tabs-Unit-Tests",
 ];
 

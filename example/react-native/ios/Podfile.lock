@@ -3133,6 +3133,56 @@ PODS:
     - ReactNativeNativeLogger
     - SSZipArchive (= 2.5.5)
     - Yoga
+  - ReactNativeSharing (6.9.0-1):
+    - hermes-engine
+    - NitroModules
+    - RCTRequired
+    - RCTTypeSafety
+    - React-bridging
+    - React-callinvoker
+    - React-Core
+    - React-Core-prebuilt
+    - React-cxxstableapi
+    - React-debug
+    - React-Fabric
+    - React-featureflags
+    - React-graphics
+    - React-ImageManager
+    - React-jsi
+    - React-NativeModulesApple
+    - React-RCTFabric
+    - React-renderercss
+    - React-rendererdebug
+    - React-utils
+    - ReactCodegen
+    - ReactCommon/turbomodule/core
+    - ReactNativeDependencies
+    - Yoga
+  - ReactNativeSharing/Tests (6.9.0-1):
+    - hermes-engine
+    - NitroModules
+    - RCTRequired
+    - RCTTypeSafety
+    - React-bridging
+    - React-callinvoker
+    - React-Core
+    - React-Core-prebuilt
+    - React-cxxstableapi
+    - React-debug
+    - React-Fabric
+    - React-featureflags
+    - React-graphics
+    - React-ImageManager
+    - React-jsi
+    - React-NativeModulesApple
+    - React-RCTFabric
+    - React-renderercss
+    - React-rendererdebug
+    - React-utils
+    - ReactCodegen
+    - ReactCommon/turbomodule/core
+    - ReactNativeDependencies
+    - Yoga
   - ReactNativeSplashScreen (6.9.0-1):
     - hermes-engine
     - NitroModules
@@ -3539,6 +3589,8 @@ DEPENDENCIES:
   - "ReactNativePhotoLibrary (from `../../../node_modules/@onekeyfe/react-native-photo-library`)"
   - "ReactNativePhotoLibrary/Tests (from `../../../node_modules/@onekeyfe/react-native-photo-library`)"
   - "ReactNativeRangeDownloader (from `../../../node_modules/@onekeyfe/react-native-range-downloader`)"
+  - "ReactNativeSharing (from `../../../node_modules/@onekeyfe/react-native-sharing`)"
+  - "ReactNativeSharing/Tests (from `../../../node_modules/@onekeyfe/react-native-sharing`)"
   - "ReactNativeSplashScreen (from `../../../node_modules/@onekeyfe/react-native-splash-screen`)"
   - "ReactNativeZipArchive (from `../../../node_modules/@onekeyfe/react-native-zip-archive`)"
   - RNScreens (from `../../../node_modules/react-native-screens`)
@@ -3817,6 +3869,8 @@ EXTERNAL SOURCES:
     :path: "../../../node_modules/@onekeyfe/react-native-photo-library"
   ReactNativeRangeDownloader:
     :path: "../../../node_modules/@onekeyfe/react-native-range-downloader"
+  ReactNativeSharing:
+    :path: "../../../node_modules/@onekeyfe/react-native-sharing"
   ReactNativeSplashScreen:
     :path: "../../../node_modules/@onekeyfe/react-native-splash-screen"
   ReactNativeZipArchive:
@@ -3969,6 +4023,7 @@ SPEC CHECKSUMS:
   ReactNativePerfStats: cec56e4c6961b39ae3a949845d88c5103b4b1026
   ReactNativePhotoLibrary: ded60145f377a167137da43aa6d02ed34bc77db5
   ReactNativeRangeDownloader: d8132a79e57a778d9bc3ed9e6e1fbde7585c89df
+  ReactNativeSharing: c09dc07070e6c33c489376a0d61e1e70bd8f3be0
   ReactNativeSplashScreen: 4934d6ea6461af1805c1e42d0564c8e9f3684c92
   ReactNativeZipArchive: fe0d90621404b2e91544f4cca57a894d13e7e5aa
   RNScreens: 6d0d3b7819284dbf9f222899eb819f069fce4b8b
@@ -3986,6 +4041,6 @@ SPEC CHECKSUMS:
   Yoga: d1c536142c5ff8ec8cd856ab2a7c227a1d875c8e
   zxing-cpp: 7486c8459df40d8f6a5453cc1ec35e67b10cd25a
 
-PODFILE CHECKSUM: 215dc94d375d1056dc18d1758145ab4d438e3afb
+PODFILE CHECKSUM: 14bb5cb432f6b37427d5d51f8a21c77549998d97
 
 COCOAPODS: 1.16.2

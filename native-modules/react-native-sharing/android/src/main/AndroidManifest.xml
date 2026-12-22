@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <provider
+            android:name="com.margelo.nitro.reactnativesharing.SharingFileProvider"
+            android:authorities="${applicationId}.OneKeySharingFileProvider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/onekey_sharing_paths" />
+        </provider>
+    </application>
+</manifest>

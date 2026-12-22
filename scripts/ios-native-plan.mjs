@@ -28,6 +28,7 @@ const plans = {
       "react-native-capture-protection": "ReactNativeCaptureProtection-Unit-Tests",
       "react-native-device-utils": "ReactNativeDeviceUtils-Unit-Tests",
       "react-native-photo-library": "ReactNativePhotoLibrary-Unit-Tests",
+      "react-native-sharing": "ReactNativeSharing-Unit-Tests",
       "react-native-jpush": "ReactNativeJpush-Unit-Tests",
       "react-native-qr-scanner": "QrScanner-Unit-Tests",
     },
