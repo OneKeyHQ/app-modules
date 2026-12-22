@@ -96,6 +96,51 @@ final class KeypadTextFieldTests: XCTestCase {
     XCTAssertEqual(field.offset(from: field.beginningOfDocument, to: live.start), 4)
   }
 
+  func testCaretHitTestingUsesVisibleTextCoordinates() throws {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 840))
+    let controller = UIViewController()
+    window.rootViewController = controller
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    let field = KeypadTextField(frame: CGRect(x: 20, y: 80, width: 207, height: 40))
+    field.font = .monospacedDigitSystemFont(ofSize: 32, weight: .regular)
+    field.keypadInput = { _, _ in }
+    controller.view.addSubview(field)
+    field.setKeypadMode(true)
+    XCTAssertTrue(field.isFirstResponder)
+
+    field.text = "12345"
+    field.applyKeypadCaret(5, onSelection: nil)
+    window.layoutIfNeeded()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+    let middle = try XCTUnwrap(field.position(from: field.beginningOfDocument, offset: 2))
+    let middleRect = field.caretRect(for: middle)
+    let middlePoint = field.convert(CGPoint(x: middleRect.midX, y: middleRect.midY), from: field.textInputView)
+    XCTAssertEqual(field.caretOffset(at: middlePoint), 2)
+
+    let overflow = "616464.848488487878787877"
+    field.text = overflow
+    field.applyKeypadCaret(Double(overflow.utf16.count), onSelection: nil)
+    window.layoutIfNeeded()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+    // The caret at the actual end remains visible even when its text-space
+    // coordinate exceeds the field width.
+    let right = CGPoint(x: field.bounds.maxX - 1, y: field.bounds.midY)
+    XCTAssertEqual(field.caretOffset(at: right), overflow.utf16.count)
+    let visibleMiddle = CGPoint(x: field.bounds.midX, y: field.bounds.midY)
+    let scrolledMiddle = try XCTUnwrap(field.caretOffset(at: visibleMiddle))
+    XCTAssertGreaterThan(scrolledMiddle, 0)
+    XCTAssertLessThan(scrolledMiddle, overflow.utf16.count)
+
+    field.applyKeypadCaret(0, onSelection: nil)
+    window.layoutIfNeeded()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+    let left = CGPoint(x: field.bounds.minX + 1, y: field.bounds.midY)
+    XCTAssertEqual(field.caretOffset(at: left), 0)
+    XCTAssertLessThan(try XCTUnwrap(field.caretOffset(at: visibleMiddle)), scrolledMiddle)
+    XCTAssertLessThan(try XCTUnwrap(field.caretOffset(at: right)), overflow.utf16.count)
+  }
+
   func testDeletionReportsUIKitRangeBeforeRequestingAnEdit() throws {
     let field = KeypadTextField()
     field.text = "1234"

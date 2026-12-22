@@ -1,4 +1,5 @@
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // AnimatedAmountText measures each character once at the maximum size.
 // React Native rounds the measurement up with a small pixel-boundary epsilon.
@@ -16,9 +17,43 @@ struct KeypadMetrics {
   }
 }
 
+private final class KeypadCaretTap: UITapGestureRecognizer {
+  var hit: (value: String, offset: Int)?
+  private var beganAt: TimeInterval?
+  private static let longPressDuration = UILongPressGestureRecognizer().minimumPressDuration
+
+  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+    beganAt = touches.first?.timestamp
+    super.touchesBegan(touches, with: event)
+  }
+
+  override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+    // A stationary hold can satisfy UITapGestureRecognizer after UIKit has
+    // already handled long press. Leave that interaction to UIKit.
+    if let beganAt, let end = touches.first?.timestamp,
+       end - beganAt >= Self.longPressDuration {
+      state = .failed
+    } else {
+      super.touchesEnded(touches, with: event)
+    }
+  }
+
+  override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+    hit = nil
+    beganAt = nil
+    super.touchesCancelled(touches, with: event)
+  }
+
+  override func reset() {
+    super.reset()
+    hit = nil
+    beganAt = nil
+  }
+}
+
 final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
-  private lazy var caretTap: UITapGestureRecognizer = {
-    let tap = UITapGestureRecognizer(target: self, action: #selector(placeCaret(_:)))
+  private lazy var caretTap: KeypadCaretTap = {
+    let tap = KeypadCaretTap(target: self, action: #selector(placeCaret(_:)))
     tap.cancelsTouchesInView = false
     tap.delegate = self
     return tap
@@ -29,17 +64,52 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     gestureRecognizer === caretTap
   }
 
+  func caretOffset(at point: CGPoint) -> Int? {
+    // UITextInput geometry is in textInputView coordinates. In a scrolling
+    // field this differs from the visible bounds of UITextField.
+    guard let position = closestPosition(to: convert(point, to: textInputView)) else { return nil }
+    return offset(from: beginningOfDocument, to: position)
+  }
+
+  override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    guard gestureRecognizer === caretTap else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+    guard keypadInput != nil, isEnabled else { return false }
+    // Capture the insertion point before UIKit changes the selection and may
+    // scroll the field. Do not interfere with the pending initial selection.
+    if !pendingSelectAll, let value = text,
+       let offset = caretOffset(at: gestureRecognizer.location(in: self)) {
+      caretTap.hit = (value, offset)
+    }
+    return true
+  }
+
+  private func tappedCaretRange() -> UITextRange? {
+    guard keypadInput != nil, isEnabled, isFirstResponder, caretTap.state == .recognized,
+          let hit = caretTap.hit, hit.value == text,
+          let position = position(from: beginningOfDocument, offset: hit.offset) else { return nil }
+    return textRange(from: position, to: position)
+  }
+
+  override var selectedTextRange: UITextRange? {
+    get { super.selectedTextRange }
+    set {
+      // UIKit can snap a single tap to a numeric word boundary. Substitute the
+      // hit before applying its collapsed selection, but leave ranges intact.
+      if newValue?.isEmpty == true, let range = tappedCaretRange() {
+        super.selectedTextRange = range
+      } else {
+        super.selectedTextRange = newValue
+      }
+    }
+  }
+
   @objc private func placeCaret(_ tap: UITapGestureRecognizer) {
     cancelDigits()
-    let point = tap.location(in: self)
-    // UITextField snaps a tap to the beginning/end of a whole number.
-    // Let UIKit finish recognizing the tap first, preserving double-tap selections.
-    DispatchQueue.main.async { [weak self, text] in
-      guard let self, self.keypadInput != nil, self.isFirstResponder, self.text == text,
-            self.selectedTextRange?.isEmpty == true,
-            let position = self.closestPosition(to: point) else { return }
-      self.selectedTextRange = self.textRange(from: position, to: position)
-    }
+    // UIKit can skip its setter when the snapped boundary was already selected.
+    // Complete that tap synchronously; native multi-tap selections stay intact.
+    guard let live = super.selectedTextRange, live.isEmpty, let range = tappedCaretRange(),
+          compare(live.start, to: range.start) != .orderedSame else { return }
+    super.selectedTextRange = range
   }
 
   var metrics: KeypadMetrics?
@@ -67,8 +137,9 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
     }
     if let updated {
       let selection = selectedTextRange
+      caretTap.hit = nil
       attributedText = updated
-      selectedTextRange = selection
+      super.selectedTextRange = selection
     }
   }
 
@@ -77,7 +148,8 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
 
   func selectInitialValue() {
     pendingSelectAll = !isFirstResponder
-    selectedTextRange = textRange(from: beginningOfDocument, to: endOfDocument)
+    caretTap.hit = nil
+    super.selectedTextRange = textRange(from: beginningOfDocument, to: endOfDocument)
   }
 
   override func becomeFirstResponder() -> Bool {
@@ -101,6 +173,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
       addGestureRecognizer(caretTap)
     } else {
       pendingSelectAll = false
+      caretTap.hit = nil
       removeGestureRecognizer(caretTap)
     }
     defaultTextAttributes[.kern] = enabled ? 0 : nil
@@ -116,6 +189,7 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if window == nil {
+      caretTap.hit = nil
       cancelDigits()
     } else if keypadAutoFocus && isEnabled && keypadInput != nil {
       becomeFirstResponder()
@@ -124,10 +198,11 @@ final class KeypadTextField: UITextField, UIGestureRecognizerDelegate {
 
   func applyKeypadCaret(_ caret: Double, onSelection: ((String, Double, Double) -> Void)?) {
     pendingSelectAll = false
+    caretTap.hit = nil
     guard let value = text else { return }
     let offset = keypadOffset(caret, length: value.utf16.count)
     guard let position = position(from: beginningOfDocument, offset: offset) else { return }
-    selectedTextRange = textRange(from: position, to: position)
+    super.selectedTextRange = textRange(from: position, to: position)
     onSelection?(value, Double(offset), Double(offset))
   }
 
