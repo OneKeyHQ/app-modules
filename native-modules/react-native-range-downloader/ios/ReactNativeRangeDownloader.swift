@@ -907,6 +907,26 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     runs[key] = state
     lock.unlock()
 
+    return await runDownloadLifecycle(
+      state: state,
+      url: url,
+      expectedSha256: expectedSha256,
+      stallSeconds: stallSeconds,
+      isCancelled: isCancelled
+    )
+  }
+
+  private func runDownloadLifecycle(
+    state: RunState,
+    url: URL,
+    expectedSha256: String?,
+    stallSeconds: Double,
+    isCancelled: (() -> Bool)?
+  ) async -> (RangeDownloadClass, String, String?, RangeFallbackClass?, Error?) {
+    let channel = state.channel
+    let taskId = state.taskId
+    let filePath = state.filePath
+    let key = Self.runKey(channel: channel, taskId: taskId)
     let ranges = state.ranges
 
     if isActive(state) {
@@ -920,7 +940,13 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     startStallWatchdog(state: state, stallSeconds: stallSeconds)
 
     do {
-      try validateSavedSegments(state: state, ranges: ranges)
+      try await runWithProtectedDataDeferral(
+        state: state,
+        ranges: ranges,
+        isCancelled: isCancelled
+      ) {
+        try validateSavedSegments(state: state, ranges: ranges)
+      }
       // If not every segment is already on disk, wait for the background
       // URLSession tasks to finish downloading the missing segments.
       if !allSegmentsPresent(state: state, ranges: ranges) {
@@ -949,27 +975,30 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
       _ = clearRun(key: key, state: state)
       return (.fallbackTransient, filePath, "cancelled", .transientNetwork, CancellationError())
     } catch let lockedError as RangeDownloadLogic.ProtectedDataUnavailableError {
-      let reason = lockedError.localizedDescription
-      if clearRun(key: key, state: state) {
-        emit(channel: channel, taskId: taskId, type: "fallback", progress: 0, message: reason)
+      guard clearRun(key: key, state: state), isCancelled?() != true else {
+        return (.fallbackTransient, filePath, "cancelled", .transientNetwork, CancellationError())
       }
+      let reason = lockedError.localizedDescription
+      emit(channel: channel, taskId: taskId, type: "fallback", progress: 0, message: reason)
       return (.fallbackTransient, filePath, reason, .transientNetwork, lockedError)
     } catch let fb as FallbackError {
-      if clearRun(key: key, state: state) {
-        emit(channel: channel, taskId: taskId, type: "fallback", progress: 0, message: fb.reason)
+      guard clearRun(key: key, state: state), isCancelled?() != true else {
+        return (.fallbackTransient, filePath, "cancelled", .transientNetwork, CancellationError())
       }
+      emit(channel: channel, taskId: taskId, type: "fallback", progress: 0, message: fb.reason)
       return (fb.kind.failureClass, filePath, fb.reason, fb.kind, fb.underlyingError)
     } catch {
-      let reason = error.localizedDescription
-      if clearRun(key: key, state: state) {
-        emit(channel: channel, taskId: taskId, type: "fallback", progress: 0, message: reason)
+      guard clearRun(key: key, state: state), isCancelled?() != true else {
+        return (.fallbackTransient, filePath, "cancelled", .transientNetwork, CancellationError())
       }
+      let reason = error.localizedDescription
+      emit(channel: channel, taskId: taskId, type: "fallback", progress: 0, message: reason)
       let retryable = Self.isRetryableNetworkError(error)
       let klass: RangeDownloadClass = retryable ? .fallbackTransient : .fallbackPermanent
       return (klass, filePath, reason, retryable ? .transientNetwork : nil, error)
     }
 
-    guard clearRun(key: key, state: state) else {
+    guard clearRun(key: key, state: state), isCancelled?() != true else {
       return (.fallbackTransient, filePath, "cancelled", .transientNetwork, CancellationError())
     }
     emit(channel: channel, taskId: taskId, type: "complete", progress: 100, message: "")
@@ -2406,6 +2435,73 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     }
   }
 
+  /// Shared bounded non-blocking deferral for protected-data reopen failures
+  /// across both manifest validation (`validateSavedSegments`) and final
+  /// assembly/SHA-256 (`assembleAndVerify`). Each attempt releases its active
+  /// mutation reservation before returning/throwing, so no lock, delegate
+  /// queue, or `activeFileMutations` is ever held while waiting.
+  private func runWithProtectedDataDeferral(
+    state: RunState,
+    ranges: [(start: Int64, end: Int64)],
+    isCancelled: (() -> Bool)?,
+    attempt: () throws -> Void
+  ) async throws {
+    var protectedWaitAttempt = 0
+    var lastLockedUnderlying: Error?
+    while true {
+      if !isActive(state) || isCancelled?() == true {
+        throw CancellationError()
+      }
+      if state.isPastDeadline {
+        if let lastLockedUnderlying {
+          throw RangeDownloadLogic.ProtectedDataUnavailableError(
+            underlyingError: lastLockedUnderlying,
+            timedOut: true
+          )
+        }
+        throw FallbackError(
+          reason: "deadline exceeded before assembly",
+          kind: .budgetExhausted
+        )
+      }
+      do {
+        try attempt()
+        return
+      } catch let error {
+        let lockedUnderlying: Error?
+        if let protectedErr = error as? RangeDownloadLogic.ProtectedDataUnavailableError {
+          lockedUnderlying = protectedErr.underlyingError ?? protectedErr
+        } else if shouldWaitForProtectedData(error: error, state: state, ranges: ranges) {
+          lockedUnderlying = error
+        } else {
+          lockedUnderlying = nil
+        }
+        guard let lockedUnderlying else {
+          throw error
+        }
+        lastLockedUnderlying = lockedUnderlying
+        if protectedWaitAttempt >= maxProtectedDataWaitAttempts {
+          throw RangeDownloadLogic.ProtectedDataUnavailableError(
+            underlyingError: lockedUnderlying,
+            timedOut: true
+          )
+        }
+        protectedWaitAttempt += 1
+        switch await waitForProtectedDataAvailable(state: state, isCancelled: isCancelled) {
+        case .available:
+          continue
+        case .cancelled:
+          throw CancellationError()
+        case .timedOut:
+          throw RangeDownloadLogic.ProtectedDataUnavailableError(
+            underlyingError: lockedUnderlying,
+            timedOut: true
+          )
+        }
+      }
+    }
+  }
+
   /// Single unified async assembly + SHA-256 verification boundary.
   /// Acquires `beginFileMutation` only for active filesystem work and releases
   /// it before any protected-data availability wait. Incomplete `.partial`
@@ -2417,53 +2513,16 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     expectedSha256: String?,
     isCancelled: (() -> Bool)?
   ) async throws {
-    var protectedWaitAttempt = 0
-    while true {
-      if !isActive(state) || isCancelled?() == true {
-        throw CancellationError()
-      }
-      if state.isPastDeadline {
-        throw FallbackError(
-          reason: "deadline exceeded before assembly",
-          kind: .budgetExhausted
-        )
-      }
-      do {
-        try runAssemblyAttemptLocked(
-          state: state,
-          ranges: ranges,
-          expectedSha256: expectedSha256
-        )
-        return
-      } catch let error {
-        if shouldWaitForProtectedData(error: error, state: state, ranges: ranges) {
-          if protectedWaitAttempt >= maxProtectedDataWaitAttempts {
-            throw FallbackError(
-              reason: "protected data unavailable while assembling segments",
-              kind: .transientNetwork,
-              underlyingError: error
-            )
-          }
-          protectedWaitAttempt += 1
-          let outcome = await waitForProtectedDataAvailable(
-            state: state,
-            isCancelled: isCancelled
-          )
-          switch outcome {
-          case .available:
-            continue
-          case .cancelled:
-            throw CancellationError()
-          case .timedOut:
-            throw FallbackError(
-              reason: "protected data unavailable while assembling segments",
-              kind: .transientNetwork,
-              underlyingError: error
-            )
-          }
-        }
-        throw error
-      }
+    try await runWithProtectedDataDeferral(
+      state: state,
+      ranges: ranges,
+      isCancelled: isCancelled
+    ) {
+      try runAssemblyAttemptLocked(
+        state: state,
+        ranges: ranges,
+        expectedSha256: expectedSha256
+      )
     }
   }
 
@@ -2560,6 +2619,12 @@ public final class RangeDownloader: NSObject, URLSessionDownloadDelegate {
     if let expected = expectedSha256, !expected.isEmpty {
       let actual = try RangeDownloadLogic.calculateSHA256Throwing(partial)
       if actual.lowercased() != expected.lowercased() {
+        // Cancellation takes precedence over checksum mismatch: if cancel()
+        // reserved the run while hashing, let defer remove our partial and exit
+        // as cancelled without emitting or returning a permanent failure.
+        guard isActive(state) else {
+          throw CancellationError()
+        }
         try? RangeDownloadLogic.removeCanonicalRegularFileIfPresent(
           atPath: partial,
           fileManager: fileManager,

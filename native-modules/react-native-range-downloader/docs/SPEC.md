@@ -105,9 +105,18 @@ SDK typechecking. Real `nsurlsessiond` cold relaunch and physical-device BFU
     Class B/A manifest cannot be read due to a permission/protection error while
     protected data is currently unavailable (`isProtectedDataAvailable == false`),
     `prepareRunNonce` MUST NOT delete the manifest or run `beforePublish`
-    cleanup; it throws `ProtectedDataUnavailableError` so `download()` returns
-    `.fallbackTransient` and preserves the manifest, valid `.segN` files, and
-    staged entries without downgrading protection. Prior v1 manifests (which
+    cleanup; it throws `ProtectedDataUnavailableError` (which also bridges via
+    `CustomNSError` to `NSURLErrorDomain` / `URLError.timedOut` once a bounded
+    wait expires, so older consumers such as `@onekeyfe/react-native-bundle-update`
+    `6.9.0-16` map it to retryable `TIMEOUT` rather than `UNKNOWN_ERROR` or
+    `STORAGE_ERROR`). `download()` runs the same non-blocking bounded
+    `protectedDataDidBecomeAvailable` deferral for locked manifest reads as for
+    locked assembly (honoring cancellation and wall-clock deadline, holding no
+    locks or `activeFileMutations` while waiting), and if the bounded wait times
+    out returns `.fallbackTransient` (`.transientNetwork`) carrying
+    `ProtectedDataUnavailableError(timedOut: true)` while preserving the
+    manifest, valid `.segN` files, and staged entries without downgrading
+    protection. Prior v1 manifests (which
     lacked `finalURLDigest` evidence) fail reuse and trigger safe invalidation
     and redownload. Otherwise `prepareRunNonce` MUST remove any existing stale
     regular manifest (failing closed without deleting non-regular paths such as
@@ -297,10 +306,17 @@ SDK typechecking. Real `nsurlsessiond` cold relaunch and physical-device BFU
     wall-clock deadline, and then revalidates and retries assembly from scratch
     without downgrading file protection.
   - Unlocked filesystem permission errors (`isProtectedDataAvailable == true`)
-    fail immediately without waiting. Cancellation during the wait wakes
-    immediately, returns once, and does not delete unrelated files. Exhausting
-    the bounded wait or deadline returns `.fallbackTransient` while preserving
-    valid `.segN` segments for retry after unlock.
+    fail immediately without waiting (propagating the real OS error, never
+    wrapped as `ProtectedDataUnavailableError`). Cancellation during the wait
+    wakes immediately, returns once, and does not delete unrelated files.
+    Cancellation also takes precedence over every terminal failure path in
+    `download()` (including SHA-256 verification mismatch and generic/fallback
+    catches): whenever `clearRun` loses ownership to `cancel()`, `download()`
+    MUST suppress stale fallback events and return the transient cancellation
+    result rather than a permanent outcome. Exhausting the bounded wait or
+    deadline returns `.fallbackTransient` (`.transientNetwork`) with
+    `ProtectedDataUnavailableError(timedOut: true)` while preserving valid
+    `.segN` segments and `.cold-resume` for retry after unlock.
 - Verification gap: iOS Simulator does not enforce hardware Data Protection /
   BFU keybag locks. Deterministic unit tests verify pre-move/post-move
   protection upgrades, Class A preservation, Class D / unknown-class rejection,

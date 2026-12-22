@@ -1798,6 +1798,27 @@ final class RangeDownloadLogicTests: XCTestCase {
     XCTAssertTrue(RangeDownloadLogic.isProtectedDataAccessError(wrapped))
     XCTAssertFalse(RangeDownloadLogic.isProtectedDataAccessError(NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))))
     XCTAssertFalse(RangeDownloadLogic.isProtectedDataAccessError(URLError(.networkConnectionLost)))
+
+    // CustomNSError bridging compatibility with older consumers (e.g. bundle-update 6.9.0-16):
+    // timed-out protected-data deferral bridges to NSURLErrorDomain/URLError.timedOut (TIMEOUT),
+    // never UNKNOWN_ERROR or STORAGE_ERROR, and never leaks raw paths in userInfo.
+    let timedOutErr = RangeDownloadLogic.ProtectedDataUnavailableError(
+      underlyingError: NSError(
+        domain: NSCocoaErrorDomain,
+        code: NSFileReadNoPermissionError,
+        userInfo: [NSFilePathErrorKey: "/private/var/mobile/secret.zip"]
+      ),
+      timedOut: true
+    )
+    let bridgedTimedOut = timedOutErr as NSError
+    XCTAssertEqual(bridgedTimedOut.domain, NSURLErrorDomain)
+    XCTAssertEqual(bridgedTimedOut.code, URLError.timedOut.rawValue)
+    XCTAssertFalse(bridgedTimedOut.localizedDescription.contains("secret.zip"))
+
+    let transientErr = RangeDownloadLogic.ProtectedDataUnavailableError(timedOut: false)
+    let bridgedTransient = transientErr as NSError
+    XCTAssertEqual(bridgedTransient.domain, NSURLErrorDomain)
+    XCTAssertEqual(bridgedTransient.code, URLError.networkConnectionLost.rawValue)
   }
 
   func testLockedManifestReadPreservesManifestAndSkipsBeforePublish() throws {

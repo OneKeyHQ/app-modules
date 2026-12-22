@@ -661,15 +661,35 @@ public enum RangeDownloadLogic {
     return false
   }
 
-  public struct ProtectedDataUnavailableError: Error, LocalizedError {
+  /// Typed error surfaced when a Class B/A resume manifest, segment, or
+  /// checksum file cannot be reopened while iOS protected data is unavailable.
+  /// Bridges via `CustomNSError` to `NSURLErrorDomain` (`URLError.timedOut`
+  /// once a bounded wait expires) so older consumers that inspect `NSError`
+  /// domains treat it as a retryable timeout rather than `UNKNOWN_ERROR` or
+  /// `STORAGE_ERROR`.
+  public struct ProtectedDataUnavailableError: Error, LocalizedError, CustomNSError {
     public let underlyingError: Error?
+    public let timedOut: Bool
 
-    public init(underlyingError: Error? = nil) {
+    public init(underlyingError: Error? = nil, timedOut: Bool = false) {
       self.underlyingError = underlyingError
+      self.timedOut = timedOut
+    }
+
+    public static var errorDomain: String { NSURLErrorDomain }
+
+    public var errorCode: Int {
+      timedOut ? URLError.timedOut.rawValue : URLError.networkConnectionLost.rawValue
+    }
+
+    public var errorUserInfo: [String: Any] {
+      [NSLocalizedDescriptionKey: errorDescription ?? "protected data unavailable"]
     }
 
     public var errorDescription: String? {
-      "protected data unavailable"
+      timedOut
+        ? "protected data unavailable (bounded wait timed out)"
+        : "protected data unavailable"
     }
   }
 

@@ -425,8 +425,13 @@ enum BundleDiffReconstruction {
     }
 
     static func shouldContinueAfterRangeError(
-        code: String, httpStatus: Int?, rangeIsTransient: Bool, hasRetryBudget: Bool
+        code: String,
+        httpStatus: Int?,
+        rangeIsTransient: Bool,
+        hasRetryBudget: Bool,
+        isProtectedDataDeferred: Bool = false
     ) -> Bool {
+        if isProtectedDataDeferred { return false }
         guard isRetryableDiffDownloadError(code: code, httpStatus: httpStatus) else { return false }
         return code != "HTTP_ERROR" || (rangeIsTransient && hasRetryBudget)
     }

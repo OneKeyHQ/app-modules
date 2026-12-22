@@ -192,12 +192,21 @@ lifecycle acceptance remain pending.
      in-flight download's fallback parameters.
    - If the diff download encounters a retryable transport interruption
      (`NETWORK_ERROR` or `TIMEOUT`, including iOS background pause resume-data
-     snapshots, and retryable HTTP responses on iOS and Desktop), the module
-     preserves usable partial/resume artifacts and diff eligibility and rejects with
-     that retryable error so the caller can resume. On iOS, a transient Range
-     HTTP result keeps using the bounded segmented retry budget. After that
-     budget is exhausted, the updater returns `HTTP_ERROR` with the original
-     retryable status (408, 416, 429, or 5xx except 501 and 505).
+     snapshots, iOS protected-data deferral timeout from `RangeDownloader`, and
+     retryable HTTP responses on iOS and Desktop), the module preserves usable
+     partial/resume artifacts, `.cold-resume`, and diff eligibility and rejects
+     with that retryable error so the caller can resume. On iOS, when
+     `RangeDownloader` returns `RangeDownloadLogic.ProtectedDataUnavailableError`
+     after its bounded protected-data wait times out while the device is locked,
+     `bundleUpdateError` maps it to retryable `TIMEOUT` (never `UNKNOWN_ERROR`
+     or `STORAGE_ERROR`), and `downloadVerifiedFile` exits immediately without
+     wasting single-stream fallback or discarding `.segN`/`.cold-resume`/diff
+     metadata so both full and diff updates retry cleanly after unlock; genuine
+     unlocked filesystem permission errors continue to report `STORAGE_ERROR`.
+     On iOS, a transient Range HTTP result keeps using the bounded segmented
+     retry budget. After that budget is exhausted, the updater returns
+     `HTTP_ERROR` with the original retryable status (408, 416, 429, or 5xx
+     except 501 and 505).
    - If the diff download fails with a non-retryable archive or HTTP error
      (such as HTTP 404 or SHA-256 mismatch), the module marks the target
      identity for session fallback, persists `fallbackRequired: true` in
