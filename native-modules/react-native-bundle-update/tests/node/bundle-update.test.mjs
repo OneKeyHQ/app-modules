@@ -39,6 +39,7 @@ import {
   DIFF_DOWNLOAD_DIR_NAME,
   DIFF_STAGING_DIR_NAME,
   downloadNodeFile,
+  isSafeVersionComponent,
   PATCH_ALGORITHM_BSDIFF_ZLIB_1,
 } from '@onekeyfe/react-native-bundle-update/node';
 
@@ -3146,4 +3147,839 @@ test('desktop diff rejects NFC vs NFD Unicode filename and directory collisions'
     () => client.verifyBundleASC(dl),
     hasCode('SECURITY_REJECTED', 'verifyASC')
   );
+});
+
+function buildRawZip(entries) {
+  const crcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) >>> 0 : c >>> 1;
+    }
+    crcTable[i] = c;
+  }
+  const crc32 = (buf) => {
+    let crc = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      crc = (crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  const recordedOffsets = [];
+
+  for (const spec of entries) {
+    const nameBuf = Buffer.from(spec.name, 'utf8');
+    const rawData = Buffer.isBuffer(spec.data)
+      ? spec.data
+      : Buffer.from(spec.data ?? '');
+    const method = spec.method ?? 0;
+    const compressed =
+      spec.compressedData ??
+      (method === 8 ? deflateRawSync(rawData) : rawData);
+    const crc = spec.crc ?? crc32(rawData);
+    const compSize = spec.compressedSize ?? compressed.length;
+    const uncompSize = spec.size ?? rawData.length;
+    const extAttr = spec.externalAttr ?? ((0o100644 << 16) >>> 0);
+
+    let localOffset;
+    if (typeof spec.reuseLocalOffsetFromIndex === 'number') {
+      localOffset = recordedOffsets[spec.reuseLocalOffsetFromIndex];
+    } else {
+      localOffset = offset;
+      const localHdr = Buffer.alloc(30);
+      localHdr.writeUInt32LE(0x04034b50, 0);
+      localHdr.writeUInt16LE(20, 4);
+      localHdr.writeUInt16LE(0x0800, 6);
+      localHdr.writeUInt16LE(method, 8);
+      localHdr.writeUInt16LE(0, 10);
+      localHdr.writeUInt16LE(0, 12);
+      localHdr.writeUInt32LE(crc >>> 0, 14);
+      localHdr.writeUInt32LE(compSize >>> 0, 18);
+      localHdr.writeUInt32LE(uncompSize >>> 0, 22);
+      localHdr.writeUInt16LE(nameBuf.length, 26);
+      localHdr.writeUInt16LE(0, 28);
+      localParts.push(localHdr, nameBuf, compressed);
+      offset += localHdr.length + nameBuf.length + compressed.length;
+    }
+    recordedOffsets.push(localOffset);
+
+    const centralHdr = Buffer.alloc(46);
+    centralHdr.writeUInt32LE(0x02014b50, 0);
+    centralHdr.writeUInt16LE(0x0314, 4);
+    centralHdr.writeUInt16LE(20, 6);
+    centralHdr.writeUInt16LE(0x0800, 8);
+    centralHdr.writeUInt16LE(method, 10);
+    centralHdr.writeUInt16LE(0, 12);
+    centralHdr.writeUInt16LE(0, 14);
+    centralHdr.writeUInt32LE(crc >>> 0, 16);
+    centralHdr.writeUInt32LE(compSize >>> 0, 20);
+    centralHdr.writeUInt32LE(uncompSize >>> 0, 24);
+    centralHdr.writeUInt16LE(nameBuf.length, 28);
+    centralHdr.writeUInt16LE(0, 30);
+    centralHdr.writeUInt16LE(0, 32);
+    centralHdr.writeUInt16LE(0, 34);
+    centralHdr.writeUInt16LE(0, 36);
+    centralHdr.writeUInt32LE(extAttr >>> 0, 38);
+    centralHdr.writeUInt32LE(localOffset >>> 0, 42);
+    centralParts.push(centralHdr, nameBuf);
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+test('ZIP extraction rejects overlapping STORED zip bombs, size mismatches, symlinks, duplicates, >512 MiB cap, and writes 0o600/0o700 permissions', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const payload = Buffer.from('A'.repeat(1024));
+  const metaObj = {
+    'a.txt': hash('sha512', payload),
+    'b.txt': hash('sha512', payload),
+  };
+  const metaStr = JSON.stringify(metaObj);
+  const metaSig = await signDigest('metadata.json', metaStr);
+
+  // 1. Overlapping STORED zip bomb: two CD entries sharing the same local header offset
+  const overlappingZip = buildRawZip([
+    { name: 'metadata.json', data: metaStr, method: 0 },
+    { name: 'build/a.txt', data: payload, method: 0 },
+    {
+      name: 'build/b.txt',
+      data: payload,
+      method: 0,
+      reuseLocalOffsetFromIndex: 1,
+    },
+  ]);
+  const fullPath = join(client.getDownloadDir(), `${outputName}.zip`);
+  writeFileSync(fullPath, overlappingZip);
+  await assert.rejects(
+    client.verifyBundleASC({
+      latestVersion: appVersion,
+      bundleVersion,
+      sha256: hash('sha256', overlappingZip),
+      signature: metaSig,
+    }),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+
+  // 2. STORED entry with mismatched header.size vs header.compressedSize
+  const mismatchStoredZip = buildRawZip([
+    { name: 'metadata.json', data: metaStr, method: 0 },
+    { name: 'build/a.txt', data: payload, method: 0, size: 1, compressedSize: payload.length },
+  ]);
+  writeFileSync(fullPath, mismatchStoredZip);
+  await assert.rejects(
+    client.verifyBundleASC({
+      latestVersion: appVersion,
+      bundleVersion,
+      sha256: hash('sha256', mismatchStoredZip),
+      signature: metaSig,
+    }),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+
+  // 3. ZIP symlink entry (Unix mode 0o120777 in external attributes)
+  const symlinkZip = buildRawZip([
+    { name: 'metadata.json', data: metaStr, method: 0 },
+    {
+      name: 'build/a.txt',
+      data: Buffer.from('/etc/passwd'),
+      method: 0,
+      externalAttr: (0o120777 << 16) >>> 0,
+    },
+  ]);
+  writeFileSync(fullPath, symlinkZip);
+  await assert.rejects(
+    client.verifyBundleASC({
+      latestVersion: appVersion,
+      bundleVersion,
+      sha256: hash('sha256', symlinkZip),
+      signature: metaSig,
+    }),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+
+  // 4. Duplicate entry paths in Central Directory (both exact and ./-normalized)
+  for (const dupEntries of [
+    [
+      { name: 'metadata.json', data: metaStr, method: 0 },
+      { name: 'build/a.txt', data: payload, method: 0 },
+      { name: 'build/a.txt', data: payload, method: 0 },
+    ],
+    [
+      { name: 'metadata.json', data: metaStr, method: 0 },
+      { name: 'build/a.txt', data: payload, method: 0 },
+      { name: './build/a.txt', data: payload, method: 0 },
+    ],
+  ]) {
+    const dupZip = buildRawZip(dupEntries);
+    writeFileSync(fullPath, dupZip);
+    await assert.rejects(
+      client.verifyBundleASC({
+        latestVersion: appVersion,
+        bundleVersion,
+        sha256: hash('sha256', dupZip),
+        signature: metaSig,
+      }),
+      hasCode('SECURITY_REJECTED', 'verifyASC')
+    );
+  }
+
+  // 5. 512 MiB + 1 archive cap (previously 2 GiB)
+  writeFileSync(fullPath, 'x');
+  truncateSync(fullPath, 512 * 1024 * 1024 + 1);
+  await assert.rejects(
+    client.verifyBundle(f.params),
+    hasCode('SECURITY_REJECTED', 'verifyPackage')
+  );
+  await assert.rejects(
+    client.verifyBundleASC(f.params),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+
+  // 6. Clean full bundle extraction enforces 0o600 files and 0o700 directories on POSIX (not adm-zip's 0o666)
+  writeFileSync(fullPath, f.full);
+  await client.verifyBundleASC(f.params);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(f.metadataPath).mode & 0o777, 0o600);
+    assert.equal(
+      fs.statSync(join(f.bundleDir, 'build', 'index.html')).mode & 0o777,
+      0o600
+    );
+    assert.equal(
+      fs.statSync(join(f.bundleDir, 'build')).mode & 0o777,
+      0o700
+    );
+  }
+});
+
+test('hasSymlinkOnPathWithinRoot fails closed on real filesystem errors (EACCES/ELOOP)', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const fullPath = join(client.getDownloadDir(), `${outputName}.zip`);
+  writeFileSync(fullPath, f.full);
+
+  const origLstat = fs.lstatSync;
+  let fullPathCalls = 0;
+  const lstatMock = t.mock.method(fs, 'lstatSync', (p, opts) => {
+    if (p === fullPath) {
+      fullPathCalls += 1;
+      // 1st call checks archive existence in runVerifyBundleASC; 2nd call is inside hasSymlinkOnPathWithinRoot
+      if (fullPathCalls === 2) {
+        throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+      }
+    }
+    return origLstat(p, opts);
+  });
+  await assert.rejects(
+    client.verifyBundleASC(f.params),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+  assert.ok(fullPathCalls >= 2);
+  lstatMock.mock.restore();
+
+  const origRealpath = fs.realpathSync;
+  const realpathMock = t.mock.method(fs, 'realpathSync', (p, opts) => {
+    if (p === fullPath) {
+      throw Object.assign(new Error('Too many symlinks'), { code: 'ELOOP' });
+    }
+    return origRealpath(p, opts);
+  });
+  await assert.rejects(
+    client.verifyBundleASC(f.params),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+  realpathMock.mock.restore();
+});
+
+test('resourcesDir sourceHints are restricted to allowlisted prefixes and oversized candidates are skipped before hashing', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bundle-hints-sec-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { publicKey } = await keys;
+  const resourcesDir = join(root, 'resources');
+  const builtInBuildDir = join(root, 'built-in', 'build');
+  mkdirSync(join(resourcesDir, 'static'), { recursive: true });
+  mkdirSync(join(builtInBuildDir, 'assets'), { recursive: true });
+
+  const secretContent = Buffer.from('top-secret-app-config');
+  const allowedContent = Buffer.from('allowed-static-resource');
+  writeFileSync(join(resourcesDir, 'secret.conf'), secretContent);
+  writeFileSync(join(resourcesDir, 'static', 'allowed.txt'), allowedContent);
+
+  // Also plant an oversized (>512 MiB) sparse file in builtInBuildDir to confirm
+  // findMatchingLocalFile checks stat.size BEFORE hashing (no fs.openSync on it).
+  const oversizedCandidate = join(builtInBuildDir, 'assets', 'allowed.txt');
+  writeFileSync(oversizedCandidate, 'x');
+  truncateSync(oversizedCandidate, 512 * 1024 * 1024 + 4096);
+
+  const makeBundleClient = (sub, diffBuf, fullBuf) =>
+    new BundleUpdateNode({
+      userDataDir: () => join(root, sub),
+      appVersion: () => appVersion,
+      buildNumber: () => '1',
+      builtInBuildDir: () => builtInBuildDir,
+      resourcesDir: () => resourcesDir,
+      publicKey,
+      restart: () => {},
+      store: {
+        getUpdateBundleData: () => undefined,
+        getFallbackUpdateBundleData: () => [],
+        setUpdateBundleData: () => {},
+        setFallbackUpdateBundleData: () => {},
+        setNativeBuildNumber: () => {},
+        setNativeVersion: () => {},
+        clearUpdateBundleData: () => {},
+      },
+      download: (req) =>
+        downloadNodeFile({
+          ...req,
+          transport: async (url) =>
+            fixtureResponse(url, 200, url === diffDownloadUrl ? diffBuf : fullBuf),
+        }),
+    });
+
+  // 1. Disallowed resourcesDir sourceHint ('secret.conf') must NOT be reused -> triggers fallback to full
+  const metaSecret = JSON.stringify({
+    'assets/stolen.txt': hash('sha512', secretContent),
+  });
+  const manifestSecret = JSON.stringify({
+    schemaVersion: 1,
+    patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+    appType: 'electron',
+    appVersion,
+    targetBundleVersion: '101',
+    hashAlgorithm: 'sha512',
+    targetMetadataSha256: hash('sha256', metaSecret),
+    changedFiles: {},
+    reusedFiles: { 'assets/stolen.txt': hash('sha512', secretContent) },
+    reuseSources: { 'assets/stolen.txt': ['secret.conf'] },
+    patchedFiles: {},
+    deletedFiles: [],
+  });
+  const diffSecret = zip({
+    'diff-manifest.json': manifestSecret,
+    'metadata.json': metaSecret,
+  });
+  const fullSecret = zip({
+    'metadata.json': metaSecret,
+    'build/assets/stolen.txt': secretContent,
+  });
+  const secretCalls = [];
+  const clientSecret = new BundleUpdateNode({
+    userDataDir: () => join(root, 'ud-secret'),
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => builtInBuildDir,
+    resourcesDir: () => resourcesDir,
+    publicKey,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (req) =>
+      downloadNodeFile({
+        ...req,
+        transport: async (url) => {
+          secretCalls.push(url);
+          return fixtureResponse(
+            url,
+            200,
+            url === diffDownloadUrl ? diffSecret : fullSecret
+          );
+        },
+      }),
+  });
+  const dlSecret = await clientSecret.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: '101',
+    downloadUrl,
+    sha256: hash('sha256', fullSecret),
+    signature: await signDigest('metadata.json', metaSecret, '101'),
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffSecret),
+    diffSignature: await signDigest('diff-manifest.json', manifestSecret, '101'),
+  });
+  await clientSecret.verifyBundleASC(dlSecret);
+  assert.equal(secretCalls.includes(downloadUrl), true);
+
+  // 2. Allowlisted resourcesDir prefix ('static/allowed.txt') succeeds without opening oversized built-in candidate
+  const metaAllowed = JSON.stringify({
+    'assets/allowed.txt': hash('sha512', allowedContent),
+  });
+  const manifestAllowed = JSON.stringify({
+    schemaVersion: 1,
+    patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+    appType: 'electron',
+    appVersion,
+    targetBundleVersion: '102',
+    hashAlgorithm: 'sha512',
+    targetMetadataSha256: hash('sha256', metaAllowed),
+    changedFiles: {},
+    reusedFiles: { 'assets/allowed.txt': hash('sha512', allowedContent) },
+    reuseSources: { 'assets/allowed.txt': ['static/allowed.txt'] },
+    patchedFiles: {},
+    deletedFiles: [],
+  });
+  const diffAllowed = zip({
+    'diff-manifest.json': manifestAllowed,
+    'metadata.json': metaAllowed,
+  });
+  const fullAllowed = zip({
+    'metadata.json': metaAllowed,
+    'build/assets/allowed.txt': allowedContent,
+  });
+  const origOpen = fs.openSync;
+  let openedOversized = false;
+  const openSpy = t.mock.method(fs, 'openSync', (p, flags, mode) => {
+    if (p === oversizedCandidate) openedOversized = true;
+    return origOpen(p, flags, mode);
+  });
+  const clientAllowed = makeBundleClient('ud-allowed', diffAllowed, fullAllowed);
+  const dlAllowed = await clientAllowed.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: '102',
+    downloadUrl,
+    sha256: hash('sha256', fullAllowed),
+    signature: await signDigest('metadata.json', metaAllowed, '102'),
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffAllowed),
+    diffSignature: await signDigest('diff-manifest.json', manifestAllowed, '102'),
+  });
+  await clientAllowed.verifyBundleASC(dlAllowed);
+  openSpy.mock.restore();
+  assert.equal(openedOversized, false);
+  assert.deepEqual(
+    readFileSync(
+      join(root, 'ud-allowed', 'onekey-bundle', `${appVersion}-102`, 'build/assets/allowed.txt')
+    ),
+    allowedContent
+  );
+});
+
+test('APFS/Windows control-file, DOS device, ADS, drive-relative, trailing-dot/space, and version component validation', async (t) => {
+  // 1. isSafeVersionComponent rejects leading/trailing dots
+  assert.equal(isSafeVersionComponent('6.8.0'), true);
+  assert.equal(isSafeVersionComponent('42-diff'), true);
+  assert.equal(isSafeVersionComponent('123.diff-staging'), true);
+  assert.equal(isSafeVersionComponent('.diff'), false);
+  assert.equal(isSafeVersionComponent('.diff-staging'), false);
+  assert.equal(isSafeVersionComponent('123.'), false);
+  assert.equal(isSafeVersionComponent('6.8..0'), false);
+
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const fullPath = join(client.getDownloadDir(), `${outputName}.zip`);
+  const payload = Buffer.from('hello');
+
+  // 2. Archive-root case-variant control files & unsafe Windows ZIP entry paths are rejected
+  const badArchiveEntries = [
+    { 'Metadata.json': f.metadata, 'build/index.html': 'hi' },
+    { 'metadata.json': f.metadata, 'Diff-Manifest.json': '{}', 'build/index.html': 'hi' },
+    { 'metadata.json': f.metadata, '.Patches/p0.bsdiff': 'x', 'build/index.html': 'hi' },
+    { 'metadata.json': f.metadata, 'build/C:evil.js': 'hi' },
+    { 'metadata.json': f.metadata, 'build/index.html:ads': 'hi' },
+    { 'metadata.json': f.metadata, 'build/trailing.': 'hi' },
+    { 'metadata.json': f.metadata, 'build/trailing ': 'hi' },
+    { 'metadata.json': f.metadata, 'build/CON': 'hi' },
+    { 'metadata.json': f.metadata, 'build/assets/nul.txt': 'hi' },
+    { 'metadata.json': f.metadata, 'build/COM1.js': 'hi' },
+    { 'metadata.json': f.metadata, 'build/LPT9': 'hi' },
+  ];
+
+  for (const entries of badArchiveEntries) {
+    const badZip = zip(entries);
+    writeFileSync(fullPath, badZip);
+    await assert.rejects(
+      client.verifyBundleASC({
+        latestVersion: appVersion,
+        bundleVersion,
+        sha256: hash('sha256', badZip),
+        signature: f.params.signature,
+      }),
+      hasCode('SECURITY_REJECTED', 'verifyASC'),
+      `expected SECURITY_REJECTED for ${Object.keys(entries).join(', ')}`
+    );
+  }
+
+  // 3. Diff manifest rejects Windows-unsafe & case-variant control paths in reusedFiles/changedFiles
+  const badManifestPaths = [
+    'C:foo.js',
+    'file.txt:stream',
+    'dir/name.',
+    'dir/name ',
+    'PRN',
+    'AUX.js',
+    'COM9.bin',
+    'LPT1.txt',
+    'Diff-Manifest.json',
+    '.Patches/p0.bsdiff',
+  ];
+  for (let i = 0; i < badManifestPaths.length; i += 1) {
+    const badPath = badManifestPaths[i];
+    const targetVer = `500${i}`;
+    const targetMeta = JSON.stringify({ [badPath]: hash('sha512', payload) });
+    const diffManifest = JSON.stringify({
+      schemaVersion: 1,
+      patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+      appType: 'electron',
+      appVersion,
+      targetBundleVersion: targetVer,
+      hashAlgorithm: 'sha512',
+      targetMetadataSha256: hash('sha256', targetMeta),
+      changedFiles: {},
+      reusedFiles: { [badPath]: hash('sha512', payload) },
+      patchedFiles: {},
+      deletedFiles: [],
+    });
+    const diffBuf = zip({
+      'metadata.json': targetMeta,
+      'diff-manifest.json': diffManifest,
+    });
+    const diffPath = join(f.diffDir, `${appVersion}-${targetVer}.diff.zip`);
+    mkdirSync(f.diffDir, { recursive: true });
+    writeFileSync(diffPath, diffBuf);
+    writeFileSync(
+      `${diffPath}.meta.json`,
+      JSON.stringify({
+        appVersion,
+        bundleVersion: targetVer,
+        downloadUrl,
+        sha256: f.params.sha256,
+        diffSha256: hash('sha256', diffBuf),
+      })
+    );
+    await assert.rejects(
+      client.verifyBundleASC({
+        latestVersion: appVersion,
+        bundleVersion: targetVer,
+        sha256: f.params.sha256,
+        signature: await signDigest('metadata.json', targetMeta, targetVer),
+        diffSha256: hash('sha256', diffBuf),
+        diffSignature: await signDigest('diff-manifest.json', diffManifest, targetVer),
+      }),
+      hasCode('SECURITY_REJECTED', 'verifyASC'),
+      `expected SECURITY_REJECTED for manifest path ${badPath}`
+    );
+  }
+});
+
+test('BSDIFFZ1 pull-mode reader caps memory on 64 KiB all-zero stream, opens patch once with O_NOFOLLOW, and supports 0-byte base files', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bspatch-bomb-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const oldPath = join(dir, 'old.bin');
+  const patchPath = join(dir, 'zero-bomb.bsdiff');
+  const outPath = join(dir, 'out.bin');
+  writeFileSync(oldPath, Buffer.alloc(64, 1));
+
+  // Build a ~64 KiB compressed all-zero bomb (64 MiB uncompressed) inside diff stream
+  // with declared newSize = 16 so it must abort immediately with bounded memory.
+  const bombDiffBytes = Buffer.alloc(64 * 1024 * 1024, 0);
+  const bombPatch = buildTestBsdiffZ1({
+    triples: [[16, 0, 0]],
+    diffBytes: bombDiffBytes,
+    extraBytes: Buffer.alloc(0),
+    newSize: 16,
+  });
+  assert.ok(bombPatch.length < 128 * 1024);
+  writeFileSync(patchPath, bombPatch);
+
+  let patchOpenCount = 0;
+  const origOpen = fs.openSync;
+  const openSpy = t.mock.method(fs, 'openSync', (p, flags, mode) => {
+    if (p === patchPath) patchOpenCount += 1;
+    return origOpen(p, flags, mode);
+  });
+  const memBefore = process.memoryUsage().arrayBuffers;
+  await assert.rejects(
+    applyBsdiffZ1PatchToFile(oldPath, patchPath, outPath, {
+      expectedNewSize: 16,
+    }),
+    (err) => err instanceof BsPatchError && err.kind === 'security'
+  );
+  const memDelta = process.memoryUsage().arrayBuffers - memBefore;
+  openSpy.mock.restore();
+
+  assert.equal(patchOpenCount, 1);
+  assert.ok(
+    memDelta < 16 * 1024 * 1024,
+    `Expected bounded inflation memory (<16 MiB delta), got ${memDelta} bytes`
+  );
+  assert.equal(existsSync(outPath), false);
+
+  // Symlink patch file or symlink dest file must be rejected with BsPatchError('security')
+  const patchLink = join(dir, 'patch-link.bsdiff');
+  symlinkSync(patchPath, patchLink);
+  await assert.rejects(
+    applyBsdiffZ1PatchToFile(oldPath, patchLink, outPath, { expectedNewSize: 16 }),
+    (err) => err instanceof BsPatchError && err.kind === 'security'
+  );
+
+  // 0-byte base file diff reconstruction succeeds end-to-end
+  const emptyBaseRoot = mkdtempSync(join(tmpdir(), 'bundle-zero-base-'));
+  t.after(() => rmSync(emptyBaseRoot, { recursive: true, force: true }));
+  const builtInDir = join(emptyBaseRoot, 'built-in', 'build');
+  mkdirSync(builtInDir, { recursive: true });
+  writeFileSync(join(builtInDir, 'empty.js'), Buffer.alloc(0));
+  const targetPayload = Buffer.from('console.log("from-empty-base");');
+  const zeroBasePatch = buildTestBsdiffZ1({
+    triples: [[0, targetPayload.length, 0]],
+    diffBytes: Buffer.alloc(0),
+    extraBytes: targetPayload,
+    newSize: targetPayload.length,
+  });
+  const targetMeta = JSON.stringify({
+    'empty.js': hash('sha512', targetPayload),
+  });
+  const diffManifest = JSON.stringify({
+    schemaVersion: 1,
+    patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+    appType: 'electron',
+    appVersion,
+    targetBundleVersion: '700',
+    hashAlgorithm: 'sha512',
+    targetMetadataSha256: hash('sha256', targetMeta),
+    changedFiles: {},
+    reusedFiles: {},
+    patchedFiles: {
+      'empty.js': {
+        hash: hash('sha512', targetPayload),
+        basePath: 'empty.js',
+        baseSha256: hash('sha256', Buffer.alloc(0)),
+        baseSize: 0,
+        patchPath: '.patches/p0.bsdiff',
+        patchSha256: hash('sha256', zeroBasePatch),
+        patchSize: zeroBasePatch.length,
+        targetSize: targetPayload.length,
+      },
+    },
+    deletedFiles: [],
+  });
+  const diffBuf = zip({
+    'metadata.json': targetMeta,
+    'diff-manifest.json': diffManifest,
+    '.patches/p0.bsdiff': zeroBasePatch,
+  });
+  const fullBuf = zip({
+    'metadata.json': targetMeta,
+    'build/empty.js': targetPayload,
+  });
+  const { publicKey } = await keys;
+  const zeroCalls = [];
+  const zeroClient = new BundleUpdateNode({
+    userDataDir: () => join(emptyBaseRoot, 'ud'),
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => builtInDir,
+    publicKey,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => undefined,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: () => {},
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {},
+    },
+    download: (req) =>
+      downloadNodeFile({
+        ...req,
+        transport: async (url) => {
+          zeroCalls.push(url);
+          return fixtureResponse(
+            url,
+            200,
+            url === diffDownloadUrl ? diffBuf : fullBuf
+          );
+        },
+      }),
+  });
+  const zeroDl = await zeroClient.downloadBundle({
+    latestVersion: appVersion,
+    bundleVersion: '700',
+    downloadUrl,
+    sha256: hash('sha256', fullBuf),
+    signature: await signDigest('metadata.json', targetMeta, '700'),
+    diffDownloadUrl,
+    diffSha256: hash('sha256', diffBuf),
+    diffSignature: await signDigest('diff-manifest.json', diffManifest, '700'),
+  });
+  await zeroClient.verifyBundleASC(zeroDl);
+  assert.ok(zeroCalls.every((url) => url === diffDownloadUrl));
+  assert.deepEqual(
+    readFileSync(
+      join(emptyBaseRoot, 'ud', 'onekey-bundle', `${appVersion}-700`, 'build/empty.js')
+    ),
+    targetPayload
+  );
+});
+
+test('clearDownload clears diffFallbackTargets, cacheClearPromise barriers guard lifecycle ops, and installBundle validates semver', async (t) => {
+  // 1. clearDownload clears in-memory diffFallbackTargets so subsequent downloads retry diff
+  let diffAvailable = false;
+  const f = await fixture(t, {
+    transport: async (url, _headers, _signal, data) => {
+      if (url === diffDownloadUrl && !diffAvailable) {
+        return fixtureResponse(url, 404, Buffer.alloc(0));
+      }
+      return fixtureResponse(url, 200, data);
+    },
+  });
+  const client = f.makeClient();
+  const first = await client.downloadBundle(f.params);
+  assert.equal(first.diffSha256, undefined);
+  assert.ok(f.calls.includes(downloadUrl));
+
+  await client.clearDownload();
+  f.calls.length = 0;
+  diffAvailable = true;
+  const second = await client.downloadBundle(f.params);
+  assert.equal(second.diffSha256, f.params.diffSha256.toLowerCase());
+  assert.ok(f.calls.every((url) => url === diffDownloadUrl));
+
+  // 2. installBundle with non-semver appVersion returns INCOMPATIBLE (not UNKNOWN)
+  await assert.rejects(
+    client.installBundle({
+      latestVersion: 'not-a-semver',
+      bundleVersion,
+      signature: f.params.signature,
+    }),
+    hasCode('INCOMPATIBLE', 'install')
+  );
+
+  // 3. cacheClearPromise barrier: installBundle / verifyExtractedBundle / setCurrentUpdateBundleData / pruneStaleAppVersionBundles
+  // wait for an in-flight clearBundle() to finish instead of racing with file deletion.
+  await client.verifyBundleASC(second);
+  let releaseDownload;
+  const blockDownload = new Promise((resolve) => {
+    releaseDownload = resolve;
+  });
+  let downloadEntered;
+  const waitingDownload = new Promise((resolve) => {
+    downloadEntered = resolve;
+  });
+  const fBarrier = await fixture(t);
+  const { publicKey } = await keys;
+  let barrierInstalled;
+  const barrierClient = new BundleUpdateNode({
+    userDataDir: () => fBarrier.root,
+    appVersion: () => appVersion,
+    buildNumber: () => '1',
+    builtInBuildDir: () => join(fBarrier.root, 'built-in', 'build'),
+    publicKey,
+    restart: () => {},
+    store: {
+      getUpdateBundleData: () => barrierInstalled,
+      getFallbackUpdateBundleData: () => [],
+      setUpdateBundleData: (d) => {
+        barrierInstalled = d;
+      },
+      setFallbackUpdateBundleData: () => {},
+      setNativeBuildNumber: () => {},
+      setNativeVersion: () => {},
+      clearUpdateBundleData: () => {
+        barrierInstalled = undefined;
+      },
+    },
+    download: async (req) => {
+      if (req.url === downloadUrl) {
+        downloadEntered();
+        await blockDownload;
+        throw new BundleUpdateNodeError({ code: 'CANCELLED', step: 'download' });
+      }
+      return downloadNodeFile({
+        ...req,
+        transport: async (url) => fixtureResponse(url, 200, fBarrier.diff),
+      });
+    },
+  });
+  // Pre-verify a bundle so extractDir exists before clearBundle starts
+  const diffResult = await barrierClient.downloadBundle(fBarrier.params);
+  await barrierClient.verifyBundleASC(diffResult);
+  assert.equal(existsSync(fBarrier.bundleDir), true);
+
+  // Start a blocked full download for a second bundle version so clearBundle() stays in-flight
+  const inflightDl = barrierClient
+    .downloadBundle({
+      ...fBarrier.params,
+      bundleVersion: '99',
+      diffDownloadUrl: undefined,
+    })
+    .catch(() => undefined);
+  await waitingDownload;
+
+  const clearing = barrierClient.clearBundle();
+  let installSettled = false;
+  let verifySettled = false;
+  let setCurrentSettled = false;
+  let pruneSettled = false;
+
+  const installPromise = barrierClient
+    .installBundle(diffResult)
+    .catch((err) => err)
+    .finally(() => {
+      installSettled = true;
+    });
+  const verifyPromise = barrierClient
+    .verifyExtractedBundle(appVersion, bundleVersion, fBarrier.params.signature)
+    .catch((err) => err)
+    .finally(() => {
+      verifySettled = true;
+    });
+  const setCurrentPromise = barrierClient
+    .setCurrentUpdateBundleData({
+      appVersion,
+      bundleVersion,
+      signature: fBarrier.params.signature,
+    })
+    .catch((err) => err)
+    .finally(() => {
+      setCurrentSettled = true;
+    });
+  const prunePromise = barrierClient
+    .pruneStaleAppVersionBundles()
+    .finally(() => {
+      pruneSettled = true;
+    });
+
+  await nextTurn();
+  assert.equal(installSettled, false);
+  assert.equal(verifySettled, false);
+  assert.equal(setCurrentSettled, false);
+  assert.equal(pruneSettled, false);
+
+  releaseDownload();
+  await Promise.all([clearing, inflightDl]);
+  const [installErr, verifyErr, setCurrentErr, prunedCount] = await Promise.all([
+    installPromise,
+    verifyPromise,
+    setCurrentPromise,
+    prunePromise,
+  ]);
+  assert.equal(hasCode('PACKAGE_MISSING', 'install')(installErr), true);
+  assert.equal(hasCode('PACKAGE_MISSING', 'verifyPackage')(verifyErr), true);
+  assert.equal(hasCode('PACKAGE_MISSING', 'install')(setCurrentErr), true);
+  assert.equal(prunedCount, 0);
+  assert.equal(barrierInstalled, undefined);
 });

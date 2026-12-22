@@ -6,7 +6,7 @@ export type {
 } from './download.js';
 export { NodeRangeDownloadCode, NodeRangeDownloadError } from './downloadError.js';
 export type { TNodeRangeDownloadCode } from './downloadError.js';
-export { ArchiveSizeError, hashArchive } from './fileHash.js';
+export { ArchiveSizeError, hashArchive, MAX_ARCHIVE_BYTES } from './fileHash.js';
 export { FirmwareArtifactNode, isFirmwareArtifactUrlAllowed } from './firmwareArtifact.js';
 export type { IFirmwareArtifactNodeOptions } from './firmwareArtifact.js';
 export { FirmwareArtifactNodeError } from './firmwareArtifactError.js';

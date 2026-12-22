@@ -19,6 +19,7 @@ import { test } from 'node:test';
 import {
   FirmwareArtifactNode,
   FirmwareArtifactNodeError,
+  MAX_ARCHIVE_BYTES,
   NodeRangeDownloadCode,
   NodeRangeDownloadError,
   classifyNodeError,
@@ -468,4 +469,243 @@ test('the firmware store retains its download constraints and reader/cache lifec
     store.download({ ...input, url: 'https://unlisted.example.test/file.bin' }),
     (error) => error instanceof FirmwareArtifactNodeError && error.code === 'ARTIFACT_INVALID_INPUT'
   );
+});
+
+test('MAX_ARCHIVE_BYTES is capped at 512 MiB matching iOS/Android', async (t) => {
+  assert.equal(MAX_ARCHIVE_BYTES, 512 * 1024 * 1024);
+  const targetPath = join(scratch(t), 'oversize.bin');
+  const dummySha = sha256(Buffer.from('x'));
+
+  await assert.rejects(
+    downloadNodeFile({
+      url: binaryUrl,
+      targetPath,
+      identity: 'oversize-expected',
+      expectedSha256: dummySha,
+      expectedBytes: MAX_ARCHIVE_BYTES + 1,
+    }),
+    { code: 'INVALID_ARGUMENT' }
+  );
+
+  await assert.rejects(
+    downloadNodeFile({
+      url: binaryUrl,
+      targetPath,
+      identity: 'oversize-probe',
+      expectedSha256: dummySha,
+      async transport(url) {
+        return response(url, 206, Buffer.of(0), {
+          'content-range': `bytes 0-0/${MAX_ARCHIVE_BYTES + 1}`,
+        });
+      },
+    }),
+    { code: 'INTEGRITY_FAILED' }
+  );
+});
+
+test('custom transport enforces HTTPS URL validation, redirect cap, cross-origin header stripping, and stall timeout', async (t) => {
+  const data = Buffer.from('secure redirect payload');
+  const expectedSha256 = sha256(data);
+
+  // 1. Non-HTTPS final URL returned by transport is rejected and response destroyed
+  let destroyed = false;
+  await assert.rejects(
+    downloadNodeFile({
+      url: binaryUrl,
+      targetPath: join(scratch(t), 'http-final.bin'),
+      identity: 'http-final',
+      expectedSha256,
+      async transport() {
+        const res = response('http://insecure.example.test/file.bin', 200, data);
+        const origDestroy = res.response.destroy.bind(res.response);
+        res.response.destroy = (err) => {
+          destroyed = true;
+          return origDestroy(err);
+        };
+        return res;
+      },
+    }),
+    { code: 'SECURITY_REJECTED' }
+  );
+  assert.equal(destroyed, true);
+
+  // 2. 302 redirect to http:// is rejected
+  await assert.rejects(
+    downloadNodeFile({
+      url: binaryUrl,
+      targetPath: join(scratch(t), 'http-redirect.bin'),
+      identity: 'http-redirect',
+      expectedSha256,
+      async transport(url) {
+        return response(url, 302, Buffer.alloc(0), {
+          location: 'http://insecure.example.test/file.bin',
+        });
+      },
+    }),
+    { code: 'SECURITY_REJECTED' }
+  );
+
+  // 3. Exceeding MAX_REDIRECTS (5) is rejected
+  let redirectHops = 0;
+  await assert.rejects(
+    downloadNodeFile({
+      url: binaryUrl,
+      targetPath: join(scratch(t), 'too-many-redirects.bin'),
+      identity: 'too-many-redirects',
+      expectedSha256,
+      async transport(url) {
+        redirectHops += 1;
+        return response(url, 302, Buffer.alloc(0), {
+          location: `https://downloads.example.test/hop-${redirectHops}`,
+        });
+      },
+    }),
+    { code: 'SECURITY_REJECTED' }
+  );
+  assert.equal(redirectHops, 6);
+
+  // 4. Cross-origin HTTPS 302 redirect strips sensitive headers
+  const seenHeaders = [];
+  const redirectTarget = join(scratch(t), 'cross-origin.bin');
+  await downloadNodeFile({
+    url: binaryUrl,
+    targetPath: redirectTarget,
+    identity: 'cross-origin',
+    expectedSha256,
+    headers: {
+      'Authorization': 'Bearer secret-token',
+      'Cookie': 'session=secret',
+      'User-Agent': 'OneKeyTest/1.0',
+    },
+    async transport(url, headers) {
+      seenHeaders.push({ url, headers: { ...headers } });
+      if (url === binaryUrl) {
+        return response(url, 302, Buffer.alloc(0), {
+          location: 'https://cdn.other-origin.test/file.bin',
+        });
+      }
+      if (headers.Range === 'bytes=0-0') {
+        return rangeResponse(url, data, 0, 0);
+      }
+      return response(url, 200, data);
+    },
+  });
+  assert.deepEqual(readFileSync(redirectTarget), data);
+  const crossOriginCalls = seenHeaders.filter(
+    (call) => call.url === 'https://cdn.other-origin.test/file.bin'
+  );
+  assert.ok(crossOriginCalls.length >= 1);
+  for (const call of crossOriginCalls) {
+    assert.equal(call.headers.Authorization, undefined);
+    assert.equal(call.headers.Cookie, undefined);
+    assert.equal(call.headers['User-Agent'], 'OneKeyTest/1.0');
+  }
+
+  // 5. Stall timeout (60s) aborts a hung custom transport before the 15m deadline
+  await t.test('stalled custom transport times out at STALL_MS', async (subtest) => {
+    subtest.mock.timers.enable({ apis: ['setTimeout'] });
+    let transportCalls = 0;
+    let enteredResolve;
+    const entered = new Promise((r) => {
+      enteredResolve = r;
+    });
+    let settled = false;
+    const pending = assert.rejects(
+      downloadNodeFile({
+        url: binaryUrl,
+        targetPath: join(scratch(subtest), 'stalled.bin'),
+        identity: 'stalled-transport',
+        expectedSha256,
+        async transport() {
+          transportCalls += 1;
+          if (transportCalls === 1) enteredResolve();
+          return new Promise(() => {});
+        },
+      }),
+      { code: 'TIMEOUT' }
+    ).finally(() => {
+      settled = true;
+    });
+    await entered;
+    // Tick 60s once -> stall timeout fires on attempt 1, then tick 1s -> retry #2 starts
+    subtest.mock.timers.tick(60_000);
+    for (let j = 0; j < 5; j += 1) await Promise.resolve();
+    subtest.mock.timers.tick(1_000);
+    for (let j = 0; j < 5; j += 1) await Promise.resolve();
+    assert.equal(transportCalls, 2);
+    // Advance remaining probe + single retries until settled
+    let ticks = 0;
+    while (!settled && ticks < 40) {
+      subtest.mock.timers.tick(65_000);
+      for (let j = 0; j < 5; j += 1) await Promise.resolve();
+      ticks += 1;
+    }
+    await pending;
+    assert.equal(settled, true);
+  });
+});
+
+test('downloadNodeFile refuses symlink targets/manifests and uses 0o600 permissions', async (t) => {
+  const dir = scratch(t);
+  const data = Buffer.from('symlink protection payload');
+  const expectedSha256 = sha256(data);
+
+  // 1. Symlink at targetPath must be rejected without touching the link target
+  const victim = join(dir, 'victim.txt');
+  writeFileSync(victim, 'untouched');
+  const linkedTarget = join(dir, 'linked.bin');
+  fs.symlinkSync(victim, linkedTarget);
+  await assert.rejects(
+    downloadNodeFile({
+      url: binaryUrl,
+      targetPath: linkedTarget,
+      identity: 'symlink-target',
+      expectedSha256,
+      async transport(url, headers) {
+        return headers.Range === 'bytes=0-0'
+          ? rangeResponse(url, data, 0, 0)
+          : response(url, 200, data);
+      },
+    }),
+    { code: 'SECURITY_REJECTED' }
+  );
+  assert.equal(readFileSync(victim, 'utf8'), 'untouched');
+
+  // 2. Symlink at manifest path must be rejected without overwriting victim
+  const target2 = join(dir, 'safe.bin');
+  const manifestLink = `${target2}.partial.progress.json`;
+  fs.symlinkSync(victim, manifestLink);
+  await assert.rejects(
+    downloadNodeFile({
+      url: binaryUrl,
+      targetPath: target2,
+      identity: 'symlink-manifest',
+      expectedSha256,
+      async transport(url, headers) {
+        return headers.Range === 'bytes=0-0'
+          ? rangeResponse(url, data, 0, 0)
+          : response(url, 200, data);
+      },
+    }),
+    { code: 'SECURITY_REJECTED' }
+  );
+  assert.equal(readFileSync(victim, 'utf8'), 'untouched');
+
+  // 3. On POSIX, partial/downloaded files have owner-only 0o600 permissions
+  if (process.platform !== 'win32') {
+    const modeTarget = join(dir, 'mode-check.bin');
+    await downloadNodeFile({
+      url: binaryUrl,
+      targetPath: modeTarget,
+      identity: 'mode-check',
+      expectedSha256,
+      async transport(url, headers) {
+        return headers.Range === 'bytes=0-0'
+          ? rangeResponse(url, data, 0, 0)
+          : response(url, 200, data);
+      },
+    });
+    const mode = fs.statSync(modeTarget).mode & 0o777;
+    assert.equal(mode, 0o600);
+  }
 });
