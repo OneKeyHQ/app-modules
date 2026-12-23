@@ -1,0 +1,2 @@
+runtime/*.in text eol=lf
+examples/generated/* text eol=lf

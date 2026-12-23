@@ -1,0 +1,121 @@
+private const val policyId = "__ID__"
+private const val noEvent = ""
+
+// Policy names start with a letter, so only the generator can add a leading underscore.
+private val Enum<*>.label: String get() = name.removePrefix("_")
+
+interface Storage {
+    suspend fun load(): Machine.Checkpoint?
+    suspend fun compareAndSet(previous: Machine.Checkpoint?, next: Machine.Checkpoint): Boolean
+}
+
+class Machine(
+    private val actions: Actions,
+    private val maxSteps: Int = 512,
+    private val storage: Storage? = null,
+    initialState: State = start
+) {
+    enum class Failure {
+        Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
+    }
+    class MachineError(val reason: Failure) : IllegalStateException(reason.name)
+
+    data class Checkpoint(val policy: String, val step: Int, val state: String, val event: String, val pending: Boolean)
+
+    init {
+        if (maxSteps <= 0 || initialState !in initialStates) throw MachineError(Failure.InvalidInput)
+    }
+
+    @Volatile
+    var state: State = initialState
+        private set
+
+    private var lastStep = 0
+    private val gate = Any()
+    private var busy = false
+    private var cancelled = false
+
+    fun cancel() = synchronized(gate) {
+        if (busy) cancelled = true
+    }
+
+    private fun checkActive() = synchronized(gate) {
+        if (cancelled) throw MachineError(Failure.Cancelled)
+    }
+
+    suspend fun send(input: Event): State = run(input)
+
+    suspend fun resume(): State = run(null)
+
+    private suspend fun run(input: Event?): State {
+        synchronized(gate) {
+            if (busy) throw MachineError(Failure.Busy)
+            busy = true
+            cancelled = false
+        }
+        try {
+            var saved = storage?.load()
+            checkActive()
+            var event = input
+            if (saved != null) {
+                val record = saved
+                val queued = Event.entries.find { it.label == record.event }
+                if (record.policy != policyId || record.step < 1 ||
+                    (queued == null && (record.event != noEvent || record.pending))
+                ) throw MachineError(Failure.InvalidCheckpoint)
+                val restored = State.entries.find { it.label == record.state }
+                    ?: throw MachineError(Failure.InvalidCheckpoint)
+                if (record.pending && queued != null) {
+                    val row = decide(restored, queued) ?: throw MachineError(Failure.InvalidCheckpoint)
+                    if (row.effect == Effect.None) throw MachineError(Failure.InvalidCheckpoint)
+                }
+                state = restored
+                lastStep = record.step
+                if (queued != null && input != null) throw MachineError(Failure.RecoveryRequired)
+                event = queued ?: input
+            } else if (storage != null && lastStep != 0) {
+                throw MachineError(Failure.InvalidCheckpoint)
+            }
+
+            var remaining = maxSteps
+            while (event != null) {
+                checkActive()
+                if (remaining-- <= 0) throw MachineError(Failure.StepLimit)
+                val row = decide(state, event) ?: throw MachineError(Failure.InvalidInput)
+                val hasAction = row.effect != Effect.None
+                val pending = saved?.pending == true
+                if (!pending && lastStep == Int.MAX_VALUE) throw MachineError(Failure.StepLimit)
+                val step = if (pending) lastStep else lastStep + 1
+                val effect = if (pending) {
+                    restart[row.effect]?.takeUnless { it == Effect.None }
+                        ?: throw MachineError(Failure.RecoveryRequired)
+                } else row.effect
+                if (!pending && storage != null && hasAction) {
+                    val intent = Checkpoint(policyId, step, state.label, event.label, true)
+                    if (!storage.compareAndSet(saved, intent)) throw MachineError(Failure.Conflict)
+                    saved = intent
+                    checkActive()
+                }
+
+                val next = execute(effect, actions, step)
+                checkActive()
+                if (effect != row.effect && next == null) throw MachineError(Failure.RecoveryRequired)
+                if (storage != null) {
+                    val commit = Checkpoint(policyId, step, row.nextState.label, next?.label ?: noEvent, false)
+                    if (!storage.compareAndSet(saved, commit)) throw MachineError(Failure.Conflict)
+                    saved = commit
+                }
+                synchronized(gate) {
+                    if (storage == null) checkActive()
+                    lastStep = step
+                    state = row.nextState
+                }
+                if (storage != null || next != null) checkActive()
+                event = next
+            }
+            return state
+        } finally {
+            synchronized(gate) { busy = false }
+        }
+    }
+}

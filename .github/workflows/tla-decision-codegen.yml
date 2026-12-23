@@ -1,0 +1,45 @@
+name: TLA decision codegen
+
+on:
+  pull_request:
+    paths:
+      - 'native-modules/tla-decision-codegen/**'
+      - '.github/workflows/tla-decision-codegen.yml'
+      - 'scripts/install-kotlin.mjs'
+      - 'yarn.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare compilers and TLC
+        run: |
+          swiftc --version
+          node scripts/install-kotlin.mjs "$RUNNER_TEMP/kotlin-download" "$RUNNER_TEMP/kotlin-compiler"
+          echo "$RUNNER_TEMP/kotlin-compiler/kotlinc/bin" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$RUNNER_TEMP/tla2tools.jar"
+          echo "TLA2TOOLS_JAR=$RUNNER_TEMP/tla2tools.jar" >> "$GITHUB_ENV"
+      - name: Test the generator and execute all three targets
+        run: |
+          corepack enable
+          yarn install --immutable
+          yarn workspace @onekeyfe/tla-decision-codegen lint
+          yarn workspace @onekeyfe/tla-decision-codegen typecheck
+          yarn workspace @onekeyfe/tla-decision-codegen test
+      - name: Model the runtime with TLC and replay traces on all three targets
+        run: yarn workspace @onekeyfe/tla-decision-codegen verify:runtime

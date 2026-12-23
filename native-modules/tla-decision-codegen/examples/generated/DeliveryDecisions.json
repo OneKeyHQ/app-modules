@@ -1,0 +1,212 @@
+{
+  "start": "Reconstruct",
+  "initialStates": [
+    "Reconstruct",
+    "Verifying"
+  ],
+  "states": [
+    "Full",
+    "Reconstruct",
+    "Saving",
+    "Stopped",
+    "Verifying"
+  ],
+  "events": [
+    "BaseMissing",
+    "Built",
+    "BundleFound",
+    "BundleMissing",
+    "DownloadFinished",
+    "Persisted",
+    "SignatureRejected",
+    "WriteFailed"
+  ],
+  "effects": [
+    "CheckDownload",
+    "CheckFallback",
+    "DownloadFull",
+    "None",
+    "PersistFallback",
+    "Verify"
+  ],
+  "resume": {
+    "CheckDownload": "CheckDownload",
+    "CheckFallback": "None",
+    "DownloadFull": "CheckDownload",
+    "None": "None",
+    "PersistFallback": "CheckFallback",
+    "Verify": "Verify"
+  },
+  "table": {
+    "Full": {
+      "BaseMissing": {
+        "nextState": "Full",
+        "effect": "None"
+      },
+      "Built": {
+        "nextState": "Full",
+        "effect": "None"
+      },
+      "BundleFound": {
+        "nextState": "Verifying",
+        "effect": "Verify"
+      },
+      "BundleMissing": {
+        "nextState": "Full",
+        "effect": "DownloadFull"
+      },
+      "DownloadFinished": {
+        "nextState": "Full",
+        "effect": "CheckDownload"
+      },
+      "Persisted": {
+        "nextState": "Full",
+        "effect": "None"
+      },
+      "SignatureRejected": {
+        "nextState": "Full",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Full",
+        "effect": "None"
+      }
+    },
+    "Reconstruct": {
+      "BaseMissing": {
+        "nextState": "Saving",
+        "effect": "PersistFallback"
+      },
+      "Built": {
+        "nextState": "Verifying",
+        "effect": "Verify"
+      },
+      "BundleFound": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      },
+      "BundleMissing": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      },
+      "DownloadFinished": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      },
+      "Persisted": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      },
+      "SignatureRejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      }
+    },
+    "Saving": {
+      "BaseMissing": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "Built": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "BundleFound": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "BundleMissing": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "DownloadFinished": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "Persisted": {
+        "nextState": "Full",
+        "effect": "DownloadFull"
+      },
+      "SignatureRejected": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Stopped": {
+      "BaseMissing": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Built": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "BundleFound": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "BundleMissing": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "DownloadFinished": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Persisted": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "SignatureRejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Verifying": {
+      "BaseMissing": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "Built": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "BundleFound": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "BundleMissing": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "DownloadFinished": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "Persisted": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "SignatureRejected": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Verifying",
+        "effect": "None"
+      }
+    }
+  }
+}

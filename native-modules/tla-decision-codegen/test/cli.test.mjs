@@ -1,0 +1,533 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  mkdtempSync,
+  cpSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  readdirSync,
+  appendFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { parseOutput } from "../lib/export.js";
+import { verify } from "../lib/verify.js";
+import { fromPolicy, readTable } from "../lib/table.js";
+import { fingerprint, render, symbol } from "../lib/render.js";
+import { compileTypeScript, run, runSwift } from "../lib/runner.js";
+
+function scratch(t, parent = tmpdir()) {
+  const dir = mkdtempSync(join(parent, "tla cli test-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  return dir;
+}
+function invoke(cmd, out, file = "examples/Delivery.tla", ...args) {
+  return execFileSync(
+    process.execPath,
+    [resolve("lib/cli.js"), cmd, file, "--out", out, ...args],
+    { encoding: "utf8", stdio: "pipe" }
+  );
+}
+
+function runDemo(dir) {
+  const output = run(dir, "bash", ["examples/registration/run.sh"]);
+  assert.deepEqual(
+    output.trim().split(/\r?\n/),
+    Array(3).fill(["Verifying 1", "Stopped 0"]).flat()
+  );
+}
+
+test("registration demo rebuilds a stale runner before loading it", (t) => {
+  // Keep the checkout under the workspace so tsc can resolve @types/node.
+  const dir = scratch(t, ".");
+  for (const file of [
+    "examples",
+    "src",
+    "lib",
+    "package.json",
+    "tsconfig.json",
+  ]) {
+    cpSync(file, join(dir, file), { recursive: true });
+  }
+  writeFileSync(join(dir, "lib/runner.js"), "export function run() {}");
+  runDemo(dir);
+});
+
+test("registration demo runs from a package without build sources", (t) => {
+  const dir = scratch(t);
+  for (const file of ["examples", "lib", "package.json"]) {
+    cpSync(file, join(dir, file), { recursive: true });
+  }
+  runDemo(dir);
+});
+
+test("domain must be complete, unique and safe to embed", () => {
+  const domain = [
+    "start|A",
+    "initial|A",
+    "state|A",
+    "event|E",
+    "event|B",
+    "effect|Go|Go",
+    "effect|Stop|None",
+  ];
+  const parse = (...rows) =>
+    parseOutput([...domain, ...rows].map((x) => JSON.stringify(x)).join("\n"));
+  const a = "row|A|E|A|Go",
+    b = "row|A|B|A|Stop";
+  assert.deepEqual(parse(a, b), parse(b, a));
+  assert.throws(() => parse(a), /Incomplete/);
+  assert.throws(() => parse(a, b, b), /Duplicate/);
+  assert.throws(() => parse(a, "row|A|B|Missing|Stop"), /invalid decision/);
+  assert.throws(() => parse(a, "row|A|B|A|Bad-name"), /identifier/);
+});
+
+test("direct export rejects oversized TLC output before rendering", () => {
+  const lines = ["start|A", "initial|A", "state|A", "event|E", "row|A|E|A|F0"];
+  const parse = () =>
+    parseOutput(lines.map((line) => JSON.stringify(line)).join("\n"));
+  for (let i = 0; i < 512; i++) lines.push("effect|F" + i + "|None");
+  assert.equal(parse().effects.length, 512);
+  lines.push("effect|Extra|None");
+  assert.throws(parse, /invalid decision domain/);
+});
+
+test("export and build reproduce one-step generation without a runtime JSON dependency", (t) => {
+  const dir = scratch(t);
+  const split = scratch(t);
+  const options = ["--kotlin-package", "com.example.policy"];
+  const run = (cmd) => invoke(cmd, dir, "examples/Delivery.tla", ...options);
+  assert.match(run("generate"), /40 decisions/);
+  assert.match(run("check"), /check passed/);
+  const input = join(split, "DeliveryDecisions.json");
+  invoke("export", split);
+  assert.deepEqual(readdirSync(split), ["DeliveryDecisions.json"]);
+  const files = [
+    "DeliveryDecisions.kt",
+    "DeliveryDecisions.swift",
+    "DeliveryDecisions.ts",
+  ];
+  invoke("build", split, input, ...options);
+  assert.deepEqual(readdirSync(split).sort(), [
+    "DeliveryDecisions.json",
+    ...files,
+  ]);
+  for (const file of readdirSync(split)) {
+    assert.deepEqual(
+      readFileSync(join(split, file)),
+      readFileSync(join(dir, file))
+    );
+  }
+
+  for (const file of files) {
+    const path = join(dir, file);
+    const original = readFileSync(path, "utf8");
+    appendFileSync(path, "// drift\n");
+    assert.throws(() => run("check"), /Generated source drift/);
+    assert.equal(readFileSync(path, "utf8"), original + "// drift\n");
+    writeFileSync(path, original);
+  }
+});
+
+test("rebuilding every target from a changed JSON decision still fails TLC verification", (t) => {
+  const dir = scratch(t);
+  invoke("export", dir);
+  const path = join(dir, "DeliveryDecisions.json");
+  const table = JSON.parse(readFileSync(path, "utf8"));
+  const allowed = table.initialStates;
+  table.initialStates = table.states;
+  writeFileSync(path, JSON.stringify(table, null, 2) + "\n");
+  invoke("build", dir, path);
+  assert.throws(() => invoke("verify", dir), /JSON decisions differ from TLC/);
+  table.initialStates = allowed;
+  table.resume.DownloadFull = "DownloadFull";
+  writeFileSync(path, JSON.stringify(table, null, 2) + "\n");
+  invoke("build", dir, path);
+  assert.throws(() => invoke("verify", dir), /JSON decisions differ from TLC/);
+  table.resume.DownloadFull = "CheckDownload";
+  table.table.Saving.Persisted.effect = "None";
+  writeFileSync(path, JSON.stringify(table, null, 2) + "\n");
+  invoke("build", dir, path);
+  assert.throws(() => invoke("verify", dir), /JSON decisions differ from TLC/);
+});
+
+test("the build contract rejects malformed and noncanonical data", () => {
+  const text = readFileSync(
+    "examples/generated/DeliveryDecisions.json",
+    "utf8"
+  );
+  const mutate = (fn) => {
+    const data = JSON.parse(text);
+    fn(data);
+    return JSON.stringify(data, null, 2) + "\n";
+  };
+  assert.deepEqual(Object.keys(readTable(text)), [
+    "start",
+    "initialStates",
+    "states",
+    "events",
+    "effects",
+    "resume",
+    "table",
+  ]);
+  assert.throws(() => readTable("null"), /Invalid decision table/);
+  assert.throws(
+    () => readTable(mutate((d) => (d.extra = true))),
+    /Noncanonical/
+  );
+  assert.throws(
+    () => readTable(mutate((d) => delete d.table.Full.Built)),
+    /Missing/
+  );
+  assert.throws(
+    () => readTable(mutate((d) => (d.table.Full.Built.nextState = "Missing"))),
+    /invalid decision/
+  );
+  assert.throws(
+    () => readTable(mutate((d) => d.states.push("Full"))),
+    /unique/
+  );
+  assert.throws(
+    () => readTable(mutate((d) => (d.states[0] = 'invalid"'))),
+    /identifier/
+  );
+  for (const initial of [
+    [],
+    ["Full"],
+    ["Missing", "Reconstruct"],
+    ["Reconstruct", "Reconstruct"],
+  ]) {
+    assert.throws(
+      () => readTable(mutate((d) => (d.initialStates = initial))),
+      /[Ii]nvalid|unique/
+    );
+  }
+  for (const mutateResume of [
+    (d) => delete d.resume.DownloadFull,
+    (d) => (d.resume.None = "DownloadFull"),
+    (d) => (d.resume.Verify = "Unknown"),
+    (d) => (d.resume = null),
+  ])
+    assert.throws(() => readTable(mutate(mutateResume)), /resume mapping/);
+  assert.throws(() => readTable(text + "\n"), /Noncanonical/);
+  assert.throws(
+    () =>
+      readTable(
+        text.replace(
+          '  "start": "Reconstruct",',
+          '  "start": "Reconstruct", "start": "Reconstruct",'
+        )
+      ),
+    /Noncanonical/
+  );
+});
+
+test("targets share checkpoint constants and use no quoted decision labels", () => {
+  const ids = new Set();
+  for (const ext of ["ts", "swift", "kt"]) {
+    const code = readFileSync(
+      "examples/generated/DeliveryDecisions." + ext,
+      "utf8"
+    );
+    const id = code.match(/policyId = "([a-f0-9]{64})"/);
+    assert.ok(id);
+    ids.add(id[1]);
+    assert.match(code, /noEvent = ""/);
+    const dispatch = code
+      .replace(id[0], "")
+      .replace('noEvent = ""', "")
+      .replace('name.removePrefix("_")', "")
+      .replace(/^const (state|event)Names = .*;$/gm, "")
+      .replace(
+        /typeof ((options|saved) !== "object"|saved\.pending !== "boolean"|storage\?\.(load|compareAndSet) !== "function")/g,
+        ""
+      );
+    assert.doesNotMatch(dispatch, /["'`]/);
+  }
+  assert.equal(ids.size, 1);
+  assert.deepEqual(
+    ["None", "Self", "if", "Any", "Type", "Protocol"].map(symbol),
+    ["None", "_Self", "_if", "_Any", "_Type", "_Protocol"]
+  );
+});
+
+test("compiled probes detect a wrong decision and a wrong external action", (t) => {
+  const dir = scratch(t);
+  const json = readFileSync(
+    "examples/generated/DeliveryDecisions.json",
+    "utf8"
+  );
+  const data = readTable(json);
+  const { table, ...domains } = data;
+  const policy = {
+    ...domains,
+    rows: domains.states.flatMap((s) =>
+      domains.events.map((e) => {
+        const r = table[s][e];
+        return [s, e, r.nextState, r.effect];
+      })
+    ),
+  };
+  const name = "DeliveryDecisions";
+  const direct = fromPolicy(policy);
+  assert.equal(direct.json, json);
+  const sources = render(name, "example", data, json);
+  assert.deepEqual(render(name, "example", direct.data, direct.json), sources);
+  const source = sources[name + ".ts"];
+  for (const [from, to] of [
+    ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
+    ["actions.onDownloadFull(step)", "actions.onVerify(step)"],
+    ["if (!initialStates.has(initialState)", "if (false"],
+    [
+      "[Effect.DownloadFull]: Effect.CheckDownload",
+      "[Effect.DownloadFull]: Effect.DownloadFull",
+    ],
+  ]) {
+    assert.ok(source.includes(from));
+    writeFileSync(join(dir, name + ".ts"), source.replace(from, to));
+    assert.throws(
+      () => verify(dir, name, "example", policy),
+      /TypeScript mismatch/
+    );
+  }
+});
+
+test("all three compilers reject a missing external handler", (t) => {
+  const dir = scratch(t);
+  const base = "DeliveryDecisions";
+  for (const ext of ["ts", "swift", "kt"]) {
+    writeFileSync(
+      join(dir, base + "." + ext),
+      readFileSync("examples/generated/" + base + "." + ext)
+    );
+  }
+  writeFileSync(
+    join(dir, "Missing.ts"),
+    'import type { Actions } from "./DeliveryDecisions"; const incomplete: Actions = { async onCheckDownload(){return null}, async onCheckFallback(){return null}, async onDownloadFull(){return null}, async onPersistFallback(){return null} };'
+  );
+  writeFileSync(
+    join(dir, "Missing.swift"),
+    `struct Missing: DeliveryDecisions.Actions {
+      func onCheckFallback(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
+      func onCheckDownload(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
+      func onDownloadFull(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
+      func onPersistFallback(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
+    }`
+  );
+  writeFileSync(
+    join(dir, "Missing.kt"),
+    `import generated.decisions.DeliveryDecisions
+    class Missing : DeliveryDecisions.Actions {
+      override suspend fun onCheckFallback(step: Int): DeliveryDecisions.Event? = null
+      override suspend fun onCheckDownload(step: Int): DeliveryDecisions.Event? = null
+      override suspend fun onDownloadFull(step: Int): DeliveryDecisions.Event? = null
+      override suspend fun onPersistFallback(step: Int): DeliveryDecisions.Event? = null
+    }`
+  );
+  assert.throws(() => compileTypeScript(dir, "Missing.ts"), /onVerify/);
+  assert.throws(
+    () => run(dir, "swiftc", ["-typecheck", base + ".swift", "Missing.swift"]),
+    /onVerify/
+  );
+  assert.throws(
+    () => run(dir, "kotlinc", [base + ".kt", "Missing.kt", "-d", "reject.jar"]),
+    /onVerify/
+  );
+});
+
+test("reserved Kotlin roots fail before writing outputs", (t) => {
+  const dir = scratch(t);
+  const input = "examples/generated/DeliveryDecisions.json";
+  const output = join(dir, "DeliveryDecisions.kt");
+  writeFileSync(output, "previous");
+  for (const pkg of ["kotlin", "java", "kotlin.delivery", "java.delivery"]) {
+    assert.throws(
+      () => invoke("build", dir, input, "--kotlin-package", pkg),
+      /Invalid lowercase Kotlin package/
+    );
+    assert.equal(readFileSync(output, "utf8"), "previous");
+    assert.deepEqual(readdirSync(dir), ["DeliveryDecisions.kt"]);
+  }
+  invoke("build", dir, input, "--kotlin-package", "org.kotlin.java");
+  assert.match(readFileSync(output, "utf8"), /package org\.kotlin\.java\n/);
+});
+
+test("CRLF templates produce the same LF bytes on all targets", (t) => {
+  const dir = scratch(t);
+  cpSync("lib", join(dir, "lib"), { recursive: true });
+  cpSync("runtime", join(dir, "runtime"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+  for (const ext of ["ts", "swift", "kt"]) {
+    const path = join(dir, "runtime", "Machine." + ext + ".in");
+    writeFileSync(path, readFileSync(path, "utf8").replace(/\r?\n/g, "\r\n"));
+  }
+  execFileSync(process.execPath, [
+    join(dir, "lib/cli.js"),
+    "build",
+    "examples/generated/DeliveryDecisions.json",
+    "--out",
+    dir,
+  ]);
+  for (const ext of ["ts", "swift", "kt"]) {
+    const name = "DeliveryDecisions." + ext;
+    const actual = readFileSync(join(dir, name), "utf8");
+    assert.ok(!actual.includes("\r"), ext);
+    assert.equal(
+      actual,
+      readFileSync(join("examples/generated", name), "utf8")
+    );
+  }
+});
+
+test("None-only policy compiles and Swift rejects non-ASCII checkpoint aliases", async (t) => {
+  const dir = scratch(t);
+  const input = join(dir, "Noop.tla");
+  writeFileSync(
+    input,
+    `------------------ MODULE Noop ------------------
+Start == "Known"
+InitialStates == {Start}
+States == {Start}
+Events == {"Keep"}
+Effects == {"None"}
+Decide(s,e) == <<s,"None">>
+ValidDecision(s,e,r) == r = <<s,"None">>
+Resume(a) == "None"
+====================================================`
+  );
+  invoke("generate", dir, input);
+  await t.test("verify all targets", () => {
+    assert.match(invoke("verify", dir, input), /verify passed/);
+  });
+  const id = fingerprint(
+    "NoopDecisions",
+    readFileSync(join(dir, "NoopDecisions.json"), "utf8")
+  );
+  writeFileSync(
+    join(dir, "main.swift"),
+    `
+typealias P = NoopDecisions
+struct Actions: P.Actions {}
+struct Store: P.Storage {
+    typealias Record = P.Machine.Checkpoint
+    let state: String
+    let event: String
+    func load() -> Record? {
+        Record(policy: "${id}", step: 1, state: state, event: event, pending: false)
+    }
+    func compareAndSet(_ previous: Record?, _ next: Record) -> Bool { true }
+}
+// U+212A is canonically equivalent to K in Swift.
+for (s, e, valid) in [("Known", "Keep", true), ("Known", "Keep", false), ("Known", "Keep", false)] {
+    let machine = P.Machine(actions: Actions(), storage: Store(state: s, event: e))
+    do {
+        _ = try await machine.resume()
+        precondition(valid)
+    } catch P.Machine.Failure.invalidCheckpoint { precondition(!valid) }
+}
+`
+  );
+  runSwift(dir, "NoopDecisions.swift", "main.swift");
+});
+
+test("invalid policy never replaces previous output", (t) => {
+  const dir = scratch(t);
+  const policy = join(dir, "Delivery.tla");
+  const output = join(dir, "DeliveryDecisions.ts");
+  writeFileSync(output, "previous");
+  const original = readFileSync("examples/Delivery.tla", "utf8");
+  writeFileSync(
+    policy,
+    original.replace(
+      'THEN <<"Stopped", "None">>',
+      'THEN <<"Full", "DownloadFull">>'
+    )
+  );
+  assert.throws(
+    () => invoke("generate", dir, policy),
+    /Invariant Valid is violated/
+  );
+  assert.equal(readFileSync(output, "utf8"), "previous");
+  writeFileSync(policy, original.replace('-> "CheckDownload"', '-> "Invalid"'));
+  assert.throws(() => invoke("generate", dir, policy), /Invalid resume action/);
+  assert.equal(readFileSync(output, "utf8"), "previous");
+  assert.throws(
+    () => invoke("generate", dir, policy, "--kotlin-package", "invalid.class"),
+    /Invalid lowercase Kotlin package/
+  );
+});
+
+test("rejects a table over the size limit before writing any files", (t) => {
+  const dir = scratch(t);
+  const file = join(dir, "Delivery.tla");
+  const events = Array.from({ length: 103 }, (_, i) => '"E' + i + '"');
+  const policy = readFileSync("examples/Delivery.tla", "utf8").replace(
+    /^Events == \{[^}]*\}/m,
+    "Events == {" + events.join(",") + "}"
+  );
+  writeFileSync(file, policy);
+  assert.throws(
+    () => invoke("generate", dir, file),
+    /Expected 1 to 512 state\/event pairs/
+  );
+  assert.deepEqual(readdirSync(dir), ["Delivery.tla"]);
+});
+
+test("escaped enum members round-trip the original TLC checkpoint names on all targets", (t) => {
+  const dir = scratch(t);
+  const input = join(dir, "Escape.tla");
+  writeFileSync(
+    input,
+    `------------------- MODULE Escape ------------------
+Start == "Type"
+InitialStates == {Start}
+States == {Start, "init", "Protocol", "Any"}
+Events == {"Self", "default"}
+Effects == {"Act", "None"}
+Resume(a) == a
+Decide(s,e) == <<"init", "Act">>
+ValidDecision(s,e,r) == r = <<"init", "Act">>
+====================================================`
+  );
+  invoke("generate", dir, input);
+  assert.match(invoke("verify", dir, input), /8 decisions/);
+});
+
+test("a blocked restart route is enforced through Machine on all targets", (t) => {
+  const dir = scratch(t);
+  const input = join(dir, "Blocked.tla");
+  writeFileSync(
+    input,
+    `------------------ MODULE Blocked ------------------
+Start == "Idle"
+InitialStates == {Start}
+States == {"Idle"}
+Events == {"Run"}
+Effects == {"Once"}
+Decide(s,e) == <<s,"Once">>
+ValidDecision(s,e,r) == r = <<s,"Once">>
+Resume(a) == "None"
+====================================================`
+  );
+  invoke("generate", dir, input);
+  assert.match(invoke("verify", dir, input), /verify passed/);
+});
+
+test("TLC rejects unsafe entry declarations before generation", (t) => {
+  const dir = scratch(t);
+  const path = join(dir, "Delivery.tla");
+  const original = readFileSync("examples/Delivery.tla", "utf8");
+  for (const invalid of ['{"Full"}', '{Start, "Unknown"}', "{}"]) {
+    writeFileSync(
+      path,
+      original.replace(/^InitialStates == .*$/m, "InitialStates == " + invalid)
+    );
+    assert.throws(
+      () => invoke("generate", dir, path),
+      /Expected Start in InitialStates/
+    );
+  }
+  assert.deepEqual(readdirSync(dir), ["Delivery.tla"]);
+});

@@ -1,0 +1,298 @@
+# TLA+ decision code generation contract
+
+Status: implemented and tested on Node, host Swift and Kotlin/JVM. This build-time CLI turns finite, deterministic decisions
+into canonical JSON, embedded lookup tables and a per-policy runtime. It implements no updater.
+Consumers own policy correctness and host behavior.
+
+## Design principles and public surface
+
+1. **All business decisions belong in TLA+.** Normal transitions, safe
+   restart entry points, retries, fallback and stop conditions are policy.
+2. **All external business operations belong in Actions.** A handler performs
+   I/O or observes facts and returns an Event. It never chooses a transition.
+3. **All execution mechanics belong in the runtime.** It alone dispatches
+   actions, advances state, persists intent and results, and resumes work.
+
+The application uses only Machine, Actions, Storage and the generated State
+and Event enums. Storage implements the runtime's checkpoint I/O. Checkpoint
+records and errors are supporting data, not additional business interfaces.
+Keep effect labels, tables, lookup and dispatch internal. No observer registry,
+recovery callback, user-managed event pump or second recovery state machine.
+
+## Ownership and scaffold exception
+
+Created with yarn create:module. The native-modules template assumes a runtime
+Nitro bridge. This CLI has no native runtime boundary. Omit the podspec,
+native projects, Nitro spec, React, Bob, Babel, mobile TS configuration and
+mobile build hooks. Keep workspace naming, license and release flow. Use tsc
+and Node tests. Neither Java nor the generator ships in the consuming app.
+
+## Public API and lifecycle
+
+Run `tla-decisions <command> <input> --out <directory>`. The optional
+`--kotlin-package` accepts lowercase package components and defaults to
+`generated.decisions`. Reject the reserved roots `kotlin` and `java` before writing.
+Use a PascalCase policy filename (1–64 ASCII letters
+and digits). A policy named Delivery.tla yields DeliveryDecisions.json,
+DeliveryDecisions.ts, DeliveryDecisions.swift and DeliveryDecisions.kt.
+
+| Command | Input | Contract |
+| --- | --- | --- |
+| export | TLA+ | Evaluate and write canonical JSON only |
+| build | Generated JSON | Validate the format and emit three sources without Java |
+| generate | TLA+ | Run both steps in memory and write all four outputs |
+| check | TLA+ | Re-evaluate, check JSON against TLC and compare all four files byte for byte |
+| verify | TLA+ | Also compile and execute the checked sources against the original TLC results |
+
+Only the three writing commands overwrite their named outputs. Failed evaluation or validation
+must leave existing output files untouched. Writes are not transactional across files.
+One writer per directory. Each invocation uses a private temporary directory
+with cleanup on exit, one TLC worker and a 120-second subprocess timeout.
+Local imports resolve relative to the policy. No cache, service or network
+download. Use trusted inputs in unprivileged jobs. TLA2TOOLS_JAR must point
+to the checksum-pinned TLC 1.7.4 jar for commands that evaluate TLA+.
+
+## Data and identity
+
+Export finite nonempty string sets States, Events, Effects, Start in States,
+a total deterministic Decide(state,event) returning `<<nextState,effect>>` and
+an independently authored ValidDecision(state,event,result) predicate. Keep
+Print and PrintT out of the policy. Include no-op effects explicitly.
+Identifiers are 1–64 ASCII letters, digits or underscores starting with a
+letter. Support up to 512 state/event pairs and 512 effect names.
+
+Declare a total Resume(effect) mapping every effect to an ordinary action
+from Effects or the reserved None (blocked). None must map to None. A
+different action is a repeatable fact check. Mapping to itself explicitly
+authorizes same-step replay of a read or an idempotent operation. Missing
+mappings fail generation. Never infer replay safety from an action name.
+
+Every policy must declare a nonempty InitialStates subset of States containing
+Start. Use {Start} when only the default is safe. The allowlist applies to
+fresh instances, never to the set of states reachable by transitions.
+
+The JSON contains only start, sorted initialStates, states, events, effects,
+resume[effect] and table[state][event] = { nextState, effect }. Every pair appears exactly once,
+including unreachable pairs. Sorted keys, stable formatting, UTF-8 and LF
+make artifacts reproducible. Normalize template line endings before embedding.
+Reject extra fields, malformed or incomplete tables and out-of-domain results. A standalone build validates structure only.
+Generate and export construct the table directly from the validated TLC rows.
+Build, check and verify independently decode incoming JSON and require a
+canonical byte match. Check and verify also compare decoded rows with TLC.
+
+## Platform behavior and limits
+
+JSON keeps the original symbolic names. Generated modules expose State
+and Event enums. Effect is private. PascalCase labels are preserved. Prefix lowercase
+initials and the Swift names Any, Self, Type and Protocol with an underscore.
+Input labels must start with a letter, keeping this mapping injective.
+Checkpoint state and event strings use the original JSON names. Escaping
+applies only to source identifiers. For example, member _Type persists as
+Type. Reject escaped aliases on load. The unpublished prototype's escaped
+records have no migration path. The empty event still ends the chain.
+
+Each module owns a private start state and a pure decide(state,event) lookup
+returning a Decision with typed nextState and effect. A miss yields null or
+nil. The private table belongs to the runtime. No JSON, string-based dispatch
+or policy interpreter is needed at runtime.
+
+## External actions
+
+The generated Actions interface (Swift protocol) requires one async method
+named on<Effect>(step) per declared effect except the reserved no-op None.
+Register once by passing a conforming value to Machine. Missing methods
+are compile errors for typed clients. Methods capture dependencies in an
+instance or closure. Use one instance per transaction, with no global
+registry. Swift implementations must be Sendable. Kotlin uses suspend methods.
+Policies with only None must compile with TypeScript `noUnusedParameters` enabled.
+
+## Machine lifecycle and concurrency
+
+The npm package ships one runtime template per language. Code generation
+embeds the matching implementation alongside the policy in one source file.
+Create a Machine with actions for each transaction. The optional initialState
+selects an allowed state, defaulting to Start. Construction rejects forbidden
+values with InvalidInput before I/O. Swift construction with an explicit
+initialState or maxSteps throws. The default initializer with actions and
+optional storage stays nonthrowing.
+In TypeScript, omitting storage selects in-memory execution. JavaScript
+callers passing undefined get the same default. Any other value must provide
+callable load and compareAndSet methods. Reject invalid adapters with
+InvalidInput at construction, before I/O or dispatch. Generated TypeScript
+must compile with strict, exactOptionalPropertyTypes and noUncheckedIndexedAccess
+enabled. The machine
+exposes its seed as read-only state until the first load. A valid checkpoint
+always overrides a valid seed, even if its committed state is outside
+InitialStates. Never use a seed to replace pending work or recover from a
+damaged record. Construction alone does not persist a seed. The policy
+fingerprint covers the allowlist. The machine retains its handlers for its lifetime.
+Instances have no global, cross-heap, process or disk synchronization. The
+host must route a transaction to one owner. Do not persist enum ordinals.
+
+Await send(event). The machine looks up a transition, awaits the selected
+handler, commits the next state and feeds any returned Event into the next
+iteration. None invokes no handler. A null or nil result ends this send and
+returns the committed state. It does not imply installation success. Further
+sends continue from that state. The host neither advances state nor pumps
+events. JSON declares the event domain, not per-effect result subsets.
+
+- A busy instance rejects overlapping and reentrant sends with Busy. No queue,
+  implicit retry or lock held while running user code. TypeScript owns the
+  machine in one JS runtime. Swift uses actor isolation. Kotlin/JVM protects
+  admission and commits with a monitor. The caller owns task scheduling.
+- The default budget is 512 transitions per send or resume. Construction
+  rejects nonpositive maxSteps with InvalidInput. TypeScript also rejects
+  values outside the safe integer domain. Exhaustion raises StepLimit
+  before invoking another handler. A lookup miss raises InvalidInput. Handler errors propagate. The
+  machine retains completed steps and releases admission on every exit.
+- cancel() requests cancellation of the current send or resume.
+  Idle cancellation has no effect. If a handler returns after cancellation,
+  its transition is not committed and no follow-up event runs. The send reports
+  Cancelled. For in-memory execution the final state commit completes the send.
+  A later cancellation cannot change that success into an error. Cancellation
+  between steps keeps the completed state and stops the next dispatch.
+  Handlers that throw still propagate their error. Cancellation is
+  cooperative. It cannot undo I/O, terminate a hung handler or unlock the
+  machine before that handler settles. Hosts must bound I/O and reconcile
+  external effects before retrying. A later send can reuse the instance.
+- Without storage, a new instance starts at its selected seed. The consumer owns external
+  facts, error classification, cleanup and rejection of stale callbacks.
+  Only durable execution retains a follow-up across StepLimit.
+
+| Target | Explicit machine cancellation | Host cancellation |
+| --- | --- | --- |
+| TypeScript | machine.cancel() sets the active call's flag | The host must forward cancellation and interrupt I/O separately. |
+| Swift | await machine.cancel() requests Failure.cancelled | Task cancellation can independently throw CancellationError. Handle both errors. |
+| Kotlin/JVM | machine.cancel() sets the flag under the monitor | No kotlinx.coroutines dependency. Job.cancel() alone may allow non-suspending actions to continue. |
+
+Signal machine.cancel() when requesting cancellation. Waiting for Job
+completion may be too late. Kotlin hosts using kotlinx.coroutines should
+also check ensureActive() in handlers around I/O and before returning.
+Hosts schedule blocking operations off the UI thread. A durable transition
+needs at most one intent write, one action and one commit, with no parallel
+dispatch within a machine.
+
+## Optional durable execution
+
+Implemented for Node, Swift and Kotlin/JVM. Bind Storage to one immutable
+transaction ID and target. Exactly one owner holds an exclusive lease across
+load, handlers, recovery and writes. This includes UI/background JS
+heaps and separate processes. The adapter owns locking and durable I/O.
+load returns absence only for a fresh transaction. compareAndSet atomically
+compares the entire prior Checkpoint (including absence) and durably replaces
+it, returning false on conflict. Never delete, roll back or reuse a live key.
+Surface read, decode and write errors. Never reset on a read error.
+
+- Each send and resume reloads one checkpoint. State before first load is the seed.
+  A checkpoint carries a policy fingerprint, positive step number
+  (up to 2147483647), symbolic state and event names (empty event ends a
+  chain) and a pending flag. Reject incompatible or invalid records.
+  State and event names must match their ASCII spelling exactly on all targets.
+  Only null (nil on Swift) means absence. An undefined or non-object
+  TypeScript result is invalid. Pending requires an event whose original
+  decision selects an action, even when its restart mapping is None.
+  Both entry points reject bad data with InvalidCheckpoint before changing
+  state or step. Valid pending or queued progress is published before a
+  new send fails with RecoveryRequired. An instance with known committed
+  progress rejects later absence. At step 2147483647 a pending action may
+  still resume at that step, but allocating another step raises StepLimit.
+  The fingerprint identifies the generated policy, not the integrity of storage.
+  Adapters must preserve every field and reject damage. Only trusted storage
+  is supported. Never infer verification or activation rights from a journal.
+- Before dispatch persist the pending state, input and step. Pass that step
+  to the handler. None needs only the commit. Scope idempotency keys to
+  transaction and step. After the handler succeeds,
+  commit state and follow-up event together, then publish state. A failed
+  write or conflict stops the chain. A commit already in flight can succeed
+  despite cancellation. Reload before deciding what happened.
+- At startup call resume(). A completed chain returns its saved state.
+  A committed follow-up continues automatically. For a pending action,
+  resume() looks up Resume on its original effect and invokes the selected
+  ordinary handler with the original step. None raises RecoveryRequired.
+  A separate check must return an event. If evidence is unavailable, throw.
+  On error, null inspection, cancellation before commit or another crash,
+  preserve the original intent. A check must be safe to repeat. Its event
+  joins the same next state and Decide loop as the original action's result.
+  Model this state as awaiting the outcome. A check alone cannot establish
+  that the interrupted action succeeded. An explicit same-action replay
+  keeps the original nullable result contract.
+- New sends cannot replace pending or queued work. A fresh send after
+  completion is a new command. Callers deduplicate external inputs. Each
+  resume has its own step budget. The fingerprint binds a checkpoint to
+  the policy name and complete canonical table, including restart mappings.
+- No generic exactly-once guarantee for external I/O. Use an atomic business
+  receipt or a target that deduplicates requests and retains their outcomes.
+  A missing receipt alone need not prove absence. Cancellation, handler
+  errors and process exit may leave pending work. Production adapters,
+  device crash tests and timeouts belong to consumers.
+
+## Runtime model and trace conformance
+
+Runtime.tla models a single command with one durable owner, dispatch,
+intent, action, atomic commit of state and event, cancellation, interruption
+and resume. DeliveryRuntime.tla instantiates the model with the checked Delivery policy,
+every allowed seed and input, at most two interruptions and six steps per
+call. The fixture assumes enough budget to finish each call. The model
+has no StepLimit exit. Each action trace records the expected Busy result.
+The three replay programs attempt an actual nested send. TLC does not prove
+mutual exclusion. These checks do not cover arbitrary consumer policies.
+Check allowed entry, intent before dispatch, no duplicate
+business writes, retained follow-ups, evidence before progress and eventual
+completion under weak fairness, bounded faults and eventual host restart.
+Safe reads can run repeatedly. The initial command remains available until
+the first durable write. Adapters supply trusted receipts and exclusive
+ownership. Unlimited failure and indefinitely hung I/O are outside the model.
+
+The verify:runtime CI gate must extract complete traces from TLC, replay the fault schedules on the
+three checked-in generated machines, and compare observed action, step,
+checkpoint, restart and terminal behavior. Require nonempty coverage of
+normal execution, interruption, cancellation and repeated interruption.
+For each reachable intent, action and commit with fault budget remaining,
+cover continuation, interruption and cancellation at that point.
+Give each replay only the seed, command and fault schedule. Compare loads
+(L), intents (I), handler calls (A), commits (C) and completion (D).
+A lost acknowledgement (!) throws at the cut. Cancellation (~) calls cancel().
+Each restart uses a new machine and the same simulated durable facts.
+Include negative controls for model and implementation drift. This is bounded
+trace conformance. It supplies no universal source-level refinement proof.
+
+## Conformance and acceptance
+
+A failed invocation exits nonzero. Check and verify never refresh outputs.
+Verify tests every state for initial admission against TLC and compares the start value, each normal transition and each reachable
+kind of pending dispatch through Machine on Node, host Swift and Kotlin/JVM.
+It also runs send from Start for every event, with
+one follow-up event from the first handler. It compares action order and
+final state with the TLC rows. Check the committed example before regenerating anything
+in CI. Failure cases include invalid policies, malformed data, artifact drift
+and a wrong effect in compilable code. Neither a deterministic expression nor
+correct input classification follows from this finite check. Verify temporal
+properties with a separate lifecycle model reusing Decide. Device packaging,
+concurrency and interruption recovery require consumer tests.
+
+## Implementation and evidence
+
+- formal/Runtime.tla and formal/DeliveryRuntime.tla define the protocol
+  and fixture. formal/runtime.test.mjs runs TLC and compares the three
+  compiled probes with its traces. It checks negative controls for dropped
+  events, unsafe replay and a lost wake-up.
+- src/export.ts enumerates the input product and evaluates ValidDecision.
+- src/table.ts checks the interchange format and compares decoded rows to TLC.
+- src/render.ts embeds runtime templates, enums, tables and dispatchers. src/verify.ts and src/runner.ts
+  compile and run independent probes. src/cli.ts owns outputs and cleanup.
+- examples/Delivery.tla and examples/generated are the checked-in reference.
+  test/cli.test.mjs covers the split build, invalid data, drift controls and
+  missing handlers. examples/registration runs a lost download acknowledgement
+  and a failed fallback write through send and resume on each target.
+  The demo rebuilds the runner from source in a checkout, even when a previous
+  build exists. Installed packages use the precompiled runner.
+  test/runtime.test.mjs and test/runtime exercise cancellation, overlap,
+  step limits and reuse.
+  Shared malformed records exercise send and resume before publication.
+  All three hosts check intent and commit conflicts, cancellation on load,
+  missing storage after progress, step exhaustion and a second command.
+  The CLI probes compare persisted labels against the unescaped TLC rows.
+  Node child processes are killed before and after a checkpoint commit and
+  while checking evidence on restart.
+  Host Swift and Kotlin/JVM use injected commit failures and new instances.
+  These tests cover neither device power loss nor production storage.
