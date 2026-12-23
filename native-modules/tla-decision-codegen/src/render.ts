@@ -144,16 +144,28 @@ export function render(
 
   // Follow one send, never a later command or a storage restart. A shared
   // effect can commit different states, so visit state/event pairs.
-  function scope(command: string, seed = start) {
+  function scope(command: string, seed: string) {
     const selected = new Set<string>();
+    const exits = new Set<string>();
+    const terminal = new Set<string>();
     const pending = new Set([seed + ":" + command]);
     for (const pair of pending) {
       const [state, event] = pair.split(":");
       const row = table[state][event];
-      if (!row || row.effect === "None") continue;
-      selected.add(row.effect);
-      for (const result of results(row.effect))
-        pending.add(row.nextState + ":" + result);
+      const action = row?.effect ?? "None";
+      if (action !== "None") selected.add(action);
+      if (!results(action).length) {
+        const end = symbol(row?.nextState ?? state);
+        exits.add(
+          `{ readonly state: State.${end}; readonly event: Event.${symbol(
+            event
+          )} }`
+        );
+        terminal.add(event);
+      } else {
+        for (const result of results(action))
+          pending.add(row.nextState + ":" + result);
+      }
     }
     const names = [...selected].sort();
     const common = names.length
@@ -161,37 +173,40 @@ export function render(
           names.every((a) => results(a).includes(event))
         )
       : [];
+    const key = `state: State.${symbol(seed)}, command: Event.${symbol(
+      command
+    )}`;
+    const methods = names.map((a) => JSON.stringify("on" + a));
+    const errors = common.map((e) => "Event." + symbol(e));
+    const events = [...terminal].map((e) => "Event." + symbol(e));
     return {
-      key: `[Event.${symbol(command)}]`,
-      names: JSON.stringify(names.map((a) => "on" + a)),
-      errors: common.map((e) => "Event." + symbol(e)).join(" | ") || "never",
+      data: `  { ${key}, methods: [${methods.join(
+        ", "
+      )}], errors: [${errors.join(", ")}], exits: [${events.join(", ")}] },`,
+      type: `  { ${key}, method: ${methods.join(" | ") || "never"}, error: ${
+        errors.join(" | ") || "never"
+      }, result: ${[...exits].join(" | ") || "never"} }`,
     };
   }
   function scopes() {
     const inputs = commands({ events, outcomes });
-    const entries = inputs.map((command) => scope(command));
-    const snapshots = initialStates.flatMap((seed) =>
+    const entries = initialStates.flatMap((seed) =>
       inputs.flatMap((command) => {
         const row = table[seed][command];
         if (!row || (row.nextState === seed && row.effect === "None"))
           return [];
-        const { names } = scope(command, seed);
-        return [
-          `  { state: State.${symbol(seed)}, command: Event.${symbol(
-            command
-          )}, methods: ${names} },`,
-        ];
+        return [scope(command, seed)];
       })
     );
-    return `const snapshotScopes = [
-${snapshots.join("\n")}
-] as const;
-const requiredActions = {
-${entries.map(({ key, names }) => `  ${key}: ${names},`).join("\n")}
-} as const;
-type CommandErrors = {
-${entries.map(({ key, errors }) => `  ${key}: ${errors};`).join("\n")}
-};`;
+    return `type StartSeed = State.${symbol(start)};
+type Scope =
+${entries.map((e) => e.type).join(" |\n") || "never"};
+const snapshotScopes: readonly Entry[] = [
+${entries.map((e) => e.data).join("\n")}
+];
+const resultEvents = new Set<Event>([${[...new Set(actions.flatMap(results))]
+      .map((e) => "Event." + symbol(e))
+      .join(", ")}]);`;
   }
 
   const files: Record<string, string> = {};

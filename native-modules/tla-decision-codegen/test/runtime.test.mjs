@@ -187,6 +187,79 @@ test("a one-shot error mapper cannot bypass result validation", async () => {
   );
 });
 
+test("child commands bind all terminal events and isolate their invocation", async (t) => {
+  const dir = scratch(t);
+  copyFileSync(policy + ".ts", join(dir, "DeliveryDecisions.ts"));
+  writeFileSync(
+    join(dir, "Child.ts"),
+    `import { Event, State, runCommandResult, subcommand, type CommandActions } from "./DeliveryDecisions";
+const actions: CommandActions<Event.BaseMissing> = {
+  onPersistFallback: subcommand(Event.Built, {async onVerify(){return null;}}, {[Event.Built]: Event.Persisted}),
+  async onDownloadFull(){return Event.DownloadFinished;},
+  async onCheckDownload(){return Event.BundleFound;},
+  async onVerify(){return null;}
+};
+runCommandResult(Event.BaseMissing,actions).then(exit=>{
+  if(exit.state===State.Verifying){const reason: Event.BundleFound = exit.event; return reason;}
+  const reason: Event.WriteFailed = exit.event; return reason;
+});`
+  );
+  compileTypeScript(dir, "Child.ts");
+  writeFileSync(
+    join(dir, "Bad.ts"),
+    `import {Event, subcommand, type CommandActions} from "./DeliveryDecisions";
+declare const actions: CommandActions<Event.BaseMissing>;
+subcommand(Event.BaseMissing, actions, {[Event.WriteFailed]:Event.WriteFailed});`
+  );
+  assert.throws(() => compileTypeScript(dir, "Bad.ts"), /BundleFound|missing/);
+
+  let calls = 0;
+  const actions = {
+    async onPersistFallback() {
+      return ++calls === 1 ? Event.Persisted : Event.WriteFailed;
+    },
+    async onDownloadFull() {
+      return Event.DownloadFinished;
+    },
+    async onCheckDownload() {
+      return Event.BundleFound;
+    },
+    async onVerify() {
+      return null;
+    },
+  };
+  const routes = {
+    [Event.BundleFound]: Event.Persisted,
+    [Event.WriteFailed]: Event.WriteFailed,
+  };
+  assert.throws(
+    () => api.subcommand(Event.BaseMissing, actions, {}),
+    /InvalidInput/
+  );
+  assert.equal(calls, 0);
+  const child = api.subcommand(Event.BaseMissing, actions, routes);
+  routes[Event.BundleFound] = Event.WriteFailed;
+  const parent = { ...actions, onPersistFallback: child };
+  assert.deepEqual(await api.runCommandResult(Event.BaseMissing, parent), {
+    state: State.Verifying,
+    event: Event.BundleFound,
+  });
+  assert.deepEqual(
+    await api.runSnapshotResult(State.Reconstruct, Event.BaseMissing, parent),
+    { state: State.Stopped, event: Event.WriteFailed }
+  );
+  assert.equal(calls, 2);
+  const wrong = api.subcommand(
+    Event.SignatureRejected,
+    {},
+    { [Event.SignatureRejected]: Event.BundleFound }
+  );
+  await assert.rejects(
+    api.runCommand(Event.BaseMissing, { ...actions, onPersistFallback: wrong }),
+    /InvalidInput/
+  );
+});
+
 test("send owns state, rejects overlap and drops cancelled results", async () => {
   assert.deepEqual(Object.keys(api).sort(), [
     "Event",
@@ -195,7 +268,10 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
     "actionFor",
     "destination",
     "runCommand",
+    "runCommandResult",
     "runFromSnapshot",
+    "runSnapshotResult",
+    "subcommand",
   ]);
   assert.equal(
     api.actionFor(State.Reconstruct, Event.BaseMissing),

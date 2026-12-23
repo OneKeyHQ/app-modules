@@ -284,6 +284,29 @@ own lock. Never use user-provided state, pending intents or queued results
 as snapshots. Use durable resume for journaled work. No new checkpoint,
 canonical JSON, Swift or Kotlin API is introduced.
 
+### Typed command exits and child commands (TypeScript)
+
+The one-shot APIs accept only seeds and commands that dispatch an action or
+change state. Machine.send retains the general wait semantics. Infer the
+finite union of reachable exits for each entry, including implicit waits in
+sparse tables. Every exit pairs the committed state with the event consumed
+by the last transition, including transitions that invoke a no-result action.
+A cycle alone contributes no exit. Preserve the state-only return convention
+of runCommand and runFromSnapshot with narrower return types. Expose the
+pair through runCommandResult and runSnapshotResult. Both use the same
+validated execution as the state-only API. Mapped errors must belong to the
+entry's common outcome set. Never pass MachineError to a host error mapper.
+
+subcommand(command, actions, routes, mapError?) binds a child to a parent
+action. Capture handlers and an exhaustive mapping from child exit events
+to parent outcomes before I/O. Each invocation gets a fresh in-memory child
+with its own step budget. Validate route values as policy results at binding
+and enforce the parent action's Outcomes before its commit. No implicit
+retry, durable child journal, cross-heap state or native target is added.
+Use finite composition, with separate policy transitions and tests for
+every parent/child result mapping. TLC explores each command independently.
+Host integration tests replay the wiring between commands.
+
 ## Machine lifecycle and concurrency
 
 The npm package ships one runtime template per language. Code generation

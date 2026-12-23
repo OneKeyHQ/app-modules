@@ -137,60 +137,95 @@ export class Machine {
   }
 }
 
-type Handler<C extends Command> = (typeof requiredActions)[C][number];
-export type CommandActions<C extends Command> = Pick<Actions, Handler<C>>;
+type Entry = {
+  state: State; command: Command; methods: readonly (keyof Actions)[];
+  errors: readonly Event[]; exits: readonly Event[];
+};
+type AtSeed<S extends State> = Extract<Scope, { state: S }>["command"];
+type Match<S extends State, C extends Command> = Extract<Scope, { state: S; command: C }>;
+type Method<S extends State, C extends Command> = Match<S, C>["method"];
+type ErrorMapper<S extends State, C extends Command> =
+  (error: unknown, method: Method<S, C>) => Match<S, C>["error"];
+type StartCommand = AtSeed<StartSeed>;
+export type SnapshotActions<S extends State, C extends Command> = Pick<Actions, Method<S, C>>;
+export type CommandActions<C extends StartCommand> = SnapshotActions<StartSeed, C>;
+export type SnapshotResult<S extends State, C extends Command> = Match<S, C>["result"];
+export type CommandResult<C extends StartCommand> = SnapshotResult<StartSeed, C>;
 
-export async function runCommand<C extends Command>(
-  command: C,
-  actions: CommandActions<C>,
-  mapError?: (error: unknown, method: Handler<C>) => CommandErrors[C],
-): Promise<State> {
-  if (!commands.has(command)) throw new MachineError(MachineFailure.InvalidInput);
-  return dispatchBound<Handler<C>>(__POLICY__.start, command, requiredActions[command], actions, mapError);
+export async function runCommand<C extends StartCommand>(
+  command: C, actions: CommandActions<C>, mapError?: ErrorMapper<StartSeed, C>,
+): Promise<CommandResult<C>["state"]> {
+  return (await bind<StartSeed, C>(__POLICY__.start, command, actions, mapError).run()).state as CommandResult<C>["state"];
 }
 
-type SnapshotScope = (typeof snapshotScopes)[number];
-type Seed = SnapshotScope["state"];
-type AtSeed<S extends Seed> = Extract<SnapshotScope, { state: S }>["command"];
-type RequiredMethod<S extends Seed, C extends Command> =
-  Extract<SnapshotScope, { state: S; command: C }>["methods"][number];
-export type SnapshotActions<S extends Seed, C extends Command> = Pick<Actions, RequiredMethod<S, C>>;
-
-export async function runFromSnapshot<S extends Seed, C extends AtSeed<S>>(
-  state: S,
-  command: C,
-  actions: SnapshotActions<S, C>,
-  mapError?: (error: unknown, method: RequiredMethod<S, C>) => Event,
-): Promise<State> {
-  const scopes: readonly { state: State; command: Command; methods: readonly (keyof Actions)[] }[] = snapshotScopes;
-  const scope = scopes.find(item => item.state === state && item.command === command);
-  if (!scope) throw new MachineError(MachineFailure.InvalidInput);
-  // The lookup above narrows the methods to the generated (state, command) pair.
-  return dispatchBound<RequiredMethod<S, C>>(state, command, scope.methods as readonly RequiredMethod<S, C>[], actions, mapError);
+export async function runCommandResult<C extends StartCommand>(
+  command: C, actions: CommandActions<C>, mapError?: ErrorMapper<StartSeed, C>,
+): Promise<CommandResult<C>> {
+  return await bind<StartSeed, C>(__POLICY__.start, command, actions, mapError).run() as CommandResult<C>;
 }
 
-async function dispatchBound<N extends keyof Actions>(
-  initialState: State,
-  command: Command,
-  names: readonly N[],
-  actions: Pick<Actions, N>,
-  mapError?: (error: unknown, method: N) => Event,
-): Promise<State> {
-  if (!actions || (mapError !== undefined && typeof mapError !== "function"))
+export async function runFromSnapshot<S extends State, C extends AtSeed<S>>(
+  state: S, command: C, actions: SnapshotActions<S, C>, mapError?: ErrorMapper<S, C>,
+): Promise<SnapshotResult<S, C>["state"]> {
+  return (await bind<S, C>(state, command, actions, mapError).run()).state as SnapshotResult<S, C>["state"];
+}
+
+export async function runSnapshotResult<S extends State, C extends AtSeed<S>>(
+  state: S, command: C, actions: SnapshotActions<S, C>, mapError?: ErrorMapper<S, C>,
+): Promise<SnapshotResult<S, C>> {
+  return await bind<S, C>(state, command, actions, mapError).run() as SnapshotResult<S, C>;
+}
+
+export function subcommand<C extends StartCommand, const R extends Event>(
+  command: C, actions: CommandActions<C>, routes: Record<CommandResult<C>["event"], R>,
+  mapError?: ErrorMapper<StartSeed, C>,
+): () => Promise<R> {
+  const child = bind<StartSeed, C>(__POLICY__.start, command, actions, mapError);
+  const captured = new Map<Event, R>();
+  for (const event of child.exits) {
+    const outcome = routes?.[event as CommandResult<C>["event"]];
+    if (!resultEvents.has(outcome)) throw new MachineError(MachineFailure.InvalidInput);
+    captured.set(event, outcome);
+  }
+  return async () => {
+    const exit = await child.run();
+    const result = captured.get(exit.event);
+    if (result === undefined) throw new MachineError(MachineFailure.InvalidInput);
+    return result;
+  };
+}
+
+function bind<S extends State, C extends Command>(
+  state: S, command: C, actions: SnapshotActions<S, C>, mapError?: ErrorMapper<S, C>,
+) {
+  const scope = snapshotScopes.find(item => item.state === state && item.command === command);
+  if (!scope || !actions || (mapError !== undefined && typeof mapError !== "function"))
     throw new MachineError(MachineFailure.InvalidInput);
-  const bindings: Partial<Actions> = {};
-  for (const name of names) {
+  const handlers = (scope.methods as readonly Method<S, C>[]).map(name => {
     const handler: (step: number) => Promise<Event | null> = actions[name];
     if (typeof handler !== "function") throw new MachineError(MachineFailure.InvalidInput);
-    Object.defineProperty(bindings, name, { value: async (step: number) => {
-      try {
-        return await handler.call(actions, step);
-      } catch (error) {
-        if (!mapError) throw error;
-        return mapError(error, name);
-      }
-    } });
-  }
-  // Only this single, preflighted command can reach the private instance.
-  return new Machine(bindings as Actions, { initialState }).send(command);
+    return { name, handler };
+  });
+  return { exits: scope.exits, async run(): Promise<{state: State; event: Event}> {
+    let event: Event = command;
+    const bindings: Partial<Actions> = {};
+    for (const { name, handler } of handlers) {
+      Object.defineProperty(bindings, name, { value: async (step: number) => {
+        let value: Event | null;
+        try {
+          value = await handler.call(actions, step);
+        } catch (error) {
+          if (!mapError || error instanceof MachineError) throw error;
+          value = mapError(error, name);
+          if (value === null || !scope.errors.includes(value)) throw new MachineError(MachineFailure.InvalidInput);
+        }
+        if (value !== null) event = value;
+        return value;
+      } });
+    }
+    // The last non-null event is consumed even if its transition has no effect.
+    const machine = new Machine(bindings as Actions, { initialState: state });
+    const committed = await machine.send(command);
+    return { state: committed, event };
+  } };
 }
