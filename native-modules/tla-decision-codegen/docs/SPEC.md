@@ -600,3 +600,17 @@ This projection does not authorize a snapshot, read storage, perform the
 action, or advance a running transaction. A host may use the label with
 Machine.act after revalidating ownership. Existing command bindings, outcome
 checks and the durable recovery contract remain unchanged.
+
+### Exhaustive finite action dispatch
+
+For TypeScript policies with MachineRules, Machine.flow(name, facts, actions)
+evaluates the named rule against its generated table and invokes one action.
+The action map must cover every result (including true/false and numeric
+keys, using their JS property names). Reject ambiguous keys, unknown rules,
+invalid facts, inherited or missing handlers and accessors before running
+any action. Handlers receive no arguments. Return the chosen handler's
+value or promise unchanged and propagate its exception. The verifier checks
+dispatch as well as the pure result on each TLC vector. This stateless
+operation works within an existing command or between externally owned
+transactions. It never authorizes snapshot restoration or substitutes for
+the command runner's result, storage or recovery checks.

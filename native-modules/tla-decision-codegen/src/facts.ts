@@ -87,6 +87,10 @@ export function validateRules(rules: Rules) {
       "Expected complete finite fact table"
     );
     rule.results.forEach(scalar);
+    assert(
+      new Set(rule.results.map(String)).size === new Set(rule.results).size,
+      "Ambiguous action keys"
+    );
   }
   return count;
 }
@@ -153,7 +157,11 @@ export function renderRules(rules: Rules, routes: string) {
   ${routes}
 };
 type FactValue = string | number | boolean;
+type RuleBook = typeof Machine.rules;
+type FlowKey<N extends keyof RuleBook> = \`\${ReturnType<RuleBook[N]>}\`;
 const ruleTables = ${JSON.stringify(rules)};
+const flowKeys = new Map(Object.entries(ruleTables).map(([name, table]) =>
+  [name, [...new Set(table.results.map(String))]] as const));
 function readFacts(table: { axes: Record<string, FactValue[]>; results: FactValue[] }, facts: Record<string, FactValue>): FactValue {
   const keys = Object.keys(table.axes);
   if (!facts || typeof facts !== "object" || Reflect.ownKeys(facts).length !== keys.length)
@@ -171,6 +179,21 @@ export class Machine {
   static readonly rules = Object.freeze({
 ${methods.join("\n")}
   });
+  static flow<N extends keyof RuleBook, A extends Record<FlowKey<NoInfer<N>>, () => unknown>>(
+    name: N, facts: Parameters<RuleBook[NoInfer<N>]>[0], actions: A
+  ): ReturnType<A[FlowKey<N>]> {
+    const keys = flowKeys.get(name);
+    if (!keys || !actions) throw new MachineError(MachineFailure.InvalidInput);
+    const next = String(readFacts(ruleTables[name], facts));
+    let selected: (() => unknown) | undefined;
+    for (const key of keys) {
+      const fn = Object.getOwnPropertyDescriptor(actions, key)?.value;
+      if (typeof fn !== "function") throw new MachineError(MachineFailure.InvalidInput);
+      if (key === next) selected = fn;
+    }
+    if (!selected) throw new MachineError(MachineFailure.InvalidInput);
+    return selected() as ReturnType<A[FlowKey<N>]>;
+  }
   static route<C extends keyof CommandRoutes, S extends keyof CommandRoutes[NoInfer<C>] & string>(command: C, state: S): CommandRoutes[C][S] {
     const s = (stateNames as readonly string[]).indexOf(state);
     const e = (eventNames as readonly string[]).indexOf(command);
@@ -208,6 +231,9 @@ for(const [key,{axes,results}] of Object.entries(require("./facts.json"))){
  for(const [field,values] of Object.entries(axes))
    cases=cases.flatMap(row=>values.map(v=>({...row,[field]:v})));
  assert.deepEqual(cases.map(read),results,key);
+ const actions=Object.fromEntries([...new Set(results)].map(x=>[String(x),()=>x]));
+ assert.deepEqual(cases.map(facts=>Machine.flow(key,facts,actions)),results,key);
+ assert.throws(()=>Machine.flow(key,cases[0],{}),/InvalidInput/);
  assert.throws(()=>read({}),/InvalidInput/);
  assert.throws(()=>read({...cases[0],_extra:true}),/InvalidInput/);
 }`

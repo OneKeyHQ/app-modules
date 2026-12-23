@@ -846,6 +846,16 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
  const step=choose({failed:true,step:"file"});
  const selected=Machine.act(step,{file:()=>1,signature:()=>2,stop:()=>3});
  if(selected!==1)throw Error("wrong action");
+ const calls: string[]=[];
+ const facts={failed:true,step:"signature"} as const;
+ const flow=Machine.flow("Retry",facts,{file:()=>calls.push("file"),signature:()=>calls.push("signature"),stop:()=>calls.push("stop")});
+ if(flow!==1||calls.join()!=="signature")throw Error("wrong flow");
+ if(false){
+ // @ts-expect-error every outcome requires a handler
+ Machine.flow("Retry",facts,{signature:()=>1});
+ // @ts-expect-error wrong fact domain
+ Machine.flow("Retry",{failed:1,step:"file"},{file:()=>1,signature:()=>1,stop:()=>1});
+ }
  if(false){
  // @ts-expect-error unknown step
  choose({failed:true,step:"unknown"});
@@ -859,6 +869,14 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
     `require("./facts.js");const {Machine}=require("./DeliveryDecisions.js"); const assert=require("node:assert/strict");
  assert.throws(()=>Machine.rules.Retry({failed:0,step:"file"}),/InvalidInput/);
  assert.throws(()=>Machine.act("missing",{}),/InvalidInput/);
+ const row={failed:true,step:"file"};
+ let calls=0;
+ const action=()=>++calls;
+ const inherited=Object.assign(Object.create({stop:action}),{file:action,signature:action});
+ for (const actions of [inherited,{file:action,signature:action},{file:action,signature:action,get stop(){return action()}}])
+   assert.throws(()=>Machine.flow("Retry",row,actions),/InvalidInput/);
+ assert.equal(calls,0);
+ assert.throws(()=>Machine.flow("toString",row,{}),/InvalidInput/);
  for(const pair of [["Persisted","Saving"],["BaseMissing","Saving"],["SignatureRejected","Reconstruct"],["unknown","Reconstruct"],["BaseMissing","toString"]])
    assert.throws(()=>Machine.route(...pair),/InvalidInput/);`,
   ]);
