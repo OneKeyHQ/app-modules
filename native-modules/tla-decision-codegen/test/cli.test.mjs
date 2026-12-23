@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { parseOutput } from "../lib/export.js";
+import { parseOutput, replayModel } from "../lib/export.js";
 import { verify } from "../lib/verify.js";
 import { fromPolicy, readTable } from "../lib/table.js";
 import { fingerprint, render, symbol } from "../lib/render.js";
@@ -72,6 +72,8 @@ test("domain must be complete, unique and safe to embed", () => {
     "event|B",
     "effect|Go|Go",
     "effect|Stop|None",
+    "outcome|Go|E",
+    "end|Stop",
   ];
   const parse = (...rows) =>
     parseOutput([...domain, ...rows].map((x) => JSON.stringify(x)).join("\n"));
@@ -88,7 +90,8 @@ test("direct export rejects oversized TLC output before rendering", () => {
   const lines = ["start|A", "initial|A", "state|A", "event|E", "row|A|E|A|F0"];
   const parse = () =>
     parseOutput(lines.map((line) => JSON.stringify(line)).join("\n"));
-  for (let i = 0; i < 512; i++) lines.push("effect|F" + i + "|None");
+  for (let i = 0; i < 512; i++)
+    lines.push("effect|F" + i + "|None", "end|F" + i);
   assert.equal(parse().effects.length, 512);
   lines.push("effect|Extra|None");
   assert.throws(parse, /invalid decision domain/);
@@ -170,6 +173,7 @@ test("the build contract rejects malformed and noncanonical data", () => {
     "events",
     "effects",
     "resume",
+    "outcomes",
     "table",
   ]);
   assert.throws(() => readTable("null"), /Invalid decision table/);
@@ -276,6 +280,10 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
   const sources = render(name, "example", data, json);
   assert.deepEqual(render(name, "example", direct.data, direct.json), sources);
   const source = sources[name + ".ts"];
+  const traces = replayModel(resolve("examples/Delivery.tla"), "Delivery", dir);
+  assert.ok(traces.some((line) => line.includes("/StepLimit:Full")));
+  assert.ok(traces.some((line) => line.includes(":CheckFallback:Busy")));
+
   for (const [from, to] of [
     ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
     ["actions.onDownloadFull(step)", "actions.onVerify(step)"],
@@ -288,8 +296,8 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
     assert.ok(source.includes(from));
     writeFileSync(join(dir, name + ".ts"), source.replace(from, to));
     assert.throws(
-      () => verify(dir, name, "example", policy),
-      /TypeScript mismatch/
+      () => verify(dir, name, "example", policy, traces),
+      /TypeScript mismatch|MachineError/
     );
   }
 });
@@ -305,25 +313,25 @@ test("all three compilers reject a missing external handler", (t) => {
   }
   writeFileSync(
     join(dir, "Missing.ts"),
-    'import type { Actions } from "./DeliveryDecisions"; const incomplete: Actions = { async onCheckDownload(){return null}, async onCheckFallback(){return null}, async onDownloadFull(){return null}, async onPersistFallback(){return null} };'
+    'import { type Actions, Event } from "./DeliveryDecisions"; const incomplete: Actions = { async onCheckDownload(){return Event.BundleFound}, async onCheckFallback(){return Event.Persisted}, async onDownloadFull(){return Event.DownloadFinished}, async onPersistFallback(){return Event.Persisted} };'
   );
   writeFileSync(
     join(dir, "Missing.swift"),
     `struct Missing: DeliveryDecisions.Actions {
-      func onCheckFallback(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
-      func onCheckDownload(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
-      func onDownloadFull(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
-      func onPersistFallback(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
+      func onCheckFallback(_ step: Int) async throws -> DeliveryDecisions.CheckFallbackResult { fatalError() }
+      func onCheckDownload(_ step: Int) async throws -> DeliveryDecisions.CheckDownloadResult { fatalError() }
+      func onDownloadFull(_ step: Int) async throws -> DeliveryDecisions.DownloadFullResult { fatalError() }
+      func onPersistFallback(_ step: Int) async throws -> DeliveryDecisions.PersistFallbackResult { fatalError() }
     }`
   );
   writeFileSync(
     join(dir, "Missing.kt"),
     `import generated.decisions.DeliveryDecisions
     class Missing : DeliveryDecisions.Actions {
-      override suspend fun onCheckFallback(step: Int): DeliveryDecisions.Event? = null
-      override suspend fun onCheckDownload(step: Int): DeliveryDecisions.Event? = null
-      override suspend fun onDownloadFull(step: Int): DeliveryDecisions.Event? = null
-      override suspend fun onPersistFallback(step: Int): DeliveryDecisions.Event? = null
+      override suspend fun onCheckFallback(step: Int): DeliveryDecisions.CheckFallbackResult = error("unused")
+      override suspend fun onCheckDownload(step: Int): DeliveryDecisions.CheckDownloadResult = error("unused")
+      override suspend fun onDownloadFull(step: Int): DeliveryDecisions.DownloadFullResult = error("unused")
+      override suspend fun onPersistFallback(step: Int): DeliveryDecisions.PersistFallbackResult = error("unused")
     }`
   );
   assert.throws(() => compileTypeScript(dir, "Missing.ts"), /onVerify/);
@@ -392,6 +400,7 @@ InitialStates == {Start}
 States == {Start}
 Events == {"Keep"}
 Effects == {"None"}
+Outcomes(a) == {""}
 Decide(s,e) == <<s,"None">>
 ValidDecision(s,e,r) == r = <<s,"None">>
 Resume(a) == "None"
@@ -441,8 +450,8 @@ test("invalid policy never replaces previous output", (t) => {
   writeFileSync(
     policy,
     original.replace(
-      'THEN <<"Stopped", "None">>',
-      'THEN <<"Full", "DownloadFull">>'
+      'SignatureRejected |-> <<"Stopped", "None">>',
+      'SignatureRejected |-> <<"Full", "DownloadFull">>'
     )
   );
   assert.throws(
@@ -451,7 +460,10 @@ test("invalid policy never replaces previous output", (t) => {
   );
   assert.equal(readFileSync(output, "utf8"), "previous");
   writeFileSync(policy, original.replace('-> "CheckDownload"', '-> "Invalid"'));
-  assert.throws(() => invoke("generate", dir, policy), /Invalid resume action/);
+  assert.throws(
+    () => invoke("generate", dir, policy),
+    /Invalid recovery target/
+  );
   assert.equal(readFileSync(output, "utf8"), "previous");
   assert.throws(
     () => invoke("generate", dir, policy, "--kotlin-package", "invalid.class"),
@@ -462,10 +474,13 @@ test("invalid policy never replaces previous output", (t) => {
 test("rejects a table over the size limit before writing any files", (t) => {
   const dir = scratch(t);
   const file = join(dir, "Delivery.tla");
-  const events = Array.from({ length: 103 }, (_, i) => '"E' + i + '"');
+  const events = Array.from(
+    { length: 103 },
+    (_, i) => "E" + i + ' |-> <<"Stopped","None">>'
+  );
   const policy = readFileSync("examples/Delivery.tla", "utf8").replace(
-    /^Events == \{[^}]*\}/m,
-    "Events == {" + events.join(",") + "}"
+    "BaseMissing |->",
+    events.join(",") + ", BaseMissing |->"
   );
   writeFileSync(file, policy);
   assert.throws(
@@ -484,15 +499,16 @@ test("escaped enum members round-trip the original TLC checkpoint names on all t
 Start == "Type"
 InitialStates == {Start}
 States == {Start, "init", "Protocol", "Any"}
-Events == {"Self", "default"}
+Events == {"Self", "default", "RawValue", "AllCases"}
 Effects == {"Act", "None"}
+Outcomes(a) == IF a = "Act" THEN {"RawValue"} ELSE {""}
 Resume(a) == a
 Decide(s,e) == <<"init", "Act">>
 ValidDecision(s,e,r) == r = <<"init", "Act">>
 ====================================================`
   );
   invoke("generate", dir, input);
-  assert.match(invoke("verify", dir, input), /8 decisions/);
+  assert.match(invoke("verify", dir, input), /16 decisions/);
 });
 
 test("a blocked restart route is enforced through Machine on all targets", (t) => {
@@ -506,6 +522,7 @@ InitialStates == {Start}
 States == {"Idle"}
 Events == {"Run"}
 Effects == {"Once"}
+Outcomes(a) == {""}
 Decide(s,e) == <<s,"Once">>
 ValidDecision(s,e,r) == r = <<s,"Once">>
 Resume(a) == "None"
@@ -530,4 +547,136 @@ test("TLC rejects unsafe entry declarations before generation", (t) => {
     );
   }
   assert.deepEqual(readdirSync(dir), ["Delivery.tla"]);
+});
+
+test("graph infers outcomes by producer, never by destination alone", (t) => {
+  const dir = scratch(t);
+  invoke("export", dir);
+  const file = join(dir, "DeliveryDecisions.json");
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(data.outcomes, {
+    CheckDownload: ["BundleFound", "BundleMissing"],
+    CheckFallback: ["Persisted", "WriteFailed"],
+    DownloadFull: ["DownloadFinished"],
+    None: [],
+    PersistFallback: ["Persisted", "WriteFailed"],
+    Verify: [],
+  });
+  for (const replacement of [
+    { None: ["Built"] },
+    { DownloadFull: ["Missing"] },
+    { DownloadFull: ["Built", "Built"] },
+    { CheckDownload: [] },
+    { Verify: null },
+    { None: undefined },
+  ]) {
+    assert.throws(
+      () =>
+        readTable(
+          JSON.stringify(
+            { ...data, outcomes: { ...data.outcomes, ...replacement } },
+            null,
+            2
+          ) + "\n"
+        ),
+      /outcome|unique|Recovery check/i
+    );
+  }
+  const id = fingerprint("DeliveryDecisions", readFileSync(file, "utf8"));
+  data.outcomes.DownloadFull = ["BundleFound"];
+  writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
+  assert.notEqual(
+    fingerprint("DeliveryDecisions", readFileSync(file, "utf8")),
+    id
+  );
+  invoke("build", dir, file);
+  assert.throws(() => invoke("verify", dir), /JSON decisions differ from TLC/);
+});
+
+test("graph rejects unknown producers, conflicting edges and missing results", (t) => {
+  const dir = scratch(t);
+  const path = join(dir, "Delivery.tla"),
+    original = readFileSync("examples/Delivery.tla", "utf8");
+  for (const [from, to, error] of [
+    ['{"DownloadFull"}', '{"DownloadFul"}', /missing result declaration/],
+    ['from |-> {"DownloadFull"}', "from |-> {}", /missing result declaration/],
+    ['NoResult == {"Verify"}', "NoResult == {}", /missing result declaration/],
+    [
+      'NoResult == {"Verify"}',
+      'NoResult == {"Verify","DownloadFull"}',
+      /ambiguous/,
+    ],
+    [
+      '"Full", from |-> {"DownloadFull"}',
+      '"Saving", from |-> {"DownloadFull"}',
+      /Wrong producer state/,
+    ],
+    ["BundleFound |->", "DownloadFinished |->", /Conflicting transitions/],
+    [
+      'PersistFallback |-> "CheckFallback"',
+      'PersistFallback |-> "Verify"',
+      /Invalid recovery target/,
+    ],
+  ]) {
+    const changed = original.replace(from, to);
+    assert.notEqual(changed, original);
+    writeFileSync(path, changed);
+    assert.throws(() => invoke("export", dir, path), error);
+  }
+});
+
+test("all compilers reject events outside the declared result type", (t) => {
+  const dir = scratch(t);
+  const base = "DeliveryDecisions";
+  for (const ext of ["ts", "swift", "kt"])
+    cpSync(
+      "examples/generated/" + base + "." + ext,
+      join(dir, base + "." + ext)
+    );
+  writeFileSync(
+    join(dir, "Wrong.ts"),
+    'import {Actions,Event} from "./DeliveryDecisions"; const wrong: Actions["onDownloadFull"] = async () => Event.BundleFound;'
+  );
+  writeFileSync(
+    join(dir, "Wrong.swift"),
+    "let wrong: DeliveryDecisions.DownloadFullResult = .BundleFound"
+  );
+  writeFileSync(
+    join(dir, "Wrong.kt"),
+    "import generated.decisions.DeliveryDecisions\nval wrong = DeliveryDecisions.DownloadFullResult.BundleFound"
+  );
+  assert.throws(() => compileTypeScript(dir, "Wrong.ts"), /BundleFound/);
+  assert.throws(
+    () => run(dir, "swiftc", ["-typecheck", base + ".swift", "Wrong.swift"]),
+    /BundleFound/
+  );
+  assert.throws(
+    () => run(dir, "kotlinc", [base + ".kt", "Wrong.kt", "-d", "reject.jar"]),
+    /BundleFound/
+  );
+});
+
+test("the README policy needs only one file for TLC and three-target replay", (t) => {
+  const dir = scratch(t);
+  const path = join(dir, "Fetch.tla");
+  const example = readFileSync("README.md", "utf8")
+    .split("```tla\n")[1]
+    .split("```")[0];
+  writeFileSync(path, example);
+  const run = (mode) =>
+    invoke(mode, dir, path, "--kotlin-package", "org.example.test");
+  run("generate");
+  const report = run("verify");
+  assert.match(
+    report,
+    /4 in-memory, 22 durable \(0 StepLimit, 6 RecoveryRequired\)/
+  );
+  assert.match(report, /12 decisions/);
+  assert.deepEqual(readdirSync(dir).sort(), [
+    "Fetch.tla",
+    "FetchDecisions.json",
+    "FetchDecisions.kt",
+    "FetchDecisions.swift",
+    "FetchDecisions.ts",
+  ]);
 });

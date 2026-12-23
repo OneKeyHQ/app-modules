@@ -20,6 +20,7 @@ function setup(t) {
     "DeliveryRuntime.tla",
     "DeliveryRuntime.cfg",
     "Runtime.tla",
+    "DecisionGraph.tla",
     "main.swift",
     "Replay.kt",
     "replay.cjs",

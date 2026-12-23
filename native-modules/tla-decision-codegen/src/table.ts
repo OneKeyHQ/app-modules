@@ -13,13 +13,23 @@ export function fromPolicy({
   events,
   effects,
   resume,
+  outcomes,
   rows,
 }: Policy) {
   const table: Table["table"] = Object.create(null);
   for (const s of states) table[s] = Object.create(null);
   for (const [s, e, nextState, effect] of rows)
     table[s][e] = { nextState, effect };
-  const data = { start, initialStates, states, events, effects, resume, table };
+  const data = {
+    start,
+    initialStates,
+    states,
+    events,
+    effects,
+    resume,
+    outcomes,
+    table,
+  };
   return { data, json: JSON.stringify(data, null, 2) + "\n" };
 }
 
@@ -46,6 +56,34 @@ function domain(items: unknown): asserts items is string[] {
   );
 }
 
+export function validateOutcomes(
+  outcomes: Policy["outcomes"],
+  effects: string[],
+  events: string[],
+  resume: Policy["resume"]
+) {
+  assert(
+    outcomes && Object.keys(outcomes).join(":") === effects.join(":"),
+    "Invalid outcomes"
+  );
+  for (const action of effects) {
+    const allowed = outcomes[action];
+    assert(Array.isArray(allowed), "Invalid outcomes");
+    if (allowed.length) {
+      domain(allowed);
+      assert(
+        action !== "None" && allowed.every((e) => events.includes(e)),
+        "Invalid outcome event"
+      );
+    }
+  }
+  for (const action of effects) {
+    const target = resume[action];
+    if (target !== "None" && target !== action)
+      assert(outcomes[target].length, "Recovery check requires an event");
+  }
+}
+
 // Reconstruct the input/output vectors independently of the source templates.
 export function readTable(text: string, oracle?: Policy): Table {
   const data = JSON.parse(text);
@@ -53,7 +91,16 @@ export function readTable(text: string, oracle?: Policy): Table {
     data && typeof data === "object" && !Array.isArray(data),
     "Invalid decision table"
   );
-  const { states, events, effects, resume, start, initialStates, table } = data;
+  const {
+    states,
+    events,
+    effects,
+    resume,
+    outcomes,
+    start,
+    initialStates,
+    table,
+  } = data;
   domain(states);
   domain(initialStates);
   assert(
@@ -76,6 +123,7 @@ export function readTable(text: string, oracle?: Policy): Table {
     states.length * events.length <= domainLimit && states.includes(start),
     "Invalid start or domain size"
   );
+  validateOutcomes(outcomes, effects, events, resume);
   const rows: Row[] = [];
   for (const s of states)
     for (const e of events) {
@@ -93,6 +141,7 @@ export function readTable(text: string, oracle?: Policy): Table {
     events,
     effects,
     resume,
+    outcomes,
     rows,
   };
   if (oracle)

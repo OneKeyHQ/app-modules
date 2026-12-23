@@ -41,5 +41,3 @@ jobs:
           yarn workspace @onekeyfe/tla-decision-codegen lint
           yarn workspace @onekeyfe/tla-decision-codegen typecheck
           yarn workspace @onekeyfe/tla-decision-codegen test
-      - name: Model the runtime with TLC and replay traces on all three targets
-        run: yarn workspace @onekeyfe/tla-decision-codegen verify:runtime

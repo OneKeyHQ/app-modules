@@ -8,7 +8,7 @@ const header =
 // Policy labels start with a letter, so escaping with '_' cannot collide.
 export function symbol(label: string) {
   return /^[a-z]/.test(label) ||
-    ["Self", "Any", "Type", "Protocol"].includes(label)
+    ["Self", "Any", "Type", "Protocol", "RawValue", "AllCases"].includes(label)
     ? "_" + label
     : label;
 }
@@ -31,6 +31,7 @@ export function render(
     events,
     effects: declared,
     resume,
+    outcomes,
     table,
   }: Table,
   canonical: string
@@ -62,9 +63,32 @@ export function render(
   const actions = effects.filter((a) => a !== "None");
   const handlers = (print: (label: string) => string) =>
     actions.map(print).join("\n");
-  const dispatch = (print: (member: string, call: string) => string) =>
+  const results = (a: string) => outcomes[a] ?? [];
+  const resultEnums = (print: (action: string, members: string[]) => string) =>
+    actions
+      .filter((a) => results(a).length)
+      .map((a) => print(a, results(a)))
+      .join("\n");
+  const cases = (print: (a: string, values: string[]) => string) =>
     effects
-      .map((a) => print(symbol(a), a === "None" ? "" : `actions.on${a}(step)`))
+      .map((a) =>
+        print(
+          symbol(a),
+          results(a).map((e) => "Event." + symbol(e))
+        )
+      )
+      .join("\n");
+  const dispatch = (
+    print: (member: string, call: string, returnsEvent: boolean) => string
+  ) =>
+    effects
+      .map((a) =>
+        print(
+          symbol(a),
+          a === "None" ? "" : `actions.on${a}(step)`,
+          results(a).length > 0
+        )
+      )
       .join("\n");
 
   function entries(language: "ts" | "swift" | "kt") {
@@ -110,7 +134,14 @@ export function render(
 ${enums((k, m) => `${k === "Effect" ? "" : "export "}enum ${k} { ${m} }`)}
 
 export interface Actions {
-${handlers((a) => `  on${a}(step: number): Promise<Event | null>;`)}
+${handlers(
+  (a) =>
+    `  on${a}(step: number): Promise<${
+      results(a)
+        .map((e) => "Event." + symbol(e))
+        .join(" | ") || "null"
+    }>;`
+)}
 }
 
 // Indexed in declaration order, independently of source identifier escaping.
@@ -128,6 +159,17 @@ ${runtime("ts")}
 const restart: Record<Effect, Effect> = {
 ${restart((a, b) => `  [Effect.${a}]: Effect.${b}`)}
 };
+
+function accepts(effect: Effect, value: Event | null): boolean {
+  switch (effect) {
+${cases(
+  (a, values) =>
+    `    case Effect.${a}: return ${
+      values.map((v) => "value === " + v).join(" || ") || "value === null"
+    };`
+)}
+  }
+}
 
 const ${name} = {
   start: State.${symbol(start)},
@@ -154,8 +196,28 @@ ${enums(
   (label) => (symbol(label) === label ? label : `${symbol(label)} = "${label}"`)
 )}
 
+${resultEnums(
+  (a, values) => `    public enum ${a}Result: String, Sendable {
+        case ${values
+          .map((e) => (symbol(e) === e ? e : symbol(e) + ' = "' + e + '"'))
+          .join(", ")}
+        fileprivate var event: Event {
+            switch self {
+${values
+  .map((e) => `            case .${symbol(e)}: return .${symbol(e)}`)
+  .join("\n")}
+            }
+        }
+    }`
+)}
+
     public protocol Actions: Sendable {
-${handlers((a) => `        func on${a}(_ step: Int) async throws -> Event?`)}
+${handlers(
+  (a) =>
+    `        func on${a}(_ step: Int) async throws${
+      results(a).length ? " -> " + a + "Result" : ""
+    }`
+)}
     }
 
     private struct Decision: Sendable {
@@ -184,11 +246,27 @@ ${entries("swift")}
         table[state]?[event]
     }
 
+    private static func accepts(_ effect: Effect, _ value: Event?) -> Bool {
+        switch effect {
+${cases(
+  (a, values) =>
+    `        case .${a}: return ${
+      values.map((v) => "value == " + v).join(" || ") || "value == nil"
+    }`
+)}
+        }
+    }
+
     private static func execute(_ effect: Effect, using actions: any Actions, step: Int) async throws -> Event? {
         switch effect {
 ${dispatch(
-  (e, call) =>
-    `        case .${e}: return ${call ? "try await " + call : "nil"}`
+  (e, call, returnsEvent) =>
+    `        case .${e}: ` +
+    (!call
+      ? "return nil"
+      : returnsEvent
+      ? `return try await ${call}.event`
+      : `try await ${call}; return nil`)
 )}
         }
     }
@@ -203,8 +281,20 @@ ${enums(
   (k, m) => `    ${k === "Effect" ? "private " : ""}enum class ${k} { ${m} }`
 )}
 
+${resultEnums(
+  (a, values) =>
+    `    enum class ${a}Result(val event: Event) { ${values
+      .map((e) => symbol(e) + "(Event." + symbol(e) + ")")
+      .join(", ")} }`
+)}
+
     interface Actions {
-${handlers((a) => `        suspend fun on${a}(step: Int): Event?`)}
+${handlers(
+  (a) =>
+    `        suspend fun on${a}(step: Int)${
+      results(a).length ? ": " + a + "Result" : ""
+    }`
+)}
     }
 
     private val initialStates = setOf(${seeds})
@@ -223,8 +313,22 @@ ${entries("kt")}
 
     private fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
 
+    private fun accepts(effect: Effect, value: Event?): Boolean = when (effect) {
+${cases(
+  (a, values) =>
+    `        Effect.${a} -> ${
+      values.map((v) => "value == " + v).join(" || ") || "value == null"
+    }`
+)}
+    }
+
     private suspend fun execute(effect: Effect, actions: Actions, step: Int): Event? = when (effect) {
-${dispatch((e, call) => `        Effect.${e} -> ${call || "null"}`)}
+${dispatch(
+  (e, call, returnsEvent) =>
+    `        Effect.${e} -> ${
+      !call ? "null" : returnsEvent ? call + ".event" : `{ ${call}; null }`
+    }`
+)}
     }
 }
 `;

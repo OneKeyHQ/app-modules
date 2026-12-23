@@ -45,7 +45,7 @@ actor Probe: P.Storage, P.Actions {
         return true
     }
 
-    func action(_ name: String, _ step: Int, _ event: P.Event?) async throws -> P.Event? {
+    func action(_ name: String, _ step: Int) async throws {
         let state = await machine!.state
         precondition(saved?.pending == true && saved?.step == step && saved?.state == state.rawValue)
         do {
@@ -53,28 +53,31 @@ actor Probe: P.Storage, P.Actions {
             preconditionFailure()
         } catch P.Machine.Failure.busy {}
         try await record("A\(step):\(name):Busy")
-        return event
     }
 
-    func onPersistFallback(_ step: Int) async throws -> P.Event? {
+    func onPersistFallback(_ step: Int) async throws -> P.PersistFallbackResult {
         precondition(!persisted)
         persisted = true
-        return try await action("PersistFallback", step, .Persisted)
+        try await action("PersistFallback", step)
+        return .Persisted
     }
-    func onCheckFallback(_ step: Int) async throws -> P.Event? {
-        try await action("CheckFallback", step, persisted ? .Persisted : .WriteFailed)
+    func onCheckFallback(_ step: Int) async throws -> P.CheckFallbackResult {
+        try await action("CheckFallback", step)
+        return persisted ? .Persisted : .WriteFailed
     }
-    func onDownloadFull(_ step: Int) async throws -> P.Event? {
+    func onDownloadFull(_ step: Int) async throws -> P.DownloadFullResult {
         precondition(persisted && !downloaded)
         downloaded = true
-        return try await action("DownloadFull", step, .DownloadFinished)
+        try await action("DownloadFull", step)
+        return .DownloadFinished
     }
-    func onCheckDownload(_ step: Int) async throws -> P.Event? {
-        try await action("CheckDownload", step, downloaded ? .BundleFound : .BundleMissing)
+    func onCheckDownload(_ step: Int) async throws -> P.CheckDownloadResult {
+        try await action("CheckDownload", step)
+        return downloaded ? .BundleFound : .BundleMissing
     }
-    func onVerify(_ step: Int) async throws -> P.Event? {
+    func onVerify(_ step: Int) async throws {
         precondition(downloaded || input == .Built)
-        return try await action("Verify", step, nil)
+        try await action("Verify", step)
     }
 
     func replay() async throws -> String {

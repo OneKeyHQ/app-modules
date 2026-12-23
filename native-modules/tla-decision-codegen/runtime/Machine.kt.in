@@ -100,6 +100,7 @@ class Machine(
                 val next = execute(effect, actions, step)
                 checkActive()
                 if (effect != row.effect && next == null) throw MachineError(Failure.RecoveryRequired)
+                if (!accepts(effect, next)) throw MachineError(Failure.InvalidInput)
                 if (storage != null) {
                     val commit = Checkpoint(policyId, step, row.nextState.label, next?.label ?: noEvent, false)
                     if (!storage.compareAndSet(saved, commit)) throw MachineError(Failure.Conflict)

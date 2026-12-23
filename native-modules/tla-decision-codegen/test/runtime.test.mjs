@@ -81,7 +81,8 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
   let downloads = 0;
   const actions = {
     async onVerify() {
-      throw failure;
+      if (!downloads) throw failure;
+      return null;
     },
     async onPersistFallback() {
       await blocked;
@@ -89,7 +90,10 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
     },
     async onDownloadFull() {
       downloads++;
-      return null;
+      return Event.DownloadFinished;
+    },
+    async onCheckDownload() {
+      return Event.BundleFound;
     },
   };
   const machine = new Machine(actions);
@@ -103,8 +107,8 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
   assert.equal(downloads, 0);
   await assert.rejects(machine.send(Event.Built), (err) => err === failure);
   await assert.rejects(machine.send(-1), failed(Machine.Failure.InvalidInput));
-  assert.equal(await machine.send(Event.BaseMissing), State.Full);
-  assert.equal(await machine.send(Event.BaseMissing), State.Full);
+  assert.equal(await machine.send(Event.BaseMissing), State.Verifying);
+  assert.equal(await machine.send(Event.BaseMissing), State.Verifying);
   assert.equal(downloads, 1);
 
   const limited = new Machine(actions, { maxSteps: 1 });
@@ -114,19 +118,34 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
   );
   assert.equal(limited.state, State.Saving);
   assert.equal(downloads, 1);
-  assert.equal(await limited.send(Event.Persisted), State.Full);
+  await assert.rejects(
+    limited.send(Event.Persisted),
+    failed(Machine.Failure.StepLimit)
+  );
+  assert.equal(limited.state, State.Full);
   assert.equal(downloads, 2);
 });
 
 // Inject cancellation immediately after publishing the terminal state, before
 // send returns. No sleeps or scheduling hooks in the shipped runtime.
-function cancelAfterCommit(dir, ext, trigger) {
+function instrumentNative(dir, ext, trigger) {
   const source = readFileSync(policy + ext, "utf8");
   const anchor =
     ext === ".kt" ? /state = row\.nextState\n +}/ : /state = row\.nextState/;
   assert.match(source, anchor);
   const file = join(dir, "DeliveryDecisions" + ext);
-  writeFileSync(file, source.replace(anchor, "$&\n" + trigger));
+  // Simulate a bad native conversion after the typed result has been returned.
+  // Only the first recovery probe returns WriteFailed.
+  const [correct, wrong] =
+    ext === ".kt"
+      ? ["WriteFailed(Event.WriteFailed)", "WriteFailed(Event.BundleFound)"]
+      : [
+          "case .WriteFailed: return .WriteFailed",
+          "case .WriteFailed: return .BundleFound",
+        ];
+  const converted = source.replace(correct, wrong);
+  assert.notEqual(converted, source);
+  writeFileSync(file, converted.replace(anchor, "$&\n" + trigger));
   return file;
 }
 
@@ -134,7 +153,7 @@ test("Swift actor handles re-entry, cancellation, action failure and step limit"
   const dir = scratch(t);
   runSwift(
     dir,
-    cancelAfterCommit(
+    instrumentNative(
       dir,
       ".swift",
       "if state == .Stopped { withUnsafeCurrentTask { $0?.cancel() } }"
@@ -148,7 +167,7 @@ test("Kotlin machine handles re-entry, cancellation, action failure and step lim
   const dir = scratch(t);
   runKotlin(
     dir,
-    cancelAfterCommit(dir, ".kt", "if (state == State.Stopped) cancel()"),
+    instrumentNative(dir, ".kt", "if (state == State.Stopped) cancel()"),
     resolve("test/runtime/Runtime.kt"),
     records
   );
@@ -176,7 +195,7 @@ test("process death before and after commit preserves receipts and follow-up eve
     const result = child(phase);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(read("download"), 2);
-    assert.equal(read("journal").state, "Full");
+    assert.equal(read("journal").state, "Verifying");
   }
 });
 
@@ -197,9 +216,13 @@ test("durable boundaries preserve committed progress, step identity and invalid 
     },
     async onDownloadFull(step) {
       steps.push(step);
-      return null;
+      return Event.DownloadFinished;
     },
     async onCheckDownload(step) {
+      steps.push(step);
+      return Event.BundleFound;
+    },
+    async onVerify(step) {
       steps.push(step);
       return null;
     },
@@ -261,7 +284,8 @@ test("durable boundaries preserve committed progress, step identity and invalid 
     event: "DownloadFinished",
     pending: true,
   };
-  assert.equal(await make().resume(), State.Full);
+  await assert.rejects(make().resume(), { reason: StepLimit });
+  assert.equal(saved.event, "BundleFound");
   assert.deepEqual(steps, [2147483647]);
 
   saved = null;
@@ -276,10 +300,10 @@ test("durable boundaries preserve committed progress, step identity and invalid 
   saved = null;
   steps.length = 0;
   rejectCommit = false;
-  assert.equal(await make().send(Event.BaseMissing), State.Full);
+  assert.equal(await make().send(Event.BaseMissing), State.Verifying);
   const second = make();
-  assert.equal(await second.send(Event.BundleMissing), State.Full);
-  assert.deepEqual(steps, [1, 2, 3]);
+  assert.equal(await second.send(Event.BaseMissing), State.Verifying);
+  assert.deepEqual(steps, [1, 2, 3, 4]);
   saved = null;
   await assert.rejects(second.resume(), { reason: InvalidCheckpoint });
 });
@@ -362,10 +386,13 @@ test("cancellation during durable writes preserves the actual commit boundary", 
       },
       async onDownloadFull(step) {
         steps.push(step);
-        return null;
+        return Event.DownloadFinished;
+      },
+      async onCheckDownload() {
+        return Event.BundleFound;
       },
       async onVerify() {
-        assert.fail();
+        return null;
       },
     },
     {
@@ -392,7 +419,7 @@ test("cancellation during durable writes preserves the actual commit boundary", 
   assert.equal(machine.state, State.Saving);
   assert.deepEqual(steps, [1]);
   cancel = false;
-  assert.equal(await machine.resume(), State.Full);
+  assert.equal(await machine.resume(), State.Verifying);
   assert.deepEqual(steps, [1, 2]);
 });
 
@@ -534,4 +561,65 @@ test("construction validates options before I/O and initialState cannot replace 
   await assert.rejects(fresh().resume(), {
     reason: Machine.Failure.InvalidCheckpoint,
   });
+});
+
+test("rejects cross-action events, early termination and untyped values before commit", async () => {
+  for (const value of [
+    Event.BundleFound,
+    null,
+    undefined,
+    "Persisted",
+    NaN,
+    false,
+  ]) {
+    let saved = null;
+    const machine = new Machine(
+      {
+        async onPersistFallback() {
+          return value;
+        },
+        async onCheckFallback() {
+          return value;
+        },
+      },
+      {
+        storage: {
+          async load() {
+            return saved;
+          },
+          async compareAndSet(previous, next) {
+            assert.equal(previous, saved);
+            assert.equal(next.pending, true);
+            saved = next;
+            return true;
+          },
+        },
+      }
+    );
+    await assert.rejects(machine.send(Event.BaseMissing), {
+      reason: Machine.Failure.InvalidInput,
+    });
+    assert.equal(machine.state, State.Reconstruct);
+    const original = saved;
+    assert.equal(original.event, "BaseMissing");
+    await assert.rejects(machine.resume(), {
+      reason:
+        value === null
+          ? Machine.Failure.RecoveryRequired
+          : Machine.Failure.InvalidInput,
+    });
+    assert.equal(saved, original);
+    assert.equal(machine.state, State.Reconstruct);
+  }
+  for (const result of [Event.BundleFound, undefined]) {
+    const machine = new Machine({
+      async onVerify() {
+        return result;
+      },
+    });
+    await assert.rejects(machine.send(Event.Built), {
+      reason: Machine.Failure.InvalidInput,
+    });
+    assert.equal(machine.state, State.Reconstruct);
+  }
 });

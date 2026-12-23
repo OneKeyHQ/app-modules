@@ -119,6 +119,7 @@ public actor Machine {
             let next = try await __POLICY__.execute(effect, using: actions, step: step)
             try check()
             if effect != row.effect && next == nil { throw Failure.recoveryRequired }
+            guard __POLICY__.accepts(effect, next) else { throw Failure.invalidInput }
             if let storage {
                 let commit = Checkpoint(policy: policyId, step: step, state: row.nextState.rawValue,
                                         event: next?.rawValue ?? noEvent, pending: false)

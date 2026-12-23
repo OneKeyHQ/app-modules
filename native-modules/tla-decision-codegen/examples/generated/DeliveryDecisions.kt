@@ -6,12 +6,17 @@ object DeliveryDecisions {
     enum class Event { BaseMissing, Built, BundleFound, BundleMissing, DownloadFinished, Persisted, SignatureRejected, WriteFailed }
     private enum class Effect { CheckDownload, CheckFallback, DownloadFull, None, PersistFallback, Verify }
 
+    enum class CheckDownloadResult(val event: Event) { BundleFound(Event.BundleFound), BundleMissing(Event.BundleMissing) }
+    enum class CheckFallbackResult(val event: Event) { Persisted(Event.Persisted), WriteFailed(Event.WriteFailed) }
+    enum class DownloadFullResult(val event: Event) { DownloadFinished(Event.DownloadFinished) }
+    enum class PersistFallbackResult(val event: Event) { Persisted(Event.Persisted), WriteFailed(Event.WriteFailed) }
+
     interface Actions {
-        suspend fun onCheckDownload(step: Int): Event?
-        suspend fun onCheckFallback(step: Int): Event?
-        suspend fun onDownloadFull(step: Int): Event?
-        suspend fun onPersistFallback(step: Int): Event?
-        suspend fun onVerify(step: Int): Event?
+        suspend fun onCheckDownload(step: Int): CheckDownloadResult
+        suspend fun onCheckFallback(step: Int): CheckFallbackResult
+        suspend fun onDownloadFull(step: Int): DownloadFullResult
+        suspend fun onPersistFallback(step: Int): PersistFallbackResult
+        suspend fun onVerify(step: Int)
     }
 
     private val initialStates = setOf(State.Reconstruct, State.Verifying)
@@ -26,7 +31,7 @@ object DeliveryDecisions {
 
     private data class Decision(val nextState: State, val effect: Effect)
 
-    private const val policyId = "de99592e0e3ac2d9dcd4ba483df80b1c4af78557c64767f45ef58c92f09b4018"
+    private const val policyId = "40152e37ebab2faf8dc41391e613f2b4416097af3030c4e39ab02f4336cad2ac"
     private const val noEvent = ""
 
     // Policy names start with a letter, so only the generator can add a leading underscore.
@@ -128,6 +133,7 @@ object DeliveryDecisions {
                     val next = execute(effect, actions, step)
                     checkActive()
                     if (effect != row.effect && next == null) throw MachineError(Failure.RecoveryRequired)
+                    if (!accepts(effect, next)) throw MachineError(Failure.InvalidInput)
                     if (storage != null) {
                         val commit = Checkpoint(policyId, step, row.nextState.label, next?.label ?: noEvent, false)
                         if (!storage.compareAndSet(saved, commit)) throw MachineError(Failure.Conflict)
@@ -204,12 +210,21 @@ object DeliveryDecisions {
 
     private fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
 
+    private fun accepts(effect: Effect, value: Event?): Boolean = when (effect) {
+        Effect.CheckDownload -> value == Event.BundleFound || value == Event.BundleMissing
+        Effect.CheckFallback -> value == Event.Persisted || value == Event.WriteFailed
+        Effect.DownloadFull -> value == Event.DownloadFinished
+        Effect.None -> value == null
+        Effect.PersistFallback -> value == Event.Persisted || value == Event.WriteFailed
+        Effect.Verify -> value == null
+    }
+
     private suspend fun execute(effect: Effect, actions: Actions, step: Int): Event? = when (effect) {
-        Effect.CheckDownload -> actions.onCheckDownload(step)
-        Effect.CheckFallback -> actions.onCheckFallback(step)
-        Effect.DownloadFull -> actions.onDownloadFull(step)
+        Effect.CheckDownload -> actions.onCheckDownload(step).event
+        Effect.CheckFallback -> actions.onCheckFallback(step).event
+        Effect.DownloadFull -> actions.onDownloadFull(step).event
         Effect.None -> null
-        Effect.PersistFallback -> actions.onPersistFallback(step)
-        Effect.Verify -> actions.onVerify(step)
+        Effect.PersistFallback -> actions.onPersistFallback(step).event
+        Effect.Verify -> { actions.onVerify(step); null }
     }
 }

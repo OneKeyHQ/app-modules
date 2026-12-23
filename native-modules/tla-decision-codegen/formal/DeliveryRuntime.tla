@@ -4,12 +4,12 @@ VARIABLE m
 
 \* The fixture has durable, transaction-scoped write receipts. Absence is
 \* conclusive here. The verifier is a safe read, never an activation.
-Outcome(a, writes) ==
+Outcome(a, writes) == {
   CASE a = "PersistFallback" -> "Persisted"
     [] a = "CheckFallback" -> IF writes["PersistFallback"] = 1 THEN "Persisted" ELSE "WriteFailed"
     [] a = "DownloadFull" -> "DownloadFinished"
     [] a = "CheckDownload" -> IF writes["DownloadFull"] = 1 THEN "BundleFound" ELSE "BundleMissing"
-    [] a = "Verify" -> ""
+    [] a = "Verify" -> "" }
 
 R == INSTANCE Runtime WITH Entries <- InitialStates, Inputs <- Events,
      Writes <- {"PersistFallback", "DownloadFull"}, Result <- Outcome,

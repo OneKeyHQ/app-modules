@@ -118,7 +118,7 @@ export class Machine {
         const next = await __POLICY__.execute(effect, this.#actions, step);
         this.#check();
         if (effect !== row.effect && next === null) throw new MachineError(MachineFailure.RecoveryRequired);
-        if (next !== null && !__POLICY__.decide(row.nextState, next)) throw new MachineError(MachineFailure.InvalidInput);
+        if (!accepts(effect, next)) throw new MachineError(MachineFailure.InvalidInput);
         if (storage) {
           const commit = { policy: policyId, step, state: stateNames[row.nextState], event: next === null ? noEvent : eventNames[next], pending: false };
           if (!(await storage.compareAndSet(saved, commit))) throw new MachineError(MachineFailure.Conflict);

@@ -24,9 +24,51 @@ curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4
 
 ## Author and build
 
-Start with the example as formal/Delivery.tla. Keep Decide deterministic and
-write ValidDecision independently. Use up to 512 state/event pairs. See
-[the contract](docs/SPEC.md) for identifiers, domains and failure modes.
+The consumer writes one file. Here is a complete `Fetch.tla` policy.
+
+```tla
+------------------------------ MODULE Fetch -----------------------------
+Start == "Idle"
+InitialStates == {Start}
+Rules == {
+  [at |-> Start, from |-> {}, on |-> [Begin |-> <<"Waiting","Read">>]],
+  [at |-> "Waiting", from |-> {"Read"}, on |-> [
+    Found |-> <<"Ready","None">>, Missing |-> <<"Failed","None">>]]
+}
+Recovery == <<>>
+NoResult == {}
+INSTANCE DecisionGraph
+ValidDecision(s,e,r) == (s = "Waiting" /\ e = "Missing" => r[1] # "Ready")
+==========================================================================
+```
+
+Each group says where an event is handled (`at`), which actions can
+produce it (`from`) and what to do next (`on`). Each destination is a pair
+of next state and action. Use `None` for no action, `from |-> {}` for an
+external input and `NoResult` for actions that finish without a follow-up.
+An empty `Recovery` blocks automatic replay of interrupted actions.
+Write `ValidDecision` independently of the rules. TLC checks it for every
+state and event, including ignored events that leave state unchanged.
+
+The CLI supplies `DecisionGraph`, derives the domains, decision table and
+per-action result types, then builds its own test inputs. No separate
+result lists, test scenarios, model configuration or replay programs.
+For example, Read can return Found or Missing. TypeScript enforces
+`Promise<Event.Found | Event.Missing>`. Swift and Kotlin return
+`FetchDecisions.ReadResult`. A no-result handler returns `null` in TS,
+`Void` in Swift and `Unit` in Kotlin. Runtime checks also run before commit.
+
+The rest of this guide uses [Delivery.tla](examples/Delivery.tla). Copy
+only this file to `formal/Delivery.tla`. Its Full state accepts results
+from two producers. DownloadFull can only report DownloadFinished while
+CheckDownload can report BundleFound or BundleMissing. Using the state
+alone would admit results from the wrong action. See the
+[contract](docs/SPEC.md) for the 512-pair limit and failure modes.
+
+**Upgrading the prototype** — regenerate JSON and all three targets
+together and update handlers. Outcomes participate in the policy ID.
+Finish old transactions with their original policy. The new code rejects
+old checkpoints. Do not delete or reuse a live transaction key.
 
 ```sh
 yarn tla-decisions generate formal/Delivery.tla --out generated
@@ -127,7 +169,7 @@ use in-memory storage and simulated I/O.
 
 ## One event loop for normal execution and restart
 
-Declare `Resume(effect)` in the same TLA+ policy as `Decide(state,event)`.
+Declare the safe restart mappings in `Recovery` in the policy.
 This is a lookup for the first safe action after interruption. Every
 subsequent event goes through the ordinary Decide table.
 
@@ -164,8 +206,14 @@ yarn tla-decisions verify formal/Delivery.tla --out generated
 ```
 
 Both commands compare committed JSON and sources with TLC. Only `verify`
-compiles and exercises the three targets. Test real action outcomes and
-storage in the app. See [verification scope](docs/SPEC.md#conformance-and-acceptance).
+runs the packaged Runtime model with your own outcomes and replays its
+traces on Node, Swift and Kotlin/JVM. It covers all allowed seeds and
+inputs, normal execution, one interruption or cancellation, and restart.
+The probe uses six steps per call. Read the StepLimit and RecoveryRequired
+counts separately. Matching a limit or blocked recovery means the machine
+behaved as modeled. It gives no guarantee of eventual business success.
+For example, Delivery can keep downloading if a bundle is always missing.
+Test real action outcomes and storage in the app. See [verification scope](docs/SPEC.md#conformance-and-acceptance).
 
 ## Package development
 
@@ -174,11 +222,10 @@ Set TLA2TOOLS_JAR and run these commands from the app-modules root.
 ```sh
 yarn install --immutable
 yarn workspace @onekeyfe/tla-decision-codegen test
-yarn workspace @onekeyfe/tla-decision-codegen verify:runtime
 ```
 
-The first suite checks committed outputs before testing changes in temporary
-directories. The second replays [DeliveryRuntime](formal/DeliveryRuntime.tla)
+The suite checks committed outputs before testing changes in temporary
+directories. It also replays [DeliveryRuntime](formal/DeliveryRuntime.tla)
 fault schedules against the three machines. See [Runtime.tla](formal/Runtime.tla)
 and the [model assumptions and coverage](docs/SPEC.md#runtime-model-and-trace-conformance)
 before adapting it to another policy.

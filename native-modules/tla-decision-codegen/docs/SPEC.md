@@ -9,12 +9,12 @@ Consumers own policy correctness and host behavior.
 1. **All business decisions belong in TLA+.** Normal transitions, safe
    restart entry points, retries, fallback and stop conditions are policy.
 2. **All external business operations belong in Actions.** A handler performs
-   I/O or observes facts and returns an Event. It never chooses a transition.
+   I/O or observes facts and returns a declared result. It never chooses a transition.
 3. **All execution mechanics belong in the runtime.** It alone dispatches
    actions, advances state, persists intent and results, and resumes work.
 
-The application uses only Machine, Actions, Storage and the generated State
-and Event enums. Storage implements the runtime's checkpoint I/O. Checkpoint
+The application uses Machine, Actions, Storage and the generated State
+and Event enums plus generated per-action native result enums. Storage implements the runtime's checkpoint I/O. Checkpoint
 records and errors are supporting data, not additional business interfaces.
 Keep effect labels, tables, lookup and dispatch internal. No observer registry,
 recovery callback, user-managed event pump or second recovery state machine.
@@ -33,7 +33,8 @@ Run `tla-decisions <command> <input> --out <directory>`. The optional
 `--kotlin-package` accepts lowercase package components and defaults to
 `generated.decisions`. Reject the reserved roots `kotlin` and `java` before writing.
 Use a PascalCase policy filename (1–64 ASCII letters
-and digits). A policy named Delivery.tla yields DeliveryDecisions.json,
+and digits). Reserve OneKeyDecisionExport, OneKeyReplay, Runtime and DecisionGraph
+for the generator. A policy named Delivery.tla yields DeliveryDecisions.json,
 DeliveryDecisions.ts, DeliveryDecisions.swift and DeliveryDecisions.kt.
 
 | Command | Input | Contract |
@@ -42,22 +43,52 @@ DeliveryDecisions.ts, DeliveryDecisions.swift and DeliveryDecisions.kt.
 | build | Generated JSON | Validate the format and emit three sources without Java |
 | generate | TLA+ | Run both steps in memory and write all four outputs |
 | check | TLA+ | Re-evaluate, check JSON against TLC and compare all four files byte for byte |
-| verify | TLA+ | Also compile and execute the checked sources against the original TLC results |
+| verify | TLA+ | Also model this policy with Runtime.tla and replay TLC traces on all three compiled machines |
 
 Only the three writing commands overwrite their named outputs. Failed evaluation or validation
 must leave existing output files untouched. Writes are not transactional across files.
 One writer per directory. Each invocation uses a private temporary directory
-with cleanup on exit, one TLC worker and a 120-second subprocess timeout.
+with cleanup on exit, one TLC worker and a 120-second subprocess timeout and 4 MiB per captured output stream.
+The replay file is also capped at 4 MiB. Excessive branching can exceed these limits. Reduce the modeled domain
+if verification reports resource exhaustion.
 Local imports resolve relative to the policy. No cache, service or network
 download. Use trusted inputs in unprivileged jobs. TLA2TOOLS_JAR must point
 to the checksum-pinned TLC 1.7.4 jar for commands that evaluate TLA+.
+
+## Authoring and outcomes
+
+A single policy can INSTANCE the packaged DecisionGraph. Declare Start,
+InitialStates, Rules, Recovery, NoResult and an independent ValidDecision.
+Each rule groups one state (at), a set of result producers (from, empty for
+external input) and event keys (on) mapping to <<next state, effect>>.
+State and event determine the same decision regardless of producer.
+Unmatched events preserve state without an effect. As before, send accepts
+any Event. A producer declaration constrains handler outputs, not user input.
+The graph derives States, Events, Effects, Decide, Resume and Outcomes.
+State names come from the graph. Reject unknown seeds, conflicting edges,
+unknown producers, mismatched destination states, ambiguous results or
+unaccounted handlers. A missing Recovery key blocks automatic restart.
+Use `Recovery == <<>>` for no restart routes. Never infer retry permission.
+A handler with no event must be in NoResult. None implicitly has no event.
+
+Explicit operator policies must supply Outcomes(a), a nonempty subset of
+Events or {""} alone. Use {""} for None. Separate recovery inspections
+must produce an event. Regenerate all artifacts together. The old prototype
+JSON and checkpoints lack this contract and are rejected. No migration.
+Action methods return a TypeScript union of Event members or null alone,
+and native per-action result enums or Void/Unit. Swift and Kotlin convert
+results to Event internally. Check the actual dispatched action (including
+a recovery check) after cancellation checks and before committing a result
+or publishing state. Reject invalid results including undefined with
+InvalidInput. A missing separate recovery result retains RecoveryRequired.
+A prior intent is retained on failure.
 
 ## Data and identity
 
 Export finite nonempty string sets States, Events, Effects, Start in States,
 a total deterministic Decide(state,event) returning `<<nextState,effect>>` and
 an independently authored ValidDecision(state,event,result) predicate. Keep
-Print and PrintT out of the policy. Include no-op effects explicitly.
+Print and PrintT out of the policy. Explicit policies include no-op effects when used.
 Identifiers are 1–64 ASCII letters, digits or underscores starting with a
 letter. Support up to 512 state/event pairs and 512 effect names.
 
@@ -72,7 +103,7 @@ Start. Use {Start} when only the default is safe. The allowlist applies to
 fresh instances, never to the set of states reachable by transitions.
 
 The JSON contains only start, sorted initialStates, states, events, effects,
-resume[effect] and table[state][event] = { nextState, effect }. Every pair appears exactly once,
+resume[effect], sorted outcomes[effect] (empty array for no event) and table[state][event] = { nextState, effect }. Every pair appears exactly once,
 including unreachable pairs. Sorted keys, stable formatting, UTF-8 and LF
 make artifacts reproducible. Normalize template line endings before embedding.
 Reject extra fields, malformed or incomplete tables and out-of-domain results. A standalone build validates structure only.
@@ -84,7 +115,7 @@ canonical byte match. Check and verify also compare decoded rows with TLC.
 
 JSON keeps the original symbolic names. Generated modules expose State
 and Event enums. Effect is private. PascalCase labels are preserved. Prefix lowercase
-initials and the Swift names Any, Self, Type and Protocol with an underscore.
+initials and the Swift names Any, Self, Type, Protocol, RawValue and AllCases with an underscore.
 Input labels must start with a letter, keeping this mapping injective.
 Checkpoint state and event strings use the original JSON names. Escaping
 applies only to source identifiers. For example, member _Type persists as
@@ -134,7 +165,7 @@ handler, commits the next state and feeds any returned Event into the next
 iteration. None invokes no handler. A null or nil result ends this send and
 returns the committed state. It does not imply installation success. Further
 sends continue from that state. The host neither advances state nor pumps
-events. JSON declares the event domain, not per-effect result subsets.
+events. Only a no-result handler can end a chain directly.
 
 - A busy instance rejects overlapping and reentrant sends with Busy. No queue,
   implicit retry or lock held while running user code. TypeScript owns the
@@ -215,11 +246,11 @@ Surface read, decode and write errors. Never reset on a read error.
   joins the same next state and Decide loop as the original action's result.
   Model this state as awaiting the outcome. A check alone cannot establish
   that the interrupted action succeeded. An explicit same-action replay
-  keeps the original nullable result contract.
+  keeps the original result contract.
 - New sends cannot replace pending or queued work. A fresh send after
   completion is a new command. Callers deduplicate external inputs. Each
   resume has its own step budget. The fingerprint binds a checkpoint to
-  the policy name and complete canonical table, including restart mappings.
+  the policy name and complete canonical table, including restart mappings and outcome sets.
 - No generic exactly-once guarantee for external I/O. Use an atomic business
   receipt or a target that deduplicates requests and retains their outcomes.
   A missing receipt alone need not prove absence. Cancellation, handler
@@ -232,8 +263,7 @@ Runtime.tla models a single command with one durable owner, dispatch,
 intent, action, atomic commit of state and event, cancellation, interruption
 and resume. DeliveryRuntime.tla instantiates the model with the checked Delivery policy,
 every allowed seed and input, at most two interruptions and six steps per
-call. The fixture assumes enough budget to finish each call. The model
-has no StepLimit exit. Each action trace records the expected Busy result.
+call. The fixture assumes enough budget to finish each call. The model distinguishes StepLimit and blocked recovery from completion. Each action trace records the expected Busy result.
 The three replay programs attempt an actual nested send. TLC does not prove
 mutual exclusion. These checks do not cover arbitrary consumer policies.
 Check allowed entry, intent before dispatch, no duplicate
@@ -243,7 +273,7 @@ Safe reads can run repeatedly. The initial command remains available until
 the first durable write. Adapters supply trusted receipts and exclusive
 ownership. Unlimited failure and indefinitely hung I/O are outside the model.
 
-The verify:runtime CI gate must extract complete traces from TLC, replay the fault schedules on the
+The package’s Delivery regression suite must extract complete traces from TLC, replay the fault schedules on the
 three checked-in generated machines, and compare observed action, step,
 checkpoint, restart and terminal behavior. Require nonempty coverage of
 normal execution, interruption, cancellation and repeated interruption.
@@ -260,13 +290,20 @@ trace conformance. It supplies no universal source-level refinement proof.
 
 A failed invocation exits nonzero. Check and verify never refresh outputs.
 Verify tests every state for initial admission against TLC and compares the start value, each normal transition and each reachable
-kind of pending dispatch through Machine on Node, host Swift and Kotlin/JVM.
-It also runs send from Start for every event, with
-one follow-up event from the first handler. It compares action order and
-final state with the TLC rows. Check the committed example before regenerating anything
+kind of pending dispatch for each declared result through Machine on Node, host Swift and Kotlin/JVM.
+It also instantiates the packaged Runtime with the actual policy, all
+initial states and inputs, nondeterministic handler results, up to one
+interruption or cancellation, and six steps per invocation. Compare action
+order, step IDs, checkpoint writes, loads and final states on three platforms.
+Replay uninterrupted schedules in memory too. Report exhausted budgets
+and blocked recovery separately. Neither is successful business completion.
+The model checks eventual return or explicit stop under weak fairness.
+It assumes atomic I/O and a single owner. It does not infer business
+liveness, receipt semantics or unbounded termination. Fail verification on
+model, compiler, replay or resource errors. No separate consumer harness. Check the committed example before regenerating anything
 in CI. Failure cases include invalid policies, malformed data, artifact drift
 and a wrong effect in compilable code. Neither a deterministic expression nor
-correct input classification follows from this finite check. Verify temporal
+correct input classification follows from this finite check. Verify additional business temporal
 properties with a separate lifecycle model reusing Decide. Device packaging,
 concurrency and interruption recovery require consumer tests.
 
@@ -276,7 +313,8 @@ concurrency and interruption recovery require consumer tests.
   and fixture. formal/runtime.test.mjs runs TLC and compares the three
   compiled probes with its traces. It checks negative controls for dropped
   events, unsafe replay and a lost wake-up.
-- src/export.ts enumerates the input product and evaluates ValidDecision.
+- src/export.ts enumerates the input product, evaluates ValidDecision and
+  runs formal/OneKeyReplay.tla. formal/DecisionGraph.tla derives the operators.
 - src/table.ts checks the interchange format and compares decoded rows to TLC.
 - src/render.ts embeds runtime templates, enums, tables and dispatchers. src/verify.ts and src/runner.ts
   compile and run independent probes. src/cli.ts owns outputs and cleanup.

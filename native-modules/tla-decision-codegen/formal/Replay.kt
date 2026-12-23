@@ -34,7 +34,7 @@ private class Probe(parts: List<String>) : P.Storage, P.Actions {
         return true
     }
 
-    suspend fun action(name: String, step: Int, event: P.Event?): P.Event? {
+    suspend fun <T> action(name: String, step: Int, event: T): T {
         check(saved?.pending == true && saved?.step == step && saved?.state == machine.state.name)
         try {
             machine.send(input)
@@ -44,23 +44,23 @@ private class Probe(parts: List<String>) : P.Storage, P.Actions {
         return event
     }
 
-    override suspend fun onPersistFallback(step: Int): P.Event? {
+    override suspend fun onPersistFallback(step: Int): P.PersistFallbackResult {
         check(!persisted)
         persisted = true
-        return action("PersistFallback", step, P.Event.Persisted)
+        return action("PersistFallback", step, P.PersistFallbackResult.Persisted)
     }
     override suspend fun onCheckFallback(step: Int) =
-        action("CheckFallback", step, if (persisted) P.Event.Persisted else P.Event.WriteFailed)
-    override suspend fun onDownloadFull(step: Int): P.Event? {
+        action("CheckFallback", step, if (persisted) P.CheckFallbackResult.Persisted else P.CheckFallbackResult.WriteFailed)
+    override suspend fun onDownloadFull(step: Int): P.DownloadFullResult {
         check(persisted && !downloaded)
         downloaded = true
-        return action("DownloadFull", step, P.Event.DownloadFinished)
+        return action("DownloadFull", step, P.DownloadFullResult.DownloadFinished)
     }
     override suspend fun onCheckDownload(step: Int) =
-        action("CheckDownload", step, if (downloaded) P.Event.BundleFound else P.Event.BundleMissing)
-    override suspend fun onVerify(step: Int): P.Event? {
+        action("CheckDownload", step, if (downloaded) P.CheckDownloadResult.BundleFound else P.CheckDownloadResult.BundleMissing)
+    override suspend fun onVerify(step: Int): Unit {
         check(downloaded || input == P.Event.Built)
-        return action("Verify", step, null)
+        return action("Verify", step, Unit)
     }
 
     suspend fun replay(): String {

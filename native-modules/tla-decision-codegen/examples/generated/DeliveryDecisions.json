@@ -37,6 +37,25 @@
     "PersistFallback": "CheckFallback",
     "Verify": "Verify"
   },
+  "outcomes": {
+    "CheckDownload": [
+      "BundleFound",
+      "BundleMissing"
+    ],
+    "CheckFallback": [
+      "Persisted",
+      "WriteFailed"
+    ],
+    "DownloadFull": [
+      "DownloadFinished"
+    ],
+    "None": [],
+    "PersistFallback": [
+      "Persisted",
+      "WriteFailed"
+    ],
+    "Verify": []
+  },
   "table": {
     "Full": {
       "BaseMissing": {

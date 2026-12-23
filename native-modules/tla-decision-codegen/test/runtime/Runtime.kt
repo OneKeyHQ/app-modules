@@ -8,32 +8,36 @@ private class Actions : Policy.Actions {
     val steps = mutableListOf<Int>()
 
     private var checks = 0
-    override suspend fun onCheckFallback(step: Int): Policy.Event? {
+    override suspend fun onCheckFallback(step: Int): Policy.CheckFallbackResult {
         check(step == 1 && steps == listOf(1))
-        return if (++checks == 1) null else Policy.Event.Persisted
+        if (++checks == 1) return Policy.CheckFallbackResult.WriteFailed
+        return Policy.CheckFallbackResult.Persisted
     }
-    override suspend fun onCheckDownload(step: Int): Policy.Event? {
+    override suspend fun onCheckDownload(step: Int): Policy.CheckDownloadResult {
         steps.add(step)
-        return null
+        return Policy.CheckDownloadResult.BundleFound
     }
 
-    override suspend fun onPersistFallback(step: Int): Policy.Event {
+    override suspend fun onPersistFallback(step: Int): Policy.PersistFallbackResult {
         steps.add(step)
         interrupt?.let { machine ->
             interrupt = null
             expectFailure(Policy.Machine.Failure.Busy) { machine.send(Policy.Event.Built) }
             machine.cancel()
         }
-        return Policy.Event.Persisted
+        return Policy.PersistFallbackResult.Persisted
     }
 
-    override suspend fun onDownloadFull(step: Int): Policy.Event? {
+    override suspend fun onDownloadFull(step: Int): Policy.DownloadFullResult {
         steps.add(step)
         downloads++
-        return null
+        return Policy.DownloadFullResult.DownloadFinished
     }
 
-    override suspend fun onVerify(step: Int): Policy.Event? = throw HandlerFailure()
+    override suspend fun onVerify(step: Int){
+        if (downloads == 0) throw HandlerFailure()
+        steps.add(step)
+    }
 }
 
 private suspend fun expectFailure(reason: Policy.Machine.Failure, block: suspend () -> Unit) {
@@ -55,14 +59,15 @@ suspend fun main() {
         machine.send(Policy.Event.Built)
         throw AssertionError()
     } catch (_: HandlerFailure) {}
-    check(machine.send(Policy.Event.BaseMissing) == Policy.State.Full)
-    check(machine.send(Policy.Event.BaseMissing) == Policy.State.Full)
+    check(machine.send(Policy.Event.BaseMissing) == Policy.State.Verifying)
+    check(machine.send(Policy.Event.BaseMissing) == Policy.State.Verifying)
     check(actions.downloads == 1)
 
     val limited = Policy.Machine(actions, maxSteps = 1)
     expectFailure(Policy.Machine.Failure.StepLimit) { limited.send(Policy.Event.BaseMissing) }
     check(limited.state == Policy.State.Saving && actions.downloads == 1)
-    check(limited.send(Policy.Event.Persisted) == Policy.State.Full)
+    expectFailure(Policy.Machine.Failure.StepLimit) { limited.send(Policy.Event.Persisted) }
+    check(limited.state == Policy.State.Full)
     check(actions.downloads == 2)
     durable()
     boundaries()
@@ -94,15 +99,17 @@ private suspend fun durable() {
     val first = restart()
     expectFailure(Policy.Machine.Failure.Conflict) { first.send(Policy.Event.BaseMissing) }
     check(first.state == Policy.State.Reconstruct)
-    expectFailure(Policy.Machine.Failure.RecoveryRequired) { restart().resume() }
+    val pending = journal.saved
+    expectFailure(Policy.Machine.Failure.InvalidInput) { restart().resume() }
+    check(journal.saved == pending && pending?.pending == true)
     try {
         restart().resume()
         throw AssertionError()
     } catch (_: HandlerFailure) {}
     expectFailure(Policy.Machine.Failure.RecoveryRequired) { restart().send(Policy.Event.Built) }
-    check(restart().resume() == Policy.State.Full)
-    check(restart().resume() == Policy.State.Full)
-    check(actions.steps == listOf(1, 2))
+    check(restart().resume() == Policy.State.Verifying)
+    check(restart().resume() == Policy.State.Verifying)
+    check(actions.steps == listOf(1, 2, 3, 4))
 }
 
 private suspend fun boundaries() {
@@ -144,12 +151,13 @@ private suspend fun boundaries() {
     }
     check(actions.steps.isEmpty() && conflict.saved == null)
     journal.saved = complete.copy(event = "DownloadFinished", pending = true)
-    check(make().resume() == Policy.State.Full && actions.steps == listOf(Int.MAX_VALUE))
+    expectFailure(Policy.Machine.Failure.StepLimit) { make().resume() }
+    check(actions.steps == listOf(Int.MAX_VALUE) && journal.saved?.event == "BundleFound")
     journal.saved = null
-    check(make().send(Policy.Event.BaseMissing) == Policy.State.Full)
+    check(make().send(Policy.Event.BaseMissing) == Policy.State.Verifying)
     val second = make()
-    check(second.send(Policy.Event.BundleMissing) == Policy.State.Full)
-    check(actions.steps == listOf(Int.MAX_VALUE, 1, 2, 3))
+    check(second.send(Policy.Event.BaseMissing) == Policy.State.Verifying)
+    check(actions.steps == listOf(Int.MAX_VALUE, 1, 2, 3, 4))
     journal.saved = null
     expectFailure(Policy.Machine.Failure.InvalidCheckpoint) { second.resume() }
 }

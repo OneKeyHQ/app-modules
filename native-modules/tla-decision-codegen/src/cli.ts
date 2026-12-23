@@ -10,7 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { evaluate } from "./export.js";
+import { evaluate, replayModel } from "./export.js";
 import { render } from "./render.js";
 import { fromPolicy, readTable } from "./table.js";
 import { verify } from "./verify.js";
@@ -60,7 +60,12 @@ function main() {
   if (
     !input.endsWith(suffix) ||
     !/^[A-Z][A-Za-z0-9]{0,63}$/.test(moduleName) ||
-    moduleName === "OneKeyDecisionExport"
+    [
+      "OneKeyDecisionExport",
+      "OneKeyReplay",
+      "DecisionGraph",
+      "Runtime",
+    ].includes(moduleName)
   )
     throw new Error("Expected a PascalCase filename ending in " + suffix);
   const name = moduleName + "Decisions";
@@ -89,7 +94,14 @@ function main() {
         if (mode === "verify") writeFileSync(join(tmp, filename), actual);
       }
     }
-    if (mode === "verify" && oracle) verify(tmp, name, pkg, oracle);
+    if (mode === "verify" && oracle)
+      verify(
+        tmp,
+        name,
+        pkg,
+        oracle,
+        replayModel(resolve(input), moduleName, tmp)
+      );
     console.log(
       mode +
         " passed for " +

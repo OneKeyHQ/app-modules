@@ -4,11 +4,11 @@ export enum Event { BaseMissing, Built, BundleFound, BundleMissing, DownloadFini
 enum Effect { CheckDownload, CheckFallback, DownloadFull, None, PersistFallback, Verify }
 
 export interface Actions {
-  onCheckDownload(step: number): Promise<Event | null>;
-  onCheckFallback(step: number): Promise<Event | null>;
-  onDownloadFull(step: number): Promise<Event | null>;
-  onPersistFallback(step: number): Promise<Event | null>;
-  onVerify(step: number): Promise<Event | null>;
+  onCheckDownload(step: number): Promise<Event.BundleFound | Event.BundleMissing>;
+  onCheckFallback(step: number): Promise<Event.Persisted | Event.WriteFailed>;
+  onDownloadFull(step: number): Promise<Event.DownloadFinished>;
+  onPersistFallback(step: number): Promise<Event.Persisted | Event.WriteFailed>;
+  onVerify(step: number): Promise<null>;
 }
 
 // Indexed in declaration order, independently of source identifier escaping.
@@ -80,7 +80,7 @@ class MachineError extends Error {
   }
 }
 
-const policyId = "de99592e0e3ac2d9dcd4ba483df80b1c4af78557c64767f45ef58c92f09b4018";
+const policyId = "40152e37ebab2faf8dc41391e613f2b4416097af3030c4e39ab02f4336cad2ac";
 const noEvent = "";
 
 type Checkpoint = Readonly<{
@@ -190,7 +190,7 @@ export class Machine {
         const next = await DeliveryDecisions.execute(effect, this.#actions, step);
         this.#check();
         if (effect !== row.effect && next === null) throw new MachineError(MachineFailure.RecoveryRequired);
-        if (next !== null && !DeliveryDecisions.decide(row.nextState, next)) throw new MachineError(MachineFailure.InvalidInput);
+        if (!accepts(effect, next)) throw new MachineError(MachineFailure.InvalidInput);
         if (storage) {
           const commit = { policy: policyId, step, state: stateNames[row.nextState], event: next === null ? noEvent : eventNames[next], pending: false };
           if (!(await storage.compareAndSet(saved, commit))) throw new MachineError(MachineFailure.Conflict);
@@ -216,6 +216,17 @@ const restart: Record<Effect, Effect> = {
   [Effect.PersistFallback]: Effect.CheckFallback,
   [Effect.Verify]: Effect.Verify
 };
+
+function accepts(effect: Effect, value: Event | null): boolean {
+  switch (effect) {
+    case Effect.CheckDownload: return value === Event.BundleFound || value === Event.BundleMissing;
+    case Effect.CheckFallback: return value === Event.Persisted || value === Event.WriteFailed;
+    case Effect.DownloadFull: return value === Event.DownloadFinished;
+    case Effect.None: return value === null;
+    case Effect.PersistFallback: return value === Event.Persisted || value === Event.WriteFailed;
+    case Effect.Verify: return value === null;
+  }
+}
 
 const DeliveryDecisions = {
   start: State.Reconstruct,

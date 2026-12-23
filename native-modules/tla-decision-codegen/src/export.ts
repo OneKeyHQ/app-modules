@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  copyFileSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve, dirname } from "node:path";
-import { domainLimit, identifier } from "./table.js";
+import { domainLimit, identifier, validateOutcomes } from "./table.js";
 import { run } from "./runner.js";
 
 const jarSha256 =
@@ -25,6 +31,10 @@ ASSUME \A a \in P!Effects :
   LET target == P!Resume(a) IN
   /\ Assert(target \in P!Effects \cup {"None"} /\ (a = "None" => target = "None"),
             "Invalid resume action")
+  /\ LET results == P!Outcomes(a) IN
+     IF results = {""} THEN PrintT("end|" \o a)
+     ELSE /\ Assert(a # "None" /\ results # {} /\ results \subseteq P!Events, "Invalid outcomes")
+          /\ \A r \in results : PrintT("outcome|" \o a \o "|" \o r)
   /\ PrintT("effect|" \o a \o "|" \o target)
 Init == /\ s \in P!States /\ e \in P!Events
 Next == UNCHANGED <<s, e>>
@@ -42,6 +52,7 @@ export type Policy = {
   events: string[];
   effects: string[];
   resume: Record<string, string>;
+  outcomes: Record<string, string[]>;
   rows: Row[];
 };
 
@@ -51,6 +62,7 @@ export function parseOutput(text: string): Policy {
     events = new Set<string>(),
     effects = new Set<string>();
   const resume: Policy["resume"] = Object.create(null);
+  const outcomes = new Map<string, string[]>();
   const rows = new Map<string, Row>();
   let start = "";
   for (const line of text.trim().split(/\r?\n/)) {
@@ -69,6 +81,13 @@ export function parseOutput(text: string): Policy {
     else if (fields.length === 2 && kind === "effect" && !effects.has(s)) {
       effects.add(s);
       resume[s] = e;
+    } else if (fields.length === 1 && kind === "end" && !outcomes.has(s)) {
+      outcomes.set(s, []);
+    } else if (fields.length === 2 && kind === "outcome") {
+      const list = outcomes.get(s);
+      if (list?.length === 0) throw new Error("Mixed outcomes");
+      if (list) list.push(e);
+      else outcomes.set(s, [e]);
     } else if (fields.length === 1 && kind === "start" && !start) start = s;
     else
       throw new Error(
@@ -97,13 +116,21 @@ export function parseOutput(text: string): Policy {
   }
   const sortedStates = [...states].sort(),
     sortedEvents = [...events].sort();
+  const sortedEffects = [...effects].sort();
+  const results = Object.fromEntries(
+    [...outcomes]
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([a, values]) => [a, values.sort()])
+  );
+  validateOutcomes(results, sortedEffects, sortedEvents, resume);
   return {
     start,
     initialStates: [...initialStates].sort(),
     states: sortedStates,
     events: sortedEvents,
-    effects: [...effects].sort(),
-    resume: Object.fromEntries([...effects].sort().map((a) => [a, resume[a]])),
+    effects: sortedEffects,
+    outcomes: results,
+    resume: Object.fromEntries(sortedEffects.map((a) => [a, resume[a]])),
     rows: sortedStates.flatMap((s) =>
       sortedEvents.map((e) => rows.get(s + ":" + e)!)
     ),
@@ -126,13 +153,21 @@ export function tlcJar() {
 }
 
 export function evaluate(file: string, moduleName: string, tmp: string) {
+  copyFileSync(
+    new URL("../formal/DecisionGraph.tla", import.meta.url),
+    join(tmp, "DecisionGraph.tla")
+  );
   const base = join(tmp, "OneKeyDecisionExport");
   writeFileSync(
     base + ".tla",
     wrapper.replace("INSTANCE InputPolicy", "INSTANCE " + moduleName)
   );
   writeFileSync(base + ".cfg", "INIT Init\nNEXT Next\nINVARIANTS Valid Emit\n");
-  const output = join(tmp, "rows.txt");
+  return parseOutput(modelCheck(tmp, file, "OneKeyDecisionExport"));
+}
+
+function modelCheck(tmp: string, file: string, model: string) {
+  const output = join(tmp, "results.txt");
   run(tmp, "java", [
     "-Xmx512m",
     "-DTLA-Library=" + dirname(file),
@@ -143,7 +178,37 @@ export function evaluate(file: string, moduleName: string, tmp: string) {
     "1",
     "-userFile",
     output,
-    "OneKeyDecisionExport",
+    model,
   ]);
-  return parseOutput(readFileSync(output, "utf8"));
+  if (model === "OneKeyReplay" && statSync(output).size > 4 * 1024 * 1024)
+    throw new Error("TLC traces exceed 4 MiB. Reduce branching in the model.");
+  return readFileSync(output, "utf8");
+}
+
+// Run the protocol against the consumer policy, independently of rendered JSON.
+export function replayModel(file: string, moduleName: string, tmp: string) {
+  const dir = join(tmp, "model");
+  mkdirSync(dir);
+  for (const name of ["Runtime", "DecisionGraph"])
+    copyFileSync(
+      new URL("../formal/" + name + ".tla", import.meta.url),
+      join(dir, name + ".tla")
+    );
+  const model = readFileSync(
+    new URL("../formal/OneKeyReplay.tla", import.meta.url),
+    "utf8"
+  );
+  writeFileSync(
+    join(dir, "OneKeyReplay.tla"),
+    model.replace("INSTANCE InputPolicy", "INSTANCE " + moduleName)
+  );
+  writeFileSync(
+    join(dir, "OneKeyReplay.cfg"),
+    "SPECIFICATION Spec\nINVARIANTS Safe Emit\nPROPERTY Returns\n"
+  );
+  return modelCheck(dir, file, "OneKeyReplay")
+    .trim()
+    .split(/\r?\n/)
+    .map((line): string => JSON.parse(line))
+    .sort();
 }

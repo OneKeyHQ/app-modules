@@ -1,0 +1,88 @@
+typealias P = __POLICY__
+enum Cut: Error { case interrupted }
+actor Probe: P.Storage, P.Actions {
+    typealias Record = P.Machine.Checkpoint
+    let mode, seed, input: String
+    let schedule: [Character]
+    var results: [String]
+    var saved: Record?
+    var machine: P.Machine?
+    var log: String
+    var pos = 0
+
+    init(_ parts: [String]) {
+        mode = parts[0]
+        seed = parts[1]
+        input = parts[2]
+        schedule = Array(parts[3])
+        results = Array(parts.dropFirst(4))
+        log = seed + ":" + input
+        if mode == "P" || mode == "Q" {
+            saved = Record(policy: "__ID__", step: 1, state: seed, event: input, pending: mode == "P")
+        }
+    }
+    func record(_ value: String) async throws {
+        log += "/" + value
+        let marker = schedule[pos]
+        pos += 1
+        if marker == "!" { throw Cut.interrupted }
+        if marker == "~" { await machine!.cancel() }
+    }
+    func load() async -> Record? {
+        if let r = saved { log += "/L\(r.step):\(r.state):\(r.event)" }
+        else {
+            let state = await machine!.state
+            log += "/L0:\(state.rawValue):\(input)"
+        }
+        return saved
+    }
+    func compareAndSet(_ previous: Record?, _ next: Record) async throws -> Bool {
+        precondition(previous == saved)
+        saved = next
+        try await record((next.pending ? "I" : "C") + "\(next.step):\(next.state):\(next.event)")
+        return true
+    }
+    func action(_ name: String, _ step: Int) async throws -> String {
+        let state = await machine!.state
+        if let r = saved { precondition(r.pending && r.step == step && r.state == state.rawValue) }
+        do { _ = try await machine!.send(P.Event(rawValue: input)!); preconditionFailure() }
+        catch P.Machine.Failure.busy {}
+        do { _ = try await machine!.resume(); preconditionFailure() }
+        catch P.Machine.Failure.busy {}
+        let value = results.removeFirst()
+        try await record("A\(step):\(name):Busy")
+        return value
+    }
+__METHODS__
+    func replay() async throws -> String {
+        defer { machine = nil }
+        let restored = mode == "P" || mode == "Q"
+        for n in 0...schedule.count {
+            let restart = restored || n > 0
+            let m = try P.Machine(actions: self, storage: mode == "M" ? nil : self,
+                initialState: restart ? .__SEED__ : P.State(rawValue: seed)!, maxSteps: restored ? 1 : 6)
+            machine = m
+            do {
+                let end = try await (restart ? m.resume() : m.send(P.Event(rawValue: input)!))
+                let state = await m.state
+                precondition(state == end)
+                return log + "/D:" + end.rawValue
+            } catch Cut.interrupted { log += "!" }
+              catch P.Machine.Failure.cancelled { log += "~" }
+              catch P.Machine.Failure.stepLimit { return log + "/StepLimit:" + (await m.state).rawValue }
+              catch P.Machine.Failure.recoveryRequired { return log + "/Blocked:" + (await m.state).rawValue }
+        }
+        preconditionFailure()
+    }
+}
+let actions = Probe(["M", "", "", ""])
+print(await P.Machine(actions: actions).state.rawValue)
+for state in P.State.allCases {
+    do {
+        let machine = try P.Machine(actions: actions, initialState: state)
+        print(await machine.state.rawValue)
+    } catch P.Machine.Failure.invalidInput { print("rejected") }
+}
+while let line = readLine() {
+    print(try await Probe(line.split(separator: " ").map(String.init)).replay())
+}
