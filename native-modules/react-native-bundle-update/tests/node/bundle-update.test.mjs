@@ -489,6 +489,48 @@ test('clearDownload cancels a live transport before removing the download direct
   assert.equal(existsSync(join(f.root, 'onekey-bundle-download')), false);
 });
 
+test('cleanup times out without deleting a live writer and can retry', async (t) => {
+  let begin;
+  let cancelled;
+  let finish;
+  const entered = new Promise((resolve) => {
+    begin = resolve;
+  });
+  const aborted = new Promise((resolve) => {
+    cancelled = resolve;
+  });
+  const f = await fixture(t);
+  const client = f.makeClient({
+    download: ({ signal, targetPath }) =>
+      new Promise((resolve) => {
+        mkdirSync(dirname(targetPath), { recursive: true });
+        writeFileSync(targetPath, 'in progress');
+        finish = resolve;
+        signal.addEventListener('abort', cancelled, { once: true });
+        begin();
+      }),
+  });
+  const download = assert.rejects(
+    client.downloadBundle(f.params),
+    hasCode('CANCELLED', 'download')
+  );
+  await entered;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cleanup = assert.rejects(
+    client.clearDownload(),
+    hasCode('TIMEOUT', 'cleanup')
+  );
+  await aborted;
+  t.mock.timers.tick(65_000);
+  await cleanup;
+  assert.equal(client.isDownloading, true);
+  assert.equal(existsSync(join(f.root, 'onekey-bundle-download')), true);
+  finish();
+  await download;
+  await client.clearDownload();
+  assert.equal(existsSync(join(f.root, 'onekey-bundle-download')), false);
+});
+
 test('shipped declarations typecheck in strict ESM and CommonJS NodeNext consumers', (t) => {
   const require = createRequire(import.meta.url);
   const packageDir = fileURLToPath(new URL('../../', import.meta.url));

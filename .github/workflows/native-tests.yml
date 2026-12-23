@@ -566,14 +566,19 @@ jobs:
         working-directory: native-modules/react-native-bundle-update
         shell: bash
         run: |
-          "$RUNNER_TEMP/kotlin-compiler/kotlinc/bin/kotlinc" \
+          gson="$RUNNER_TEMP/gson.jar"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.13.2/gson-2.13.2.jar \
+            -o "$gson"
+          echo "dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0  $gson" | shasum -a 256 -c -
+          "$RUNNER_TEMP/kotlin-compiler/kotlinc/bin/kotlinc" -cp "$gson" \
             android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleBsPatch.kt \
             android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleDiffReconstruction.kt \
             ../react-native-bundle-crypto/android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleFileSystem.kt \
             ../react-native-bundle-crypto/android/src/test/java/com/margelo/nitro/reactnativebundlecrypto/JvmBundleFileSystem.kt \
             tests/kotlin/BundleDiffReconstructionTest.kt \
             -include-runtime -d "$RUNNER_TEMP/bundle-diff-reconstruction-tests.jar"
-          java -jar "$RUNNER_TEMP/bundle-diff-reconstruction-tests.jar" | tee "$RUNNER_TEMP/bundle-diff-reconstruction-tests.log"
+          java -cp "$RUNNER_TEMP/bundle-diff-reconstruction-tests.jar:$gson" com.margelo.nitro.reactnativebundleupdate.BundleDiffReconstructionTestKt | tee "$RUNNER_TEMP/bundle-diff-reconstruction-tests.log"
           grep -Eq 'BundleDiffReconstruction: [1-9][0-9]* assertions passed' "$RUNNER_TEMP/bundle-diff-reconstruction-tests.log"
       - name: Run bundle-update process coordination tests
         if: contains(fromJSON(needs.plan.outputs.native).android.host, 'react-native-bundle-update')

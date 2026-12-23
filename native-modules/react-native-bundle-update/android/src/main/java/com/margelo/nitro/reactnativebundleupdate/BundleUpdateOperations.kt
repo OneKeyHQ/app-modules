@@ -46,8 +46,9 @@ internal class BundleUpdateOperations {
         operation.stopped.countDown()
     }
 
-    fun <T> withActiveKeys(block: (clearing: Boolean, activeKeys: Set<String>) -> T): T = synchronized(lock) {
-        block(clearing, active.keys.toSet())
+    // The caller lists files outside the lock. Recheck ownership at the single-file unlink.
+    fun pruneIfIdle(key: String?, unlink: () -> Unit) = synchronized(lock) {
+        if (!clearing && key !in active) unlink()
     }
 
     fun cleanup(timeout: Long, unit: TimeUnit, delete: () -> Unit): Boolean = synchronized(cleanupLock) {

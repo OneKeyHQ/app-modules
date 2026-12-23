@@ -131,7 +131,11 @@ BundleDiffZipExtractionResult extractEntries(unzFile archive, NSString *destinat
                    [name characterAtIndex:pathStart + 1] == '/') {
                 pathStart += 2;
             }
-            if (pathStart == name.length && pathStart > 0) {
+            BOOL rootMarker = pathStart == name.length && pathStart > 0;
+            if (pathStart > 0) name = [name substringFromIndex:pathStart];
+            BOOL isDirectory = rootMarker || [name hasSuffix:@"/"];
+            if (isDirectory) {
+                // An empty DEFLATE stream can occupy two bytes.
                 if (info.uncompressed_size != 0) {
                     return BundleDiffZipExtractionResultSecurityRejected;
                 }
@@ -145,25 +149,9 @@ BundleDiffZipExtractionResult extractEntries(unzFile archive, NSString *destinat
                 if (count < 0 || closeStatus != UNZ_OK) {
                     return BundleDiffZipExtractionResultInvalidArchive;
                 }
-                status = unzGoToNextFile(archive);
-                continue;
-            }
-            if (pathStart > 0) name = [name substringFromIndex:pathStart];
-
-            BOOL isDirectory = [name hasSuffix:@"/"];
-            if (isDirectory) {
-                if (info.uncompressed_size != 0 || info.compressed_size != 0) {
-                    return BundleDiffZipExtractionResultSecurityRejected;
-                }
-                if (unzOpenCurrentFile(archive) != UNZ_OK) {
-                    return BundleDiffZipExtractionResultInvalidArchive;
-                }
-                uint8_t byte;
-                int count = unzReadCurrentFile(archive, &byte, 1);
-                int closeStatus = unzCloseCurrentFile(archive);
-                if (count > 0) return BundleDiffZipExtractionResultSecurityRejected;
-                if (count < 0 || closeStatus != UNZ_OK) {
-                    return BundleDiffZipExtractionResultInvalidArchive;
+                if (rootMarker) {
+                    status = unzGoToNextFile(archive);
+                    continue;
                 }
             }
             NSString *relativePath = isDirectory ? [name substringToIndex:name.length - 1] : name;

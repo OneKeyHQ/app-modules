@@ -3,6 +3,23 @@ import Foundation
 import XCTest
 
 final class BundleCryptoCoreTests: XCTestCase {
+  func testIncompleteWalkCannotReturnPartialResults() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    XCTAssertThrowsError(try BundleCryptoCore.hashDir(root.path))
+    let child = root.appendingPathComponent("nested")
+    try fm.createDirectory(at: child, withIntermediateDirectories: true)
+    XCTAssertFalse(BundleCryptoCore.walkExtractedDirectory(root.path) { _, _, _ in
+      // Simulate a directory disappearing between stat and listing.
+      try? fm.removeItem(at: child)
+      return true
+    })
+    try fm.createSymbolicLink(at: child, withDestinationURL: root)
+    XCTAssertFalse(BundleCryptoCore.verifyDirAgainstHashes(dirPath: root.path, entries: []))
+    XCTAssertThrowsError(try BundleCryptoCore.hashDir(root.path))
+  }
+
   private let expectedSignedHash = "2ada9c871104fc40649fa3de67a7d8e33faadc18e9abd587e8bb85be0a003eba"
 
   // Existing release-key test vector, also used by BundleUpdate.testVerification.

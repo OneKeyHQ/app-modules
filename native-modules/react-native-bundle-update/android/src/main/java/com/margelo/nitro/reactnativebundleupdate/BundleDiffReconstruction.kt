@@ -2,6 +2,12 @@ package com.margelo.nitro.reactnativebundleupdate
 
 import com.margelo.nitro.reactnativebundlecrypto.BundleFileSystem
 import com.margelo.nitro.reactnativebundlecrypto.BundleFileType
+import com.margelo.nitro.reactnativebundlecrypto.deleteWithoutFollowingLinks
+import com.google.gson.GsonBuilder
+import com.google.gson.Strictness
+import com.google.gson.ToNumberPolicy
+import com.google.gson.stream.JsonToken
+import java.io.StringReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -15,6 +21,12 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import kotlin.math.roundToLong
+
+// Preserve integer vs. decimal tokens for schema and byte-count validation.
+private val controlJson = GsonBuilder()
+    .setStrictness(Strictness.STRICT)
+    .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
+    .create()
 
 internal sealed class BundleDiffReconstructionException(message: String) : Exception(message) {
     class SecurityRejected(message: String) : BundleDiffReconstructionException(message)
@@ -116,83 +128,59 @@ internal class BundleDiffPerfTelemetry {
         } else {
             -1.0
         }
-        val sb = StringBuilder(512)
-        sb.append("[ota-diff-perf] {")
-        sb.append("\"appVersion\":").append(escapeJsonString(appVersion)).append(',')
-        sb.append("\"bspatchMs\":").append(nsToMsString(bspatchNs.get())).append(',')
-        sb.append("\"bundleVersion\":").append(escapeJsonString(bundleVersion)).append(',')
-        sb.append("\"candidateDirs\":").append(candidateDirs).append(',')
-        sb.append("\"changedMs\":").append(nsToMsString(changedNs.get())).append(',')
-        sb.append("\"cleanupMs\":").append(nsToMsString(cleanupNs.get())).append(',')
-        sb.append("\"copyMs\":").append(nsToMsString(copyNs.get())).append(',')
-        sb.append("\"counts\":{")
-        sb.append("\"changed\":").append(changedCount).append(',')
-        sb.append("\"changedBytes\":").append(changedBytes.get()).append(',')
-        sb.append("\"digestCalls\":").append(digestCalls.get()).append(',')
-        sb.append("\"patchBaseHitBuiltin\":").append(patchBaseHitBuiltin.get()).append(',')
-        sb.append("\"patchBaseHitHistory\":").append(patchBaseHitHistory.get()).append(',')
-        sb.append("\"patched\":").append(patchedCount).append(',')
-        sb.append("\"patchedBytes\":").append(patchedBytes.get()).append(',')
-        sb.append("\"reuseHitBuiltin\":").append(reuseHitBuiltin.get()).append(',')
-        sb.append("\"reuseHitHintFirst\":").append(reuseHitHintFirst.get()).append(',')
-        sb.append("\"reuseHitHistory\":").append(reuseHitHistory.get()).append(',')
-        sb.append("\"reused\":").append(reusedCount).append(',')
-        sb.append("\"reusedBytes\":").append(reusedBytes.get())
-        sb.append("},")
-        sb.append("\"digestMs\":").append(nsToMsString(digestNs.get())).append(',')
-        sb.append("\"errorCode\":").append(escapeJsonString(errorCode)).append(',')
-        sb.append("\"fallback\":").append(fallback).append(',')
-        sb.append("\"finalVerifyMs\":").append(nsToMsString(finalVerifyNs.get())).append(',')
-        sb.append("\"gpgMs\":").append(nsToMsString(gpgNs.get())).append(',')
-        sb.append("\"manifestMs\":").append(nsToMsString(manifestNs.get())).append(',')
-        sb.append("\"outcome\":").append(escapeJsonString(outcome)).append(',')
-        sb.append("\"patchMs\":").append(nsToMsString(patchNs.get())).append(',')
-        sb.append("\"platform\":").append(escapeJsonString(platform)).append(',')
-        sb.append("\"promoteMs\":").append(nsToMsString(promoteNs.get())).append(',')
-        sb.append("\"resources\":{")
-        sb.append("\"cpuSysMs\":").append(if (cpuSysDelta >= 0.0) round1String(cpuSysDelta) else "-1").append(',')
-        sb.append("\"cpuUserMs\":").append(if (cpuUserDelta >= 0.0) round1String(cpuUserDelta) else "-1").append(',')
-        sb.append("\"rssEndKb\":").append(endRes.rssEndKb).append(',')
-        sb.append("\"rssPeakKb\":").append(endRes.rssPeakKb)
-        sb.append("},")
-        sb.append("\"reuseMs\":").append(nsToMsString(reuseNs.get())).append(',')
-        sb.append("\"totalMs\":").append(nsToMsString(totalNs)).append(',')
-        sb.append("\"unzipMs\":").append(nsToMsString(unzipNs.get())).append(',')
-        sb.append("\"workers\":").append(workers).append(',')
-        sb.append("\"zipVerifyMs\":").append(nsToMsString(zipVerifyNs.get()))
-        sb.append('}')
-        return sb.toString()
+        val event = linkedMapOf(
+            "appVersion" to appVersion,
+            "bspatchMs" to nsToMs(bspatchNs.get()),
+            "bundleVersion" to bundleVersion,
+            "candidateDirs" to candidateDirs,
+            "changedMs" to nsToMs(changedNs.get()),
+            "cleanupMs" to nsToMs(cleanupNs.get()),
+            "copyMs" to nsToMs(copyNs.get()),
+            "counts" to mapOf(
+                "changed" to changedCount,
+                "changedBytes" to changedBytes.get(),
+                "digestCalls" to digestCalls.get(),
+                "patchBaseHitBuiltin" to patchBaseHitBuiltin.get(),
+                "patchBaseHitHistory" to patchBaseHitHistory.get(),
+                "patched" to patchedCount,
+                "patchedBytes" to patchedBytes.get(),
+                "reuseHitBuiltin" to reuseHitBuiltin.get(),
+                "reuseHitHintFirst" to reuseHitHintFirst.get(),
+                "reuseHitHistory" to reuseHitHistory.get(),
+                "reused" to reusedCount,
+                "reusedBytes" to reusedBytes.get(),
+            ),
+            "digestMs" to nsToMs(digestNs.get()),
+            "errorCode" to errorCode,
+            "fallback" to fallback,
+            "finalVerifyMs" to nsToMs(finalVerifyNs.get()),
+            "gpgMs" to nsToMs(gpgNs.get()),
+            "manifestMs" to nsToMs(manifestNs.get()),
+            "outcome" to outcome,
+            "patchMs" to nsToMs(patchNs.get()),
+            "platform" to platform,
+            "promoteMs" to nsToMs(promoteNs.get()),
+            "resources" to mapOf(
+                "cpuSysMs" to cpuMs(cpuSysDelta),
+                "cpuUserMs" to cpuMs(cpuUserDelta),
+                "rssEndKb" to endRes.rssEndKb,
+                "rssPeakKb" to endRes.rssPeakKb,
+            ),
+            "reuseMs" to nsToMs(reuseNs.get()),
+            "totalMs" to nsToMs(totalNs),
+            "unzipMs" to nsToMs(unzipNs.get()),
+            "workers" to workers,
+            "zipVerifyMs" to nsToMs(zipVerifyNs.get()),
+        )
+        return "[ota-diff-perf] " + controlJson.toJson(event)
     }
 
     companion object {
         fun nowNs(): Long = System.nanoTime()
 
-        private fun nsToMsString(ns: Long): String {
-            val tenths = (ns.coerceAtLeast(0L) + 50_000L) / 100_000L
-            return "${tenths / 10}.${tenths % 10}"
-        }
+        private fun nsToMs(ns: Long): Double = (ns.coerceAtLeast(0L) / 100_000.0).roundToLong() / 10.0
 
-        private fun round1String(value: Double): String {
-            val tenths = (value * 10.0).roundToLong().coerceAtLeast(0L)
-            return "${tenths / 10}.${tenths % 10}"
-        }
-
-        private fun escapeJsonString(value: String): String {
-            val sb = StringBuilder(value.length + 2)
-            sb.append('"')
-            for (ch in value) {
-                when (ch) {
-                    '"' -> sb.append("\\\"")
-                    '\\' -> sb.append("\\\\")
-                    '\n' -> sb.append("\\n")
-                    '\r' -> sb.append("\\r")
-                    '\t' -> sb.append("\\t")
-                    else -> if (ch.code >= 0x20) sb.append(ch)
-                }
-            }
-            sb.append('"')
-            return sb.toString()
-        }
+        private fun cpuMs(value: Double): Number = if (value < 0) -1 else (value * 10).roundToLong() / 10.0
 
         fun sampleResources(): ResourceSample {
             var cpuUserMs = -1.0
@@ -321,7 +309,7 @@ internal object BundleDiffReconstruction {
     // Temporary file to versioned destination, shared by native module instances.
     private val activeDescriptorWrites = mutableMapOf<File, File>()
     private val diffSegmentSuffix = Regex("""\.seg\d+$""")
-    private val diffStageSuffixes = listOf(".meta.json", ".resume", ".progress", ".partial", DIFF_ZIP_EXTENSION)
+    private val stageSuffixes = listOf(".meta.json", ".resume", ".progress", ".partial")
 
     class ArchiveSizeLimitExceeded : SecurityException("Bundle archive exceeds size limit")
 
@@ -378,38 +366,8 @@ internal object BundleDiffReconstruction {
         }
     }
 
-    internal fun deleteEntryWithoutFollowingLinks(entry: File, fileSystem: BundleFileSystem): Boolean {
-        return try {
-            val rootStat = fileSystem.lstat(entry) ?: return true
-            if (rootStat.type != BundleFileType.DIRECTORY) {
-                return entry.delete() || fileSystem.lstat(entry) == null
-            }
-            // Walk without following links, including an abandoned symlink entry.
-            val pending = ArrayDeque<Pair<File, Boolean>>()
-            pending.addLast(entry to false)
-            var allDeleted = true
-            while (pending.isNotEmpty()) {
-                val (file, visited) = pending.removeLast()
-                val stat = fileSystem.lstat(file) ?: continue
-                if (!visited && stat.type == BundleFileType.DIRECTORY) {
-                    val children = file.listFiles()
-                    if (children == null) {
-                        allDeleted = false
-                        continue
-                    }
-                    pending.addLast(file to true)
-                    for (child in children) pending.addLast(child to false)
-                } else {
-                    if (!file.delete() && fileSystem.lstat(file) != null) {
-                        allDeleted = false
-                    }
-                }
-            }
-            allDeleted && fileSystem.lstat(entry) == null
-        } catch (_: IOException) {
-            false
-        }
-    }
+    internal fun deleteEntryWithoutFollowingLinks(entry: File, fileSystem: BundleFileSystem): Boolean =
+        fileSystem.deleteWithoutFollowingLinks(entry)
 
     fun unzipFile(
         zipFilePath: String,
@@ -628,35 +586,19 @@ internal object BundleDiffReconstruction {
     }
 
     fun isSafeVersionComponent(version: String): Boolean {
-        if (version.isEmpty() || version.startsWith(".") || version.endsWith(".") || version.contains("..")) {
+        if (version.isEmpty() || version.startsWith(".") || version.endsWith(".")) {
             return false
         }
         return version.all { it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' }
     }
 
-    private fun jsonEscape(value: String): String {
-        val sb = StringBuilder(value.length + 16)
-        sb.append('"')
-        for (ch in value) {
-            when (ch) {
-                '"' -> sb.append("\\\"")
-                '\\' -> sb.append("\\\\")
-                '\b' -> sb.append("\\b")
-                '\u000C' -> sb.append("\\f")
-                '\n' -> sb.append("\\n")
-                '\r' -> sb.append("\\r")
-                '\t' -> sb.append("\\t")
-                else -> {
-                    if (ch.code < 0x20) {
-                        sb.append("\\u%04x".format(ch.code))
-                    } else {
-                        sb.append(ch)
-                    }
-                }
-            }
+    internal fun parseControlObject(text: String): Map<*, *> {
+        controlJson.newJsonReader(StringReader(text)).use { reader ->
+            reader.setNestingLimit(32)
+            val root = controlJson.fromJson<Any>(reader, Any::class.java)
+            require(root is Map<*, *> && reader.peek() == JsonToken.END_DOCUMENT)
+            return root
         }
-        sb.append('"')
-        return sb.toString()
     }
 
     fun writeDescriptor(descriptor: DiffArchiveDescriptor, file: File, fileSystem: BundleFileSystem): Boolean {
@@ -664,20 +606,17 @@ internal object BundleDiffReconstruction {
             val parent = file.absoluteFile.parentFile?.canonicalFile ?: return false
             val target = File(parent, file.name)
             parent.mkdirs()
-            val json = buildString {
-                append('{')
-                append("\"appVersion\":").append(jsonEscape(descriptor.appVersion)).append(',')
-                append("\"bundleVersion\":").append(jsonEscape(descriptor.bundleVersion)).append(',')
-                append("\"downloadUrl\":").append(jsonEscape(descriptor.downloadUrl)).append(',')
-                append("\"fileSize\":").append(descriptor.fileSize.toLong()).append(',')
-                append("\"sha256\":").append(jsonEscape(descriptor.sha256.lowercase())).append(',')
-                append("\"diffSha256\":").append(jsonEscape(descriptor.diffSha256.lowercase())).append(',')
-                append("\"fallbackRequired\":").append(if (descriptor.fallbackRequired) "true" else "false")
-                if (!descriptor.signature.isNullOrEmpty()) {
-                    append(",\"signature\":").append(jsonEscape(descriptor.signature))
-                }
-                append('}')
-            }
+            val json = controlJson.toJson(linkedMapOf<String, Any>(
+                "appVersion" to descriptor.appVersion,
+                "bundleVersion" to descriptor.bundleVersion,
+                "downloadUrl" to descriptor.downloadUrl,
+                "fileSize" to descriptor.fileSize.toLong(),
+                "sha256" to descriptor.sha256.lowercase(),
+                "diffSha256" to descriptor.diffSha256.lowercase(),
+                "fallbackRequired" to descriptor.fallbackRequired,
+            ).apply {
+                descriptor.signature?.takeIf { it.isNotEmpty() }?.let { put("signature", it) }
+            })
             val tmpFile = synchronized(activeDescriptorWrites) {
                 File.createTempFile(DESCRIPTOR_TEMP_PREFIX, DESCRIPTOR_TEMP_SUFFIX, parent).also {
                     activeDescriptorWrites[it] = target
@@ -705,23 +644,23 @@ internal object BundleDiffReconstruction {
         }
     }
 
-    fun pruneDiffDownload(file: File, fileSystem: BundleFileSystem, shouldKeepVersion: (String) -> Boolean) {
+    fun pruneDownload(file: File, diff: Boolean, pruneIfIdle: (String?, () -> Unit) -> Unit) {
         val name = file.name
-        val isDescriptorTemp = name.endsWith(DESCRIPTOR_TEMP_SUFFIX) &&
+        val isDescriptorTemp = diff && name.endsWith(DESCRIPTOR_TEMP_SUFFIX) &&
             (name.startsWith(DESCRIPTOR_TEMP_PREFIX) || name.endsWith(DIFF_META_EXTENSION + DESCRIPTOR_TEMP_SUFFIX))
-        if (!isDescriptorTemp) {
-            var stem = name.replace(diffSegmentSuffix, "")
-            for (suffix in diffStageSuffixes) stem = stem.removeSuffix(suffix)
-            if (shouldKeepVersion(stem)) return
-        }
-
-        if (isDescriptorTemp || name.endsWith(DIFF_META_EXTENSION)) {
-            val entry = File(file.absoluteFile.parentFile?.canonicalFile ?: return, name)
-            synchronized(activeDescriptorWrites) {
-                if (entry !in activeDescriptorWrites && entry !in activeDescriptorWrites.values) file.delete()
+        var stem = name.replace(diffSegmentSuffix, "")
+        for (suffix in stageSuffixes) stem = stem.removeSuffix(suffix)
+        val extension = if (diff) DIFF_ZIP_EXTENSION else ".zip"
+        if (!isDescriptorTemp && !stem.endsWith(extension)) return
+        val entry = File(file.absoluteFile.parentFile?.canonicalFile ?: return, name)
+        pruneIfIdle(if (isDescriptorTemp) null else stem.removeSuffix(extension)) {
+            if (isDescriptorTemp || (diff && name.endsWith(DIFF_META_EXTENSION))) {
+                synchronized(activeDescriptorWrites) {
+                    if (entry !in activeDescriptorWrites && entry !in activeDescriptorWrites.values) file.delete()
+                }
+            } else {
+                file.delete()
             }
-        } else {
-            deleteEntryWithoutFollowingLinks(file, fileSystem)
         }
     }
 
@@ -732,7 +671,7 @@ internal object BundleDiffReconstruction {
     ): DiffArchiveDescriptor? {
         if (!file.exists() || !file.isFile || file.length() > 256L * 1024) return null
         val root = try {
-            StrictJsonParser(file.readText(Charsets.UTF_8)).parseRootObject()
+            parseControlObject(file.readText(Charsets.UTF_8))
         } catch (_: Exception) {
             return null
         }
@@ -1384,7 +1323,7 @@ internal object BundleDiffReconstruction {
         expectedBundleVersion: String,
     ): BundleDiffManifest {
         val root = try {
-            StrictJsonParser(jsonContent).parseRootObject()
+            parseControlObject(jsonContent)
         } catch (e: Exception) {
             throw BundleDiffReconstructionException.FallbackRequired("diff-manifest.json is not valid JSON object")
         }
@@ -2506,198 +2445,5 @@ internal object BundleDiffReconstruction {
             destination.delete()
             false
         }
-    }
-
-    private class StrictJsonParser(private val input: String) {
-        private companion object {
-            const val MAX_DEPTH = 32
-        }
-
-        private var pos = 0
-        private var depth = 0
-
-        fun parseRootObject(): Map<String, Any?> {
-            skipWhitespace()
-            val obj = parseObject()
-            skipWhitespace()
-            if (pos != input.length) {
-                throw IllegalArgumentException("Trailing characters after JSON object")
-            }
-            return obj
-        }
-
-        private fun parseValue(): Any? {
-            skipWhitespace()
-            if (pos >= input.length) throw IllegalArgumentException("Unexpected EOF")
-            return when (input[pos]) {
-                '{' -> parseObject()
-                '[' -> parseArray()
-                '"' -> parseString()
-                't' -> parseLiteral("true", true)
-                'f' -> parseLiteral("false", false)
-                'n' -> parseLiteral("null", null)
-                '-', in '0'..'9' -> parseNumber()
-                else -> throw IllegalArgumentException("Unexpected char at $pos")
-            }
-        }
-
-        private fun parseObject(): Map<String, Any?> {
-            if (depth >= MAX_DEPTH) {
-                throw IllegalArgumentException("JSON nesting depth exceeds maximum ($MAX_DEPTH)")
-            }
-            depth++
-            try {
-                expect('{')
-                skipWhitespace()
-                val map = LinkedHashMap<String, Any?>()
-                if (peek() == '}') {
-                    pos++
-                    return map
-                }
-                while (true) {
-                    skipWhitespace()
-                    val key = parseString()
-                    skipWhitespace()
-                    expect(':')
-                    val value = parseValue()
-                    map[key] = value
-                    skipWhitespace()
-                    when (peek()) {
-                        ',' -> pos++
-                        '}' -> {
-                            pos++
-                            return map
-                        }
-                        else -> throw IllegalArgumentException("Expected , or } at $pos")
-                    }
-                }
-            } finally {
-                depth--
-            }
-        }
-
-        private fun parseArray(): List<Any?> {
-            if (depth >= MAX_DEPTH) {
-                throw IllegalArgumentException("JSON nesting depth exceeds maximum ($MAX_DEPTH)")
-            }
-            depth++
-            try {
-                expect('[')
-                skipWhitespace()
-                val list = ArrayList<Any?>()
-                if (peek() == ']') {
-                    pos++
-                    return list
-                }
-                while (true) {
-                    list.add(parseValue())
-                    skipWhitespace()
-                    when (peek()) {
-                        ',' -> pos++
-                        ']' -> {
-                            pos++
-                            return list
-                        }
-                        else -> throw IllegalArgumentException("Expected , or ] at $pos")
-                    }
-                }
-            } finally {
-                depth--
-            }
-        }
-
-        private fun parseString(): String {
-            expect('"')
-            val sb = StringBuilder()
-            while (pos < input.length) {
-                val c = input[pos++]
-                when {
-                    c == '"' -> return sb.toString()
-                    c == '\\' -> {
-                        if (pos >= input.length) throw IllegalArgumentException("Unterminated escape")
-                        val esc = input[pos++]
-                        when (esc) {
-                            '"' -> sb.append('"')
-                            '\\' -> sb.append('\\')
-                            '/' -> sb.append('/')
-                            'b' -> sb.append('\b')
-                            'f' -> sb.append('\u000C')
-                            'n' -> sb.append('\n')
-                            'r' -> sb.append('\r')
-                            't' -> sb.append('\t')
-                            'u' -> {
-                                if (pos + 4 > input.length) throw IllegalArgumentException("Invalid unicode escape")
-                                val hex = input.substring(pos, pos + 4)
-                                sb.append(hex.toInt(16).toChar())
-                                pos += 4
-                            }
-                            else -> throw IllegalArgumentException("Invalid escape: \\$esc")
-                        }
-                    }
-                    c.code < 0x20 -> throw IllegalArgumentException("Unescaped control character in string")
-                    else -> sb.append(c)
-                }
-            }
-            throw IllegalArgumentException("Unterminated string")
-        }
-
-        private fun parseNumber(): Number {
-            val start = pos
-            if (input[pos] == '-') pos++
-            if (pos >= input.length || input[pos] !in '0'..'9') {
-                throw IllegalArgumentException("Invalid number at $start")
-            }
-            if (input[pos] == '0') {
-                pos++
-            } else {
-                while (pos < input.length && input[pos] in '0'..'9') pos++
-            }
-            var isFloat = false
-            if (pos < input.length && input[pos] == '.') {
-                isFloat = true
-                pos++
-                if (pos >= input.length || input[pos] !in '0'..'9') {
-                    throw IllegalArgumentException("Invalid fraction at $start")
-                }
-                while (pos < input.length && input[pos] in '0'..'9') pos++
-            }
-            if (pos < input.length && (input[pos] == 'e' || input[pos] == 'E')) {
-                isFloat = true
-                pos++
-                if (pos < input.length && (input[pos] == '+' || input[pos] == '-')) pos++
-                if (pos >= input.length || input[pos] !in '0'..'9') {
-                    throw IllegalArgumentException("Invalid exponent at $start")
-                }
-                while (pos < input.length && input[pos] in '0'..'9') pos++
-            }
-            val raw = input.substring(start, pos)
-            return if (isFloat) raw.toDouble() else raw.toLong()
-        }
-
-        private fun <T> parseLiteral(literal: String, value: T): T {
-            if (!input.startsWith(literal, pos)) {
-                throw IllegalArgumentException("Invalid literal at $pos")
-            }
-            pos += literal.length
-            return value
-        }
-
-        private fun skipWhitespace() {
-            while (pos < input.length) {
-                when (input[pos]) {
-                    ' ', '\t', '\n', '\r' -> pos++
-                    else -> return
-                }
-            }
-        }
-
-        private fun expect(ch: Char) {
-            if (pos >= input.length || input[pos] != ch) {
-                throw IllegalArgumentException("Expected $ch at $pos")
-            }
-            pos++
-        }
-
-        private fun peek(): Char? = if (pos < input.length) input[pos] else null
     }
 }

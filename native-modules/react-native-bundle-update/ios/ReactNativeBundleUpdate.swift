@@ -126,7 +126,38 @@ public class BundleUpdateStore: NSObject {
         return content
     }
 
+    private static let pendingSignatureLimit: UInt64 = 64 * 1024
+
+    private static func pendingSignaturePath(_ version: String) throws -> String {
+        let fm = FileManager.default
+        let root = bundleDir()
+        guard try fm.attributesOfItem(atPath: root)[.type] as? FileAttributeType == .typeDirectory,
+              try fm.attributesOfItem(atPath: ascDir())[.type] as? FileAttributeType == .typeDirectory else {
+            throw BundleUpdateError(.security, .verifyASC)
+        }
+        return (ascDir() as NSString).appendingPathComponent("\(version)-pending.asc")
+    }
+
+    static func savePendingSignature(_ version: String, signature: String) throws {
+        guard !signature.isEmpty, signature.utf8.count <= pendingSignatureLimit else {
+            throw BundleUpdateError(.integrity, .verifyASC)
+        }
+        let path = try pendingSignaturePath(version)
+        do {
+            try BundleCryptoCore.atomicWriteFile(filePath: path, contentUtf8: signature)
+        } catch {
+            throw BundleUpdateError(.storage, .verifyASC)
+        }
+    }
+
+    static func pendingSignature(_ version: String) -> String? {
+        guard let path = try? pendingSignaturePath(version),
+              let read = try? readBoundedRegularFileWithSha256(atPath: path, maxBytes: pendingSignatureLimit) else { return nil }
+        return String(data: read.data, encoding: .utf8)
+    }
+
     public static func deleteSignatureFile(_ version: String) {
+        if let pending = try? pendingSignaturePath(version) { try? FileManager.default.removeItem(atPath: pending) }
         let path = signatureFilePath(version)
         try? FileManager.default.removeItem(atPath: path)
     }
@@ -333,38 +364,12 @@ public class BundleUpdateStore: NSObject {
             OneKeyLog.error("BundleUpdate", "[web-embed-verify] web-embed escapes bundle root")
             return false
         }
-        let resolvedWebEmbedPrefix = resolvedWebEmbedDir == "/" ? "/" : resolvedWebEmbedDir + "/"
-
         var remaining = webEmbedEntries
-        guard let enumerator = fm.enumerator(atPath: webEmbedDir) else {
-            OneKeyLog.error("BundleUpdate", "[web-embed-verify] failed to enumerate web-embed directory")
-            return false
-        }
-        while let entry = enumerator.nextObject() as? String {
-            let fullPath = (webEmbedDir as NSString).appendingPathComponent(entry)
-            guard let attrs = try? fm.attributesOfItem(atPath: fullPath) else {
-                OneKeyLog.error("BundleUpdate", "[web-embed-verify] failed to stat entry: \(entry)")
-                return false
-            }
-            let fileType = attrs[.type] as? FileAttributeType
-            if fileType == .typeDirectory { continue }
-            if fileType == .typeSymbolicLink {
-                OneKeyLog.error("BundleUpdate", "[web-embed-verify] symlink detected in web-embed: \(entry)")
-                return false
-            }
-            guard fileType == .typeRegular else {
-                OneKeyLog.error("BundleUpdate", "[web-embed-verify] non-regular file detected in web-embed: \(entry)")
-                return false
-            }
-            let resolvedFull = (fullPath as NSString).resolvingSymlinksInPath
-            guard resolvedFull.hasPrefix(resolvedWebEmbedPrefix) else {
-                OneKeyLog.error("BundleUpdate", "[web-embed-verify] path traversal detected in web-embed: \(entry)")
-                return false
-            }
-
+        let complete = BundleCryptoCore.walkExtractedDirectory(webEmbedDir) { entry, fullPath, attrs in
+            if attrs[.type] as? FileAttributeType == .typeDirectory { return true }
             let relativePath = "web-embed/" + entry
             if remaining[relativePath] == nil && (entry as NSString).lastPathComponent == ".DS_Store" {
-                continue
+                return true
             }
             guard let expected = remaining[relativePath], !expected.isEmpty else {
                 OneKeyLog.error("BundleUpdate", "[web-embed-verify] file on disk not in metadata: \(relativePath)")
@@ -379,7 +384,9 @@ public class BundleUpdateStore: NSObject {
                 return false
             }
             remaining.removeValue(forKey: relativePath)
+            return true
         }
+        guard complete else { return false }
 
         if let missing = remaining.keys.first {
             OneKeyLog.error("BundleUpdate", "[web-embed-verify] file listed in metadata but missing on disk: \(missing)")
@@ -1233,8 +1240,6 @@ private class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private let lock = NSLock()
     private var cancelledByClear = false
     private var rejectedInsecureRedirect = false
-    private var runCompleted = true
-    private var completionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
     var wasCancelledByClear: Bool {
         lock.lock()
@@ -1264,36 +1269,6 @@ private class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         continuation = cont
         lock.unlock()
         return true
-    }
-
-    func finishRun() {
-        lock.lock()
-        runCompleted = true
-        let waiters = Array(completionWaiters.values)
-        completionWaiters.removeAll()
-        lock.unlock()
-        waiters.forEach { $0.resume(returning: true) }
-    }
-
-    func waitForRunCompletion(timeout: TimeInterval) async -> Bool {
-        await withCheckedContinuation { continuation in
-            let id = UUID()
-            lock.lock()
-            if runCompleted {
-                lock.unlock()
-                continuation.resume(returning: true)
-                return
-            }
-            completionWaiters[id] = continuation
-            lock.unlock()
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                let waiter = self.completionWaiters.removeValue(forKey: id)
-                self.lock.unlock()
-                waiter?.resume(returning: false)
-            }
-        }
     }
 
     // MARK: - URLSessionDownloadDelegate
@@ -1397,23 +1372,7 @@ private class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    /// Reset state for reuse
-    func reset() {
-        lock.lock()
-        continuation = nil
-        cancelledByClear = false
-        rejectedInsecureRedirect = false
-        runCompleted = false
-        lock.unlock()
-        tempFileURL = nil
-        exceededMaxBytes = false
-        onProgress = nil
-        prevProgress = -1
-        lastResumeData = nil
-    }
-
-    /// Reset per-attempt download state while preserving `cancelledByClear` and `runCompleted`
-    /// so a fallback download within the same run cannot clear an active cancellation signal.
+    /// Preserve cancellation across fallback attempts within a single run.
     func resetForAttempt() {
         lock.lock()
         continuation = nil
@@ -1537,13 +1496,14 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         var diffFallbackVersions: [String: String] = [:]
         var fullBundleParams: [String: (downloadUrl: String, fileSize: Double, sha256: String)] = [:]
         var verifiedDiffRecords: [BundleDiffReconstruction.ReleaseIdentity: BundleDiffReconstruction.VerifiedDiffRecord] = [:]
-        var verifiedBundleSignatures: [BundleDiffReconstruction.ReleaseIdentity: String] = [:]
     }
 
     private final class DownloadRun {
         let owner: ObjectIdentifier
         let targetKey: String
         let delegate = DownloadDelegate()
+        let completion = BundleRunCompletion()
+        var rangeCancellation: Task<Void, Never>?
         let session: URLSession
         var filePath: String?
         var rangeTaskId: String?
@@ -1556,7 +1516,6 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             let config = URLSessionConfiguration.default
             config.tlsMinimumSupportedProtocolVersion = .TLSv12
             session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-            delegate.reset()
         }
     }
 
@@ -1635,7 +1594,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             if process.activeVerifications[key] === run {
                 process.activeVerifications.removeValue(forKey: key)
             }
-            run.finish()
+            run.completion.finish()
         }
     }
 
@@ -1669,10 +1628,20 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
     private func releaseDownloadSlot(_ run: DownloadRun) {
         run.session.finishTasksAndInvalidate()
         process.queue.sync {
-            if process.activeDownload === run {
-                process.activeDownload = nil
+            // A range cancellation can still be removing segments after the download returns.
+            // Keep the slot until both are finished, even if cleanup has already timed out.
+            if let cancellation = run.rangeCancellation {
+                Task { [process] in
+                    await cancellation.value
+                    process.queue.sync {
+                        if process.activeDownload === run { process.activeDownload = nil }
+                        run.completion.finish()
+                    }
+                }
+            } else {
+                if process.activeDownload === run { process.activeDownload = nil }
+                run.completion.finish()
             }
-            run.delegate.finishRun()
         }
     }
 
@@ -2373,7 +2342,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
 
     private func extractZipWithSafetyChecks(zipPath: String, to destination: String, step: BundleUpdateStep) throws {
         let fm = FileManager.default
-        let maxZipFileSize: UInt64 = BundleDiffReconstruction.maxBundleArchiveBytes
+        let maxZipFileSize = UInt64(DownloadDelegate.maxDownloadBytes)
         let maxUncompressedSize: UInt64 = BundleDiffReconstruction.maxBundleUncompressedBytes
         let maxZipEntries = BundleDiffReconstruction.maxBundleEntries
 
@@ -2425,47 +2394,20 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             throw BundleUpdateError(.integrity, step)
         }
 
-        if !BundleCryptoCore.validateExtractedPathSafety(destination) {
-            OneKeyLog.error("BundleUpdate", "\(step.rawValue): path traversal or symlink attack detected")
-            try? fm.removeItem(atPath: destination)
-            throw BundleUpdateError(.security, step)
-        }
-
-        guard let enumerator = fm.enumerator(atPath: destination) else {
-            OneKeyLog.error("BundleUpdate", "\(step.rawValue): failed to enumerate extracted destination")
-            try? fm.removeItem(atPath: destination)
-            throw BundleUpdateError(.security, step)
-        }
         var entryCount = 0
         var totalUncompressedBytes: UInt64 = 0
-        while let relPath = enumerator.nextObject() as? String {
+        let complete = BundleCryptoCore.walkExtractedDirectory(destination) { _, _, attrs in
             entryCount += 1
-            if entryCount > maxZipEntries {
-                OneKeyLog.error("BundleUpdate", "\(step.rawValue): extracted entry count exceeds maximum allowed (\(maxZipEntries))")
-                try? fm.removeItem(atPath: destination)
-                throw BundleUpdateError(.security, step)
-            }
-            let fullPath = (destination as NSString).appendingPathComponent(relPath)
-            guard let entryAttrs = try? fm.attributesOfItem(atPath: fullPath) else {
-                OneKeyLog.error("BundleUpdate", "\(step.rawValue): failed to stat extracted entry: \(relPath)")
-                try? fm.removeItem(atPath: destination)
-                throw BundleUpdateError(.security, step)
-            }
-            if entryAttrs[.type] as? FileAttributeType == .typeSymbolicLink {
-                OneKeyLog.error("BundleUpdate", "\(step.rawValue): symlink detected in extracted bundle: \(relPath)")
-                try? fm.removeItem(atPath: destination)
-                throw BundleUpdateError(.security, step)
-            }
-            if entryAttrs[.type] as? FileAttributeType == .typeRegular,
-               let entrySize = entryAttrs[.size] as? UInt64 {
-                let (nextTotal, overflow) = totalUncompressedBytes.addingReportingOverflow(entrySize)
-                if overflow || nextTotal > maxUncompressedSize {
-                    OneKeyLog.error("BundleUpdate", "\(step.rawValue): extracted size exceeds maximum allowed (\(maxUncompressedSize))")
-                    try? fm.removeItem(atPath: destination)
-                    throw BundleUpdateError(.security, step)
-                }
-                totalUncompressedBytes = nextTotal
-            }
+            guard entryCount <= maxZipEntries else { return false }
+            if attrs[.type] as? FileAttributeType == .typeDirectory { return true }
+            guard let size = attrs[.size] as? UInt64,
+                  size <= maxUncompressedSize - totalUncompressedBytes else { return false }
+            totalUncompressedBytes += size
+            return true
+        }
+        guard complete else {
+            try? fm.removeItem(atPath: destination)
+            throw BundleUpdateError(.security, step)
         }
     }
 
@@ -2543,8 +2485,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any] else {
             throw BundleUpdateError(isInstalled ? .integrity : .missing, .verifyASC)
         }
-        guard BundleCryptoCore.validateExtractedPathSafety(bundlePath),
-              BundleUpdateStore.validateAllFilesInDir(bundlePath, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion) else {
+        guard BundleUpdateStore.validateAllFilesInDir(bundlePath, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion) else {
             throw BundleUpdateError(.integrity, .verifyASC)
         }
         guard BundleUpdateStore.validateBundlePairCompatibility(bundleDirPath: bundlePath, metadata: metadata) else {
@@ -2554,13 +2495,11 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         let folderName = "\(appVersion)-\(bundleVersion)"
         try publishASC(verificationContext, appVersion: appVersion, bundleVersion: bundleVersion, promote: !isInstalled) {
             if !isInstalled {
+                if !skipGPG { try BundleUpdateStore.savePendingSignature(folderName, signature: signature) }
                 try BundleCryptoCore.safeRename(fromPath: stagingDir, toPath: destination)
             }
             let release = BundleDiffReconstruction.ReleaseIdentity(appVersion: appVersion, bundleVersion: bundleVersion)
             process.verifiedDiffRecords.removeValue(forKey: release)
-            if !skipGPG && !signature.isEmpty {
-                process.verifiedBundleSignatures[release] = signature
-            }
             if (diffMetaPath as NSString).resolvingSymlinksInPath
                 .hasPrefix((BundleUpdateStore.downloadBundleDir() as NSString).resolvingSymlinksInPath + "/") {
                 try? fm.removeItem(atPath: diffMetaPath)
@@ -2635,19 +2574,9 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 ?? (attrs[.size] as? NSNumber).flatMap({ $0.int64Value >= 0 ? UInt64($0.int64Value) : nil })
         }
 
-        var candidateRelativePaths: [String] = []
-        for hint in sourceHints {
-            if BundleDiffReconstruction.isAllowedBuiltinSourcePath(hint),
-               !candidateRelativePaths.contains(hint) {
-                candidateRelativePaths.append(hint)
-            }
-        }
-        for candidate in BundleDiffReconstruction.builtinCandidateRelativePaths(for: relativePath) {
-            if BundleDiffReconstruction.isAllowedBuiltinSourcePath(candidate),
-               !candidateRelativePaths.contains(candidate) {
-                candidateRelativePaths.append(candidate)
-            }
-        }
+        let candidateRelativePaths = BundleDiffReconstruction.builtinLookupPaths(
+            for: relativePath, hints: sourceHints
+        )
         for candidateRel in candidateRelativePaths {
             guard let sourcePath = BundleDiffReconstruction.confinedExistingFilePath(
                 baseDir: resourcePath,
@@ -2831,6 +2760,9 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                         throw BundleUpdateError(.storage, .verifyASC)
                     }
                     if promote {
+                        if !skipGPG {
+                            try BundleUpdateStore.savePendingSignature("\(appVersion)-\(bundleVersion)", signature: signature)
+                        }
                         do {
                             try BundleCryptoCore.safeRename(fromPath: stagingDir, toPath: destination)
                         } catch {
@@ -2844,9 +2776,6 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                         diffSha256: diffSha256,
                         metadataSha256: metadataSha
                     )
-                    if !skipGPG && !signature.isEmpty {
-                        process.verifiedBundleSignatures[release] = signature
-                    }
                 }
             }
 
@@ -2863,7 +2792,6 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                     }
                 }
                 guard let metadata = try? JSONSerialization.jsonObject(with: installedMetaRead.data) as? [String: Any],
-                      BundleCryptoCore.validateExtractedPathSafety(destination),
                       BundleUpdateStore.validateAllFilesInDir(destination, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion),
                       BundleUpdateStore.validateBundlePairCompatibility(bundleDirPath: destination, metadata: metadata) else {
                     throw BundleUpdateError(.integrity, .verifyASC)
@@ -3459,7 +3387,6 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                     throw BundleUpdateError(.integrity, .verifyPackage)
                 }
                 guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any],
-                      BundleCryptoCore.validateExtractedPathSafety(bundleDirPath),
                       BundleUpdateStore.validateAllFilesInDir(bundleDirPath, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion) else {
                     throw BundleUpdateError(.integrity, .verifyPackage)
                 }
@@ -3650,36 +3577,34 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         includeDownloads: Bool = true,
         onCleared: () -> Void = {}
     ) async throws {
-        let (activeRun, activePath, activeTaskId, activeVerifications) = try process.queue.sync {
+        let (activeRun, completions) = try process.queue.sync {
             if process.clearingDownloads { throw BundleUpdateError(.invalidArgument, .cleanup) }
             process.clearingDownloads = true
             let run = process.activeDownload
-            if run?.published == false { run?.delegate.markCancelledByClear() }
-            let verifications = Array(process.activeVerifications.values)
-            verifications.forEach { $0.cancel() }
-            return (run, run?.filePath, run?.rangeTaskId, verifications)
+            var completions = process.activeVerifications.values.map { verification in
+                verification.cancel()
+                return verification.completion
+            }
+            if let run {
+                if !run.published { run.delegate.markCancelledByClear() }
+                if let path = run.filePath, let id = run.rangeTaskId, run.rangeCancellation == nil {
+                    run.rangeCancellation = Task {
+                        await RangeDownloader.shared.cancel(channel: .bundle, taskId: id, filePath: path)
+                    }
+                }
+                completions.append(run.completion)
+            }
+            return (run, completions)
         }
         defer { process.queue.sync { process.clearingDownloads = false } }
-
         activeRun?.session.invalidateAndCancel()
-        if let activePath, let activeTaskId {
-            await RangeDownloader.shared.cancel(channel: .bundle, taskId: activeTaskId, filePath: activePath)
-        }
-        if let activeRun, !(await activeRun.delegate.waitForRunCompletion(timeout: 65)) {
-            throw BundleUpdateError(.unknown, .cleanup)
-        }
-        for verification in activeVerifications {
-            if !(await verification.waitForCompletion(timeout: 65)) {
-                throw BundleUpdateError(.unknown, .cleanup)
-            }
+        guard await BundleRunCompletion.waitForAll(completions, timeout: 65) else {
+            throw BundleUpdateError(.timeout, .cleanup)
         }
         process.queue.sync {
             process.diffFallbackVersions.removeAll()
             process.fullBundleParams.removeAll()
             process.verifiedDiffRecords.removeAll()
-            if includeInstalled {
-                process.verifiedBundleSignatures.removeAll()
-            }
         }
 
         let fm = FileManager.default
@@ -3806,9 +3731,8 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             // 3. onekey-bundle/asc/*-signature.asc orphan signatures
             let ascDir = BundleUpdateStore.ascDir()
             if let contents = try? fm.contentsOfDirectory(atPath: ascDir) {
-                let suffix = "-signature.asc"
                 for name in contents {
-                    guard name.hasSuffix(suffix) else { continue }
+                    guard let suffix = ["-signature.asc", "-pending.asc"].first(where: { name.hasSuffix($0) }) else { continue }
                     let stem = String(name.dropLast(suffix.count))
                     if shouldKeep(stem: stem) { continue }
                     let fullPath = (ascDir as NSString).appendingPathComponent(name)
@@ -4126,11 +4050,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
     }
 
     func verifyExtractedBundle(appVersion: String, bundleVersion: String) throws -> Promise<Void> {
-        return try verifyExtractedBundle(appVersion: appVersion, bundleVersion: bundleVersion, signature: nil)
-    }
-
-    internal func verifyExtractedBundle(appVersion: String, bundleVersion: String, signature: String?) throws -> Promise<Void> {
-        return updatePromise(step: .verifyPackage) { [weak self] in
+        return updatePromise(step: .verifyPackage) {
             OneKeyLog.info("BundleUpdate", "verifyExtractedBundle: appVersion=\(appVersion), bundleVersion=\(bundleVersion)")
             guard appVersion.isSafeVersionString, bundleVersion.isSafeVersionString else {
                 OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: invalid version string format: appVersion=\(appVersion), bundleVersion=\(bundleVersion)")
@@ -4176,40 +4096,32 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             #endif
             if !skipGPG {
                 var candidateSignatures: [String] = []
-                if let explicitSig = signature {
-                    if !explicitSig.isEmpty {
-                        candidateSignatures.append(explicitSig)
+                if let pending = BundleUpdateStore.pendingSignature(folderName), !pending.isEmpty {
+                    candidateSignatures.append(pending)
+                }
+                let persistedAsc = BundleUpdateStore.readSignatureFile(folderName)
+                if !persistedAsc.isEmpty && !candidateSignatures.contains(persistedAsc) {
+                    candidateSignatures.append(persistedAsc)
+                }
+                for entry in BundleUpdateStore.readFallbackUpdateBundleDataFile() {
+                    if entry["appVersion"] == appVersion,
+                       entry["bundleVersion"] == bundleVersion,
+                       let fbSig = entry["signature"],
+                       !fbSig.isEmpty,
+                       !candidateSignatures.contains(fbSig) {
+                        candidateSignatures.append(fbSig)
                     }
-                } else {
-                    let release = BundleDiffReconstruction.ReleaseIdentity(appVersion: appVersion, bundleVersion: bundleVersion)
-                    if let cachedSig = self?.process.queue.sync(execute: { self?.process.verifiedBundleSignatures[release] }),
-                       !cachedSig.isEmpty {
-                        candidateSignatures.append(cachedSig)
-                    }
-                    let persistedAsc = BundleUpdateStore.readSignatureFile(folderName)
-                    if !persistedAsc.isEmpty && !candidateSignatures.contains(persistedAsc) {
-                        candidateSignatures.append(persistedAsc)
-                    }
-                    for entry in BundleUpdateStore.readFallbackUpdateBundleDataFile() {
-                        if entry["appVersion"] == appVersion,
-                           entry["bundleVersion"] == bundleVersion,
-                           let fbSig = entry["signature"],
-                           !fbSig.isEmpty,
-                           !candidateSignatures.contains(fbSig) {
-                            candidateSignatures.append(fbSig)
-                        }
-                    }
-                    let diffDir = (BundleUpdateStore.downloadBundleDir() as NSString)
-                        .appendingPathComponent(BundleDiffReconstruction.diffDownloadDirName)
-                    let diffMetaPath = (diffDir as NSString)
-                        .appendingPathComponent("\(folderName)\(BundleDiffReconstruction.diffMetaExtension)")
-                    if let desc = BundleDiffReconstruction.readDescriptor(
-                        fromPath: diffMetaPath,
-                        expectedAppVersion: appVersion,
-                        expectedBundleVersion: bundleVersion
-                    ), let descSig = desc.signature, !descSig.isEmpty, !candidateSignatures.contains(descSig) {
-                        candidateSignatures.append(descSig)
-                    }
+                }
+                let diffDir = (BundleUpdateStore.downloadBundleDir() as NSString)
+                    .appendingPathComponent(BundleDiffReconstruction.diffDownloadDirName)
+                let diffMetaPath = (diffDir as NSString)
+                    .appendingPathComponent("\(folderName)\(BundleDiffReconstruction.diffMetaExtension)")
+                if let desc = BundleDiffReconstruction.readDescriptor(
+                    fromPath: diffMetaPath,
+                    expectedAppVersion: appVersion,
+                    expectedBundleVersion: bundleVersion
+                ), let descSig = desc.signature, !descSig.isEmpty, !candidateSignatures.contains(descSig) {
+                    candidateSignatures.append(descSig)
                 }
 
                 var signatureVerified = false

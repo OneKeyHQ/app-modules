@@ -187,6 +187,28 @@ them. Full downloads strip the `.zip` extension and diff downloads strip the
 mobile installed signature sidecar (`asc/<latestVersion>-<bundleVersion>-signature.asc`)
 is committed only when installation succeeds.
 
+### Mobile verification and recovery
+
+- Keep the two-argument Nitro `verifyExtractedBundle` entry point. After
+  verifying a new tree, store its original verified signature separately
+  in `asc/<appVersion>-<bundleVersion>-pending.asc` before promotion.
+  Use atomic replacement, at most 64 KiB, and no development-override writes.
+  A write failure prevents promotion. The installed ASC stays separate. Download
+  cleanup retains it, extract cleanup and stale pruning remove it. Reverify
+  candidates from the pending ASC, installed ASC, rollback list and matching
+  diff descriptor against the signed identity and current metadata. Missing
+  or invalid trust fails with INTEGRITY_FAILED. Never infer trust from a cache hit.
+- Native startup, full and diff verification, local rechecks and activation
+  limit metadata to 16 MiB. Hash and parse the same bounded bytes. Android
+  reads descriptors and diff manifests as strict JSON objects with at most
+  32 nested containers (including the root) and integral manifest size/schema fields.
+- Directory entries must produce no bytes, even when compression adds framing
+  bytes. Only SDK-derived asset mappings may use stripped
+  packages/ and node_modules/ roots. Source hints remain restricted.
+- Android, iOS and Desktop allow 65 seconds for writers to stop during cleanup.
+  A timeout returns TIMEOUT without deleting files or releasing ownership
+  of a still-running writer. The cleanup barrier is released for retries.
+
 ## Incremental diff update contract
 
 Status: Implemented in source. Focused Swift XCTest (`BundleDiffReconstructionTests`)
@@ -276,9 +298,8 @@ lifecycle acceptance remain pending.
      running app version. It preserves staging directories owned by live runs
      across native module instances in the app process.
    - Both `diff-manifest.json` and staged `metadata.json` are capped at 16 MiB
-     and their streaming SHA-256 hashes are verified against the GPG-signed
-     digests (and `manifest.targetMetadataSha256`) before reading their bytes
-     into memory or parsing JSON.
+     and their SHA-256 hashes are verified against the GPG-signed
+     digests (and `manifest.targetMetadataSha256`) before parsing the same bytes.
    - `diff-manifest.json` uses the single unified protocol (`schemaVersion: 1`,
      `patchAlgorithm: "bsdiff-zlib-1"`). `changedFiles`, `reusedFiles`, and
      `patchedFiles` must be pairwise disjoint and form a bijective 3-way

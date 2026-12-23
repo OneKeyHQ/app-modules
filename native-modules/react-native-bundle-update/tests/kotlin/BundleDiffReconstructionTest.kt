@@ -568,8 +568,16 @@ fun main() {
         val currentTarget = File(diffDownloads, "6.8.0-rc-2026-01-03.diff.zip.meta.json").apply { createNewFile() }
         val abandonedTemp = File(diffDownloads, "diff-descriptor-1234.tmp").apply { createNewFile() }
         val legacyTemp = File(diffDownloads, "${currentTarget.name}.tmp").apply { createNewFile() }
-        fun prune(entry: File) = BundleDiffReconstruction.pruneDiffDownload(entry, JvmBundleFileSystem) {
-            it.startsWith("6.8.0-rc-")
+        fun prune(entry: File) = BundleDiffReconstruction.pruneDownload(entry, diff = true) { stem, unlink ->
+            if (stem == null || !stem.startsWith("6.8.0-rc-")) unlink()
+        }
+        for (suffix in listOf(".zip.partial.seg2", ".diff.zip.resume", ".diff.zip.meta.json")) {
+            val stage = File(diffDownloads, "6.7.0-123$suffix").apply { createNewFile() }
+            BundleDiffReconstruction.pruneDownload(stage, suffix.startsWith(".diff")) { stem, _ ->
+                expect(stem == "6.7.0-123", "pruning uses the registered release for $suffix")
+            }
+            expect(stage.exists(), "retained active file $suffix")
+            stage.delete()
         }
 
         val readyToRename = CountDownLatch(1)
@@ -1757,12 +1765,12 @@ fun main() {
         }
 
         // =========================================================================
-        // 14. Security regressions: StrictJsonParser depth cap, case-insensitive
+        // 14. Security regressions: control JSON parser depth cap, case-insensitive
         //     reserved control files, version "..", resolveTrustedMetadataSha256
         //     fallback order, unzipFile hardening, symlink-safe delete
         // =========================================================================
         run {
-            // 14a. StrictJsonParser rejects deeply nested JSON with IllegalArgumentException (not StackOverflowError)
+            // 14a. Malformed and deeply nested control JSON must take the full fallback path.
             val deepObjectJson = buildString {
                 repeat(128) { append("{\"a\":") }
                 append("1")
@@ -1778,8 +1786,21 @@ fun main() {
             }.exceptionOrNull()
             expect(
                 deepObjErr is BundleDiffReconstructionException.FallbackRequired,
-                "StrictJsonParser rejects deeply nested JSON objects cleanly without StackOverflowError",
+                "control JSON parser rejects deeply nested JSON objects cleanly without StackOverflowError",
             )
+
+            fun nested(depth: Int) = """{"x":""" + "[".repeat(depth - 1) + "0" + "]".repeat(depth - 1) + "}"
+            for (depth in listOf(31, 32, 33)) {
+                expect(runCatching { BundleDiffReconstruction.parseControlObject(nested(depth)) }.isSuccess ==
+                    (depth <= 32), "control JSON nesting limit at $depth")
+            }
+            val types = BundleDiffReconstruction.parseControlObject("""{"int":1,"decimal":1.0,"exp":1e0,"str":"a\nb"}""")
+            expect(types["int"] == 1L && types["decimal"] is Double && types["exp"] is Double &&
+                types["str"] == "a\nb", "strict integer tokens and escapes")
+            for (invalid in listOf("[]", "null", "{x:1}", "{}{}", "{} trailing", """{"n":01}""", "/*x*/{}")) {
+                expect(runCatching { BundleDiffReconstruction.parseControlObject(invalid) }.isFailure,
+                    "control JSON rejects non-object or non-standard syntax: $invalid")
+            }
 
             val deepArrayJson = buildString {
                 append("{\"x\":")
@@ -1798,7 +1819,7 @@ fun main() {
             }.exceptionOrNull()
             expect(
                 deepArrErr is BundleDiffReconstructionException.FallbackRequired,
-                "StrictJsonParser rejects deeply nested JSON arrays cleanly without StackOverflowError",
+                "control JSON parser rejects deeply nested JSON arrays cleanly without StackOverflowError",
             )
 
             val deepDescFile = File(tempRoot, "deep-descriptor.json").apply { writeText(deepObjectJson) }
@@ -1858,7 +1879,8 @@ fun main() {
                 )
             }
 
-            for (badVer in listOf("..", "1..2", "a..b", ".1", "1.", "")) {
+            expect(BundleDiffReconstruction.isSafeVersionComponent("1..2"), "legacy version with internal dots")
+            for (badVer in listOf("..", ".1", "1.", "")) {
                 expect(
                     !BundleDiffReconstruction.isSafeVersionComponent(badVer),
                     "isSafeVersionComponent rejects $badVer",

@@ -811,29 +811,6 @@ object BundleCryptoCore {
     }
   }
 
-  private fun deleteWithoutFollowingLinks(entry: File, fileSystem: BundleFileSystem): Boolean {
-    val rootStat = try { fileSystem.lstat(entry) } catch (_: IOException) { return false }
-    if (rootStat == null) return true
-    val pending = ArrayDeque<Pair<File, Boolean>>()
-    pending.addLast(entry to false)
-    var allDeleted = true
-    while (pending.isNotEmpty()) {
-      val (file, visited) = pending.removeLast()
-      val stat = try { fileSystem.lstat(file) } catch (_: IOException) { return false }
-      if (stat == null) continue
-      if (!visited && stat.type == BundleFileType.DIRECTORY) {
-        val children = file.listFiles() ?: return false
-        pending.addLast(file to true)
-        for (child in children) pending.addLast(child to false)
-      } else {
-        if (!file.delete() && try { fileSystem.lstat(file) != null } catch (_: IOException) { true }) {
-          allDeleted = false
-        }
-      }
-    }
-    return allDeleted && try { fileSystem.lstat(entry) == null } catch (_: IOException) { false }
-  }
-
   @JvmOverloads
   fun safeRename(
     fromPath: String,
@@ -848,7 +825,7 @@ object BundleCryptoCore {
     val existing = try { fileSystem.lstat(to) } catch (e: IOException) {
       throw IOException("safeRename: failed to stat existing target: $toPath", e)
     }
-    if (existing != null && !deleteWithoutFollowingLinks(to, fileSystem)) {
+    if (existing != null && !fileSystem.deleteWithoutFollowingLinks(to)) {
       throw IOException("safeRename: failed to remove existing target: $toPath")
     }
     fileSystem.rename(from, to)

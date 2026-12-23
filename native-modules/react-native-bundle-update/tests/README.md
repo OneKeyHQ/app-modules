@@ -77,20 +77,26 @@ java -jar /tmp/bundle-storage-schema-tests.jar
 
 # Same CLI requirements; exercises the extracted-file verifier path helpers.
 kotlinc android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleVerificationPath.kt \
-kotlinc ../react-native-bundle-crypto/android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleDirectoryVerification.kt \
+  ../react-native-bundle-crypto/android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleDirectoryVerification.kt \
   ../react-native-bundle-crypto/android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleFileSystem.kt \
   ../react-native-bundle-crypto/android/src/test/java/com/margelo/nitro/reactnativebundlecrypto/JvmBundleFileSystem.kt \
   tests/kotlin/BundleVerificationPathTest.kt \
   -include-runtime -d /tmp/bundle-verification-path-tests.jar
 java -jar /tmp/bundle-verification-path-tests.jar
 
-kotlinc android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleBsPatch.kt \
+gson="$(mktemp -d)/gson.jar"
+curl --fail --silent --show-error --location --retry 3 \
+  https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.13.2/gson-2.13.2.jar \
+  -o "$gson"
+echo "dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0  $gson" | shasum -a 256 -c -
+kotlinc -cp "$gson" android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleBsPatch.kt \
   android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleDiffReconstruction.kt \
   ../react-native-bundle-crypto/android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleFileSystem.kt \
   ../react-native-bundle-crypto/android/src/test/java/com/margelo/nitro/reactnativebundlecrypto/JvmBundleFileSystem.kt \
   tests/kotlin/BundleDiffReconstructionTest.kt \
   -include-runtime -d /tmp/bundle-diff-reconstruction-tests.jar
-java -jar /tmp/bundle-diff-reconstruction-tests.jar
+java -cp "/tmp/bundle-diff-reconstruction-tests.jar:$gson" com.margelo.nitro.reactnativebundleupdate.BundleDiffReconstructionTestKt
+rm -f "$gson"
 ```
 
 Swift and Kotlin tests compile and execute the shipping policy sources. They

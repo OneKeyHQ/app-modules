@@ -44,6 +44,12 @@ MUST be preserved. Targets stay inside the packaged framework. This repair MUST 
 modify the versioned binary or headers, verification behavior, or iOS/Android
 runtime behavior, and repeated Pod installation MUST be idempotent.
 
+Verification requires a complete directory walk. Missing roots, unreadable
+subtrees and unsupported file types fail verification. Android replacement
+and cleanup share a non-following directory deletion primitive. Android
+also checks signing-key usage, expiry, revocation, signature lifetime,
+armor framing and signed JSON field types for the applicable PGP messages.
+
 ## Conformance and acceptance
 
 - Framework packaging regression: `ruby native-modules/react-native-bundle-crypto/ios/tests/PodspecFrameworkLinksTest.rb` evaluates the podspec against temporary framework layouts, covering missing, dangling, stale, and correct links, materialized entries, and an absent Catalyst slice. These checks do not prove a consumer build or cryptographic operation.

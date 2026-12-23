@@ -501,7 +501,6 @@ enum BundleDiffReconstruction {
         guard !version.isEmpty,
               !version.hasPrefix("."),
               !version.hasSuffix("."),
-              !version.contains(".."),
               version.unicodeScalars.allSatisfy({ allowedChars.contains($0) }) else {
             return false
         }
@@ -741,6 +740,18 @@ enum BundleDiffReconstruction {
         "segments/",
         "segments-background/",
     ]
+
+    static func builtinLookupPaths(for relativePath: String, hints: [String]) -> [String] {
+        var result = hints.filter(isAllowedBuiltinSourcePath)
+        for path in builtinCandidateRelativePaths(for: relativePath) {
+            let derivedAsset = relativePath.hasPrefix("assets/") &&
+                (path.hasPrefix("packages/") || path.hasPrefix("node_modules/"))
+            if (derivedAsset || isAllowedBuiltinSourcePath(path)) && !result.contains(path) {
+                result.append(path)
+            }
+        }
+        return result
+    }
 
     static func isAllowedBuiltinSourcePath(_ relPath: String) -> Bool {
         guard isSafeSourceHintPath(relPath) else { return false }

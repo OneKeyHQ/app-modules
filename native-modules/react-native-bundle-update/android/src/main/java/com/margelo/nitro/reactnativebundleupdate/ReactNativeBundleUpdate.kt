@@ -187,7 +187,37 @@ object BundleUpdateStoreAndroid {
         }
     }
 
+    private const val PENDING_SIGNATURE_LIMIT = 64L * 1024
+
+    private fun pendingSignatureFile(context: Context, version: String): File {
+        val root = File(getBundleDir(context))
+        val file = File(root, "asc/$version-pending.asc")
+        val path = resolveManagedBundlePath(root, file, AndroidBundleFileSystem)
+            ?: throw BundleUpdateError("SECURITY_REJECTED", "verifyASC")
+        return File(path)
+    }
+
+    fun savePendingSignature(context: Context, version: String, signature: String) {
+        if (signature.isEmpty() || signature.toByteArray().size > PENDING_SIGNATURE_LIMIT) {
+            throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
+        }
+        try {
+            val file = pendingSignatureFile(context, version)
+            BundleCryptoCore.atomicWriteFile(file.absolutePath, signature, AndroidBundleFileSystem)
+        } catch (e: IOException) {
+            throw BundleUpdateError("STORAGE_ERROR", "verifyASC")
+        }
+    }
+
+    fun pendingSignature(context: Context, version: String): String? = try {
+        val file = pendingSignatureFile(context, version)
+        String(readBoundedRegularFileWithSha256(file, PENDING_SIGNATURE_LIMIT).bytes, Charsets.UTF_8)
+    } catch (_: Exception) {
+        null
+    }
+
     fun deleteSignatureFile(context: Context, version: String) {
+        runCatching { pendingSignatureFile(context, version).delete() }
         val file = File(getSignatureFilePath(context, version))
         if (file.exists()) file.delete()
     }
@@ -1320,7 +1350,6 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
         private val diffFallbackDigests = ConcurrentHashMap<ReleaseIdentity, String>()
         private val fullBundleParamsByRelease = ConcurrentHashMap<ReleaseIdentity, FullBundleParams>()
         private val diffVerifiedMetadataByRelease = ConcurrentHashMap<ReleaseIdentity, BundleDiffReconstruction.VerifiedDiffMetadata>()
-        private val verifiedBundleSignatures = ConcurrentHashMap<ReleaseIdentity, String>()
     }
 
     private data class ReleaseIdentity(val appVersion: String, val bundleVersion: String) {
@@ -1336,12 +1365,14 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
     private val listeners = CopyOnWriteArrayList<BundleListener>()
     private val nextListenerId = AtomicLong(1)
 
+    private fun operationKey(context: Context, stem: String) = File(context.filesDir.canonicalFile, stem).path
+
     private fun startOperation(
         context: Context,
         release: ReleaseIdentity,
         handle: ConcurrentRangeDownloader.CancelHandle? = null,
     ): BundleUpdateOperations.Operation {
-        return operations.start(File(context.filesDir.canonicalFile, release.key).path) { handle?.requestCancel() }
+        return operations.start(operationKey(context, release.key)) { handle?.requestCancel() }
     }
 
     private val httpClient = OkHttpClient.Builder()
@@ -2550,13 +2581,11 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                     )
                     publishASC(operation, context, release, promote = !isInstalled) {
                         if (!isInstalled) {
+                            if (!skipGPG) BundleUpdateStoreAndroid.savePendingSignature(context, folderName, signature)
                             BundleCryptoCore.safeRename(stagingPath, destinationDir.absolutePath)
                         }
                         diffMetaFile.delete()
                         diffVerifiedMetadataByRelease.remove(release)
-                        if (!skipGPG && signature.isNotEmpty()) {
-                            verifiedBundleSignatures[release] = signature
-                        }
                     }
                     if (downloadedFallback) sendEvent("update/complete")
                 }
@@ -2682,6 +2711,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                                 throw BundleUpdateError("STORAGE_ERROR", "verifyASC")
                             }
                             if (!isInstalled) {
+                                if (!skipGPG) BundleUpdateStoreAndroid.savePendingSignature(context, folderName, signature)
                                 try {
                                     BundleCryptoCore.safeRename(stagingPath, destinationDir.absolutePath)
                                 } catch (e: Exception) {
@@ -2696,9 +2726,6 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                                     diffSha256 = normalizedDiffSha,
                                     metadataSha256 = metadataSha,
                                 )
-                                if (signature.isNotEmpty()) {
-                                    verifiedBundleSignatures[release] = signature
-                                }
                             }
                         }
                         diffTelemetry.addPromote(promoteT0)
@@ -3099,7 +3126,6 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             fullBundleParamsByRelease.clear()
             if (includeInstalled) {
                 diffVerifiedMetadataByRelease.clear()
-                verifiedBundleSignatures.clear()
             }
 
             val downloadDir = File(BundleUpdateStoreAndroid.getDownloadBundleDir(context))
@@ -3117,7 +3143,7 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
             }
             afterClear()
         }
-        if (!cleared) throw BundleUpdateError("UNKNOWN", "cleanup")
+        if (!cleared) throw BundleUpdateError("TIMEOUT", "cleanup")
     }
 
     override fun clearDownload(): Promise<Unit> {
@@ -3214,83 +3240,42 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 }
             }
 
-            // 2. onekey-bundle-download/* stages (zip / partial / progress / resume) and .diff/* stages
-            // Guard against concurrent downloads, verifications, or cleanups (matching iOS).
-            synchronized(BundleUpdateStoreAndroid.activationLock) {
-                val activeInstalled = BundleUpdateStoreAndroid.getCurrentBundleVersion(context)
-                operations.withActiveKeys { clearing, activeKeys ->
-                    if (clearing) return@withActiveKeys
-                    val protectedStems = HashSet<String>(activeKeys)
-                    if (!activeInstalled.isNullOrEmpty()) {
-                        protectedStems.add(activeInstalled)
-                    }
-                    fun shouldKeepDownload(stem: String): Boolean {
-                        return stem in protectedStems || shouldKeep(stem)
-                    }
-
-                    val downloadDir = File(BundleUpdateStoreAndroid.getDownloadBundleDir(context))
-                    if (downloadDir.exists() && downloadDir.isDirectory) {
-                        downloadDir.listFiles()?.forEach { file ->
-                            val name = file.name
-                            if (name == BundleDiffReconstruction.DIFF_DOWNLOAD_DIR_NAME) {
-                                val type = try {
-                                    AndroidBundleFileSystem.lstat(file)?.type
-                                } catch (e: IOException) {
-                                    OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to inspect diff directory: ${e.message}")
-                                    return@forEach
-                                }
-                                if (type != BundleFileType.DIRECTORY) return@forEach
-                                file.listFiles()?.forEach { diffFile ->
-                                    try {
-                                        BundleDiffReconstruction.pruneDiffDownload(diffFile, AndroidBundleFileSystem, ::shouldKeepDownload)
-                                    } catch (e: Exception) {
-                                        OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete diff download ${diffFile.name}: ${e.message}")
-                                    }
-                                }
-                                return@forEach
-                            }
-                            // Strip the trailing extension chain to recover the
-                            // "{appV}-{bV}" stem (e.g. "6.3.0-123.zip.partial").
-                            var stem = name
-                            // Concurrent segment files end in ".segN" — peel that off
-                            // first so the rest of the chain strips as usual.
-                            stem = stem.replace(Regex("""\.seg\d+$"""), "")
-                            for (suffix in listOf(".resume", ".progress", ".partial", ".zip")) {
-                                if (stem.endsWith(suffix)) {
-                                    stem = stem.substring(0, stem.length - suffix.length)
-                                }
-                            }
-                            if (shouldKeepDownload(stem)) return@forEach
-                            try {
-                                val deleted = BundleUpdateStoreAndroid.deleteDir(file)
-                                if (deleted) {
-                                    OneKeyLog.info("BundleUpdate", "pruneStaleAppVersionBundles: deleted stale download $name")
-                                } else {
-                                    OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete download $name")
-                                }
-                            } catch (e: Exception) {
-                                OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete download $name: ${e.message}")
-                            }
-                        }
+            // 2. List outside both locks. Hold them in publication order for one unlink only.
+            fun pruneIfIdle(stem: String?, unlink: () -> Unit) {
+                // Descriptor temp files have no release stem and use the descriptor writer registry.
+                if (stem != null && shouldKeep(stem)) return
+                val key = stem?.let { operationKey(context, it) }
+                synchronized(BundleUpdateStoreAndroid.activationLock) {
+                    if (stem == null || stem != BundleUpdateStoreAndroid.getCurrentBundleVersion(context)) {
+                        operations.pruneIfIdle(key, unlink)
                     }
                 }
             }
+            fun pruneStages(directory: File, diff: Boolean) {
+                try {
+                    if (AndroidBundleFileSystem.lstat(directory)?.type != BundleFileType.DIRECTORY) return
+                    directory.listFiles()?.forEach { file ->
+                        if (!diff && file.name == BundleDiffReconstruction.DIFF_DOWNLOAD_DIR_NAME) {
+                            pruneStages(file, true)
+                        } else {
+                            BundleDiffReconstruction.pruneDownload(file, diff, ::pruneIfIdle)
+                        }
+                    }
+                } catch (e: IOException) {
+                    OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to prune downloads: ${e.message}")
+                }
+            }
+            pruneStages(File(BundleUpdateStoreAndroid.getDownloadBundleDir(context)), false)
 
             // 3. onekey-bundle/asc/*-signature.asc orphan signatures
             val ascDir = File(BundleUpdateStoreAndroid.getAscDir(context))
             if (ascDir.exists() && ascDir.isDirectory) {
-                val suffix = "-signature.asc"
+                val suffixes = listOf("-signature.asc", "-pending.asc")
                 ascDir.listFiles()?.forEach { file ->
                     val name = file.name
-                    if (!name.endsWith(suffix)) return@forEach
+                    val suffix = suffixes.firstOrNull { name.endsWith(it) } ?: return@forEach
                     val stem = name.substring(0, name.length - suffix.length)
-                    if (shouldKeep(stem)) return@forEach
-                    try {
-                        file.delete()
-                        OneKeyLog.info("BundleUpdate", "pruneStaleAppVersionBundles: deleted orphan asc $name")
-                    } catch (e: Exception) {
-                        OneKeyLog.warn("BundleUpdate", "pruneStaleAppVersionBundles: failed to delete asc $name: ${e.message}")
-                    }
+                    pruneIfIdle(stem) { file.delete() }
                 }
             }
 
@@ -3603,14 +3588,6 @@ n2DMz6gqk326W6SFynYtvuiXo7wG4Cmn3SuIU8xfv9rJqunpZGYchMd7nZektmEJ
     }
 
     override fun verifyExtractedBundle(appVersion: String, bundleVersion: String): Promise<Unit> {
-        return verifyExtractedBundleInternal(appVersion, bundleVersion, signature = null)
-    }
-
-    internal fun verifyExtractedBundleInternal(
-        appVersion: String,
-        bundleVersion: String,
-        signature: String? = null,
-    ): Promise<Unit> {
         return updatePromise("verifyPackage") {
             OneKeyLog.info("BundleUpdate", "verifyExtractedBundle: appVersion=$appVersion, bundleVersion=$bundleVersion")
             if (!isSafeVersionString(appVersion) || !isSafeVersionString(bundleVersion)) {
@@ -3653,32 +3630,25 @@ n2DMz6gqk326W6SFynYtvuiXo7wG4Cmn3SuIU8xfv9rJqunpZGYchMd7nZektmEJ
 
             val skipGPG = BuildConfig.ALLOW_SKIP_GPG_VERIFICATION && isDevSettingsEnabled() && isSkipGPGEnabled()
             if (!skipGPG) {
-                val candidateSignatures = ArrayList<String>()
-                if (signature != null) {
-                    if (signature.isNotEmpty()) {
-                        candidateSignatures.add(signature)
-                    }
-                } else {
-                    val release = ReleaseIdentity(appVersion, bundleVersion)
-                    verifiedBundleSignatures[release]?.takeIf { it.isNotEmpty() }?.let { candidateSignatures.add(it) }
-                    val persistedAsc = BundleUpdateStoreAndroid.readSignatureFile(context, folderName)
-                    if (persistedAsc.isNotEmpty() && persistedAsc !in candidateSignatures) {
-                        candidateSignatures.add(persistedAsc)
-                    }
-                    for (entry in BundleUpdateStoreAndroid.readFallbackUpdateBundleDataFile(context)) {
-                        if (entry["appVersion"] == appVersion && entry["bundleVersion"] == bundleVersion) {
-                            val fbSig = entry["signature"]
-                            if (!fbSig.isNullOrEmpty() && fbSig !in candidateSignatures) {
-                                candidateSignatures.add(fbSig)
-                            }
+                val candidateSignatures = linkedSetOf<String>()
+                BundleUpdateStoreAndroid.pendingSignature(context, folderName)?.let { candidateSignatures.add(it) }
+                val persistedAsc = BundleUpdateStoreAndroid.readSignatureFile(context, folderName)
+                if (persistedAsc.isNotEmpty()) {
+                    candidateSignatures.add(persistedAsc)
+                }
+                for (entry in BundleUpdateStoreAndroid.readFallbackUpdateBundleDataFile(context)) {
+                    if (entry["appVersion"] == appVersion && entry["bundleVersion"] == bundleVersion) {
+                        val fbSig = entry["signature"]
+                        if (!fbSig.isNullOrEmpty()) {
+                            candidateSignatures.add(fbSig)
                         }
                     }
-                    val diffDir = File(BundleUpdateStoreAndroid.getDownloadBundleDir(context), BundleDiffReconstruction.DIFF_DOWNLOAD_DIR_NAME)
-                    val diffMetaFile = File(diffDir, "$folderName${BundleDiffReconstruction.DIFF_META_EXTENSION}")
-                    val desc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
-                    desc?.signature?.takeIf { it.isNotEmpty() && it !in candidateSignatures }?.let {
-                        candidateSignatures.add(it)
-                    }
+                }
+                val diffDir = File(BundleUpdateStoreAndroid.getDownloadBundleDir(context), BundleDiffReconstruction.DIFF_DOWNLOAD_DIR_NAME)
+                val diffMetaFile = File(diffDir, "$folderName${BundleDiffReconstruction.DIFF_META_EXTENSION}")
+                val desc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
+                desc?.signature?.takeIf { it.isNotEmpty() }?.let {
+                    candidateSignatures.add(it)
                 }
 
                 var signatureVerified = false

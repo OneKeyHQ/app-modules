@@ -490,20 +490,6 @@ XHxbRRW2slQi8HEQtq1BY3MPmO0G9Q==
     val duplicateArmor = "$signedMetadata\n$signedMetadata"
     assertEquals("INVALID_FORMAT", BundleCryptoCore.verifyGpgCleartext(duplicateArmor).reason)
 
-    // 2. Reject expired release key (OneKey release key expires ~2030).
-    val year2040Ms = 2_210_000_000_000L
-    val expiredRelease = BundleCryptoCore.verifyGpgCleartextWithKey(
-      signedMessage = signedMetadata,
-      publicKeyArmored = run {
-        val coreFile = File("android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleCryptoCore.kt")
-        Regex("-----BEGIN PGP PUBLIC KEY BLOCK-----[\\s\\S]*?-----END PGP PUBLIC KEY BLOCK-----")
-          .find(coreFile.readText())!!.value
-      },
-      nowMs = year2040Ms,
-    )
-    assertFalse(expiredRelease.valid)
-    assertEquals("KEY_EXPIRED", expiredRelease.reason)
-
     // 3. Build a fresh master key (expires after 60s), a signing subkey, and an encryption-only subkey.
     val masterPair = generateRsaKeyPair(createdAt)
     val signSubPair = generateRsaKeyPair(createdAt)
@@ -556,7 +542,15 @@ XHxbRRW2slQi8HEQtq1BY3MPmO0G9Q==
     assertTrue("signing subkey should verify, got reason=${subVerified.reason}", subVerified.valid)
     assertEquals(validHash, subVerified.sha256)
 
-    // 3b. Expired master key rejects both master and subkey signatures after expiration.
+    // A generated test fixture keeps both expiration checks independent of the checkout.
+    val expiredMaster = BundleCryptoCore.verifyGpgCleartextWithKey(
+      signedMessage = signCleartextMessage(validJson, masterPair, createdAt),
+      publicKeyArmored = pubKeyArmored,
+      nowMs = baseTimeMs + 120_000L,
+    )
+    assertFalse(expiredMaster.valid)
+    assertEquals("KEY_EXPIRED", expiredMaster.reason)
+
     val expiredKeyRes = BundleCryptoCore.verifyGpgCleartextWithKey(
       signedMessage = subSigned,
       expectedAppVersion = "6.9.0",

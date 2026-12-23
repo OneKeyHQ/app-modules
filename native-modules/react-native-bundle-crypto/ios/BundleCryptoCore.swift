@@ -531,12 +531,6 @@ public enum BundleCryptoCore {
   // on-disk file matches AND every expected entry exists (completeness).
 
   public static func verifyDirAgainstHashes(dirPath: String, entries: [DirHash]) -> Bool {
-    let fm = FileManager.default
-    var isDir: ObjCBool = false
-    guard fm.fileExists(atPath: dirPath, isDirectory: &isDir), isDir.boolValue else {
-      OneKeyLog.error("BundleCrypto", "[bundle-verify] dir not found: \(dirPath)")
-      return false
-    }
     let resolvedDir = (dirPath as NSString).resolvingSymlinksInPath
     let resolvedPrefix = resolvedDir == "/" ? "/" : resolvedDir + "/"
 
@@ -549,17 +543,10 @@ public enum BundleCryptoCore {
       expected[entry.relativePath] = entry.sha256
     }
 
-    guard let enumerator = fm.enumerator(atPath: resolvedDir) else { return false }
-    while let relativePath = enumerator.nextObject() as? String {
-      let fullPath = (resolvedDir as NSString).appendingPathComponent(relativePath)
-      let type = enumerator.fileAttributes?[.type] as? FileAttributeType
-      if type == .typeDirectory { continue }
-      guard type == .typeRegular else {
-        OneKeyLog.error("BundleCrypto", "[bundle-verify] Expected a regular file: \(relativePath)")
-        return false
-      }
+    let complete = walkExtractedDirectory(dirPath) { relativePath, fullPath, attrs in
+      if attrs[.type] as? FileAttributeType == .typeDirectory { return true }
       let expectedSHA256 = expected[relativePath]
-      if expectedSHA256 == nil && isUnlistedControlFile(relativePath) { continue }
+      if expectedSHA256 == nil && isUnlistedControlFile(relativePath) { return true }
       guard let expectedSHA256 else {
         OneKeyLog.error("BundleCrypto", "[bundle-verify] File on disk not found in metadata: \(relativePath)")
         return false
@@ -573,7 +560,9 @@ public enum BundleCryptoCore {
         return false
       }
       expected.removeValue(forKey: relativePath)
+      return true
     }
+    guard complete else { return false }
 
     if let missing = expected.keys.first {
       OneKeyLog.error("BundleCrypto", "[bundle-verify] File listed in metadata but not verified: \(missing)")
@@ -587,73 +576,45 @@ public enum BundleCryptoCore {
   }
 
   public static func hashDir(_ dirPath: String) throws -> [DirHash] {
-    let resolvedDir = (dirPath as NSString).resolvingSymlinksInPath
     var results: [DirHash] = []
-    guard let enumerator = FileManager.default.enumerator(atPath: resolvedDir) else { return [] }
-    while let relativePath = enumerator.nextObject() as? String {
-      let type = enumerator.fileAttributes?[.type] as? FileAttributeType
-      if type == .typeDirectory { continue }
-      let fullPath = (resolvedDir as NSString).appendingPathComponent(relativePath)
-      guard type == .typeRegular else {
-        OneKeyLog.error("BundleCrypto", "hashDir: expected a regular file at \(relativePath)")
-        throw NSError(domain: "BundleCrypto", code: -1, userInfo: [NSLocalizedDescriptionKey: "HASH_FAILED"])
-      }
-      if isUnlistedControlFile(relativePath) { continue }
-      guard let sha256 = Self.calculateSHA256Sync(fullPath) else {
-        OneKeyLog.error("BundleCrypto", "hashDir: failed to hash \(relativePath)")
-        throw NSError(domain: "BundleCrypto", code: -1, userInfo: [NSLocalizedDescriptionKey: "HASH_FAILED"])
-      }
+    let complete = walkExtractedDirectory(dirPath) { relativePath, fullPath, attrs in
+      if attrs[.type] as? FileAttributeType == .typeDirectory || isUnlistedControlFile(relativePath) { return true }
+      guard let sha256 = Self.calculateSHA256Sync(fullPath) else { return false }
       results.append(DirHash(relativePath: relativePath, sha256: sha256))
+      return true
+    }
+    guard complete else {
+      throw NSError(domain: "BundleCrypto", code: -1, userInfo: [NSLocalizedDescriptionKey: "HASH_FAILED"])
     }
     return results
   }
 
-  // MARK: - Symlink / path-traversal guard — ported from
-  // validateExtractedPathSafety.
-
   public static func validateExtractedPathSafety(_ destination: String) -> Bool {
-    let fm = FileManager.default
-    guard let destAttrs = try? fm.attributesOfItem(atPath: destination) else {
-      OneKeyLog.error("BundleCrypto", "validateExtractedPathSafety: failed to stat destination: \(destination)")
-      return false
-    }
-    let destType = destAttrs[.type] as? FileAttributeType
-    if destType == .typeSymbolicLink {
-      OneKeyLog.error("BundleCrypto", "Symlink detected at extracted bundle root: \(destination)")
-      return false
-    }
-    guard destType == .typeDirectory else {
-      OneKeyLog.error("BundleCrypto", "Extracted bundle root is not a directory: \(destination)")
-      return false
-    }
-    let resolvedDestination = (destination as NSString).resolvingSymlinksInPath
+    walkExtractedDirectory(destination) { _, _, _ in true }
+  }
 
-    guard let enumerator = fm.enumerator(atPath: destination) else {
-      OneKeyLog.error("BundleCrypto", "validateExtractedPathSafety: failed to enumerate destination: \(destination)")
-      return false
-    }
-    while let file = enumerator.nextObject() as? String {
-      let fullPath = (destination as NSString).appendingPathComponent(file)
-      guard let attrs = try? fm.attributesOfItem(atPath: fullPath) else {
-        OneKeyLog.error("BundleCrypto", "validateExtractedPathSafety: failed to stat entry: \(file)")
-        return false
-      }
-      let fileType = attrs[.type] as? FileAttributeType
-      if fileType == .typeSymbolicLink {
-        OneKeyLog.error("BundleCrypto", "Symlink detected in extracted bundle: \(file)")
-        return false
-      }
-      if fileType != .typeRegular && fileType != .typeDirectory {
-        OneKeyLog.error("BundleCrypto", "Unsupported entry type in extracted bundle: \(file)")
-        return false
-      }
-      let resolvedPath = (fullPath as NSString).resolvingSymlinksInPath
-      // Require a path-separator boundary (or exact match) so a sibling dir like
-      // "/Bundles/v1-evil" cannot pass the "/Bundles/v1" prefix check. Mirrors
-      // the tight Android canonicalPath check.
-      if resolvedPath != resolvedDestination && !resolvedPath.hasPrefix(resolvedDestination + "/") {
-        OneKeyLog.error("BundleCrypto", "Path traversal detected in extracted bundle: \(file)")
-        return false
+  /// Enumerate each directory explicitly. A failed listing must never look like end of input.
+  public static func walkExtractedDirectory(
+    _ root: String,
+    _ visit: (String, String, [FileAttributeKey: Any]) -> Bool
+  ) -> Bool {
+    let fm = FileManager.default
+    guard let attrs = try? fm.attributesOfItem(atPath: root),
+          attrs[.type] as? FileAttributeType == .typeDirectory else { return false }
+    let resolved = (root as NSString).resolvingSymlinksInPath
+    let prefix = resolved == "/" ? "/" : resolved + "/"
+    var pending = [""]
+    while let parent = pending.popLast() {
+      guard let children = try? fm.contentsOfDirectory(atPath: prefix + parent) else { return false }
+      for name in children {
+        let relative = parent.isEmpty ? name : parent + "/" + name
+        let path = prefix + relative
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let type = attrs[.type] as? FileAttributeType,
+              type == .typeRegular || type == .typeDirectory,
+              (path as NSString).resolvingSymlinksInPath.hasPrefix(prefix),
+              visit(relative, path, attrs) else { return false }
+        if type == .typeDirectory { pending.append(relative) }
       }
     }
     return true

@@ -1807,6 +1807,16 @@ final class BundleDiffReconstructionTests: XCTestCase {
         }
     }
 
+    func testDerivedAssetsDoNotExpandHintPermissions() {
+        for (logical, physical) in [("assets/node_modules/icon.png", "node_modules/icon.png"),
+                                    ("assets/assets/packages/icon.png", "packages/icon.png")] {
+            let paths = BundleDiffReconstruction.builtinLookupPaths(
+                for: logical, hints: ["packages/other.png", "node_modules/other.png"])
+            XCTAssertTrue(paths.contains(physical))
+            XCTAssertFalse(paths.contains(where: { $0.hasSuffix("other.png") }))
+        }
+    }
+
     func testCaseInsensitiveControlNamesVersionDotsAndBuiltinSourceAllowlist() throws {
         // Case-insensitive reserved control files must be rejected, while nested assets/metadata.json stays allowed.
         for rejected in [
@@ -1866,8 +1876,8 @@ final class BundleDiffReconstructionTests: XCTestCase {
             }
         }
 
-        // isSafeVersionComponent rejects ".."
-        for badVersion in ["..", "1..2", "a..b", ".1", "1.", ""] {
+        XCTAssertTrue(BundleDiffReconstruction.isSafeVersionComponent("1..2"))
+        for badVersion in ["..", ".1", "1.", ""] {
             XCTAssertFalse(BundleDiffReconstruction.isSafeVersionComponent(badVersion), "must reject \(badVersion)")
         }
         for goodVersion in ["6.9.0", "20260402", "6.9.0-rc_1"] {
