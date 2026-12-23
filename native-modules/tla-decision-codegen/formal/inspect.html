@@ -862,7 +862,7 @@
       #board[data-zoom="macro"] .vertex .v-stop {
         display: none;
       }
-      #board[data-zoom="detail"] .vertex:not(.satellite) .v-detail {
+      #board[data-zoom="detail"] .vertex:not(.satellite, .has-action) .v-detail {
         display: block;
       }
 
@@ -946,8 +946,9 @@
       }
       .seed .v-role { color: #ccfbf1; }
       #board .vertex.has-action { padding-bottom: 34px; }
-      #board .vertex.has-action .v-detail { display: none; }
       .edge-action {
+        min-width: var(--chip-width);
+        width: var(--chip-width);
         position: absolute;
         transform: translate(-50%, -50%);
         display: flex;
@@ -965,7 +966,6 @@
         box-shadow: var(--shadow-sm);
         z-index: 10;
       }
-      .edge-action { min-width: var(--chip-width); width: var(--chip-width); }
       .edge-action svg { flex-shrink: 0; }
       .edge-action span {
         white-space: nowrap;
