@@ -4712,6 +4712,7 @@ __metadata:
     "@typescript-eslint/eslint-plugin": "npm:^8.59.2"
     "@typescript-eslint/parser": "npm:^8.59.2"
     eslint: "npm:^9.35.0"
+    jsdom: "npm:26.1.0"
     prettier: "npm:^2.8.8"
     typescript: "npm:^5.9.2"
   bin:

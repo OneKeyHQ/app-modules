@@ -1,4 +1,5 @@
 import test from "node:test";
+import { JSDOM } from "jsdom";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -67,4 +68,20 @@ ValidDecision(s,e,r) == TRUE
       ["Removed", "Idle", "不在定义域"],
     ]
   );
+
+  const { window } = new JSDOM(html, { runScripts: "outside-only" });
+  t.after(() => window.close());
+  window.scrollTo = () => {};
+  const find = (selector) => window.document.querySelector(selector);
+  window.eval(find('script[type="module"]').textContent);
+  assert.equal(window.document.querySelectorAll("#matrix .cell").length, 8);
+  find('[data-tab="flow"]').click();
+  assert.equal(find("#node").value, "Idle");
+  find('[data-tab="actions"]').click();
+  assert.equal(find("#list .chosen").dataset.action, "Ping");
+  find('[data-tab="diff"]').click();
+  assert.match(find("#app").textContent, /Removed/);
+  find('[data-tab="source"]').click();
+  assert.ok(find("#source").textContent.includes(policy.split("\n")[1]));
+  assert.equal(find("#source script"), null);
 });

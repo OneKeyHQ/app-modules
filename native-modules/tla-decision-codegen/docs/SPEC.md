@@ -59,6 +59,8 @@ handler outcomes, recovery mappings, and examples from the TLC lifecycle.
 Share only with readers authorized to see the source. A report cannot prove
 product completeness or host behavior. Inspection alone never claims
 compiled replay. The page makes no network requests and stores no input.
+Only static template fragments may be parsed as HTML. Insert model values,
+policy source and filter text using DOM nodes or fixed attributes.
 Keep the runtime table and checkpoint identity independent of review evidence.
 
 - Use actual TLC rule membership for root policies with a standalone

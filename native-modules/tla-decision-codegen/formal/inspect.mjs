@@ -43,27 +43,58 @@ const tabs = {
   diff: "版本差异",
   source: "策略源码",
 };
-const escape = (v) =>
-  String(v)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-const option = (id, label, selected) =>
-  `<option value="${id}" ${
-    id === selected ? "selected" : ""
-  }>${label}</option>`;
+// Parse only static template literals. Never feed model or input values to
+// the HTML parser. Comments also work as slots between table rows.
+const templates = new WeakMap();
+function markup(parts, ...values) {
+  let template = templates.get(parts);
+  if (!template) {
+    template = document.createElement("template");
+    template.innerHTML = parts.reduce(
+      (markup, part, i) => markup + "<!--slot:" + (i - 1) + "-->" + part
+    );
+    templates.set(parts, template);
+  }
+  const fragment = template.content.cloneNode(true);
+  for (const element of fragment.querySelectorAll("*")) {
+    for (const attr of element.attributes) {
+      if (attr.value.includes("<!--slot:")) {
+        attr.value = attr.value.replace(/<!--slot:(\d+)-->/g, (_, i) =>
+          String(values[i])
+        );
+      }
+    }
+  }
+  const walker = document.createTreeWalker(
+    fragment,
+    window.NodeFilter.SHOW_COMMENT
+  );
+  const slots = [];
+  while (walker.nextNode()) slots.push(walker.currentNode);
+  for (const slot of slots) {
+    const value = values[Number(slot.data.slice(5))];
+    slot.replaceWith(...[value].flat(Infinity));
+  }
+  return fragment;
+}
+function option(id, label, selected) {
+  const item = document.createElement("option");
+  item.value = id;
+  item.textContent = label;
+  item.selected = id === selected;
+  return item;
+}
 const buttons = (names, kind) =>
-  names
-    .map(
-      (n) =>
-        `<button class="link mono" data-${kind}="${escape(n)}">${escape(
-          n
-        )}</button>`
-    )
-    .join(" ");
+  names.map((name) => {
+    const button = document.createElement("button");
+    button.className = "link mono";
+    button.dataset[kind] = name;
+    button.textContent = name;
+    return button;
+  });
+
 const badge = (status, label = captions[status]) =>
-  `<span class="label ${status}">${label}</span>`;
+  markup`<span class="label ${status}">${label}</span>`;
 const actionLink = (a) => (a === "None" ? "无动作" : buttons([a], "action"));
 const pathOf = (c) => examples[pair(c.state, ext(c) ? "" : c.event)];
 const changesLabel = {
@@ -98,13 +129,15 @@ let tab = "matrix",
 const total = available.length * inputs.length;
 $("title").textContent = model.name;
 document.title = model.name + " · 策略审查";
-$("meta").innerHTML = `<span class="muted">${
-  states.length
-} 个状态&ensp;/&ensp;${inputs.length} 个命令&ensp;/&ensp;${
-  model.events.length - inputs.length
-} 个动作结果</span><span class="tag">✓&ensp;${
-  model.verified ? "TLC 与三端回放通过" : "TLC 模型分析 · 未跑三端"
-}</span>`;
+$("meta").replaceChildren(
+  markup`<span class="muted">${states.length} 个状态&ensp;/&ensp;${
+    inputs.length
+  } 个命令&ensp;/&ensp;${
+    model.events.length - inputs.length
+  } 个动作结果</span><span class="tag">✓&ensp;${
+    model.verified ? "TLC 与三端回放通过" : "TLC 模型分析 · 未跑三端"
+  }</span>`
+);
 $(
   "note"
 ).textContent = `TLC 探索了 ${graph.states.toLocaleString()} 个节点和 ${graph.edges.toLocaleString()} 条边。${
@@ -113,28 +146,28 @@ $(
 
 function path(state, queued = "") {
   const steps = examples[pair(state, queued)];
-  if (!steps) return '<p class="muted">TLC 没有找到抵达此输入位置的路径。</p>';
-  return (
-    steps
-      .map(
-        ([s, e, a, actual, , out]) =>
-          `<div class="track">${buttons([s], "node")} <code>· ${escape(
-            e
-          )}</code><small>${
-            actual === "None"
-              ? "无动作"
-              : (actual !== a ? "恢复 · " : "") + escape(actual)
-          }${out ? " → " + escape(out) : ""}</small></div>`
-      )
-      .join("") +
-    `<div class="track">${buttons([state], "node")}<small>${
+  if (!steps)
+    return markup`<p class="muted">TLC 没有找到抵达此输入位置的路径。</p>`;
+  return [
+    steps.map(
+      ([s, e, a, actual, , out]) =>
+        markup`<div class="track">${buttons(
+          [s],
+          "node"
+        )} <code>· ${e}</code><small>${
+          actual === "None"
+            ? "无动作"
+            : (actual !== a ? "恢复 · " : "") + actual
+        }${out ? " → " + out : ""}</small></div>`
+    ),
+    markup`<div class="track">${buttons([state], "node")}<small>${
       queued
-        ? "已排队 · " + escape(queued)
+        ? "已排队 · " + queued
         : terminal.includes(state)
         ? "已终止"
         : "等待外部命令"
-    }</small></div>`
-  );
+    }</small></div>`,
+  ];
 }
 
 function detail() {
@@ -164,49 +197,50 @@ function detail() {
     (x) => x.event === e && x.status === "handled" && x.reachable
   );
   const trail = pathOf(c);
-  return `<div class="heading">
+  const view = markup`<div class="heading">
  <div class="row split">${
    changed(c) ? badge("lost", "疑似遗漏") : badge(k, label)
  }<small>${ext(c) ? "外部命令" : "动作结果"}</small></div>
  <h2>${s} × ${e}</h2>
  ${
    changed(c)
-     ? `<div class="callout lost">旧版为「${losses.get(
+     ? markup`<div class="callout lost">旧版为「${losses.get(
          pair(s, e)
        )}」，本版没有对应规则。请确认是否有意删除。</div>`
      : ""
  }
  <div class="callout ${k}">${explanation[k]}</div>
- ${!c.reachable ? "<small>当前模型未到达这一输入位置。</small>" : ""}</div>
+ ${
+   !c.reachable ? markup`<small>当前模型未到达这一输入位置。</small>` : ""
+ }</div>
  <section><dl><dt>下一状态</dt><dd>${buttons([n], "node")}${
     n === s ? " · 保持" : ""
   }</dd><dt>执行动作</dt><dd>${actionLink(a)}</dd>
  ${
    a === "None"
      ? ""
-     : `<dt>中断后</dt><dd>${resume(a)}</dd><dt>可能结果</dt><dd>${outcomeLinks(
-         a,
-         n
-       )}</dd>`
+     : markup`<dt>中断后</dt><dd>${resume(
+         a
+       )}</dd><dt>可能结果</dt><dd>${outcomeLinks(a, n)}</dd>`
  }</dl>
  <div class="row" style="margin-top:14px"><button class="btn primary" data-node="${s}">查看流程 ↗</button><button class="btn" data-source="${e}">查找 ${e}</button></div></section>
  ${
    k === "open" || wait
-     ? `<section><h3>同一个输入在哪里生效？</h3><p class="muted">${
+     ? markup`<section><h3>同一个输入在哪里生效？</h3><p class="muted">${
          related.length
-       } 个可达状态会处理 ${e}</p><div class="stack">${related
-         .map(
-           (r) =>
-             `<button data-cell="${pair(r.state, e)}">${r.state} → ${
-               r.next
-             }</button>`
-         )
-         .join("")}</div></section>`
+       } 个可达状态会处理 ${e}</p><div class="stack">${related.map(
+         (r) =>
+           markup`<button data-cell="${pair(r.state, e)}">${r.state} → ${
+             r.next
+           }</button>`
+       )}</div></section>`
      : ""
  }
- <section><details ${trail?.length < 5 ? "open" : ""}><summary>抵达此处的路径 ${
-    trail ? "· " + trail.length + " 步" : ""
-  }</summary>${path(s, ext(c) ? "" : e)}</details></section>`;
+ <section><details><summary>抵达此处的路径 ${
+   trail ? "· " + trail.length + " 步" : ""
+ }</summary>${path(s, ext(c) ? "" : e)}</details></section>`;
+  view.querySelector("details").open = trail?.length < 5;
+  return view;
 }
 function matrix() {
   const explanations = {
@@ -214,31 +248,28 @@ function matrix() {
     wait: "有显式原地等待规则",
     open: "默认等待，需核对业务意图",
   };
-  const summary = `<div class="summary"><div><div class="row"><strong>${total}</strong><b>可接收命令的组合</b></div><small>${
+  const summary = markup`<div class="summary"><div><div class="row"><strong>${total}</strong><b>可接收命令的组合</b></div><small>${
     available.length
   } 个可等待状态 × ${
     inputs.length
   } 个外部命令</small><div class="bar">${Object.entries(counts)
     .filter(([, v]) => v)
-    .map(([k, v]) => `<i style="flex:${v};background:${colors[k]}"></i>`)
-    .join("")}</div></div>
- ${Object.entries(counts)
-   .map(
-     ([k, v]) =>
-       `<button data-filter="${k}" class="${
-         filter === k ? "chosen" : ""
-       }"><span class="row"><span class="icon ${k}">${symbols[k]}</span><b>${
-         captions[k]
-       }</b><strong style="margin-left:auto">${v}</strong></span><small>${
-         explanations[k]
-       }</small></button>`
-   )
-   .join("")}</div>`;
-  $("app").innerHTML =
-    summary +
-    `<div class="grid"><div class="panel"><div class="row split tool"><div class="row"><input id="query" aria-label="筛选状态或事件" placeholder="搜索状态或事件…" value="${escape(
-      query
-    )}"><select id="scope" aria-label="矩阵范围">${option(
+    .map(
+      ([k, v]) => markup`<i style="flex:${v};background:${colors[k]}"></i>`
+    )}</div></div>
+ ${Object.entries(counts).map(
+   ([k, v]) =>
+     markup`<button data-filter="${k}" class="${
+       filter === k ? "chosen" : ""
+     }"><span class="row"><span class="icon ${k}">${symbols[k]}</span><b>${
+       captions[k]
+     }</b><strong style="margin-left:auto">${v}</strong></span><small>${
+       explanations[k]
+     }</small></button>`
+ )}</div>`;
+  $("app").replaceChildren(
+    summary,
+    markup`<div class="grid"><div class="panel"><div class="row split tool"><div class="row"><input id="query" aria-label="筛选状态或事件" placeholder="搜索状态或事件…" value="${query}"><select id="scope" aria-label="矩阵范围">${option(
       "inputs",
       "可接收命令",
       scope
@@ -250,11 +281,12 @@ function matrix() {
  <div class="scroll" id="matrix"></div><div class="foot">${
    scope === "inputs"
      ? "只显示 TLC 能到达的非终态命令边界。"
-     : "· 无可达输入&ensp;■ 终态&ensp;⊘ 显式等待&ensp;"
+     : "· 无可达输入 ■ 终态 ⊘ 显式等待 "
  }问号表示意图未声明，不等于已发现缺陷。${
       losses.size ? " 红点表示旧版规则丢失。" : ""
     }</div></div>
- <aside id="detail" class="panel detail-target"></aside></div>`;
+ <aside id="detail" class="panel detail-target"></aside></div>`
+  );
   $("query").oninput = (e) => {
     query = e.target.value;
     draw();
@@ -279,10 +311,11 @@ function draw() {
   rows = rows.filter((s) => cols.some((e) => good(all.get(pair(s, e)))));
   if (q && !rows.some(match)) cols = cols.filter(match);
   if (!rows.length || !cols.length) {
-    $("matrix").innerHTML =
-      '<div class="empty">没有匹配的输入组合。请修改搜索或重置筛选。</div>';
+    $("matrix").replaceChildren(
+      markup`<div class="empty">没有匹配的输入组合。请修改搜索或重置筛选。</div>`
+    );
     $("size").textContent = "0 行";
-    $("detail").innerHTML = "";
+    $("detail").replaceChildren("");
     return;
   }
   if (
@@ -299,45 +332,41 @@ function draw() {
     );
   }
   $("size").textContent = `${rows.length} 行 × ${cols.length} 列`;
-  $(
-    "matrix"
-  ).innerHTML = `<table class="matrix"><thead><tr><th>状态 / 输入</th>${cols
-    .map((e) => `<th class="${e === focus.event ? "focus" : ""}">${e}</th>`)
-    .join("")}</tr></thead><tbody>${rows
-    .map(
+  $("matrix").replaceChildren(
+    markup`<table class="matrix"><thead><tr><th>状态 / 输入</th>${cols.map(
+      (e) => markup`<th class="${e === focus.event ? "focus" : ""}">${e}</th>`
+    )}</tr></thead><tbody>${rows.map(
       (s) =>
-        `<tr class="${s === focus.state ? "focus" : ""}"><td>${buttons(
+        markup`<tr class="${s === focus.state ? "focus" : ""}"><td>${buttons(
           [s],
           "node"
-        )}</td>${cols
-          .map((e) => {
-            const c = all.get(pair(s, e)),
-              tip =
-                s +
-                " × " +
-                e +
-                " → " +
-                c.next +
-                " · " +
-                c.action +
-                " · " +
-                (c.status === "wait" && !ext(c)
-                  ? "显式等待"
-                  : captions[c.status]);
-            return `<td><button class="cell ${c.status} ${
-              changed(c) ? "lost" : ""
-            } ${c === focus ? "selected" : ""} ${
-              good(c) ? "" : "dim"
-            }" aria-label="${tip}" aria-pressed="${
-              c === focus
-            }" title="${tip}" data-cell="${pair(s, e)}">${
-              symbols[c.status]
-            }</button></td>`;
-          })
-          .join("")}</tr>`
-    )
-    .join("")}</tbody></table>`;
-  $("detail").innerHTML = detail();
+        )}</td>${cols.map((e) => {
+          const c = all.get(pair(s, e)),
+            tip =
+              s +
+              " × " +
+              e +
+              " → " +
+              c.next +
+              " · " +
+              c.action +
+              " · " +
+              (c.status === "wait" && !ext(c)
+                ? "显式等待"
+                : captions[c.status]);
+          return markup`<td><button class="cell ${c.status} ${
+            changed(c) ? "lost" : ""
+          } ${c === focus ? "selected" : ""} ${
+            good(c) ? "" : "dim"
+          }" aria-label="${tip}" aria-pressed="${
+            c === focus
+          }" title="${tip}" data-cell="${pair(s, e)}">${
+            symbols[c.status]
+          }</button></td>`;
+        })}</tr>`
+    )}</tbody></table>`
+  );
+  $("detail").replaceChildren(detail());
   $("detail").scrollTop = 0;
 }
 function resume(a) {
@@ -345,10 +374,12 @@ function resume(a) {
   return r === "None" ? "阻止自动重放" : r === a ? "原动作重试" : actionLink(r);
 }
 function outcomeLinks(a, s) {
-  return `<div class="stack">${
-    model.outcomes[a]
-      .map((e) => `<button data-cell="${pair(s, e)}">${e}</button>`)
-      .join("") || "无返回事件"
+  return markup`<div class="stack">${
+    !model.outcomes[a].length
+      ? "无返回事件"
+      : model.outcomes[a].map(
+          (e) => markup`<button data-cell="${pair(s, e)}">${e}</button>`
+        )
   }</div>`;
 }
 function flow() {
@@ -359,11 +390,11 @@ function flow() {
     (c) => c.state === node && ["wait", "handled"].includes(c.status)
   );
   const branch = (c, to) =>
-    `<div class="branch"><div class="row">${
-      to ? "" : buttons([c.state], "node") + " → "
+    markup`<div class="branch"><div class="row">${
+      to ? "" : [buttons([c.state], "node"), " → "]
     }<button class="link mono" data-cell="${pair(c.state, c.event)}">${
       c.event
-    }</button>${to ? " → " + buttons([c.next], "node") : ""}</div><small>${
+    }</button>${to ? [" → ", buttons([c.next], "node")] : ""}</div><small>${
       ext(c) ? "命令" : "动作结果"
     }&ensp;${
       c.action === "None"
@@ -374,15 +405,16 @@ function flow() {
     }${c.reachable ? "" : " · 无可达路径"}</small></div>`;
   const x = Object.keys(examples).find((k) => k.startsWith(node + ":"));
   const q = examples[node + ":"] ? "" : x?.split(":")[1];
-  $(
-    "app"
-  ).innerHTML = `<div class="panel"><div class="tool row split"><div class="row"><b>以状态为中心</b><select aria-label="选择状态" id="node">${states
-    .map((s) => option(s, s, node))
-    .join("")}</select><button class="btn" data-node="${
+  $("app")
+    .replaceChildren(markup`<div class="panel"><div class="tool row split"><div class="row"><b>以状态为中心</b><select aria-label="选择状态" id="node">${states.map(
+    (s) => option(s, s, node)
+  )}</select><button class="btn" data-node="${
     model.start
   }">回到起点</button></div><small>点击事件查看决策，点击状态继续探索</small></div>
  <div class="flow long"><div><h3>上游状态 · ${incoming.length}</h3>${
-    incoming.map((c) => branch(c, false)).join("") || "<p>无其他上游状态</p>"
+    !incoming.length
+      ? markup`<p>无其他上游状态</p>`
+      : incoming.map((c) => branch(c, false))
   }</div>
  <div class="node"><small>${
    model.initial.includes(node)
@@ -396,12 +428,14 @@ function flow() {
     outgoing.length
   } 条规则</p><button class="btn" data-source="${node}">查阅源码</button></div>
  <div><h3>命令与结果 · ${outgoing.length}</h3>${
-    outgoing.map((c) => branch(c, true)).join("") || "<p>无后续规则</p>"
+    !outgoing.length
+      ? markup`<p>无其他后续状态</p>`
+      : outgoing.map((c) => branch(c, true))
   }</div></div></div>
  <div class="panel pad" style="margin-top:14px"><h3>抵达 ${node} 的一条路径</h3>${path(
     node,
     q
-  )}</div>`;
+  )}</div>`);
   $("node").onchange = (e) => {
     node = e.target.value;
     flow();
@@ -409,7 +443,9 @@ function flow() {
 }
 function actions() {
   if (!action) {
-    $("app").innerHTML = '<div class="panel empty">策略不调用外部动作。</div>';
+    $("app").replaceChildren(
+      markup`<div class="panel empty">策略不调用外部动作。</div>`
+    );
     return;
   }
   const callers = cells.filter(
@@ -420,89 +456,80 @@ function actions() {
   const results = [...new Set(callers.map((c) => c.next))].flatMap((s) =>
     model.outcomes[action].map((e) => all.get(pair(s, e)))
   );
-  $(
-    "app"
-  ).innerHTML = `<div class="actions"><div class="panel pad"><h3>动作 · ${
+  $("app")
+    .replaceChildren(markup`<div class="actions"><div class="panel pad"><h3>动作 · ${
     model.effects.length
-  }</h3><div class="long" id="list">${model.effects
-    .map(
-      (a) =>
-        `<button data-action="${a}" class="branch ${
-          a === action ? "chosen" : ""
-        }">${a}</button>`
-    )
-    .join("")}</div></div>
+  }</h3><div class="long" id="list">${model.effects.map(
+    (a) =>
+      markup`<button data-action="${a}" class="branch ${
+        a === action ? "chosen" : ""
+      }">${a}</button>`
+  )}</div></div>
  <div class="panel"><div class="row split tool"><h2 class="mono">${action}</h2><button class="btn" data-source="${action}">查阅源码</button></div>
  <div class="pad"><div class="row">中断后&ensp;${resume(
    action
  )}</div><div class="divider"></div><h3>调用位置</h3><div class="stack" style="margin:12px 0">${
-    callers
-      .map(
-        (c) =>
-          `<button data-cell="${pair(c.state, c.event)}">${c.state} × ${
-            c.event
-          }${c.action === action ? "" : " · 恢复 " + c.action}</button>`
-      )
-      .join("") || "未调用"
+    !callers.length
+      ? "未调用"
+      : callers.map(
+          (c) =>
+            markup`<button data-cell="${pair(c.state, c.event)}">${c.state} × ${
+              c.event
+            }${c.action === action ? "" : " · 恢复 " + c.action}</button>`
+        )
   }</div>
  <div class="divider"></div><h3>允许返回的结果 · ${
    model.outcomes[action].length
  }</h3>
  <p class="muted">结果由调用后的状态消费。点击结果查看对应决策和路径。</p>
- <div style="overflow:auto"><table class="list"><thead><tr><th>消费状态</th><th>结果</th><th>下一状态</th><th>执行动作</th></tr></thead><tbody>${results
-   .map(
-     (c) =>
-       `<tr><td>${buttons(
-         [c.state],
-         "node"
-       )}</td><td><button class="link" data-cell="${pair(c.state, c.event)}">${
-         c.event
-       }</button></td><td>${buttons([c.next], "node")}</td><td>${actionLink(
-         c.action
-       )}</td></tr>`
-   )
-   .join("")}</tbody></table></div>${
-    !results.length ? "<p>没有后续结果分支。</p>" : ""
-  }</div></div></div>`;
+ <div style="overflow:auto"><table class="list"><thead><tr><th>消费状态</th><th>结果</th><th>下一状态</th><th>执行动作</th></tr></thead><tbody>${results.map(
+   (c) =>
+     markup`<tr><td>${buttons(
+       [c.state],
+       "node"
+     )}</td><td><button class="link" data-cell="${pair(c.state, c.event)}">${
+       c.event
+     }</button></td><td>${buttons([c.next], "node")}</td><td>${actionLink(
+       c.action
+     )}</td></tr>`
+ )}</tbody></table></div>${
+    !results.length ? markup`<p>没有后续结果分支。</p>` : ""
+  }</div></div></div>`);
   const current = $("list").querySelector(".chosen");
   $("list").scrollTop = current.offsetTop - $("list").offsetTop - 105;
 }
 function diff() {
   if (!changes) {
-    $(
-      "app"
-    ).innerHTML = `<div class="panel pad"><h2>对比同名策略文件</h2><p>当前报告没有指定旧版。生成时加上 <code>--baseline old/${model.name}.tla</code> 可核对行为与意图的变化。</p></div>`;
+    $("app").replaceChildren(
+      markup`<div class="panel pad"><h2>对比同名策略文件</h2><p>当前报告没有指定旧版。生成时加上 <code>--baseline old/${model.name}.tla</code> 可核对行为与意图的变化。</p></div>`
+    );
     return;
   }
   const visible = changes.filter((d) => !onlyLosses || d.kind === "lost");
-  $("app").innerHTML = `<div class="panel"><div class="tool row split"><h2>${
+  $("app")
+    .replaceChildren(markup`<div class="panel"><div class="tool row split"><h2>${
     changes.length
   } 项差异 · ${losses.size} 项疑似遗漏</h2><button class="btn" data-loss>${
     onlyLosses ? "查看全部" : "只看疑似遗漏"
   }</button></div>
- <div class="pad"><p>旧版有规则，本版只剩默认行为或输入已移除时，标记为疑似遗漏。新增显式等待可能只改变审查依据，运行结果保持不变。</p><div style="overflow:auto"><table class="list"><thead><tr><th>类型</th><th>状态与输入 / 契约</th><th>旧版</th><th>当前版本</th></tr></thead><tbody>${visible
-   .map(
-     (d) =>
-       `<tr><td>${badge(d.kind, changesLabel[d.kind])}</td><td>${
-         d.state && all.has(pair(d.state, d.event))
-           ? `<button class="link mono" data-cell="${pair(d.state, d.event)}">${
-               d.label
-             }</button>`
-           : d.label
-       }</td><td>${d.before}</td><td>${d.after}</td></tr>`
-   )
-   .join("")}</tbody></table></div>${
-    !visible.length ? '<p class="empty">当前范围内没有差异。</p>' : ""
-  }</div></div>`;
+ <div class="pad"><p>旧版有规则，本版只剩默认行为或输入已移除时，标记为疑似遗漏。新增显式等待可能只改变审查依据，运行结果保持不变。</p><div style="overflow:auto"><table class="list"><thead><tr><th>类型</th><th>状态与输入 / 契约</th><th>旧版</th><th>当前版本</th></tr></thead><tbody>${visible.map(
+   (d) =>
+     markup`<tr><td>${badge(d.kind, changesLabel[d.kind])}</td><td>${
+       d.state && all.has(pair(d.state, d.event))
+         ? markup`<button class="link mono" data-cell="${pair(
+             d.state,
+             d.event
+           )}">${d.label}</button>`
+         : d.label
+     }</td><td>${d.before}</td><td>${d.after}</td></tr>`
+ )}</tbody></table></div>${
+    !visible.length ? markup`<p class="empty">当前范围内没有差异。</p>` : ""
+  }</div></div>`);
 }
 function source() {
-  $(
-    "app"
-  ).innerHTML = `<div class="panel"><div class="row split tool"><div><b>${
-    model.name
-  }.tla</b><small>&ensp;文本命中仅供定位，规则归属由 TLC 求值。</small></div><div class="row"><input id="search" aria-label="搜索策略源码" placeholder="搜索策略源码…" value="${escape(
-    sourceQuery
-  )}"><small id="hits"></small><button class="btn" data-step="-1">上一个</button><button class="btn" data-step="1">下一个</button></div></div><div id="source" class="source"></div></div>`;
+  $("app").replaceChildren(
+    markup`<div class="panel"><div class="row split tool"><div><b>${model.name}.tla</b><small>&ensp;文本命中仅供定位，规则归属由 TLC 求值。</small></div><div class="row"><input id="search" aria-label="搜索策略源码" placeholder="搜索策略源码…" value="${sourceQuery}"><small id="hits"></small><button class="btn" data-step="-1">上一个</button><button class="btn" data-step="1">下一个</button></div></div><div id="source" class="source"></div></div>`
+  );
   $("search").oninput = (e) => {
     sourceQuery = e.target.value;
     hit = 0;
@@ -513,16 +540,16 @@ function source() {
 function highlight() {
   const lines = model.source.split("\n");
   let count = 0;
-  $("source").innerHTML = lines
-    .map((line, i) => {
+  $("source").replaceChildren(
+    ...lines.map((line, i) => {
       const match =
         sourceQuery && line.toLowerCase().includes(sourceQuery.toLowerCase());
       if (match) count++;
-      return `<code class="${match ? "hit" : ""}"><i>${i + 1}</i>${escape(
-        line
-      )}</code>`;
+      return markup`<code class="${match ? "hit" : ""}"><i>${
+        i + 1
+      }</i>${line}</code>`;
     })
-    .join("");
+  );
   if (count) {
     hit = (hit + count) % count;
     const line = $("source").querySelectorAll(".hit")[hit];
@@ -532,10 +559,10 @@ function highlight() {
   $("hits").textContent = count ? `${hit + 1} / ${count} 行` : "0 行";
 }
 function render() {
-  $("tabs").innerHTML = Object.entries(tabs)
-    .map(
+  $("tabs").replaceChildren(
+    ...Object.entries(tabs).map(
       ([id, title]) =>
-        `<button data-tab="${id}" class="${
+        markup`<button data-tab="${id}" class="${
           tab === id ? "active" : ""
         }">${title}${
           id === "diff" && changes
@@ -545,7 +572,7 @@ function render() {
             : ""
         }</button>`
     )
-    .join("");
+  );
   ({ matrix, flow, actions, diff, source })[tab]();
 }
 document.addEventListener("click", (event) => {
