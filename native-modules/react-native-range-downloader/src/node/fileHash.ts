@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 
-export const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
+export const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
 
 export class ArchiveSizeError extends Error {}
 
@@ -11,13 +11,8 @@ export async function hashArchive(
   signal?: AbortSignal
 ): Promise<{ digest: string; size: number }> {
   signal?.throwIfAborted();
-  const stat = await fs.promises.lstat(filePath);
+  const stat = await fs.promises.stat(filePath);
   signal?.throwIfAborted();
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    const err = new Error('Archive path must be a regular file') as NodeJS.ErrnoException;
-    err.code = 'ELOOP';
-    throw err;
-  }
   if (stat.size > MAX_ARCHIVE_BYTES) throw new ArchiveSizeError();
   const hash = crypto.createHash(algorithm);
   const stream = fs.createReadStream(filePath, {

@@ -10,75 +10,6 @@ export const MAX_PATCH_INPUT_BYTES = 128 * 1024 * 1024;
 export const MAX_PATCH_OUTPUT_BYTES = 128 * 1024 * 1024;
 
 const STREAM_CHUNK_BYTES = 64 * 1024;
-const ZLIB_FEED_SLICE_BYTES = 4 * 1024;
-const ZLIB_INFLATE_CHUNK_BYTES = 16 * 1024;
-
-function isVirtualAsarPath(filePath: string): boolean {
-  return filePath.replace(/\\/g, '/').includes('.asar/');
-}
-
-function openRegularFileSync(
-  filePath: string,
-  allowAsar: boolean,
-  label: string
-): { fd: number; size: number } {
-  const noFollow =
-    allowAsar && isVirtualAsarPath(filePath)
-      ? 0
-      : (fs.constants.O_NOFOLLOW ?? 0);
-  let fd: number;
-  try {
-    fd = fs.openSync(
-      filePath,
-      allowAsar && isVirtualAsarPath(filePath)
-        ? 'r'
-        : fs.constants.O_RDONLY | noFollow
-    );
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ELOOP') {
-      throw new BsPatchError('security', `${label} file must not be a symlink`);
-    }
-    throw error;
-  }
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) {
-      throw new BsPatchError(
-        'security',
-        `${label} file must be a regular file`
-      );
-    }
-    return { fd, size: stat.size };
-  } catch (error) {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // Ignore close failure on error path.
-    }
-    throw error;
-  }
-}
-
-function openDestFileNoFollowSync(destFilePath: string): number {
-  const flags =
-    fs.constants.O_WRONLY |
-    fs.constants.O_CREAT |
-    fs.constants.O_TRUNC |
-    (fs.constants.O_NOFOLLOW ?? 0);
-  try {
-    return fs.openSync(destFilePath, flags, 0o600);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ELOOP') {
-      throw new BsPatchError(
-        'security',
-        'Destination file must not be a symlink'
-      );
-    }
-    throw error;
-  }
-}
 
 export type BsPatchErrorKind = 'security' | 'corrupt';
 
@@ -255,15 +186,11 @@ function inflateBoundedExact(
 }
 
 class StreamingFileZlibReader {
-  private readonly inflate = createInflate({
-    chunkSize: ZLIB_INFLATE_CHUNK_BYTES,
-  });
+  private readonly src: fs.ReadStream;
 
-  private feedPos = 0;
+  private readonly inflate = createInflate({ chunkSize: STREAM_CHUNK_BYTES });
 
-  private writeInFlight = false;
-
-  private ended = false;
+  private readonly iterator: AsyncIterator<Buffer>;
 
   private currentChunk: Buffer = Buffer.alloc(0);
 
@@ -278,19 +205,34 @@ class StreamingFileZlibReader {
   private streamError: Error | null = null;
 
   constructor(
-    private readonly fd: number,
-    private readonly start: number,
+    filePath: string,
+    start: number,
     private readonly compressedLength: number,
     private readonly maxOutputBytes: number,
     private readonly label: string
   ) {
-    // Register error listener immediately so corrupt streams never emit
-    // unhandled 'error' events. Do not read or inflate until pulled on demand.
+    this.src = fs.createReadStream(filePath, {
+      start,
+      end: start + compressedLength - 1,
+      highWaterMark: STREAM_CHUNK_BYTES,
+    });
+    // Register error listeners on BOTH streams before piping so corrupt
+    // diff/extra streams never emit unhandled 'error' events before next() is awaited.
     this.inflate.on('error', (err) => {
       if (!this.streamError) {
         this.streamError = err instanceof Error ? err : new Error(String(err));
       }
+      this.src.unpipe(this.inflate);
+      this.src.destroy();
     });
+    this.src.on('error', (err) => {
+      if (!this.streamError) {
+        this.streamError = err instanceof Error ? err : new Error(String(err));
+      }
+      this.inflate.destroy(this.streamError);
+    });
+    this.src.pipe(this.inflate);
+    this.iterator = this.inflate[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
   }
 
   private throwIfStreamError(): void {
@@ -303,114 +245,12 @@ class StreamingFileZlibReader {
     }
   }
 
-  private async pullInflatedChunk(): Promise<Buffer | null> {
-    while (true) {
-      this.throwIfStreamError();
-      const chunk = this.inflate.read() as Buffer | null;
-      if (chunk !== null) {
-        return chunk;
-      }
-      if (this.inflate.readableEnded) {
-        return null;
-      }
-      if (this.closed || this.inflate.destroyed) {
-        this.throwIfStreamError();
-        return null;
-      }
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve();
-        };
-        const fail = (err: Error) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(err);
-        };
-        const cleanup = () => {
-          this.inflate.off('readable', finish);
-          this.inflate.off('end', finish);
-          this.inflate.off('close', finish);
-          this.inflate.off('error', fail);
-        };
-        if (this.streamError) {
-          fail(this.streamError);
-          return;
-        }
-        this.inflate.once('readable', finish);
-        this.inflate.once('end', finish);
-        this.inflate.once('close', finish);
-        this.inflate.once('error', fail);
-
-        if (!this.writeInFlight && !this.ended) {
-          if (this.feedPos >= this.compressedLength) {
-            this.ended = true;
-            this.inflate.end();
-          } else {
-            const toRead = Math.min(
-              ZLIB_FEED_SLICE_BYTES,
-              this.compressedLength - this.feedPos
-            );
-            const slice = Buffer.allocUnsafe(toRead);
-            let bytesRead = 0;
-            try {
-              bytesRead = fs.readSync(
-                this.fd,
-                slice,
-                0,
-                toRead,
-                this.start + this.feedPos
-              );
-            } catch (readErr) {
-              const err =
-                readErr instanceof Error ? readErr : new Error(String(readErr));
-              this.streamError = err;
-              fail(err);
-              return;
-            }
-            if (bytesRead <= 0) {
-              const err = new Error('Unexpected EOF reading patch stream');
-              this.streamError = err;
-              fail(err);
-              return;
-            }
-            this.feedPos += bytesRead;
-            this.writeInFlight = true;
-            this.inflate.write(slice.subarray(0, bytesRead), (writeErr) => {
-              this.writeInFlight = false;
-              if (writeErr) {
-                if (!this.streamError) {
-                  this.streamError =
-                    writeErr instanceof Error
-                      ? writeErr
-                      : new Error(String(writeErr));
-                }
-                fail(this.streamError);
-                return;
-              }
-              if (
-                this.inflate.readableLength === 0 &&
-                !this.inflate.readableEnded
-              ) {
-                finish();
-              }
-            });
-          }
-        }
-      });
-    }
-  }
-
   private async refill(): Promise<boolean> {
     this.throwIfStreamError();
     if (this.eof) return false;
-    let chunk: Buffer | null;
+    let next: IteratorResult<Buffer>;
     try {
-      chunk = await this.pullInflatedChunk();
+      next = await this.iterator.next();
     } catch (error) {
       this.close();
       const message =
@@ -422,7 +262,7 @@ class StreamingFileZlibReader {
       );
     }
     this.throwIfStreamError();
-    if (chunk === null) {
+    if (next.done) {
       this.eof = true;
       if (this.inflate.bytesWritten !== this.compressedLength) {
         this.close();
@@ -433,6 +273,7 @@ class StreamingFileZlibReader {
       }
       return false;
     }
+    const chunk = next.value;
     this.totalInflated += chunk.length;
     if (this.totalInflated > this.maxOutputBytes) {
       this.close();
@@ -497,6 +338,8 @@ class StreamingFileZlibReader {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.src.unpipe(this.inflate);
+    this.src.destroy();
     this.inflate.destroy();
   }
 }
@@ -653,8 +496,31 @@ export async function applyBsdiffZ1PatchToFile(
   const maxInputBytes = limits?.maxInputBytes ?? MAX_PATCH_INPUT_BYTES;
   const maxOutputBytes = limits?.maxOutputBytes ?? MAX_PATCH_OUTPUT_BYTES;
 
+  const oldStat = fs.statSync(oldFilePath);
+  if (oldStat.size > maxInputBytes) {
+    throw new BsPatchError(
+      'security',
+      `Patch input size (${oldStat.size}) exceeds limit (${maxInputBytes})`
+    );
+  }
+  const patchStat = fs.statSync(patchFilePath);
+  const headerBuf = Buffer.alloc(BSDIFFZ1_HEADER_BYTES);
+  const patchHeaderFd = fs.openSync(patchFilePath, 'r');
+  let headerRead = 0;
+  try {
+    headerRead = fs.readSync(patchHeaderFd, headerBuf, 0, BSDIFFZ1_HEADER_BYTES, 0);
+  } finally {
+    fs.closeSync(patchHeaderFd);
+  }
+  const header = parseBsdiffHeader(
+    headerBuf.subarray(0, headerRead),
+    patchStat.size,
+    maxPatchBytes,
+    maxOutputBytes,
+    limits?.expectedNewSize
+  );
+
   let oldFd: number | null = null;
-  let patchFd: number | null = null;
   let destFd: number | null = null;
   let ctrlReader: StreamingFileZlibReader | null = null;
   let diffReader: StreamingFileZlibReader | null = null;
@@ -662,50 +528,24 @@ export async function applyBsdiffZ1PatchToFile(
   let completed = false;
 
   try {
-    const oldOpened = openRegularFileSync(oldFilePath, true, 'Patch input');
-    oldFd = oldOpened.fd;
-    if (oldOpened.size > maxInputBytes) {
-      throw new BsPatchError(
-        'security',
-        `Patch input size (${oldOpened.size}) exceeds limit (${maxInputBytes})`
-      );
-    }
-
-    const patchOpened = openRegularFileSync(patchFilePath, false, 'Patch');
-    patchFd = patchOpened.fd;
-    const headerBuf = Buffer.alloc(BSDIFFZ1_HEADER_BYTES);
-    const headerRead = fs.readSync(
-      patchFd,
-      headerBuf,
-      0,
-      BSDIFFZ1_HEADER_BYTES,
-      0
-    );
-    const header = parseBsdiffHeader(
-      headerBuf.subarray(0, headerRead),
-      patchOpened.size,
-      maxPatchBytes,
-      maxOutputBytes,
-      limits?.expectedNewSize
-    );
-
-    destFd = openDestFileNoFollowSync(destFilePath);
+    oldFd = fs.openSync(oldFilePath, 'r');
+    destFd = fs.openSync(destFilePath, 'w');
     ctrlReader = new StreamingFileZlibReader(
-      patchFd,
+      patchFilePath,
       header.ctrlStart,
       header.ctrlCompressedLen,
       header.ctrlMaxBytes,
       'ctrl'
     );
     diffReader = new StreamingFileZlibReader(
-      patchFd,
+      patchFilePath,
       header.diffStart,
       header.diffCompressedLen,
       header.newSize,
       'diff'
     );
     extraReader = new StreamingFileZlibReader(
-      patchFd,
+      patchFilePath,
       header.extraStart,
       header.extraCompressedLen,
       header.newSize,
@@ -716,7 +556,7 @@ export async function applyBsdiffZ1PatchToFile(
     const diffChunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
     const extraChunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
 
-    const oldSize = BigInt(oldOpened.size);
+    const oldSize = BigInt(oldStat.size);
     const newSizeBig = BigInt(header.newSize);
     let oldPos = 0n;
     let newPos = 0;
@@ -812,9 +652,6 @@ export async function applyBsdiffZ1PatchToFile(
     ctrlReader?.close();
     diffReader?.close();
     extraReader?.close();
-    if (patchFd !== null) {
-      fs.closeSync(patchFd);
-    }
     if (oldFd !== null) {
       fs.closeSync(oldFd);
     }

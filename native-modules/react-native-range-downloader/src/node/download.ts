@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
@@ -152,7 +151,6 @@ export function classifyNodeError(error: unknown) {
       return failure(NodeRangeDownloadCode.networkError);
     if (
       [
-        'ELOOP',
         'CERT_HAS_EXPIRED',
         'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
         'SELF_SIGNED_CERT_IN_CHAIN',
@@ -212,57 +210,24 @@ function rejectedResponse(response: IResponse['response']): DownloadHttpError {
 function waitForAbortable<T>(
   pending: Promise<T>,
   signal?: AbortSignal,
-  release?: (result: T) => void,
-  timeoutMs?: number
+  release?: (result: T) => void
 ): Promise<T> {
-  if (!signal && timeoutMs === undefined) return pending;
+  if (!signal) return pending;
   return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const cleanup = () => {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      signal?.removeEventListener('abort', onAbort);
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(failure(NodeRangeDownloadCode.cancelled));
-    };
-    const onTimeout = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(failure(NodeRangeDownloadCode.timeout));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    if (signal?.aborted) {
-      onAbort();
-    } else if (timeoutMs !== undefined) {
-      timer = setTimeout(onTimeout, timeoutMs);
-    }
+    const onAbort = () => reject(failure(NodeRangeDownloadCode.cancelled));
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
     void pending.then(
       (result) => {
-        if (settled) {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
           release?.(result);
-          return;
-        }
-        settled = true;
-        cleanup();
-        if (signal?.aborted) {
-          release?.(result);
-          reject(failure(NodeRangeDownloadCode.cancelled));
         } else {
           resolve(result);
         }
       },
       (error) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
+        signal.removeEventListener('abort', onAbort);
         reject(error);
       }
     );
@@ -278,12 +243,7 @@ async function* readResponse(
   try {
     while (true) {
       cancelled(signal);
-      const next = await waitForAbortable(
-        iterator.next(),
-        signal,
-        undefined,
-        STALL_MS
-      );
+      const next = await waitForAbortable(iterator.next(), signal);
       if (next.done) {
         complete = true;
         return;
@@ -340,39 +300,11 @@ async function get(
   cancelled(signal);
   if (!isHttps(url)) throw failure(NodeRangeDownloadCode.invalidArgument);
   if (transport) {
-    const result = await waitForAbortable(
+    return waitForAbortable(
       transport(url, headers, signal),
       signal,
-      ({ response }) => response.destroy(),
-      STALL_MS
+      ({ response }) => response.destroy()
     );
-    if (!isHttps(result.url)) {
-      result.response.destroy();
-      throw failure(NodeRangeDownloadCode.securityRejected);
-    }
-    const status = result.response.statusCode ?? 0;
-    if ([301, 302, 303, 307, 308].includes(status)) {
-      const location = result.response.headers.location;
-      result.response.destroy();
-      if (!location || redirects >= MAX_REDIRECTS) {
-        throw failure(NodeRangeDownloadCode.securityRejected);
-      }
-      let next: URL;
-      try {
-        next = new URL(location, result.url);
-      } catch {
-        throw failure(NodeRangeDownloadCode.securityRejected);
-      }
-      if (next.protocol !== 'https:') {
-        throw failure(NodeRangeDownloadCode.securityRejected);
-      }
-      const nextHeaders =
-        next.origin === new URL(url).origin
-          ? headers
-          : stripSensitiveHeaders(headers);
-      return get(next.href, nextHeaders, signal, redirects + 1, transport);
-    }
-    return result;
   }
   return new Promise((resolve, reject) => {
     const req = https.get(url, { headers, signal }, (response) => {
@@ -531,101 +463,20 @@ function discard(partial: string, manifestPath: string): void {
   fs.rmSync(partial, { force: true });
 }
 
-function assertNotSymlinkSync(filePath: string): fs.Stats | undefined {
-  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (stat?.isSymbolicLink()) {
-    throw failure(NodeRangeDownloadCode.securityRejected);
-  }
-  return stat;
-}
-
-function openFileNoFollowSync(
-  filePath: string,
-  flags: number,
-  mode = 0o600
-): number {
-  try {
-    return fs.openSync(
-      filePath,
-      flags | (fs.constants.O_NOFOLLOW ?? 0),
-      mode
-    );
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ELOOP') {
-      throw failure(NodeRangeDownloadCode.securityRejected);
-    }
-    throw error;
-  }
-}
-
-function writeBufferToFdSync(fd: number, data: Buffer): void {
-  let offset = 0;
-  while (offset < data.length) {
-    const count = fs.writeSync(fd, data, offset, data.length - offset);
-    if (count <= 0) throw failure(NodeRangeDownloadCode.storageError);
-    offset += count;
-  }
-}
-
 function saveManifest(
   manifestPath: string,
   manifest: IManifest,
   fd?: number
 ): void {
   if (fd !== undefined) fs.fsyncSync(fd);
-  assertNotSymlinkSync(manifestPath);
-  const tmpSuffix = `.${process.pid}.${crypto
-    .randomBytes(8)
-    .toString('hex')}.tmp`;
-  const tempPath =
-    path.basename(manifestPath).length + tmpSuffix.length <= 240
-      ? `${manifestPath}${tmpSuffix}`
-      : path.join(path.dirname(manifestPath), `.progress${tmpSuffix}`);
-  const payload = Buffer.from(JSON.stringify(manifest), 'utf8');
-  let tmpFd: number | null = null;
+  const tempPath = `${manifestPath}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(manifest));
   try {
-    tmpFd = openFileNoFollowSync(
-      tempPath,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-      0o600
-    );
-    writeBufferToFdSync(tmpFd, payload);
-    fs.fsyncSync(tmpFd);
-    fs.closeSync(tmpFd);
-    tmpFd = null;
-    try {
-      renameWithRetrySync(tempPath, manifestPath);
-    } catch (error) {
-      if (!isRetryableFsError(error)) throw error;
-      assertNotSymlinkSync(manifestPath);
-      const destFd = openFileNoFollowSync(
-        manifestPath,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC,
-        0o600
-      );
-      try {
-        writeBufferToFdSync(destFd, payload);
-        fs.fsyncSync(destFd);
-      } finally {
-        fs.closeSync(destFd);
-      }
-      fs.rmSync(tempPath, { force: true });
-    }
+    renameWithRetrySync(tempPath, manifestPath);
   } catch (error) {
-    if (tmpFd !== null) {
-      try {
-        fs.closeSync(tmpFd);
-      } catch {
-        // ignore close failure during unwind
-      }
-    }
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch {
-      // ignore temp cleanup failure
-    }
-    throw error;
+    if (!isRetryableFsError(error)) throw error;
+    fs.copyFileSync(tempPath, manifestPath);
+    fs.rmSync(tempPath, { force: true });
   }
 }
 
@@ -637,19 +488,7 @@ function readManifest(
   etag: string | null,
   mode: IManifest['mode']
 ): IManifest | null {
-  const partialStat = fs.lstatSync(partial, { throwIfNoEntry: false });
-  const manifestStat = fs.lstatSync(manifestPath, { throwIfNoEntry: false });
-  if (
-    !partialStat ||
-    partialStat.isSymbolicLink() ||
-    !partialStat.isFile() ||
-    !manifestStat ||
-    manifestStat.isSymbolicLink() ||
-    !manifestStat.isFile() ||
-    manifestStat.size > 1024 * 1024
-  ) {
-    return null;
-  }
+  if (!fs.existsSync(partial) || !fs.existsSync(manifestPath)) return null;
   try {
     const manifest = JSON.parse(
       fs.readFileSync(manifestPath, 'utf8')
@@ -683,12 +522,13 @@ function readManifest(
       )
     )
       return null;
-    if (mode === 'parallel' && partialStat.size !== size) return null;
+    const stat = fs.statSync(partial);
+    if (mode === 'parallel' && stat.size !== size) return null;
     if (mode === 'single') {
       if (manifest.parts.length !== 1) return null;
       const done = manifest.parts[0]?.done ?? 0;
-      if (partialStat.size < done) return null;
-      if (partialStat.size > done) fs.truncateSync(partial, done);
+      if (stat.size < done) return null;
+      if (stat.size > done) fs.truncateSync(partial, done);
     }
     if (manifest.url !== opts.url) {
       manifest.url = opts.url;
@@ -885,16 +725,9 @@ async function parallel(
       const start = index * chunk;
       return { start, end: Math.min(start + chunk - 1, size - 1), done: 0 };
     }).filter((part) => part.start < size);
-    const fd = openFileNoFollowSync(
-      partial,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-      0o600
-    );
-    try {
-      fs.ftruncateSync(fd, size);
-    } finally {
-      fs.closeSync(fd);
-    }
+    const fd = fs.openSync(partial, 'w');
+    fs.ftruncateSync(fd, size);
+    fs.closeSync(fd);
     manifest = {
       identity: opts.identity,
       url: opts.url,
@@ -907,11 +740,7 @@ async function parallel(
     saveManifest(manifestPath, manifest);
   }
   cancelled(opts.signal);
-  const fd = openFileNoFollowSync(partial, fs.constants.O_RDWR, 0o600);
-  if (!fs.fstatSync(fd).isFile()) {
-    fs.closeSync(fd);
-    throw failure(NodeRangeDownloadCode.securityRejected);
-  }
+  const fd = fs.openSync(partial, 'r+');
   const flush = () => saveManifest(manifestPath, manifest, fd);
   const controller = new AbortController();
   const onAbort = () => controller.abort();
@@ -1001,13 +830,7 @@ async function single(
       mode: 'single',
       parts: [{ start: 0, end: Math.max(0, size - 1), done: 0 }],
     };
-    fs.closeSync(
-      openFileNoFollowSync(
-        partial,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-        0o600
-      )
-    );
+    fs.closeSync(fs.openSync(partial, 'w'));
     saveManifest(manifestPath, manifest);
   }
   const part = manifest.parts[0];
@@ -1071,11 +894,7 @@ async function single(
     response.destroy();
     throw failure(NodeRangeDownloadCode.integrityFailed);
   }
-  const fd = openFileNoFollowSync(partial, fs.constants.O_RDWR, 0o600);
-  if (!fs.fstatSync(fd).isFile()) {
-    fs.closeSync(fd);
-    throw failure(NodeRangeDownloadCode.securityRejected);
-  }
+  const fd = fs.openSync(partial, 'r+');
   const flush = () => saveManifest(manifestPath, manifest, fd);
   let sinceFlush = 0;
   const onWrite = (count: number) => {
@@ -1215,26 +1034,21 @@ async function downloadNodeFileInternal(
       opts.expectedBytes > MAX_ARCHIVE_BYTES)
   )
     throw failure(NodeRangeDownloadCode.invalidArgument);
-  fs.mkdirSync(path.dirname(opts.targetPath), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.dirname(opts.targetPath), { recursive: true });
   const partial = `${opts.targetPath}.partial`;
   const manifestPath = `${partial}.progress.json`;
-  assertNotSymlinkSync(partial);
-  assertNotSymlinkSync(manifestPath);
-  const existingTarget = assertNotSymlinkSync(opts.targetPath);
-  if (existingTarget) {
-    if (!existingTarget.isFile()) {
-      throw failure(NodeRangeDownloadCode.securityRejected);
-    }
+  if (fs.existsSync(opts.targetPath)) {
     if (
-      existingTarget.size <= MAX_ARCHIVE_BYTES &&
-      (!opts.expectedBytes || existingTarget.size === opts.expectedBytes) &&
+      fs.statSync(opts.targetPath).size <= MAX_ARCHIVE_BYTES &&
+      (!opts.expectedBytes ||
+        fs.statSync(opts.targetPath).size === opts.expectedBytes) &&
       (await verify(opts.targetPath, opts))
     ) {
       cancelled(opts.signal);
       discard(partial, manifestPath);
       return {
         filePath: opts.targetPath,
-        totalBytes: existingTarget.size,
+        totalBytes: fs.statSync(opts.targetPath).size,
       };
     }
     fs.rmSync(opts.targetPath, { force: true });
@@ -1276,17 +1090,11 @@ async function downloadNodeFileInternal(
   ) {
     throw failure(NodeRangeDownloadCode.integrityFailed);
   }
-  assertNotSymlinkSync(opts.targetPath);
-  const partialFinalStat = assertNotSymlinkSync(partial);
-  if (!partialFinalStat?.isFile()) {
-    throw failure(NodeRangeDownloadCode.securityRejected);
-  }
   if (!(await verify(partial, opts))) {
     discard(partial, manifestPath);
     throw failure(NodeRangeDownloadCode.integrityFailed);
   }
   cancelled(opts.signal);
-  assertNotSymlinkSync(opts.targetPath);
   renameWithRetrySync(partial, opts.targetPath);
   fs.rmSync(manifestPath, { force: true });
   return { filePath: opts.targetPath, totalBytes: size };

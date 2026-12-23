@@ -58,7 +58,14 @@ export async function readSignedMetadataSha256(
   return json.sha256;
 }
 
-export const lastSHA256FailureReason = (): string | undefined => undefined;
+let _lastSHA256FailureReason: string | undefined;
+
+export const lastSHA256FailureReason = (): string | undefined =>
+  _lastSHA256FailureReason;
+
+const stampSHA256Failure = (reason: string | undefined) => {
+  _lastSHA256FailureReason = reason;
+};
 
 const classifySHA256Error = (error: unknown): string => {
   const errno = (error as NodeJS.ErrnoException | null)?.code;
@@ -104,79 +111,64 @@ function hashFile(filePath: string, algorithm: 'sha256' | 'sha512'): string {
   }
 }
 
-export interface ISHA256Result {
-  digest: string;
-  failureReason?: string;
-}
+export const calculateSHA256 = (filePath: string) => {
+  stampSHA256Failure(undefined);
+  if (!filePath) {
+    stampSHA256Failure('EMPTY_PATH');
+    return '';
+  }
+  try {
+    // Reject empty files before hashing so the SHA-of-empty digest
+    // (e3b0c44…b855) doesn't silently propagate as a clean "MISMATCH"
+    // when the real cause is a truncated / zero-byte download. Mirrors
+    // the explicit FILE_EMPTY checks in the iOS / Android calculators.
+    const stat = fs.statSync(filePath);
+    if (stat.size === 0) {
+      stampSHA256Failure('FILE_EMPTY');
+      return '';
+    }
+    return hashFile(filePath, 'sha256');
+  } catch (error) {
+    stampSHA256Failure(classifySHA256Error(error));
+    throw error;
+  }
+};
 
 export const calculateBufferSHA256 = (data: Buffer): string =>
   crypto.createHash('sha256').update(data).digest('hex');
 
-export const verifyBufferSha256 = (
-  data: Buffer,
-  sha256: string,
-  log?: Pick<Console, 'info'>
-): boolean => {
-  const normalizedExpected = (sha256 ?? '').trim().toLowerCase();
-  if (!normalizedExpected) {
-    return false;
-  }
-  const actualSha256 = calculateBufferSHA256(data);
-  log?.info('bundle-download-verifySha256', normalizedExpected, actualSha256);
-  const actualBuf = Buffer.from(actualSha256, 'utf8');
-  const expectedBuf = Buffer.from(normalizedExpected, 'utf8');
+export function verifyBufferSha256(data: Buffer, expected: string): boolean {
+  const actual = Buffer.from(calculateBufferSHA256(data));
+  const digest = Buffer.from(expected.trim().toLowerCase());
   return (
-    actualBuf.length === expectedBuf.length &&
-    crypto.timingSafeEqual(actualBuf, expectedBuf)
+    digest.length === actual.length && crypto.timingSafeEqual(actual, digest)
   );
-};
-
-export const calculateSHA256WithResult = (
-  filePath: string,
-  options?: { allowEmpty?: boolean }
-): ISHA256Result => {
-  if (!filePath) {
-    return { digest: '', failureReason: 'EMPTY_PATH' };
-  }
-  try {
-    const stat = fs.statSync(filePath);
-    if (stat.size === 0 && !options?.allowEmpty) {
-      return { digest: '', failureReason: 'FILE_EMPTY' };
-    }
-    return { digest: hashFile(filePath, 'sha256') };
-  } catch (error) {
-    return { digest: '', failureReason: classifySHA256Error(error) };
-  }
-};
-
-export const calculateSHA256 = (
-  filePath: string,
-  options?: { allowEmpty?: boolean }
-) => {
-  if (!filePath) {
-    return '';
-  }
-  const stat = fs.statSync(filePath);
-  if (stat.size === 0 && !options?.allowEmpty) {
-    return '';
-  }
-  return hashFile(filePath, 'sha256');
-};
+}
 
 export const verifySha256 = (
   filePath: string,
   sha256: string,
-  log?: Pick<Console, 'info'>,
-  options?: { allowEmpty?: boolean }
+  log?: Pick<Console, 'info'>
 ) => {
+  stampSHA256Failure(undefined);
   if (!filePath) {
+    stampSHA256Failure('EMPTY_PATH');
     return false;
   }
   const normalizedExpected = (sha256 ?? '').trim().toLowerCase();
   if (!normalizedExpected) {
+    stampSHA256Failure('EMPTY_EXPECTED_HASH');
     return false;
   }
-  const { digest: fileSha256 } = calculateSHA256WithResult(filePath, options);
+  // calculateSHA256 stamps its own reason before throwing; preserve it by
+  // catching here so the upstream Promise-based callers (verifyAndResolve)
+  // can still read lastSHA256FailureReason() on a false result.
+  let fileSha256: string;
+  try {
+    fileSha256 = calculateSHA256(filePath);
+  } catch {
+    return false;
+  }
   if (!fileSha256) {
     return false;
   }
@@ -187,6 +179,7 @@ export const verifySha256 = (
     actualBuf.length !== expectedBuf.length ||
     !crypto.timingSafeEqual(actualBuf, expectedBuf)
   ) {
+    stampSHA256Failure('MISMATCH');
     return false;
   }
   return true;

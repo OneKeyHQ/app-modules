@@ -48,6 +48,24 @@ fallback. Signature failures and archive/patch security violations are terminal.
 Only the trusted Desktop host can enable its existing development-only
 verification setting.
 
+Desktop full and diff ZIPs are preflighted before extraction. Reject duplicate
+or overlapping entries, file/directory collisions, links, special files,
+encrypted or unsupported entries, inconsistent STORED lengths and unsafe
+Windows or traversal paths with `SECURITY_REJECTED`. Compare normalized paths
+using the staging volume's case sensitivity. Only the root control paths have
+special meaning. Validate actual output lengths and CRCs, including empty
+assets. Corrupt payloads fail integrity checks and remain eligible for the
+existing diff fallback. Extract into a private per-run tree with exclusive
+file creation (POSIX modes 0700 for new directories, 0600 for new files).
+Real filesystem errors cannot be treated as missing symlinks.
+
+Each verification reads bounded control JSON and parses the same bytes it
+authenticates. Installation and switching still recheck disk contents.
+Before installation, a fresh Desktop instance requires the caller to supply
+the full bundle's metadata signature if no matching persisted record exists.
+A verified diff can recover it from its descriptor. Recheck signatures on
+use, including those from active or fallback records.
+
 Same-destination downloads join for the same checksum, including full
 downloads initiated by verification fallback. If a managed full ZIP already
 exists, the downloader verifies it and reuses or replaces it before returning

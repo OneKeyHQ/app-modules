@@ -22,7 +22,6 @@ export {
   stripSensitiveHeaders,
 } from './download.js';
 export { BundleUpdateNodeError } from './errors.js';
-export { assertSafeBundleVersion, isSafeVersionComponent } from './paths.js';
 export type {
   INodeDownloadOptions,
   INodeDownloadProgress,
