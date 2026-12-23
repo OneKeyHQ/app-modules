@@ -75,6 +75,31 @@ class NativeListPatchDeliveryOrderTest : InstrumentationTestCase() {
     onMain { assertEquals("$9", config().items.first().json.getString("price")) }
   }
 
+  fun testHeldPatchLeavesAStructuralTransitionToStart() {
+    // Removing a middle row leaves a pending transition that the snapshot's
+    // adapter commit starts. Nothing else starts it.
+    onMain { list.applySnapshot(snapshot(listOf("alpha", "beta", "gamma"), sequence = 1)) }
+    awaitTopRow("alpha")
+    onMain {
+      list.applyPatches(patch("gamma", "New", plannedAgainst = 2))
+      list.applySnapshot(
+        snapshot(listOf("alpha", "gamma"), sequence = 2, transitionId = "remove-beta"))
+      assertNotNull(pendingStructuralTransition())
+    }
+    var pending: Any? = Unit
+    repeat(60) {
+      onMain { pending = pendingStructuralTransition() }
+      if (pending == null) return@repeat
+      SystemClock.sleep(50)
+    }
+    assertNull("The structural transition never started", pending)
+    onMain { assertEquals("New", title("gamma")) }
+  }
+
+  private fun pendingStructuralTransition(): Any? =
+    NativeListView::class.java.getDeclaredField("pendingStructuralTransition")
+      .apply { isAccessible = true }.get(list)
+
   private fun markets(keys: List<String>, sequence: Long): String {
     val rows = JSONArray()
     keys.forEach { key ->
@@ -117,14 +142,18 @@ class NativeListPatchDeliveryOrderTest : InstrumentationTestCase() {
     fail("Expected $key as the top row but the list shows $seen")
   }
 
-  private fun snapshot(keys: List<String>, sequence: Long): String {
+  private fun snapshot(keys: List<String>, sequence: Long, transitionId: String? = null): String {
     val rows = JSONArray()
     keys.forEach { key ->
       rows.put(JSONObject().put("key", key).put("type", "action").put("title", "Old")
         .put("actionKey", "open"))
     }
-    return JSONObject().put("schemaVersion", 1).put("generation", 1).put("sequence", sequence)
-      .put("layout", JSONObject().put("kind", "linear")).put("rows", rows).toString()
+    val root = JSONObject().put("schemaVersion", 1).put("generation", 1).put("sequence", sequence)
+      .put("layout", JSONObject().put("kind", "linear")).put("rows", rows)
+    if (transitionId != null) {
+      root.put("structuralTransition", JSONObject().put("id", transitionId).put("durationMs", 120))
+    }
+    return root.toString()
   }
 
   private fun patch(key: String, title: String, plannedAgainst: Long): String =
