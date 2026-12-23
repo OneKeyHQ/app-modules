@@ -49,16 +49,54 @@ Include the generated Swift and Kotlin files in their targets and import the
 TypeScript module. Kotlin uses generated.decisions by default. For a custom
 namespace pass the same --kotlin-package to generation and CI.
 
+## Register platform actions
+
+The generated enum cases identify decisions. The host supplies actual functions
+for one transaction through the generated Actions contract. Each platform binds
+its own storage, downloader and verifier. No global registration or cross-language
+callback is needed.
+
 ```ts
-import { DeliveryDecisions } from './generated/DeliveryDecisions';
-const result = DeliveryDecisions.decide(DeliveryDecisions.start, 'BaseMissing');
-// { nextState: 'Saving', effect: 'PersistFallback' }
+import { type Actions, DeliveryDecisions as Policy, Event } from './generated/DeliveryDecisions';
+
+const actions = {
+  async onPersistFallback() {
+    return (await store.saveFallback(target)) ? Event.Persisted : Event.WriteFailed;
+  },
+  async onDownloadFull() {
+    await downloader.start(target);
+    return null;
+  },
+  async onVerify() {
+    await verifier.start(target);
+    return null;
+  },
+} satisfies Actions;
+
+const step = Policy.decide(Policy.start, Event.BaseMissing);
+if (!step) throw new Error();
+const nextEvent = await Policy.execute(step.effect, actions);
 ```
 
-The host executes the effect and reports the observed event. Only a successful
-write can produce Persisted. Treat null or nil as an unknown input and do not
-dispatch effects. Review the example's no-op handling of unrelated events
-before adopting it.
+The example assumes the storage adapter returns a boolean. After the write
+completes, feed nextEvent back into decide with step.nextState. Do not treat
+null or nil as success. It ends this turn of the loop. The example hands off
+at download or verification and does not model their completion. The host
+must handle thrown errors, cancellation and stale callbacks. Keep handlers
+bound to the transaction that produced the effect. Never persist enum ordinals.
+
+| Target | Bind the external functions | Call |
+| --- | --- | --- |
+| [TypeScript](examples/registration/demo.ts) | Provide an Actions object with async methods | `await Policy.execute(step.effect, actions)` |
+| [Swift](examples/registration/main.swift) | Conform to Policy.Actions with Sendable closures | `try await Policy.execute(step.effect, using: actions)` |
+| [Kotlin](examples/registration/Demo.kt) | Implement Policy.Actions with suspend methods | `Policy.execute(step.effect, actions)` |
+
+Run `yarn workspace @onekeyfe/tla-decision-codegen demo` in app-modules.
+Each demo injects a simulated storage result and a counting downloader.
+Expect Full with one download for success and Stopped with zero for failure.
+The generated dispatcher awaits one handler at a time. A host loop like
+deliver in the examples decides when to send the next event. The reserved
+None effect needs no handler.
 
 ## Consumer CI
 
@@ -75,7 +113,9 @@ yarn tla-decisions verify formal/Delivery.tla --out generated
 Both commands evaluate every input with TLC, compare the decoded JSON to
 those results and reject byte drift in JSON and source. Verify compiles the
 checked files in isolation and compares the actual outputs with the original
-TLC vectors. It exercises the initial state, all pairs and unknown inputs.
+TLC vectors. It exercises the initial state, all pairs and each effect with
+a probe handler. The probe records its identity and returns a known enum
+event. These checks cover dispatch and event forwarding, not real storage.
 A standalone JSON build cannot establish agreement with the TLA+ policy.
 
 The check covers one decision at a time. Reuse Decide in a separate lifecycle

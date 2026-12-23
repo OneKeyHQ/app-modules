@@ -14,6 +14,8 @@ import { join, resolve } from "node:path";
 import { parseOutput } from "../lib/export.js";
 import { verify } from "../lib/verify.js";
 import { readTable } from "../lib/table.js";
+import { render, symbol } from "../lib/render.js";
+import { run } from "../lib/runner.js";
 
 function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), "tla cli test-"));
@@ -139,19 +141,96 @@ test("the build contract rejects malformed and noncanonical data", () => {
   );
 });
 
-test("a wrong generated effect is detected by execution even when it compiles", (t) => {
+test("generated runtime files use enums and contain no quoted labels", () => {
+  for (const ext of ["ts", "swift", "kt"]) {
+    const code = readFileSync(
+      "examples/generated/DeliveryDecisions." + ext,
+      "utf8"
+    );
+    assert.doesNotMatch(code, /["'`]/);
+  }
+  assert.deepEqual(
+    ["None", "Self", "if", "Any", "Type", "Protocol"].map(symbol),
+    ["None", "_Self", "_if", "_Any", "_Type", "_Protocol"]
+  );
+});
+
+test("compiled probes detect a wrong decision and a wrong external action", (t) => {
   const dir = scratch(t);
+  const data = readTable(
+    readFileSync("examples/generated/DeliveryDecisions.json", "utf8")
+  );
+  const policy = {
+    ...data,
+    rows: data.states.flatMap((s) =>
+      data.events.map((e) => {
+        const r = data.table[s][e];
+        return [s, e, r.nextState, r.effect];
+      })
+    ),
+  };
+  const name = "DeliveryDecisions";
+  const source = render(name, "example", data)[name + ".ts"];
+  for (const [from, to] of [
+    ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
+    ["actions.onDownloadFull()", "actions.onVerify()"],
+  ]) {
+    assert.ok(source.includes(from));
+    writeFileSync(join(dir, name + ".ts"), source.replace(from, to));
+    assert.throws(
+      () => verify(dir, name, "example", policy),
+      /TypeScript mismatch/
+    );
+  }
+});
+
+test("all three compilers reject a missing external handler", (t) => {
+  const dir = scratch(t);
+  const base = "DeliveryDecisions";
+  for (const ext of ["ts", "swift", "kt"]) {
+    writeFileSync(
+      join(dir, base + "." + ext),
+      readFileSync("examples/generated/" + base + "." + ext)
+    );
+  }
   writeFileSync(
-    join(dir, "TestDecisions.ts"),
-    "export const TestDecisions = {start:'A',decide: (s:string,e:string) => s==='A' && e==='E'?{nextState:'A',effect:'Wrong'}:null};"
+    join(dir, "Missing.ts"),
+    'import type { Actions } from "./DeliveryDecisions"; const incomplete: Actions = { async onDownloadFull(){return null}, async onPersistFallback(){return null} };'
+  );
+  writeFileSync(
+    join(dir, "Missing.swift"),
+    `struct Missing: DeliveryDecisions.Actions {
+      func onDownloadFull() async throws -> DeliveryDecisions.Event? { nil }
+      func onPersistFallback() async throws -> DeliveryDecisions.Event? { nil }
+    }`
+  );
+  writeFileSync(
+    join(dir, "Missing.kt"),
+    `import generated.decisions.DeliveryDecisions
+    class Missing : DeliveryDecisions.Actions {
+      override suspend fun onDownloadFull(): DeliveryDecisions.Event? = null
+      override suspend fun onPersistFallback(): DeliveryDecisions.Event? = null
+    }`
   );
   assert.throws(
     () =>
-      verify(dir, "TestDecisions", "example", {
-        start: "A",
-        rows: [["A", "E", "A", "Go"]],
-      }),
-    /TypeScript mismatch at A:E/
+      run(dir, "tsc", [
+        "--strict",
+        "--target",
+        "ES2022",
+        "--skipLibCheck",
+        "--noEmit",
+        "Missing.ts",
+      ]),
+    /onVerify/
+  );
+  assert.throws(
+    () => run(dir, "swiftc", ["-typecheck", base + ".swift", "Missing.swift"]),
+    /onVerify/
+  );
+  assert.throws(
+    () => run(dir, "kotlinc", [base + ".kt", "Missing.kt", "-d", "reject.jar"]),
+    /onVerify/
   );
 });
 

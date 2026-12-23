@@ -54,17 +54,38 @@ CI must verify against TLA+ before accepting generated outputs.
 
 ## Platform behavior and limits
 
-Each module exposes `<Module>Decisions.start` and `decide(state,event)`, returning
-nextState and effect strings. Unknown inputs yield null (Swift nil) and must
-not authorize an effect. The immutable lookup table belongs to its runtime.
-There is no runtime JSON, resource lookup, mutable shared state, scheduling or
-I/O. The host classifies events, persists facts, dispatches effects, reconciles
-launches and handles cancellation. Keep nondeterminism in the environment.
+JSON v1 keeps the original symbolic names. Generated modules expose State,
+Event and Effect enums. PascalCase labels are preserved. Prefix lowercase
+initials and the Swift names Any, Self, Type and Protocol with an underscore.
+Input labels must start with a letter, keeping this mapping injective.
+Never persist enum numbers or ordinals across policy versions.
+
+Each module exposes a typed start state and a pure decide(state,event) lookup
+returning a Decision with typed nextState and effect. A miss yields null or
+nil. The private table belongs to the runtime. No JSON, string-based dispatch
+or policy interpreter is needed at runtime.
+
+## External actions
+
+The generated Actions interface (Swift protocol) requires one async method
+named on<Effect> per declared effect except the reserved no-op None. Register
+by passing a conforming value to execute for a single step. Missing methods
+are compile errors for typed clients. Methods capture dependencies in an
+instance or closure. Use one instance per transaction, with no global
+registry. Swift implementations must be Sendable. Kotlin uses suspend methods.
+
+The dispatcher awaits the handler and returns its Event or null (Swift nil).
+None performs no work and returns null. Errors propagate to the caller.
+Null means no immediate event, never success by itself. The host owns the
+state, input classification, serialization, cancellation, event loop, side
+effects, storage, stale-result checks and recovery. No background task starts
+when a module is loaded. JSON v1 declares the event domain, but does not
+encode a result subset for each effect.
 
 ## Conformance and acceptance
 
 A failed invocation exits nonzero. Check and verify never refresh outputs.
-Verify compares the start value, every pair and unknown inputs on Node, host
+Verify compares the start value, every pair and the selected handler on Node, host
 Swift and Kotlin/JVM. Check the committed example before regenerating anything
 in CI. Failure cases include invalid policies, malformed data, artifact drift
 and a wrong effect in compilable code. Neither a deterministic expression nor
@@ -76,7 +97,9 @@ concurrency and interruption recovery require consumer tests.
 
 - src/export.ts enumerates the input product and evaluates ValidDecision.
 - src/table.ts checks the interchange format and compares decoded rows to TLC.
-- src/render.ts emits the embedded tables. src/verify.ts and src/runner.ts
+- src/render.ts emits enums, tables and dispatchers. src/verify.ts and src/runner.ts
   compile and run independent probes. src/cli.ts owns outputs and cleanup.
 - examples/Delivery.tla and examples/generated are the checked-in reference.
-  test/cli.test.mjs covers the split build, invalid data and drift controls.
+  test/cli.test.mjs covers the split build, invalid data, drift controls and
+  missing handlers. examples/registration runs simulated success and write
+  failure through the generated dispatcher on each target.

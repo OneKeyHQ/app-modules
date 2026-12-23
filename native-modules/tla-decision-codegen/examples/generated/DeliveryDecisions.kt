@@ -2,46 +2,63 @@
 package generated.decisions
 
 object DeliveryDecisions {
-    data class Decision(val nextState: String, val effect: String)
+    enum class State { Full, Reconstruct, Saving, Stopped, Verifying }
+    enum class Event { BaseMissing, Built, Persisted, SignatureRejected, WriteFailed }
+    enum class Effect { DownloadFull, None, PersistFallback, Verify }
 
-    const val start = "Reconstruct"
+    interface Actions {
+        suspend fun onDownloadFull(): Event?
+        suspend fun onPersistFallback(): Event?
+        suspend fun onVerify(): Event?
+    }
+
+    data class Decision(val nextState: State, val effect: Effect)
+
+    val start = State.Reconstruct
     private val table = mapOf(
-        "Full" to mapOf(
-            "BaseMissing" to Decision("Full", "None"),
-            "Built" to Decision("Full", "None"),
-            "Persisted" to Decision("Full", "None"),
-            "SignatureRejected" to Decision("Full", "None"),
-            "WriteFailed" to Decision("Full", "None")
+        State.Full to mapOf(
+            Event.BaseMissing to Decision(State.Full, Effect.None),
+            Event.Built to Decision(State.Full, Effect.None),
+            Event.Persisted to Decision(State.Full, Effect.None),
+            Event.SignatureRejected to Decision(State.Full, Effect.None),
+            Event.WriteFailed to Decision(State.Full, Effect.None)
         ),
-        "Reconstruct" to mapOf(
-            "BaseMissing" to Decision("Saving", "PersistFallback"),
-            "Built" to Decision("Verifying", "Verify"),
-            "Persisted" to Decision("Reconstruct", "None"),
-            "SignatureRejected" to Decision("Stopped", "None"),
-            "WriteFailed" to Decision("Reconstruct", "None")
+        State.Reconstruct to mapOf(
+            Event.BaseMissing to Decision(State.Saving, Effect.PersistFallback),
+            Event.Built to Decision(State.Verifying, Effect.Verify),
+            Event.Persisted to Decision(State.Reconstruct, Effect.None),
+            Event.SignatureRejected to Decision(State.Stopped, Effect.None),
+            Event.WriteFailed to Decision(State.Reconstruct, Effect.None)
         ),
-        "Saving" to mapOf(
-            "BaseMissing" to Decision("Saving", "None"),
-            "Built" to Decision("Saving", "None"),
-            "Persisted" to Decision("Full", "DownloadFull"),
-            "SignatureRejected" to Decision("Saving", "None"),
-            "WriteFailed" to Decision("Stopped", "None")
+        State.Saving to mapOf(
+            Event.BaseMissing to Decision(State.Saving, Effect.None),
+            Event.Built to Decision(State.Saving, Effect.None),
+            Event.Persisted to Decision(State.Full, Effect.DownloadFull),
+            Event.SignatureRejected to Decision(State.Saving, Effect.None),
+            Event.WriteFailed to Decision(State.Stopped, Effect.None)
         ),
-        "Stopped" to mapOf(
-            "BaseMissing" to Decision("Stopped", "None"),
-            "Built" to Decision("Stopped", "None"),
-            "Persisted" to Decision("Stopped", "None"),
-            "SignatureRejected" to Decision("Stopped", "None"),
-            "WriteFailed" to Decision("Stopped", "None")
+        State.Stopped to mapOf(
+            Event.BaseMissing to Decision(State.Stopped, Effect.None),
+            Event.Built to Decision(State.Stopped, Effect.None),
+            Event.Persisted to Decision(State.Stopped, Effect.None),
+            Event.SignatureRejected to Decision(State.Stopped, Effect.None),
+            Event.WriteFailed to Decision(State.Stopped, Effect.None)
         ),
-        "Verifying" to mapOf(
-            "BaseMissing" to Decision("Verifying", "None"),
-            "Built" to Decision("Verifying", "None"),
-            "Persisted" to Decision("Verifying", "None"),
-            "SignatureRejected" to Decision("Verifying", "None"),
-            "WriteFailed" to Decision("Verifying", "None")
+        State.Verifying to mapOf(
+            Event.BaseMissing to Decision(State.Verifying, Effect.None),
+            Event.Built to Decision(State.Verifying, Effect.None),
+            Event.Persisted to Decision(State.Verifying, Effect.None),
+            Event.SignatureRejected to Decision(State.Verifying, Effect.None),
+            Event.WriteFailed to Decision(State.Verifying, Effect.None)
         )
     )
 
-    fun decide(state: String, event: String): Decision? = table[state]?.get(event)
+    fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
+
+    suspend fun execute(effect: Effect, actions: Actions): Event? = when (effect) {
+        Effect.DownloadFull -> actions.onDownloadFull()
+        Effect.None -> null
+        Effect.PersistFallback -> actions.onPersistFallback()
+        Effect.Verify -> actions.onVerify()
+    }
 }
