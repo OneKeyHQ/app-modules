@@ -337,21 +337,26 @@ test("targets share checkpoint constants and use no quoted decision labels", () 
     assert.ok(id);
     ids.add(id[1]);
     assert.match(code, /noEvent = ""/);
-    const dispatch = code
-      .replace(id[0], "")
-      .replace('noEvent = ""', "")
-      .replace('name.removePrefix("_")', "")
-      // Scoped preflight contains method names only. Dispatch still uses enums.
-      .replace(/method: "on\w+"(?: \| "on\w+")*/g, "")
-      .replace(/methods: \[(?:"on\w+"(?:, "on\w+")*)?\]/g, "")
-      .replace(/\["(state|command|method|error|result|event)"\]/g, "")
-      .replace(/typeof (mapError|handler) !== "function"/g, "")
-      .replace(/^const (state|event|action)Names = .*;$/gm, "")
-      .replace(
-        /typeof ((options|saved) !== "object"|saved\.pending !== "boolean"|storage\?\.(load|compareAndSet) !== "function")/g,
-        ""
+    // Match metadata in the original source. Removing a previous match could
+    // join two unrelated fragments and hide a quoted dispatch label.
+    const metadata = [
+      /policyId = "[a-f0-9]{64}"/g,
+      /noEvent = ""/g,
+      /name\.removePrefix\("_"\)/g,
+      /method: "on\w+"(?: \| "on\w+")*/g,
+      /methods: \[(?:"on\w+"(?:, "on\w+")*)?\]/g,
+      /\["(state|command|method|error|result|event)"\]/g,
+      /typeof (mapError|handler) !== "function"/g,
+      /^const (state|event|action)Names = \[(?:"\w+"|null)(?:,(?:"\w+"|null))*\] as const;$/gm,
+      /typeof ((options|saved) !== "object"|saved\.pending !== "boolean"|storage\?\.(load|compareAndSet) !== "function")/g,
+    ];
+    const allowed = metadata.flatMap((pattern) => [...code.matchAll(pattern)]);
+    for (const { index } of code.matchAll(/["'`]/g)) {
+      assert.ok(
+        allowed.some((m) => m.index <= index && index < m.index + m[0].length),
+        "Unexpected quote in " + ext + " at " + index
       );
-    assert.doesNotMatch(dispatch, /["'`]/);
+    }
   }
   assert.equal(ids.size, 1);
   assert.deepEqual(
