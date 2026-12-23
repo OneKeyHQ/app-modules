@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  readFileSync,
+  writeFileSync,
+  existsSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -73,10 +79,26 @@ test("send owns state, rejects overlap and drops cancelled results", async (t) =
   assert.equal(downloads, 2);
 });
 
+// Inject cancellation immediately after publishing the terminal state, before
+// send returns. No sleeps or scheduling hooks in the shipped runtime.
+function cancelAfterCommit(dir, ext, trigger) {
+  const source = readFileSync(policy + ext, "utf8");
+  const anchor =
+    ext === ".kt" ? /state = row\.nextState\n +}/ : /state = row\.nextState/;
+  assert.match(source, anchor);
+  const file = join(dir, "DeliveryDecisions" + ext);
+  writeFileSync(file, source.replace(anchor, "$&\n" + trigger));
+  return file;
+}
+
 test("Swift actor handles re-entry, cancellation, action failure and step limit", (t) => {
   const dir = scratch(t);
   run(dir, "swiftc", [
-    policy + ".swift",
+    cancelAfterCommit(
+      dir,
+      ".swift",
+      "if state == .Stopped { withUnsafeCurrentTask { $0?.cancel() } }"
+    ),
     resolve("test/runtime/main.swift"),
     "-o",
     "probe",
@@ -87,7 +109,7 @@ test("Swift actor handles re-entry, cancellation, action failure and step limit"
 test("Kotlin machine handles re-entry, cancellation, action failure and step limit", (t) => {
   const dir = scratch(t);
   run(dir, "kotlinc", [
-    policy + ".kt",
+    cancelAfterCommit(dir, ".kt", "if (state == State.Stopped) cancel()"),
     resolve("test/runtime/Runtime.kt"),
     "-include-runtime",
     "-d",

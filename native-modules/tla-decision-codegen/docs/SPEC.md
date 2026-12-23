@@ -31,7 +31,8 @@ and Node tests. Neither Java nor the generator ships in the consuming app.
 
 Run `tla-decisions <command> <input> --out <directory>`. The optional
 `--kotlin-package` accepts lowercase package components and defaults to
-`generated.decisions`. Use a PascalCase policy filename (1–64 ASCII letters
+`generated.decisions`. Reject the reserved roots `kotlin` and `java` before writing.
+Use a PascalCase policy filename (1–64 ASCII letters
 and digits). A policy named Delivery.tla yields DeliveryDecisions.json,
 DeliveryDecisions.ts, DeliveryDecisions.swift and DeliveryDecisions.kt.
 
@@ -73,8 +74,8 @@ fresh instances, never to the set of states reachable by transitions.
 The JSON contains only start, sorted initialStates, states, events, effects,
 resume[effect] and table[state][event] = { nextState, effect }. Every pair appears exactly once,
 including unreachable pairs. Sorted keys, stable formatting, UTF-8 and LF
-make artifacts reproducible. Reject extra fields, malformed or incomplete
-tables and out-of-domain results. A standalone build validates structure only.
+make artifacts reproducible. Normalize template line endings before embedding.
+Reject extra fields, malformed or incomplete tables and out-of-domain results. A standalone build validates structure only.
 CI must verify against TLA+ before accepting generated outputs.
 
 ## Platform behavior and limits
@@ -98,6 +99,7 @@ Register once by passing a conforming value to Machine. Missing methods
 are compile errors for typed clients. Methods capture dependencies in an
 instance or closure. Use one instance per transaction, with no global
 registry. Swift implementations must be Sendable. Kotlin uses suspend methods.
+Policies with only None must compile with TypeScript `noUnusedParameters` enabled.
 
 ## Machine lifecycle and concurrency
 
@@ -130,9 +132,12 @@ events. JSON declares the event domain, not per-effect result subsets.
   override it. TypeScript takes maxSteps in the options object. Exhaustion returns a StepLimit error before invoking another
   handler. A lookup miss raises InvalidInput. Handler errors propagate. The
   machine retains completed steps and releases admission on every exit.
-- cancel() invalidates the current send. If a handler returns after cancellation,
+- cancel() requests cancellation of the current send. If a handler returns after cancellation,
   its transition is not committed and no follow-up event runs. The send reports
-  Cancelled. Handlers that throw still propagate their error. Cancellation is
+  Cancelled. For in-memory execution the final state commit completes the send.
+  A later cancellation cannot change that success into an error. Cancellation
+  between steps keeps the completed state and stops the next dispatch.
+  Handlers that throw still propagate their error. Cancellation is
   cooperative. It cannot undo I/O, terminate a hung handler or unlock the
   machine before that handler settles. Hosts must bound I/O and reconcile
   external effects before retrying. A later send can reuse the instance.
@@ -153,8 +158,9 @@ Surface read, decode and write errors. Never reset on a read error.
 - Each send and resume reloads one checkpoint. State before first load is the seed.
   A checkpoint carries a policy fingerprint, positive step number
   (up to 2147483647), symbolic state and event names (empty event ends a
-  chain) and a pending flag. Reject incompatible or invalid records. The
-  fingerprint identifies the generated policy, not the integrity of storage.
+  chain) and a pending flag. Reject incompatible or invalid records.
+  State and event names must match their ASCII spelling exactly on all targets.
+  The fingerprint identifies the generated policy, not the integrity of storage.
   Adapters must preserve every field and reject damage. Only trusted storage
   is supported. Never infer verification or activation rights from a journal.
 - Before dispatch persist the pending state, input and step. Pass that step

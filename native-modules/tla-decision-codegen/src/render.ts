@@ -45,6 +45,7 @@ export function render(
   function runtime(language: "ts" | "swift" | "kt") {
     const file = new URL(`../runtime/Machine.${language}.in`, import.meta.url);
     const source = readFileSync(file, "utf8")
+      .replace(/\r\n?/g, "\n")
       .trim()
       .replaceAll("__POLICY__", name)
       .replaceAll("__ID__", policyId);
@@ -55,11 +56,9 @@ export function render(
     Object.entries(domains)
       .map(([kind, labels]) => print(kind, labels.map(symbol).join(", ")))
       .join("\n");
+  const actions = effects.filter((a) => a !== "None");
   const handlers = (print: (label: string) => string) =>
-    effects
-      .filter((a) => a !== "None")
-      .map(print)
-      .join("\n");
+    actions.map(print).join("\n");
   const dispatch = (print: (member: string, call: string) => string) =>
     effects
       .map((a) => print(symbol(a), a === "None" ? "" : `actions.on${a}(step)`))
@@ -103,6 +102,7 @@ export function render(
       .join(",\n");
   }
 
+  const unused = actions.length ? "" : "_";
   const ts = `${header}
 ${enums((k, m) => `${k === "Effect" ? "" : "export "}enum ${k} { ${m} }`)}
 
@@ -129,7 +129,7 @@ const ${name} = {
     if (!Number.isInteger(state) || !Number.isInteger(event)) return null;
     return table[state]?.[event] ?? null;
   },
-  async execute(effect: Effect, actions: Actions, step: number): Promise<Event | null> {
+  async execute(effect: Effect, ${unused}actions: Actions, ${unused}step: number): Promise<Event | null> {
     switch (effect) {
 ${dispatch((e, call) => `      case Effect.${e}: return ${call || "null"};`)}
       default: throw new RangeError();

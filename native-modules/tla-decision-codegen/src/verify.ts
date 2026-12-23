@@ -70,6 +70,7 @@ export function verify(dir: string, name: string, pkg: string, policy: Policy) {
 
   run(dir, "tsc", [
     "--strict",
+    "--noUnusedParameters",
     "--skipLibCheck",
     "--target",
     "ES2022",

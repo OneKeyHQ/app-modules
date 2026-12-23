@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   mkdtempSync,
+  cpSync,
   readFileSync,
   writeFileSync,
   rmSync,
@@ -14,7 +15,7 @@ import { join, resolve } from "node:path";
 import { parseOutput } from "../lib/export.js";
 import { verify } from "../lib/verify.js";
 import { readTable } from "../lib/table.js";
-import { render, symbol } from "../lib/render.js";
+import { fingerprint, render, symbol } from "../lib/render.js";
 import { run } from "../lib/runner.js";
 
 function scratch(t) {
@@ -296,6 +297,102 @@ test("all three compilers reject a missing external handler", (t) => {
     () => run(dir, "kotlinc", [base + ".kt", "Missing.kt", "-d", "reject.jar"]),
     /onVerify/
   );
+});
+
+test("reserved Kotlin roots fail before writing outputs", (t) => {
+  const dir = scratch(t);
+  const input = "examples/generated/DeliveryDecisions.json";
+  const output = join(dir, "DeliveryDecisions.kt");
+  writeFileSync(output, "previous");
+  for (const pkg of ["kotlin", "java", "kotlin.delivery", "java.delivery"]) {
+    assert.throws(
+      () => invoke("build", dir, input, "--kotlin-package", pkg),
+      /Invalid lowercase Kotlin package/
+    );
+    assert.equal(readFileSync(output, "utf8"), "previous");
+    assert.deepEqual(readdirSync(dir), ["DeliveryDecisions.kt"]);
+  }
+  invoke("build", dir, input, "--kotlin-package", "org.kotlin.java");
+  assert.match(readFileSync(output, "utf8"), /package org\.kotlin\.java\n/);
+});
+
+test("CRLF templates produce the same LF bytes on all targets", (t) => {
+  const dir = scratch(t);
+  cpSync("lib", join(dir, "lib"), { recursive: true });
+  cpSync("runtime", join(dir, "runtime"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+  for (const ext of ["ts", "swift", "kt"]) {
+    const path = join(dir, "runtime", "Machine." + ext + ".in");
+    writeFileSync(path, readFileSync(path, "utf8").replace(/\r?\n/g, "\r\n"));
+  }
+  execFileSync(process.execPath, [
+    join(dir, "lib/cli.js"),
+    "build",
+    "examples/generated/DeliveryDecisions.json",
+    "--out",
+    dir,
+  ]);
+  for (const ext of ["ts", "swift", "kt"]) {
+    const name = "DeliveryDecisions." + ext;
+    const actual = readFileSync(join(dir, name), "utf8");
+    assert.ok(!actual.includes("\r"), ext);
+    assert.equal(
+      actual,
+      readFileSync(join("examples/generated", name), "utf8")
+    );
+  }
+});
+
+test("None-only policy compiles and Swift rejects non-ASCII checkpoint aliases", async (t) => {
+  const dir = scratch(t);
+  const input = join(dir, "Noop.tla");
+  writeFileSync(
+    input,
+    `------------------ MODULE Noop ------------------
+Start == "Known"
+InitialStates == {Start}
+States == {Start}
+Events == {"Keep"}
+Effects == {"None"}
+Decide(s,e) == <<s,"None">>
+ValidDecision(s,e,r) == r = <<s,"None">>
+Resume(a) == "None"
+====================================================`
+  );
+  invoke("generate", dir, input);
+  await t.test("verify all targets", () => {
+    assert.match(invoke("verify", dir, input), /verify passed/);
+  });
+  const id = fingerprint(
+    "NoopDecisions",
+    readFileSync(join(dir, "NoopDecisions.json"), "utf8")
+  );
+  writeFileSync(
+    join(dir, "main.swift"),
+    `
+typealias P = NoopDecisions
+struct Actions: P.Actions {}
+struct Store: P.Storage {
+    typealias Record = P.Machine.Checkpoint
+    let state: String
+    let event: String
+    func load() -> Record? {
+        Record(policy: "${id}", step: 1, state: state, event: event, pending: false)
+    }
+    func compareAndSet(_ previous: Record?, _ next: Record) -> Bool { true }
+}
+// U+212A is canonically equivalent to K in Swift.
+for (s, e, valid) in [("Known", "Keep", true), ("Known", "Keep", false), ("Known", "Keep", false)] {
+    let machine = P.Machine(actions: Actions(), storage: Store(state: s, event: e))
+    do {
+        _ = try await machine.resume()
+        precondition(valid)
+    } catch P.Machine.Failure.invalidCheckpoint { precondition(!valid) }
+}
+`
+  );
+  run(dir, "swiftc", ["NoopDecisions.swift", "main.swift", "-o", "probe"]);
+  run(dir, join(dir, "probe"), []);
 });
 
 test("invalid policy never replaces previous output", (t) => {

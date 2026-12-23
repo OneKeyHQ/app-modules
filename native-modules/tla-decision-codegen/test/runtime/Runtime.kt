@@ -62,6 +62,9 @@ suspend fun main() {
     check(limited.send(Policy.Event.Persisted) == Policy.State.Full)
     check(actions.downloads == 2)
     durable()
+    val terminal = Policy.Machine(Actions())
+    check(terminal.send(Policy.Event.SignatureRejected) == Policy.State.Stopped)
+    check(terminal.state == Policy.State.Stopped)
 }
 
 private class Journal : Policy.Storage {

@@ -131,7 +131,7 @@ object DeliveryDecisions {
                         lastStep = step
                         state = row.nextState
                     }
-                    checkActive()
+                    if (storage != null || next != null) checkActive()
                     event = next
                 }
                 return state

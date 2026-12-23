@@ -113,3 +113,10 @@ let continued = try await restart().resume()
 let restored = try await restart().resume()
 let steps = await durableActions.steps
 precondition(continued == .Full && restored == .Full && steps == [1, 2])
+
+let terminal = try await Task {
+    let end = try await Policy.Machine(actions: Actions()).send(.SignatureRejected)
+    precondition(Task.isCancelled)
+    return end
+}.value
+precondition(terminal == .Stopped)

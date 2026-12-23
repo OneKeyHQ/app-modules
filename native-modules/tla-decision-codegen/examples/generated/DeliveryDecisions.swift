@@ -103,6 +103,9 @@ public enum DeliveryDecisions {
             try check()
             var event = input
             if let record = saved {
+                guard record.state.unicodeScalars.allSatisfy(\.isASCII),
+                      record.event.unicodeScalars.allSatisfy(\.isASCII)
+                else { throw Failure.invalidCheckpoint }
                 let queued = Event(rawValue: record.event)
                 guard record.policy == policyId, (1...2147483647).contains(record.step),
                       let restored = State(rawValue: record.state),
@@ -152,7 +155,7 @@ public enum DeliveryDecisions {
                 }
                 lastStep = step
                 state = row.nextState
-                try check()
+                if storage != nil || next != nil { try check() }
                 event = next
             }
             return state

@@ -42,6 +42,7 @@ function main() {
     throw new Error(usage);
   const pkg = values["kotlin-package"];
   if (
+    /^(java|kotlin)(\.|$)/.test(pkg) ||
     !pkg
       .split(".")
       .every(
