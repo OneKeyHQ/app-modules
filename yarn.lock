@@ -4703,6 +4703,22 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@onekeyfe/tla-decision-codegen@workspace:native-modules/tla-decision-codegen":
+  version: 0.0.0-use.local
+  resolution: "@onekeyfe/tla-decision-codegen@workspace:native-modules/tla-decision-codegen"
+  dependencies:
+    "@eslint/js": "npm:^9.35.0"
+    "@types/node": "npm:^22.0.0"
+    "@typescript-eslint/eslint-plugin": "npm:^8.59.2"
+    "@typescript-eslint/parser": "npm:^8.59.2"
+    eslint: "npm:^9.35.0"
+    prettier: "npm:^2.8.8"
+    typescript: "npm:^5.9.2"
+  bin:
+    tla-decisions: lib/cli.js
+  languageName: unknown
+  linkType: soft
+
 "@phun-ky/typeof@npm:2.0.3":
   version: 2.0.3
   resolution: "@phun-ky/typeof@npm:2.0.3"

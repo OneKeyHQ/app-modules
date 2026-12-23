@@ -1,0 +1,49 @@
+{
+  "name": "@onekeyfe/tla-decision-codegen",
+  "version": "6.9.0-1",
+  "description": "Generate embedded TypeScript, Swift and Kotlin decision tables from versioned JSON and check them against TLA+",
+  "type": "module",
+  "bin": {
+    "tla-decisions": "lib/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "lib",
+    "docs",
+    "examples"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepack": "yarn build",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test && prettier --check src test",
+    "test": "yarn build && yarn verify:example && node --test test/*.test.mjs",
+    "release": "yarn build && npm whoami && npm publish --access public",
+    "verify:example": "node lib/cli.js verify examples/Delivery.tla --out examples/generated"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OneKeyHQ/app-modules.git",
+    "directory": "native-modules/tla-decision-codegen"
+  },
+  "author": "onekeyfe <huanming@onekey.so> (https://github.com/OneKeyHQ/app-modules)",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/OneKeyHQ/app-modules/issues"
+  },
+  "homepage": "https://github.com/OneKeyHQ/app-modules/tree/main/native-modules/tla-decision-codegen#readme",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.35.0",
+    "@types/node": "^22.0.0",
+    "@typescript-eslint/eslint-plugin": "^8.59.2",
+    "@typescript-eslint/parser": "^8.59.2",
+    "eslint": "^9.35.0",
+    "prettier": "^2.8.8",
+    "typescript": "^5.9.2"
+  }
+}

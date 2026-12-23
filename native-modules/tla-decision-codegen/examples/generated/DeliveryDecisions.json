@@ -1,0 +1,136 @@
+{
+  "schemaVersion": 1,
+  "start": "Reconstruct",
+  "states": [
+    "Full",
+    "Reconstruct",
+    "Saving",
+    "Stopped",
+    "Verifying"
+  ],
+  "events": [
+    "BaseMissing",
+    "Built",
+    "Persisted",
+    "SignatureRejected",
+    "WriteFailed"
+  ],
+  "effects": [
+    "DownloadFull",
+    "None",
+    "PersistFallback",
+    "Verify"
+  ],
+  "table": {
+    "Full": {
+      "BaseMissing": {
+        "nextState": "Full",
+        "effect": "None"
+      },
+      "Built": {
+        "nextState": "Full",
+        "effect": "None"
+      },
+      "Persisted": {
+        "nextState": "Full",
+        "effect": "None"
+      },
+      "SignatureRejected": {
+        "nextState": "Full",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Full",
+        "effect": "None"
+      }
+    },
+    "Reconstruct": {
+      "BaseMissing": {
+        "nextState": "Saving",
+        "effect": "PersistFallback"
+      },
+      "Built": {
+        "nextState": "Verifying",
+        "effect": "Verify"
+      },
+      "Persisted": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      },
+      "SignatureRejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      }
+    },
+    "Saving": {
+      "BaseMissing": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "Built": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "Persisted": {
+        "nextState": "Full",
+        "effect": "DownloadFull"
+      },
+      "SignatureRejected": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Stopped": {
+      "BaseMissing": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Built": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Persisted": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "SignatureRejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Verifying": {
+      "BaseMissing": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "Built": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "Persisted": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "SignatureRejected": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "WriteFailed": {
+        "nextState": "Verifying",
+        "effect": "None"
+      }
+    }
+  }
+}
