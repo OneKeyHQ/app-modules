@@ -18,8 +18,8 @@ import { fromPolicy, readTable } from "../lib/table.js";
 import { fingerprint, render, symbol } from "../lib/render.js";
 import { compileTypeScript, run, runSwift } from "../lib/runner.js";
 
-function scratch(t) {
-  const dir = mkdtempSync(join(tmpdir(), "tla cli test-"));
+function scratch(t, parent = tmpdir()) {
+  const dir = mkdtempSync(join(parent, "tla cli test-"));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   return dir;
 }
@@ -30,6 +30,38 @@ function invoke(cmd, out, file = "examples/Delivery.tla", ...args) {
     { encoding: "utf8", stdio: "pipe" }
   );
 }
+
+function runDemo(dir) {
+  const output = run(dir, "bash", ["examples/registration/run.sh"]);
+  assert.deepEqual(
+    output.trim().split(/\r?\n/),
+    Array(3).fill(["Verifying 1", "Stopped 0"]).flat()
+  );
+}
+
+test("registration demo rebuilds a stale runner before loading it", (t) => {
+  // Keep the checkout under the workspace so tsc can resolve @types/node.
+  const dir = scratch(t, ".");
+  for (const file of [
+    "examples",
+    "src",
+    "lib",
+    "package.json",
+    "tsconfig.json",
+  ]) {
+    cpSync(file, join(dir, file), { recursive: true });
+  }
+  writeFileSync(join(dir, "lib/runner.js"), "export function run() {}");
+  runDemo(dir);
+});
+
+test("registration demo runs from a package without build sources", (t) => {
+  const dir = scratch(t);
+  for (const file of ["examples", "lib", "package.json"]) {
+    cpSync(file, join(dir, file), { recursive: true });
+  }
+  runDemo(dir);
+});
 
 test("domain must be complete, unique and safe to embed", () => {
   const domain = [

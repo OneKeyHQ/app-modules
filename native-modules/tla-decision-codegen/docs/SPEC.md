@@ -283,8 +283,11 @@ concurrency and interruption recovery require consumer tests.
 - examples/Delivery.tla and examples/generated are the checked-in reference.
   test/cli.test.mjs covers the split build, invalid data, drift controls and
   missing handlers. examples/registration runs a lost download acknowledgement
-  and a failed fallback write through send and resume on each target. test/runtime.test.mjs and
-  test/runtime exercise cancellation, overlap, step limits and reuse.
+  and a failed fallback write through send and resume on each target.
+  The demo rebuilds the runner from source in a checkout, even when a previous
+  build exists. Installed packages use the precompiled runner.
+  test/runtime.test.mjs and test/runtime exercise cancellation, overlap,
+  step limits and reuse.
   Shared malformed records exercise send and resume before publication.
   All three hosts check intent and commit conflicts, cancellation on load,
   missing storage after progress, step exhaustion and a second command.

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-if [[ ! -f ../../lib/runner.js ]]; then (cd ../.. && yarn build); fi
+if [[ -f ../../src/runner.ts ]]; then tsc --project ../..; fi
 src=../generated/DeliveryDecisions
 # Compile outside node_modules so tsc also emits the imported generated module.
 mkdir -p "$tmp/registration" "$tmp/generated"
