@@ -30,10 +30,12 @@ From this generator directory, run the following command after setup.
 yarn inspect:policy ../react-native-app-update/formal/UpdatePolicy.tla --out build/policy
 ```
 
-Open `build/policy/UpdatePolicy.html`. Pick a question, select a step, then
-try a different outcome. The example suffix is discarded when you branch.
-Select the restore button to return to the generated example. The matrix,
-TLC witnesses, recovery mappings, diff and source are available in other tabs.
+Open `build/policy/UpdatePolicy.html` to explore the full state graph.
+Pan, zoom, select a state or expand the canvas. Parallel decisions share
+an arrow. A loop count includes same-state actions and explicit waits.
+Diamonds condense edges to common terminal states. Toggle these edges
+to see them all. The graph combines different histories. Use the drill-down
+to follow a particular branch with its real TLC history and recovery options.
 
 Consumers can import the same Node API from their development scripts.
 It returns the absolute filename and requires the same pinned TLC jar.
@@ -44,23 +46,12 @@ import { generatePolicyReport } from '@onekeyfe/tla-decision-codegen/policy';
 const file = generatePolicyReport('formal/Delivery.tla', { outDir: 'build/policy' });
 ```
 
-A sibling `Delivery.review.json` is optional. Supply display names and questions
-to open on the guided view. A question selects events to visit in order and
-an end state. TLC supplies the intermediate steps. A missing route is shown
-in the report. Missing labels fall back to identifiers. The optional `focus`
-selects a decision or a final ignored command for inspection.
-
-```json
-{
-  "title": "资源包交付",
-  "states": { "Stopped": "本次交付已停止" },
-  "actions": { "PersistFallback": "保存切换决定" },
-  "events": { "BaseMissing": "缺少基础包", "WriteFailed": "保存失败" },
-  "questions": [
-    { "title": "保存失败后会怎样？", "via": ["BaseMissing", "WriteFailed"], "end": "Stopped", "focus": "WriteFailed" }
-  ]
-}
-```
+The generator builds questions from reachable decisions, with one question
+per state and input pair. It attaches a shortest fault-free prefix when
+one exists and otherwise uses a recovery prefix. An explicitly ignored
+command is reviewed at an idle boundary. Default waits remain in the
+matrix. No extra file is read. Chinese labels for update policies are display text supplied by the viewer. Unknown identifiers remain visible as written. Consult
+the source and host requirements to check business intent.
 
 For the installed CLI, use these commands with a policy in your working directory.
 

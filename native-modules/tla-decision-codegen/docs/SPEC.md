@@ -85,13 +85,16 @@ the same inspection as `tla-decisions inspect` and returns an absolute
 HTML path. The local `yarn inspect:policy` script builds and runs this CLI.
 All three require the pinned TLC jar and Java.
 
-A sibling `<Module>.review.json` optionally supplies plain-language names
-and review questions. Generate each example by searching TLC's full
-lifecycle nodes, retaining queued results and monitor facts. A question
-selects milestones and a destination. It cannot add transitions. Distinguish
-normal execution, interruptions, explicit waits and unmodelled inputs.
-Report a missing route visibly when a question no longer matches.
-Without the companion the matrix remains the entry view.
+Build a navigable overview of the complete policy from TLC decisions
+and lifecycle nodes. Group parallel transitions, mark self-loops, and
+distinguish terminal, waiting and unreachable states. The overview projects
+away monitor history. Selecting a branch must use a real history, preserving
+queued results and recovery choices. Generate one review question per
+reachable handled or explicitly waiting state and event pair. Identity
+commands are inspected at an idle boundary without inventing TLC edges.
+A removed decision may be reported with a baseline. A never-declared
+requirement cannot be inferred. Labels are presentation only. No companion
+file, manual scenarios or predefined question list is required.
 
 ## Output limits
 

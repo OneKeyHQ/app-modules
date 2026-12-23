@@ -108,6 +108,5 @@ must still reject a prohibited transition. Preserve generated JSON and
 checkpoint identity when adding this evidence. The CLI produces a separate
 offline review artifact outside the SDK distribution.
 
-Ship the Chinese guide beside the policy for offline review by the
-codegen tool. Only the policy defines decisions and valid outcomes.
-Keep review tooling outside the SDK runtime.
+Provide the TLA+ policy alone for offline flow review. The development
+tool derives the graph and questions. The runtime does not load them.

@@ -37,7 +37,8 @@ const captions = {
 };
 const colors = { handled: "#198f78", wait: "#727acc", open: "#e8b354" };
 const tabs = {
-  ...(model.guide ? { walk: "业务流程" } : {}),
+  overview: "全流程图",
+  ...(model.guide.questions.length ? { walk: "分支审查" } : {}),
   matrix: "命令矩阵",
   flow: "状态关系",
   actions: "动作与恢复",
@@ -118,7 +119,7 @@ let focus =
   cells.find((c) => relevant(c) && c.status === "wait") ??
   cells.find(relevant) ??
   cells[0];
-let tab = model.guide ? "walk" : "matrix",
+let tab = "overview",
   filter = "",
   query = "",
   scope = "inputs",
@@ -128,7 +129,7 @@ let tab = model.guide ? "walk" : "matrix",
   hit = 0,
   onlyLosses = false;
 const total = available.length * inputs.length;
-$("title").textContent = model.guide?.title ?? model.name;
+$("title").textContent = model.name;
 document.title = model.name + " · 策略审查";
 $("meta").replaceChildren(
   markup`<span class="muted">${states.length} 个状态&ensp;/&ensp;${
@@ -574,13 +575,26 @@ function render() {
         }</button>`
     )
   );
-  ({ walk, matrix, flow, actions, diff, source })[tab]();
+  ({ overview, walk, matrix, flow, actions, diff, source })[tab]();
 }
 document.addEventListener("click", (event) => {
   const b = event.target.closest("button");
   if (!b) return;
   const d = b.dataset;
+  if (tab === "overview" && mapClick(d)) return;
   if (tab === "walk" && walkClick(d)) return;
+  if ("question" in d) {
+    chooseStory(Number(d.question));
+    tab = "walk";
+    render();
+    return;
+  }
+  if (d.mapstate) {
+    locate(d.mapstate);
+    tab = "overview";
+    render();
+    return;
+  }
   if (d.tab) tab = d.tab;
   else if (d.node) {
     tab = "flow";
@@ -649,7 +663,13 @@ let story = 0,
   selected = 0,
   steps = [],
   edited = false;
-const label = (group, name) => guide[group][name] ?? name;
+// A label from an unrelated domain must not reinterpret another policy.
+const labels = Object.entries(window.policyLabels).find(([prefix]) =>
+  model.name.startsWith(prefix)
+)?.[1];
+let translated = !!labels;
+const label = (group, name) =>
+  translated && Object.hasOwn(labels[group], name) ? labels[group][name] : name;
 const eventName = (e) => label("events", e);
 const stateName = (s) => label("states", s);
 const actionName = (a) => label("actions", a);
@@ -673,26 +693,8 @@ function consequence(r) {
 function chooseStory(i) {
   story = i;
   edited = false;
-  steps = [];
-  selected = 0;
-  const { route, focus } = guide.questions[i];
-  if (!route) return;
-  let at = route.start;
-  for (const n of route.steps) {
-    const w = guide.nodes[at].ways[n];
-    steps.push({ at, event: w.event });
-    at = w.to;
-  }
-  if (!terminal.includes(guide.nodes[at].state)) {
-    // The lifecycle omits identity commands. Show their evaluated decision
-    // at the reachable boundary without introducing an extra TLC edge.
-    const target = all.get(pair(guide.nodes[at].state, focus));
-    const idle =
-      target && ext(target) && ["wait", "open"].includes(target.status);
-    steps.push({ at, event: idle ? focus : undefined });
-  }
-  const index = steps.findIndex((r) => r.event === focus);
-  selected = index < 0 ? Math.max(steps.length - 1, 0) : index;
+  steps = guide.questions[i].route.slice();
+  selected = steps.length - 1;
 }
 function alternatives(i) {
   const row = steps[i],
@@ -733,7 +735,9 @@ function walk() {
       i === story
     }"><span>${String(i + 1).padStart(2, "0")}</span>${title}</button>`;
   const menu = guide.questions.map(({ title }, i) => item(title, i));
-  const panel = markup`<div class="panel topics"><b>选择要审查的问题</b><div id="questions">${menu}</div><select id="pick" aria-label="选择业务问题">${guide.questions.map(
+  const panel = markup`<div class="panel topics"><b>自动生成的 ${
+    guide.questions.length
+  } 个问题</b><input id="findQuestion" placeholder="搜索状态、条件或动作…" aria-label="筛选审查问题"><div id="questions">${menu}</div><select id="pick" aria-label="选择业务问题">${guide.questions.map(
     ({ title }, i) => option(i, title, story)
   )}</select></div>`;
   const last = steps.at(-1);
@@ -745,7 +749,7 @@ function walk() {
       : stateName(guide.nodes[last.at].state)
     : ["open", "wait"].includes(cellFor(last).status) && ext(cellFor(last))
     ? consequence(last)
-    : stateName(cellFor(last).next);
+    : consequence(last);
   const rows = steps.map((r, i) => {
     const c = r.event ? cellFor(r) : null;
     return markup`<button class="decision" aria-pressed="${
@@ -765,9 +769,9 @@ function walk() {
   });
   const answer = markup`<div class="panel story"><div class="row split"><h2>${
     q.title
-  }</h2><button class="btn" data-again>还原示例</button></div>
+  }</h2><button class="btn" data-again>还原路径</button></div>
  <div class="endnote">${
-   edited ? "当前分支" : "示例终点"
+   edited ? "当前分支" : "策略决定"
  }&ensp;·&ensp;${finish}${
     row
       ? markup`<button class="link" style="float:right" data-line="${
@@ -783,6 +787,25 @@ function walk() {
   $("app").replaceChildren(
     markup`<div class="journey">${panel}${answer}${row ? fork(row) : ""}</div>`
   );
+  $("findQuestion").oninput = (e) => {
+    const query = e.target.value.trim().toLowerCase();
+    const match = (q) => {
+      const c = all.get(pair(q.state, q.event));
+      return [
+        q.title,
+        c.state,
+        c.event,
+        c.action,
+        c.next,
+        actionName(c.action),
+        stateName(c.next),
+      ].some((v) => v.toLowerCase().includes(query));
+    };
+    for (const btn of $("questions").children)
+      btn.hidden = !match(guide.questions[Number(btn.dataset.story)]);
+    for (const opt of $("pick").options)
+      opt.hidden = !match(guide.questions[Number(opt.value)]);
+  };
   $("pick").onchange = (e) => {
     chooseStory(Number(e.target.value));
     walk();
@@ -830,7 +853,8 @@ function fork(row) {
       : ""
   }</div>
  <h2>${heading}，${n.pending ? "可能有什么结果" : "可以做什么"}？</h2>
- <p class="muted">选一个分支，查看接下来会发生什么。</p>
+ <p class="muted">选择一个分支，继续推演后续步骤。</p>
+ <button class="link" data-mapstate="${n.state}">在全图中定位 ↗</button>
  <div class="options">${choices.filter((r) => !open.includes(r)).map(show)}
  ${
    open.length
@@ -879,5 +903,37 @@ function walkClick(d) {
   return true;
 }
 
-if (guide) chooseStory(0);
+const { overview, mapClick, locate } = window.createOverview({
+  $,
+  model,
+  markup,
+  changed,
+  stateName,
+  eventName,
+  actionName,
+});
+function updateTitles() {
+  for (const q of guide.questions)
+    q.title =
+      "在「" +
+      stateName(q.state) +
+      "」遇到「" +
+      eventName(q.event) +
+      "」会怎样？";
+}
+if (labels) {
+  const toggle = document.createElement("button");
+  toggle.textContent = "显示原名";
+  toggle.className = "btn";
+  toggle.onclick = (e) => {
+    e.stopPropagation();
+    translated = !translated;
+    toggle.textContent = translated ? "显示原名" : "显示中文";
+    updateTitles();
+    render();
+  };
+  $("meta").prepend(toggle);
+}
+updateTitles();
+if (guide.questions.length) chooseStory(0);
 render();

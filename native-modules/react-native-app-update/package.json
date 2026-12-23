@@ -22,7 +22,6 @@
     "lib",
     "!lib/module/policy/generated/*.{json,kt,swift}",
     "formal/UpdatePolicy.tla",
-    "formal/UpdatePolicy.review.json",
     "android",
     "ios",
     "cpp",

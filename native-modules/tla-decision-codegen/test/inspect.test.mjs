@@ -75,6 +75,11 @@ ValidDecision(s,e,r) == TRUE
   window.scrollTo = () => {};
   const find = (selector) => window.document.querySelector(selector);
   window.eval(find('script[type="module"]').textContent);
+  assert.equal(window.document.querySelectorAll(".vertex").length, 2);
+  assert.equal(report.guide.questions.length, 4);
+  find('[data-vertex="Idle"]').click();
+  assert.match(find("#atlasDetail").textContent, /明确忽略/);
+  find('[data-tab="matrix"]').click();
   assert.equal(window.document.querySelectorAll("#matrix .cell").length, 8);
   find('[data-tab="flow"]').click();
   assert.equal(find("#node").value, "Idle");
@@ -87,52 +92,70 @@ ValidDecision(s,e,r) == TRUE
   assert.equal(find("#source script"), null);
 });
 
-test("the policy API renders guided decisions from TLC and handles unreachable questions", (t) => {
+test("the policy API derives the map, questions and recovery from one TLA file", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "guide test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "Delivery.tla");
   writeFileSync(file, readFileSync("examples/Delivery.tla"));
-  writeFileSync(
-    join(dir, "Delivery.review.json"),
-    JSON.stringify({
-      title: "交付流程",
-      actions: { PersistFallback: "保存切换决定", DownloadFull: "下载完整包" },
-      states: { Stopped: "停止" },
-      events: { WriteFailed: "保存失败", Persisted: "保存成功" },
-      questions: [
-        {
-          title: "保存失败怎么办？<img>",
-          via: ["BaseMissing", "WriteFailed"],
-          end: "Stopped",
-          focus: "WriteFailed",
-        },
-        { title: "已不存在的分支", via: ["Removed"], end: "Stopped" },
-      ],
-    })
-  );
   const output = generatePolicyReport(file, { outDir: dir });
   assert.equal(output, join(dir, "Delivery.html"));
+  assert.deepEqual(readdirSync(dir).sort(), ["Delivery.html", "Delivery.tla"]);
   const { window } = new JSDOM(readFileSync(output, "utf8"), {
     runScripts: "outside-only",
   });
   t.after(() => window.close());
   const find = (s) => window.document.querySelector(s);
+  const report = JSON.parse(find("#model").textContent);
+  const { nodes, questions } = report.guide;
+  const expected = report.cells
+    .filter((c) => c.reachable && ["handled", "wait"].includes(c.status))
+    .map((c) => [c.state, c.event]);
+  assert.deepEqual(
+    questions.map((q) => [q.state, q.event]).sort(),
+    expected.sort()
+  );
+  for (const q of questions) {
+    const last = q.route.at(-1);
+    assert.equal(last.event, q.event);
+    assert.equal(nodes[last.at].state, q.state);
+    assert.ok(report.initial.includes(nodes[q.route[0].at].state));
+    q.route.slice(1).forEach(({ at }, i) => {
+      const prev = q.route[i];
+      assert.ok(
+        nodes[prev.at].ways.some(
+          (w) =>
+            w.event === prev.event &&
+            w.to === at &&
+            w.recovery === !!prev.recovery
+        )
+      );
+    });
+  }
   window.eval(find('script[type="module"]').textContent);
-  assert.equal(find(".story img"), null);
-  assert.equal(find(".story h2").textContent, "保存失败怎么办？<img>");
+  assert.equal(
+    window.document.querySelectorAll(".vertex").length,
+    report.states.length
+  );
+  assert.equal(
+    new Set(Object.values(report.layout.positions).map(String)).size,
+    report.states.length
+  );
+  find('[data-vertex="Saving"]').click();
+  const i = questions.findIndex(
+    (q) => q.state === "Saving" && q.event === "WriteFailed"
+  );
+  find(`[data-question="${i}"]`).click();
   assert.match(
     find(".decision[aria-pressed=true]").textContent,
-    /保存失败\s*→\s*停止/
+    /WriteFailed\s*→\s*Stopped/
   );
   const pick = [...window.document.querySelectorAll(".choice")].find((el) =>
-    el.textContent.includes("保存成功")
+    el.textContent.includes("Persisted")
   );
   pick.click();
-  assert.match(find("#fork h2").textContent, /下载完整包/);
+  assert.match(find("#fork h2").textContent, /DownloadFull/);
   find("[data-again]").click();
-  find('[data-line="0"]').click();
+  find('.decision[data-line="0"]').click();
   find("[data-interrupt]").click();
   assert.match(find("#fork h2").textContent, /CheckFallback/);
-  find('[data-story="1"]').click();
-  assert.match(find(".story").textContent, /未找到路径/);
 });

@@ -3,7 +3,8 @@ import { basename, resolve, join } from "node:path";
 import type { Evidence, Policy, Row, flowModel } from "./export.js";
 import { graphParts, routes } from "./flow.js";
 import { evaluate } from "./export.js";
-import { journeys, guideFor } from "./guide.js";
+import { layout } from "./layout.js";
+import { journeys } from "./guide.js";
 import { commands } from "./table.js";
 
 type Snapshot = { policy: Policy; evidence: Evidence };
@@ -87,8 +88,7 @@ export function inspect(
   snapshot: Snapshot,
   graph: ReturnType<typeof flowModel>,
   verified: boolean,
-  baseline?: Snapshot,
-  guide?: ReturnType<typeof guideFor>
+  baseline?: Snapshot
 ) {
   const { policy, evidence } = snapshot;
   const parts = graphParts(graph);
@@ -136,7 +136,8 @@ export function inspect(
   );
   return {
     name,
-    guide: guide ? journeys(guide, parts) : undefined,
+    layout: layout(policy.states, policy.start, terminal, cells),
+    guide: journeys(parts, paths, cells, inputs, available),
     source,
     verified,
     states: policy.states,
@@ -172,7 +173,9 @@ export function saveReport(dir: string, report: ReturnType<typeof inspect>) {
     readFileSync(new URL("../formal/" + path, import.meta.url), "utf8");
   const model = JSON.stringify(report).replace(/</g, "\\u003c");
   const html = asset("inspect.html")
-    .replace("__BROWSER__", () => asset("inspect.mjs"))
+    .replace("__BROWSER__", () =>
+      ["labels.mjs", "overview.mjs", "inspect.mjs"].map(asset).join("\n")
+    )
     .replace("__MODEL__", () => model);
   mkdirSync(dir, { recursive: true });
   writeFileSync(file, html);
@@ -230,8 +233,7 @@ export function writeReview(
       snapshot,
       graph,
       verified,
-      baseline,
-      guideFor(input)
+      baseline
     )
   );
 }

@@ -17,11 +17,9 @@ all three targets. A projection returns a state and cannot run an action.
 ## Review command intent
 
 Use the [generator command](../../tla-decision-codegen/README.md#review-decisions-offline)
-to inspect the update flow. The optional `UpdatePolicy.review.json` contains
-Chinese labels and review questions. It does not implement the policy.
-After editing a label or a question, check the generated example against
-the intended behavior. A question can select a shortest path without covering
-every behavior. Try different results and inspect the full matrix as needed.
+to inspect the update flow. The generator derives a graph and review
+questions from `UpdatePolicy.tla` alone. Select a node and choose a branch
+to see a history reaching it. Check other outcomes in the side panel.
 
 Run `yarn verify:policy --report /tmp/update-review` in this workspace.
 Open `/tmp/update-review/UpdatePolicy.html` or download the `UpdatePolicy-review`
