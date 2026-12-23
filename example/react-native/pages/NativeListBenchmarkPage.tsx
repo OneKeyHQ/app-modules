@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import {
   NativeList,
@@ -94,6 +94,34 @@ export function NativeListBenchmarkPage() {
     );
   };
 
+  // A row patch published in the commit that replaced the snapshot prop: the
+  // host receives the patch first and must still present it on the new order.
+  const patchAfterCommit = useRef<RowPatch[] | undefined>(undefined);
+  useLayoutEffect(() => {
+    const patches = patchAfterCommit.current;
+    if (!patches) return;
+    patchAfterCommit.current = undefined;
+    listRef.current?.applyPatches(patches);
+  }, [snapshot]);
+
+  const reorderThenPatch = () => {
+    const rows = [...snapshot.rows].reverse();
+    const first = rows[0];
+    if (!first) return;
+    const revision = (first.revision ?? 0) + 1;
+    patchAfterCommit.current = [
+      {
+        type: 'identity',
+        key: first.key,
+        changes: { revision, subtitle: `Patched after reorder ${revision}` },
+      },
+    ];
+    setSnapshot(current => ({ ...current, rows }));
+    record(
+      `Reordered; top row ${first.key} must read "Patched after reorder ${revision}"`,
+    );
+  };
+
   const selectAll = () => {
     const keys = snapshot.rows.map(row => row.key);
     const started = now();
@@ -121,6 +149,13 @@ export function NativeListBenchmarkPage() {
         </Pressable>
         <Pressable style={styles.button} onPress={batchPatch}>
           <Text style={styles.buttonText}>Patch 500</Text>
+        </Pressable>
+        <Pressable
+          style={styles.button}
+          testID="native-list-benchmark-reorder-patch"
+          onPress={reorderThenPatch}
+        >
+          <Text style={styles.buttonText}>Reorder + patch</Text>
         </Pressable>
         <Pressable style={styles.button} onPress={selectAll}>
           <Text style={styles.buttonText}>Select all</Text>

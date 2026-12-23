@@ -2127,6 +2127,7 @@ class NativeListView(
   private var disposed = false
   private var resourcesDisposed = false
   private var acceptedKeyIndex: Map<String, Int>? = null
+  private val patchSequencer = NativeListPatchSequencer()
 
   private fun acceptRowIndex(next: NativeListConfig, previous: NativeListConfig?) {
     if (previous != null && acceptedKeyIndex != null &&
@@ -2452,6 +2453,12 @@ class NativeListView(
     } catch (_: Exception) {
       return
     }
+    applySnapshot(next)
+    // Patches that arrived ahead of this snapshot were planned against it.
+    patchSequencer.release(next.sequence).forEach(::applyPatches)
+  }
+
+  private fun applySnapshot(next: NativeListConfig) {
     invalidateActionAnchor("snapshot")
     reconcileContextMenu(next.items)
     val previous = config
@@ -2941,13 +2948,16 @@ class NativeListView(
   }
 
   fun applyPatches(patchesJson: String) {
-    val current = config ?: return
-    val indexByKey = acceptedKeyIndex ?: return
     val patches = try {
       JSONArray(patchesJson)
     } catch (_: Exception) {
       return
     }
+    val plannedAgainst = patches.optJSONObject(0)
+      ?.takeIf { it.has("snapshotSequence") }?.optLong("snapshotSequence")
+    if (!patchSequencer.appliesNow(patchesJson, plannedAgainst)) return
+    val current = config ?: return
+    val indexByKey = acceptedKeyIndex ?: return
     val pending = ArrayList<Pair<Int, JSONObject>>(patches.length())
     val seen = HashSet<String>()
     for (index in 0 until patches.length()) {
@@ -3510,6 +3520,7 @@ class NativeListView(
     if (disposed) return
     disposed = true
     acceptedKeyIndex = null
+    patchSequencer.reset()
     if (structuralTail != null) discardStructuralTail()
     val cancelTag = R.id.onekey_native_scroll_coordinator_command_cancel_listener
     if (recyclerView.getTag(cancelTag) === coordinatorCommandCancelListener) recyclerView.setTag(cancelTag, null)

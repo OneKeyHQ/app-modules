@@ -97,6 +97,8 @@ struct NativeListConfig {
     let expandedTrailingInset: CGFloat
   }
   let generation: Int
+  /// Set by the React wrapper for each snapshot it hands over; see `NativeListPatchSequencer`.
+  let sequence: Int?
   let structuralTransition: StructuralTransition?
   let disclosure: Disclosure?
   let layout: String
@@ -195,6 +197,7 @@ struct NativeListConfig {
 
     return NativeListConfig(
       generation: generation,
+      sequence: root["sequence"] as? Int,
       structuralTransition: structuralTransition,
       disclosure: disclosure,
       layout: layout,

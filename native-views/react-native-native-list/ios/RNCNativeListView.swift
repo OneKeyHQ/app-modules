@@ -782,6 +782,7 @@ final class NativeListView: UIView {
   private var interactiveReorderLockedCrossAxisPosition: CGFloat?
   private var interactiveReorderTransformedCells: [NativeListRowHost] = []
   private var deferredReorderReconfigureKeys = Set<String>()
+  private var patchSequencer = NativeListPatchSequencer()
   private let interactiveReorderPlaceholder = UIView()
   private var interactiveReorderAnimator: UIViewPropertyAnimator?
   private let reorderStartFeedback = UIImpactFeedbackGenerator(style: .medium)
@@ -1139,6 +1140,14 @@ final class NativeListView: UIView {
 
   func applySnapshotJson(_ json: String) {
     guard let next = try? NativeListConfig.parse(json: json) else { return }
+    applySnapshot(next)
+    // Patches that arrived ahead of this snapshot were planned against it.
+    for patchesJson in patchSequencer.release(afterApplying: next.sequence) {
+      applyPatchesJson(patchesJson)
+    }
+  }
+
+  private func applySnapshot(_ next: NativeListConfig) {
     if let current = config,
        current.reorderable != next.reorderable ||
         current.reorderFromHandleOnly != next.reorderFromHandleOnly {
@@ -1637,10 +1646,12 @@ final class NativeListView: UIView {
   }
 
   func applyPatchesJson(_ json: String) {
-    guard var current = config,
-          let indexByKey = acceptedRowIndex?.byKey,
-          let bytes = json.data(using: .utf8),
-          let patches = try? JSONSerialization.jsonObject(with: bytes) as? [[String: Any]] else { return }
+    guard let bytes = json.data(using: .utf8),
+          let patches = try? JSONSerialization.jsonObject(with: bytes) as? [[String: Any]],
+          patchSequencer.appliesNow(
+            patchesJson: json, plannedAgainst: patches.first?["snapshotSequence"] as? Int),
+          var current = config,
+          let indexByKey = acceptedRowIndex?.byKey else { return }
     var seen = Set<String>()
     var pending: [(Int, [String: Any])] = []
     for patch in patches {
@@ -3292,6 +3303,7 @@ final class NativeListView: UIView {
     dataSource = nil
 
     config = nil
+    patchSequencer.reset()
     currentHeaderRoot = nil
     containerHeaderHeightIsAuthoritative = false
     containerSlotHeights[0] = 0
