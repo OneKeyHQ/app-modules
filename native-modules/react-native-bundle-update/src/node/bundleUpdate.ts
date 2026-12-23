@@ -52,6 +52,8 @@ export const DIFF_STAGING_DIR_NAME = '.diff-staging';
 export const PATCHES_DIR_NAME = '.patches';
 const MAX_SOURCE_PATH_HINTS = 16;
 const MAX_ASC_BYTES = 64 * 1024;
+// Match the 2 GiB streaming limit in range-downloader's hashArchive.
+const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
 
 // Keep the download boundary limited to the shared updater payload.
 function wrapDownloadError(error: unknown) {
@@ -1700,11 +1702,13 @@ export class BundleUpdateNode {
     this.assertManagedArchive(filePath, step);
     // AdmZip consumes the entire archive. Bind this exact snapshot to the
     // release digest, including when the download path changed after hashing.
-    const bytes = this.readBoundedFile(filePath, step, verifiedSize);
-    if (
-      bytes.length !== verifiedSize ||
-      !verifyBufferSha256(bytes, expectedSha256)
-    ) {
+    const bytes = this.readBoundedFile(
+      filePath,
+      step,
+      MAX_ARCHIVE_BYTES,
+      verifiedSize
+    );
+    if (!verifyBufferSha256(bytes, expectedSha256)) {
       throw createUpdateError({ code: EUpdateErrorCode.integrityFailed, step });
     }
     let raw: AdmZip.IZipEntry[];
@@ -3319,7 +3323,8 @@ export class BundleUpdateNode {
   private readBoundedFile(
     file: string,
     step: TUpdateErrorStep,
-    limit: number
+    limit: number,
+    expectedSize?: number
   ): Buffer {
     const fd = fs.openSync(
       file,
@@ -3329,6 +3334,13 @@ export class BundleUpdateNode {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.size > limit) {
         rejectArchive(step);
+      }
+      // A changed size within the budget is corruption, eligible for full fallback.
+      if (expectedSize !== undefined && stat.size !== expectedSize) {
+        throw createUpdateError({
+          code: EUpdateErrorCode.integrityFailed,
+          step,
+        });
       }
       const bytes = Buffer.alloc(stat.size);
       let offset = 0;
@@ -3343,11 +3355,9 @@ export class BundleUpdateNode {
         if (!read) break;
         offset += read;
       }
-      if (
-        !offset ||
-        offset !== bytes.length ||
-        fs.fstatSync(fd).size !== offset
-      ) {
+      const finalSize = fs.fstatSync(fd).size;
+      if (finalSize > limit) rejectArchive(step);
+      if (!offset || offset !== bytes.length || finalSize !== offset) {
         throw createUpdateError({
           code: EUpdateErrorCode.integrityFailed,
           step,

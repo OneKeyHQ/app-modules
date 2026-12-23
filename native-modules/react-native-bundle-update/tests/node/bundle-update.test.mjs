@@ -3353,6 +3353,50 @@ test(
   }
 );
 
+test('diff ZIP length changes after hashing respect the archive budget', async (t) => {
+  for (const change of ['grow', 'shrink', 'over budget']) {
+    await t.test(change, async (subtest) => {
+      const f = await fixture(subtest);
+      const result = await f.makeClient().downloadBundle(f.params);
+      const archive = join(f.diffDir, `${outputName}.diff.zip`);
+      const overBudget = change === 'over budget';
+      const size = overBudget
+        ? 2 * 1024 * 1024 * 1024 + 1
+        : f.diff.length + (change === 'grow' ? 1 : -1);
+      let resized = false;
+      const client = f.makeClient({
+        logger: {
+          info(source, expected, actual) {
+            // The streaming digest is complete, but the ZIP has yet to be opened.
+            if (
+              source === 'bundle-download-verifySha256' &&
+              actual === f.params.diffSha256.toLowerCase() &&
+              expected === actual
+            ) {
+              truncateSync(archive, size);
+              resized = true;
+            }
+          },
+          warn() {},
+          error() {},
+        },
+      });
+      const verify = client.verifyBundleASC(result);
+      if (overBudget) {
+        await assert.rejects(verify, hasCode('SECURITY_REJECTED', 'verifyASC'));
+        assert.equal(f.calls.includes(downloadUrl), false);
+        assert.equal(existsSync(f.bundleDir), false);
+      } else {
+        await verify;
+        assert.equal(f.calls.includes(downloadUrl), true);
+        assert.equal(readFileSync(f.metadataPath, 'utf8'), f.metadata);
+        await f.makeClient().verifyExtractedBundle(appVersion, bundleVersion);
+      }
+      assert.equal(resized, true);
+    });
+  }
+});
+
 test('ZIP extraction rejects a different same-size snapshot after streaming verification', async (t) => {
   const f = await fixture(t);
   const client = f.makeClient();
