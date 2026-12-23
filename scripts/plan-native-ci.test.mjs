@@ -153,6 +153,14 @@ test("shared Nitro interfaces have both native targets in the plan", () => {
   assert.deepEqual(depthBar.android.gradleTasks, [":onekeyfe_react-native-perp-depth-bar:compileDebugKotlin"]);
 });
 
+test("a shared BSDIFFZ1 fixture change runs both native decoder suites", () => {
+  const plan = planFor("native-modules/react-native-bundle-update/tests/fixtures/bsdiffz1.tsv");
+  assert.equal(plan.jobs["native-linux"], true);
+  assert.ok(plan.linux.includes("bundle-update"));
+  assert.equal(plan.jobs["android-unit"], true);
+  assert.ok(plan.android.host.includes("react-native-bundle-update"));
+});
+
 test("OTA consumers without direct suite mappings force the full fallback", () => {
   const consumers = graph.get("react-native-bundle-update");
   assert.ok(consumers.has("react-native-split-bundle-loader"));
