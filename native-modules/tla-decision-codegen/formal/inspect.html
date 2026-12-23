@@ -553,6 +553,7 @@
         pointer-events: none;
         white-space: nowrap;
       }
+      .mapBody:has(#atlasDetail:not([hidden])) .float-legend { display: none; }
       .legend-item {
         display: inline-flex;
         align-items: center;
@@ -927,6 +928,64 @@
         box-shadow: var(--shadow-sm);
       }
 
+      .v-role {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        color: var(--mute);
+        font-size: 11px;
+        margin-bottom: 3px;
+      }
+      .v-role b {
+        color: var(--accent-ink);
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-border);
+        border-radius: 4px;
+        padding: 1px 5px;
+        font-size: 12px;
+      }
+      .seed .v-role { color: #ccfbf1; }
+      #board .vertex.has-action { padding-bottom: 34px; }
+      #board .vertex.has-action .v-detail { display: none; }
+      .edge-action {
+        position: absolute;
+        transform: translate(-50%, -50%);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        height: 26px;
+        padding: 0 5px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--violet);
+        background: var(--violet-soft);
+        border: 1px solid var(--violet);
+        border-radius: 999px;
+        box-shadow: var(--shadow-sm);
+        z-index: 10;
+      }
+      .edge-action { min-width: var(--chip-width); width: var(--chip-width); }
+      .edge-action svg { flex-shrink: 0; }
+      .edge-action span {
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        overflow: hidden;
+      }
+      .edge-action:hover, .edge-action:focus-visible {
+        width: max-content;
+        max-width: 420px;
+        z-index: 11;
+      }
+      .edge-action.faint:not(:hover) { opacity: 0.22; }
+      .edge-action[aria-pressed="true"], .edge-action:hover:not(:disabled) {
+        color: white;
+        background: #6d28d9;
+        border-color: #6d28d9;
+        box-shadow: var(--shadow-md);
+      }
+      #board[data-zoom="macro"] .v-role b { font-size: 16px; }
+      #board[data-zoom="macro"] .edge-action svg { width: 19px; height: 20px; }
       /* Active Edge Floating Labels on Canvas */
       .edge-label-pill {
         position: absolute;
@@ -1893,6 +1952,111 @@
         button:focus-visible {
           outline: 3px solid Highlight;
         }
+      }
+      /* Evaluated transitions and action contracts */
+      .role-state { color: var(--accent-ink); }
+      .role-event { color: var(--blue); }
+      .role-action { color: var(--violet); }
+      #ruleStrip {
+        padding: 8px 14px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+        overflow: auto;
+        flex-shrink: 0;
+      }
+      .rule-preview {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        white-space: nowrap;
+        padding: 0;
+        border: none;
+        color: var(--mute);
+        font-size: 12px;
+      }
+      .rule-preview span {
+        padding: 4px 9px;
+        border-radius: 6px;
+        font-weight: 600;
+      }
+      .rule-preview b:last-child { color: var(--accent); }
+      .rule-page {
+        display: grid;
+        grid-template-columns: minmax(220px, 22%) minmax(0, 1fr);
+        gap: 16px;
+        align-items: start;
+        overflow-wrap: anywhere;
+      }
+      .rule-page select { width: 100%; margin-top: 8px; }
+      .rule-choices {
+        position: relative;
+        max-height: calc(100dvh - 220px);
+        padding: 14px;
+        overflow: auto;
+      }
+      .rule-choices summary { cursor: pointer; margin-top: 12px; color: var(--amber); }
+      .rule-choice {
+        display: block;
+        text-align: left;
+        width: 100%;
+        margin-top: 6px;
+        font-size: 13px;
+        border-color: transparent;
+      }
+      .rule-choice small { margin-right: 8px; color: var(--blue); }
+      .rule-choice[aria-pressed="true"] {
+        background: var(--blue-soft);
+        border-color: var(--blue);
+      }
+      .rule-chain {
+        display: grid;
+        grid-template-columns: 1fr auto 1fr auto 1fr auto 1fr;
+        align-items: center;
+        gap: 8px;
+        color: var(--mute);
+      }
+      .rule-chain div {
+        align-self: stretch;
+        padding: 12px;
+        border-radius: 10px;
+        font-size: 16px;
+      }
+      .rule-chain b { display: block; font-size: 12px; margin-bottom: 6px; }
+      .rule-chain .role-state, .rule-preview .role-state { background: var(--accent-soft); }
+      .rule-chain .role-action, .rule-preview .role-action { background: var(--violet-soft); }
+      .rule-chain .role-event, .rule-preview .role-event { background: var(--blue-soft); }
+      .rule-page code, .rule-page span small { display: block; color: var(--mute); }
+      .rule-page p { margin: 10px 0; font-size: 13px; color: var(--ink-2); }
+      .rule-page h2 { font-size: 17px; margin: 20px 0 0; }
+      .return-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr)) 12px;
+        align-items: center;
+        gap: 12px;
+        padding: 10px 12px;
+        font-size: 13px;
+        width: 100%;
+        text-align: left;
+      }
+      .return-head { background: var(--surface-2); color: var(--ink-2); border-radius: 8px; }
+      .return-row { border-color: transparent; border-bottom-color: var(--border); }
+      .return-row:hover { background: var(--surface-2); }
+      .rule-recovery { margin-top: 18px; border-left: 3px solid var(--violet); padding-left: 12px; }
+      .rule-recovery > span code { display: inline; margin-left: 6px; }
+      @media (max-width: 1480px) {
+        nav.tabs button { padding-inline: 7px; }
+      }
+      @media (max-width: 940px) {
+        .rule-page { grid-template-columns: minmax(0, 1fr); }
+        .rule-choices { max-height: 145px; }
+      }
+      @media (max-width: 680px) {
+        .rule-chain { display: flex; flex-direction: column; gap: 3px; font-size: 0; }
+        .rule-chain div { font-size: 14px; padding: 8px; }
+        .rule-chain b { display: inline; margin-right: 10px; }
+        .rule-chain code { display: inline; margin-left: 6px; }
+        .return-grid { padding: 8px 3px; gap: 6px; font-size: 12px; }
+        .return-grid code { font-size: 11px; }
       }
     </style>
   </head>

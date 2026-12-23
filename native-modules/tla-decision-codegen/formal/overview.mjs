@@ -3,6 +3,7 @@
 // routing, semantic zoom, MiniMap, search, progressive disclosure and focused
 // upstream/downstream audit inspection.
 window.createOverview = ({
+  strip,
   $,
   model,
   markup,
@@ -37,6 +38,13 @@ window.createOverview = ({
     const k = pair(c.state, c.next);
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(c);
+  }
+  const dispatches = new Map();
+  for (const [id, list] of groups) {
+    const actions = [...new Set(list.map((c) => c.action))].filter(
+      (a) => a !== "None"
+    );
+    if (actions.length) dispatches.set(id, actions);
   }
   const edgeKindOf = new Map(
     routedEdges.map((e) => [pair(e.from, e.to), e.kind])
@@ -77,6 +85,7 @@ window.createOverview = ({
 
   let selected = "";
   let hoveredEdge = "";
+  let selectedEdge = "";
   let showHubs = false;
   let foldSatellites = false;
   let auditMode = false;
@@ -91,6 +100,7 @@ window.createOverview = ({
 
   const locate = (s) => {
     selected = s;
+    selectedEdge = "";
     trace = false;
     if (s && satellites[s]) foldSatellites = false;
   };
@@ -157,6 +167,36 @@ window.createOverview = ({
     return list.length > 1 ? `${first} 等 ${list.length} 项` : first;
   }
 
+  function actionChip(id, x, y, width, faint, loop = false) {
+    const actions = dispatches.get(id);
+    const [from, to] = id.split(":");
+    const mixed = groups.get(id).some((c) => c.action === "None");
+    const description =
+      actions.map(actionName).join("、") + (mixed ? "（部分分支无动作）" : "");
+    const text =
+      actions.length > 1 ? actions.length + " 个动作" : actionName(actions[0]);
+    const title =
+      stateName(from) + " → " + stateName(to) + " · 动作 · " + description;
+    const btn = markup`<button class="edge-action ${
+      loop ? "self-action" : ""
+    } ${
+      faint ? "faint" : ""
+    }" data-transition="${id}" title="${title}" aria-label="${title}" aria-pressed="${
+      selectedEdge === id
+    }">
+      ${
+        loop ? "↻" : ""
+      }<svg aria-hidden="true" width="14" height="16" viewBox="0 0 14 16"><path fill="currentColor" d="M8 0 1 9h5l-1 7 8-10H8Z"/></svg>
+      <span>${
+        width < 56 ? (actions.length > 1 ? actions.length : "") : text
+      }</span>${mixed ? "＊" : ""}
+    </button>`.firstElementChild;
+    btn.style.left = x + "px";
+    btn.style.top = y + "px";
+    btn.style.setProperty("--chip-width", width + "px");
+    return btn;
+  }
+
   function buildNodeElement(s, activeSet, stepNumbers) {
     const box = nodeBoxes[s];
     const kind = roleOf(s);
@@ -178,12 +218,14 @@ window.createOverview = ({
     const btn =
       markup`<button class="vertex ${kind}" data-vertex="${s}" title="${title} · ${s} · ${
         roleLabels[kind]
-      }" aria-label="${title} ${s}" aria-pressed="${
+      }" aria-label="状态 ${title} ${s}" aria-pressed="${
         s === selected
-      }"><span class="v-title">${
+      }"><span class="v-role"><b>状态</b>${
+        roleLabels[kind]
+      }</span><span class="v-title">${
         kind === "satellite" ? "↻ " : kind === "seed" ? "▶ " : ""
       }${title}</span><span class="v-sub">${
-        title === s ? roleLabels[kind] : s
+        title === s ? "" : s
       }</span><span class="v-detail">${detailLine}</span></button>`
         .firstElementChild;
 
@@ -236,7 +278,22 @@ window.createOverview = ({
       if (losses || ignores || opens) btn.classList.add("audit-hit");
       else btn.classList.add("audit-dim");
     }
-    return btn;
+    const loop = pair(s, s);
+    if (!dispatches.has(loop) || btn.classList.contains("folded")) return btn;
+    btn.classList.add("has-action");
+    return [
+      btn,
+      actionChip(
+        loop,
+        box.x + box.w / 2,
+        box.y + box.h - 19,
+        box.w - 36,
+        (selectedEdge && loop !== selectedEdge) ||
+          btn.classList.contains("faint") ||
+          btn.classList.contains("audit-dim"),
+        true
+      ),
+    ];
   }
 
   function updateZoomLevel() {
@@ -402,6 +459,7 @@ window.createOverview = ({
 
     const highlightedPaths = [];
     const activeLabels = [];
+    const marked = [];
 
     for (const edge of routedEdges) {
       const { from: s, to: t, kind, points, labelPos } = edge;
@@ -411,6 +469,8 @@ window.createOverview = ({
       let tone = "";
       if (trace && selected) {
         if (viaEdges.has(edgeKey)) tone = "path";
+      } else if (selectedEdge) {
+        if (selectedEdge === edgeKey) tone = "outgoing";
       } else if (selected) {
         if (selected === s) {
           tone =
@@ -480,6 +540,7 @@ window.createOverview = ({
         "data-edge": edgeKey,
       });
       const list = groups.get(edgeKey);
+      if (dispatches.has(edgeKey)) marked.push({ edgeKey, points, isFocused });
       if (list) {
         const titleEl = svg("title", {});
         titleEl.textContent = `${stateName(s)} → ${stateName(
@@ -517,7 +578,51 @@ window.createOverview = ({
           cy + halfH > b.y - 4 &&
           cy - halfH < b.y + b.h + 4
       );
+    // Anchor each action to its actual segment, including vertical retry
+    // links. Prefer a compact bolt to a label covering a nearby state.
     const placedLabels = [];
+    const actionNodes = [];
+    const reserved = [];
+    const overlaps = (x, y, hw) =>
+      reserved.some(
+        (p) => Math.abs(p.x - x) < p.hw + hw + 4 && Math.abs(p.y - y) < 30
+      );
+    for (const { edgeKey, points, isFocused } of marked) {
+      const segments = points
+        .slice(1)
+        .map(([x, y], i) => {
+          const [x0, y0] = points[i];
+          return {
+            x: (x + x0) / 2,
+            y: (y + y0) / 2,
+            dx: x - x0,
+            dy: y - y0,
+            len: Math.abs(x - x0) + Math.abs(y - y0),
+          };
+        })
+        .sort((a, b) => b.len - a.len);
+      const actions = dispatches.get(edgeKey);
+      const width =
+        actions.length > 1
+          ? 96
+          : Math.min(156, 36 + actionName(actions[0]).length * 12);
+      place: for (const size of [width, 80, 38]) {
+        if (size > width) continue;
+        for (const seg of segments) {
+          for (const shift of [0, -0.25, 0.25, -0.4, 0.4, -0.5, 0.5]) {
+            const x = seg.x + shift * seg.dx,
+              y = seg.y + shift * seg.dy;
+            if (hitsNode(x, y, size / 2, 13) || overlaps(x, y, size / 2))
+              continue;
+            reserved.push({ x, y, hw: size / 2 });
+            actionNodes.push(
+              actionChip(edgeKey, x, y, size, selected && !isFocused)
+            );
+            break place;
+          }
+        }
+      }
+    }
     for (const lbl of activeLabels) {
       const estHalfW = Math.min(82, Math.max(36, lbl.text.length * 6.5 + 12));
       const estHalfH = 11;
@@ -538,7 +643,11 @@ window.createOverview = ({
           (p) =>
             Math.abs(p.x - cx) < p.hw + estHalfW + 6 && Math.abs(p.y - cy) < 24
         );
-        if (!pillClash && !hitsNode(cx, cy, estHalfW, estHalfH)) {
+        if (
+          !pillClash &&
+          !overlaps(cx, cy, estHalfW) &&
+          !hitsNode(cx, cy, estHalfW, estHalfH)
+        ) {
           chosen = [cx, cy];
           break;
         }
@@ -559,7 +668,8 @@ window.createOverview = ({
 
     board.replaceChildren(
       layer,
-      ...states.map((s) => buildNodeElement(s, activeSet, stepNumbers)),
+      ...states.flatMap((s) => buildNodeElement(s, activeSet, stepNumbers)),
+      ...actionNodes,
       ...labelNodes
     );
     updateZoomLevel();
@@ -586,6 +696,14 @@ window.createOverview = ({
   function detail() {
     const box = $("atlasDetail");
     if (!box) return;
+    const state = selected || model.start;
+    const branch = groups.get(selectedEdge);
+    const preview = branch
+      ?.slice()
+      .sort(
+        (a, b) => Number(a.action === "None") - Number(b.action === "None")
+      );
+    $("ruleStrip").replaceChildren(strip(state, preview));
     box.hidden = !selected;
     if (!selected) {
       if ($("findState")) $("findState").value = model.start;
@@ -625,11 +743,25 @@ window.createOverview = ({
           : "";
       return markup`<div class="branchRow"><button class="condition ${
         isLost ? "lost" : c.status
-      }" data-cell="${pair(c.state, c.event)}" title="${
+      }" data-rule="${pair(c.state, c.event)}" title="${
         c.event
-      }"><strong>${eventName(c.event)}</strong> <code class="muted">${
+      }"><strong class="role-event">${
+        inputSet.has(c.event) ? "命令" : "返回"
+      } · ${eventName(c.event)}</strong> <code class="muted">${
         c.event
-      }</code><small>${desc}</small>${
+      }</code><small><span class="role-action">${
+        c.action === "None" ? desc : "动作 · " + desc
+      }</span></small>
+      <small>${
+        c.action !== "None"
+          ? (model.outcomes[c.action].length
+              ? branch
+                ? "允许返回 " +
+                  model.outcomes[c.action].map(eventName).join("、")
+                : "允许返回 " + model.outcomes[c.action].length + " 种事件"
+              : "无返回事件") + " · "
+          : ""
+      }查看规则 ↗</small>${
         resume ? markup`<span class="resume-hint">${resume}</span>` : ""
       }</button>${
         qi === undefined
@@ -687,7 +819,7 @@ window.createOverview = ({
         <div class="row split"><span class="label">${
           roleLabels[kind]
         }</span><button class="btn ghost" data-map="clear" aria-label="关闭详情">关闭 ×</button></div>
-        <h2>${stateName(selected)}</h2>
+        <h2>状态 · ${stateName(selected)}</h2>
         <div class="inspector-id">${selected}${
         satellites[selected] ? ` · 隶属 ${stateName(satellites[selected])}` : ""
       }</div>
@@ -701,6 +833,14 @@ window.createOverview = ({
         </div>
       </div>
       <div class="inspector-body">
+        ${
+          branch
+            ? markup`<div class="inspector-section selected-transition">
+          <div class="sec-title">所选连线 · ${branch.length} 条规则</div>
+          ${renderGroup(branch[0].next)}
+          <button class="link" data-vertex="${selected}">查看此状态的全部流转</button>
+        </div>`
+            : markup`
         ${
           lost.length
             ? markup`<div class="inspector-section"><div class="callout lost"><b>疑似遗漏（${
@@ -783,6 +923,8 @@ window.createOverview = ({
               )}</details></div>`
             : ""
         }
+        `
+        }
       </div>`
     );
     const backBtn = box.querySelector('[data-map="back"]');
@@ -812,7 +954,7 @@ window.createOverview = ({
     // that fills the vertical viewport while the MiniMap & "全景适应" expose
     // the entire graph on demand.
     if (preferReadable && fitScale < 0.56) {
-      const readScale = Math.max(0.68, Math.min(0.88, (availH - 80) / height));
+      const readScale = Math.max(0.78, Math.min(0.88, (availH - 80) / height));
       scale = readScale;
       const startBox = nodeBoxes[model.start];
       const startCy = startBox ? startBox.y + startBox.h / 2 : height / 2;
@@ -885,9 +1027,10 @@ window.createOverview = ({
     transform();
   }
 
-  function select(s, shouldCenter = false) {
+  function select(s, shouldCenter = false, edge = "") {
     if (selected && selected !== s) history.push(selected);
     locate(s);
+    selectedEdge = edge;
     refresh(shouldCenter);
   }
 
@@ -968,7 +1111,18 @@ window.createOverview = ({
     list.hidden = false;
   }
 
+  function selectEdge(id) {
+    if (!groups.has(id)) return;
+    const endpoints = id.split(":");
+    select(endpoints[0], false, id);
+    fitBounds(endpoints);
+  }
+
   function mapClick(d) {
+    if (d.transition) {
+      selectEdge(d.transition);
+      return true;
+    }
     if (d.pickstate) {
       const sr = $("searchResults");
       if (sr) sr.hidden = true;
@@ -1011,6 +1165,7 @@ window.createOverview = ({
       refresh();
     }
     if (d.map === "trace") {
+      selectedEdge = "";
       trace = !trace;
       draw();
       detail();
@@ -1032,6 +1187,7 @@ window.createOverview = ({
     }
     if (d.map === "foldSats") {
       foldSatellites = !foldSatellites;
+      selectedEdge = "";
       if (foldSatellites && selected && satellites[selected]) {
         selected = satellites[selected];
       }
@@ -1061,7 +1217,7 @@ window.createOverview = ({
 
     $("app").replaceChildren(
       markup`<div id="atlas">
-        <div class="mapBody">
+        <div id="ruleStrip"></div><div class="mapBody">
           <div id="viewport">
             <div id="board"></div>
             <div class="float-bar float-top-left" role="toolbar" aria-label="画布工具">
@@ -1100,7 +1256,7 @@ window.createOverview = ({
               <button class="btn ghost" data-map="expand">全屏</button>
             </div>
             <div class="float-bar float-legend" aria-hidden="true">
-              <span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>等待命令</span>
+              <b class="role-state">▣ 状态</b><b class="role-action">ϟ 动作 · ↻ 原地执行 · ＊部分分支无动作</b>
               <span class="legend-item"><span class="legend-swatch"></span>主流程</span>
               <span class="legend-item"><span class="legend-swatch fallback"></span>降级切换</span>
               <span class="legend-item"><span class="legend-swatch back"></span>恢复回退</span>
@@ -1178,7 +1334,7 @@ window.createOverview = ({
       if (
         e.target.closest(".float-bar") ||
         e.target.closest("#minimapWrap") ||
-        e.target.closest(".vertex")
+        e.target.closest(".vertex, .edge-action")
       )
         return;
       if ($("searchResults")) $("searchResults").hidden = true;
@@ -1217,10 +1373,7 @@ window.createOverview = ({
     };
     boardEl.onclick = (e) => {
       const edge = e.target?.dataset?.edge;
-      if (edge) {
-        const [from] = edge.split(":");
-        select(from, false);
-      }
+      if (edge) selectEdge(edge);
     };
 
     // Interactive MiniMap pan-to-click/drag

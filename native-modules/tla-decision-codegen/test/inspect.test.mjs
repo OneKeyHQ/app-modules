@@ -78,12 +78,28 @@ ValidDecision(s,e,r) == TRUE
   window.eval(find('script[type="module"]').textContent);
   assert.equal(window.document.querySelectorAll(".vertex").length, 2);
   assert.equal(report.guide.questions.length, 4);
+  assert.equal(find('[data-vertex="Idle"] .v-role b').textContent, "状态");
+  assert.equal(find('[data-transition="Idle:Done"]'), null);
+  find('.self-action[data-transition="Idle:Idle"]').click();
+  assert.match(find(".selected-transition").textContent, /Ping/);
+  assert.match(find(".selected-transition").textContent, /Ignore/);
   find('[data-vertex="Idle"]').click();
   assert.match(find("#atlasDetail").textContent, /明确忽略/);
   assert.match(
     find('.vertex[data-vertex="Idle"]').textContent,
     /等待输入 <示例>/
   );
+  find('#atlasDetail [data-rule="Idle:Open"]').click();
+  assert.match(find(".rule-chain").textContent, /等待输入 <示例>/);
+  assert.match(find(".rule-page section").textContent, /无返回事件/);
+  assert.match(find(".rule-recovery").textContent, /重新执行原动作/);
+  assert.equal(find(".return-row"), null);
+  find('[data-rule="Idle:Ignore"]').click();
+  assert.match(find(".rule-page section").textContent, /显式等待/);
+  assert.equal(find(".rule-recovery"), null);
+  find('[data-rule="Idle:Ack"]').click();
+  assert.match(find(".rule-page section").textContent, /默认等待 · 意图待确认/);
+  assert.equal(find("#ruleOpen").open, true);
   find('[data-tab="matrix"]').click();
   assert.equal(window.document.querySelectorAll("#matrix .cell").length, 8);
   find('[data-tab="flow"]').click();
@@ -145,6 +161,44 @@ test("the policy API derives the map, questions and recovery from one TLA file",
     new Set(Object.values(report.layout.positions).map(String)).size,
     report.states.length
   );
+  window.scrollTo = () => {};
+  const persist = find('[data-transition="Reconstruct:Saving"]');
+  assert.match(persist.title, /PersistFallback/);
+  persist.click();
+  assert.match(find(".selected-transition").textContent, /Persisted/);
+  assert.match(find(".selected-transition").textContent, /WriteFailed/);
+  find(".rule-preview").click();
+  find('[data-rule="Reconstruct:BaseMissing"]').click();
+  assert.match(find(".rule-chain").textContent, /外部命令/);
+  assert.match(find(".rule-chain .role-action").textContent, /PersistFallback/);
+  assert.match(
+    find(".rule-page section").textContent,
+    /Decide\("Reconstruct", "BaseMissing"\) = <<"Saving", "PersistFallback">>/
+  );
+  assert.match(find(".rule-recovery").textContent, /CheckFallback/);
+  const result = find('.return-row[data-rule="Saving:Persisted"]');
+  assert.match(
+    result.querySelector(".role-action").textContent,
+    /DownloadFull/
+  );
+  assert.match(result.querySelector(".role-state").textContent, /Full/);
+  assert.match(
+    find('.return-row[data-rule="Saving:WriteFailed"]').textContent,
+    /Stopped/
+  );
+  result.click();
+  assert.match(find(".rule-chain").textContent, /动作返回/);
+  assert.match(find(".rule-page section").textContent, /PersistFallback/);
+  assert.match(find(".rule-page section").textContent, /CheckFallback/);
+  assert.ok(find('.return-row[data-rule="Full:DownloadFinished"]'));
+  assert.ok(find('.rule-recovery [data-rule="Full:BundleMissing"]'));
+  assert.equal(
+    find('.rule-recovery [data-rule="Full:DownloadFinished"]'),
+    null
+  );
+  find("#ruleBack").click();
+  assert.match(find(".rule-chain .role-action").textContent, /PersistFallback/);
+  find('[data-tab="overview"]').click();
   find('[data-vertex="Saving"]').click();
   const i = questions.findIndex(
     (q) => q.state === "Saving" && q.event === "WriteFailed"
@@ -152,7 +206,7 @@ test("the policy API derives the map, questions and recovery from one TLA file",
   find(`[data-question="${i}"]`).click();
   assert.match(
     find(".decision[aria-pressed=true]").textContent,
-    /WriteFailed\s*→\s*Stopped/
+    /WriteFailed\s*→\s*状态 · Stopped/
   );
   const pick = [...window.document.querySelectorAll(".choice")].find((el) =>
     el.textContent.includes("Persisted")

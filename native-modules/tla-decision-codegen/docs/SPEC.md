@@ -89,6 +89,13 @@ Keep the runtime table and checkpoint identity independent of review evidence.
   decisions and lost explicit waits even if the sparse JSON did not change.
   Show changes to allowed starts, action results and recovery separately.
   Source hits are navigation hints only. A path is one reachable example.
+- Provide a rule view linked from the map, branch walk and matrix. Distinguish
+  current state, external command or queued result, dispatched action and
+  state committed on success. Show the evaluated Decide tuple. For each
+  allowed result, resolve the next decision in the committed state and
+  allow following it. Distinguish no action, no result, interrupted recovery
+  and default waits. Separate contract choices from observed TLC paths.
+  Do not infer host predicates or require additional author annotations.
 - Reports are named `<Module>.html`. The CLI prints the path and counts.
   Check and verify never overwrite the generated decision artifacts.
 
@@ -114,7 +121,10 @@ precomputed layout with no external scripts, fonts or CDN requests, and
 supports zoom, pan, fit, fullscreen, search, MiniMap, semantic zoom,
 progressive disclosure (such as folding local satellites or toggling hub
 termination lines), and focused upstream/downstream inspection. The overview
-projects away monitor history. Selecting a branch must use a real history,
+labels each state card and marks grouped transitions with the distinct
+actions they dispatch. Include same-state actions, omit None from action
+counts, and expose all triggers on a selected edge, including any branches
+without an action. The map projects away monitor history. Selecting a branch must use a real history,
 preserving queued results and recovery choices. Generate one review question
 per reachable handled or explicitly waiting state and event pair. Identity
 commands are inspected at an idle boundary without inventing TLC edges.

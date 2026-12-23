@@ -38,6 +38,7 @@ const captions = {
 const colors = { handled: "#0f766e", wait: "#4f46e5", open: "#d97706" };
 const tabs = {
   overview: "全流程图",
+  rules: "流转规则",
   ...(model.guide.questions.length ? { walk: "分支审查" } : {}),
   matrix: "命令矩阵",
   flow: "状态关系",
@@ -245,7 +246,10 @@ function detail() {
          a
        )}</dd><dt>可能结果</dt><dd>${outcomeLinks(a, n)}</dd>`
  }</dl>
- <div class="row" style="margin-top:14px"><button class="btn primary" data-mapstate="${s}">在全图中定位 ↗</button><button class="btn" data-node="${s}">状态关系</button><button class="btn" data-source="${e}">源码 ${e}</button></div></section>
+ <div class="row" style="margin-top:14px"><button class="btn primary" data-rule="${pair(
+   s,
+   e
+ )}">规则与返回值 ↗</button><button class="btn" data-mapstate="${s}">在全图中定位 ↗</button><button class="btn" data-node="${s}">状态关系</button><button class="btn" data-source="${e}">源码 ${e}</button></div></section>
  ${
    k === "open" || wait
      ? markup`<section><h3>同一个输入在哪里生效？</h3><p class="muted">${
@@ -615,7 +619,7 @@ function render() {
       }">${title}${pill}</button>`;
     })
   );
-  ({ overview, walk, matrix, flow, actions, diff, source })[tab]();
+  ({ overview, rules, walk, matrix, flow, actions, diff, source })[tab]();
 }
 
 document.addEventListener("click", (event) => {
@@ -636,15 +640,22 @@ document.addEventListener("click", (event) => {
     render();
     return;
   }
-  if (d.tab) tab = d.tab;
-  else if (d.node) {
+  if (d.rule) {
+    choose(d.rule, tab === "rules" && b.classList.contains("return-row"));
+    tab = "rules";
+  } else if (d.tab) {
+    if (d.tab === "rules" && tab === "overview")
+      choose($("ruleStrip").querySelector("[data-rule]")?.dataset.rule, false);
+    tab = d.tab;
+  } else if (d.node) {
     tab = "flow";
     node = d.node;
   } else if (d.action) {
     tab = "actions";
     action = d.action;
   } else if (d.source) {
-    const fromCell = tab === "matrix";
+    const fromCell =
+      tab === "matrix" ? focus : tab === "rules" ? selectedRule() : null;
     tab = "source";
     sourceQuery = d.source;
     hit = 0;
@@ -656,8 +667,8 @@ document.addEventListener("click", (event) => {
         0,
         hits.findIndex(
           (l) =>
-            l.includes('"' + focus.state + '"') &&
-            l.includes(focus.event + " |->")
+            l.includes('"' + fromCell.state + '"') &&
+            l.includes(fromCell.event + " |->")
         )
       );
     }
@@ -724,11 +735,12 @@ function consequence(r) {
   if (c.status === "wait")
     return (ext(c) ? "明确忽略" : "保持原状") + " · " + stateName(c.state);
   if (c.status === "open") return "意图待确认 · 保持原状";
-  if (a === "None") return stateName(c.next);
+  if (a === "None") return "状态 · " + stateName(c.next);
   return (
-    (r.recovery ? "恢复时" : "") +
+    (r.recovery ? "恢复动作 · " : "动作 · ") +
     actionName(a) +
-    (terminal.includes(c.next) ? " · " + stateName(c.next) : "")
+    " → 状态 · " +
+    stateName(c.next)
   );
 }
 function chooseStory(i) {
@@ -887,7 +899,7 @@ function fork(row) {
     selected + 1
   } 步</b>${
     row.event
-      ? markup`<button class="link" data-cell="${pair(
+      ? markup`<button class="link" data-rule="${pair(
           n.state,
           row.event
         )}">查看规则 ↗</button>`
@@ -945,7 +957,19 @@ function walkClick(d) {
   return true;
 }
 
+const { rules, choose, strip, selectedRule } = window.createRuleView({
+  $,
+  model,
+  markup,
+  option,
+  pair,
+  all,
+  stateName,
+  eventName,
+  actionName,
+});
 const { overview, mapClick, locate } = window.createOverview({
+  strip,
   $,
   model,
   markup,

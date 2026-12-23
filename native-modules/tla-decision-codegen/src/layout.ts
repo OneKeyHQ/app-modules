@@ -50,12 +50,14 @@ export type LayoutResult = {
   edges: RoutedEdge[];
 };
 
-const NODE_W = 188;
-const NODE_H = 62;
-const SAT_W = 174;
-const SAT_H = 38;
-const SAT_GAP = 16;
-const BASE_GUTTER = 48;
+// Reserve room for a state label, an optional same-state action chip and
+// action labels on the paths between columns or local retry satellites.
+const NODE_W = 208;
+const NODE_H = 104;
+const SAT_W = 194;
+const SAT_H = 94;
+const SAT_GAP = 44;
+const BASE_GUTTER = 176;
 const MIN_ROW_GAP = 28;
 const TRACK_STEP = 9;
 const PAD_X = 52;
