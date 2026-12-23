@@ -41,7 +41,10 @@ yarn tla-decisions build generated/DeliveryDecisions.json --out generated
 ```
 
 The JSON records the start state, allowed initial states, three sorted domains, restart entries and the
-complete state/event matrix. Each entry contains nextState and effect. Preserve
+complete state/event matrix. Each entry contains nextState and effect.
+Checkpoints use the original JSON spelling. An enum member such as `_Type`
+stores `Type`. A malformed record raises InvalidCheckpoint without changing
+the machine, even if a new send would otherwise fail with RecoveryRequired. Preserve
 the canonical bytes and exclude the generated directory from formatters.
 Keep the TLA+ policy and all four artifacts under version control.
 
@@ -70,7 +73,9 @@ Choosing a state alone does not dispatch an action.
 | Kotlin | `Policy.Machine(actions, initialState = Policy.State.Verifying)` |
 
 An invalid seed raises InvalidInput at construction, before storage access.
-Omit initialState for the default and the nonthrowing Swift initializer.
+Omit both initialState and maxSteps for the nonthrowing Swift initializer.
+Use `try Policy.Machine(actions: actions, maxSteps: 10)` for a custom budget.
+All targets reject nonpositive limits before I/O. TypeScript requires a safe integer.
 Read `machine.state` directly (await on Swift). With storage, read it after
 `resume()` to see restored progress. A valid checkpoint takes priority over
 the seed, including intermediate states outside InitialStates. A corrupt or
@@ -159,7 +164,13 @@ automatically. A fresh send cannot overwrite unfinished durable work.
 - One send or resume per instance. Overlap and re-entry fail with Busy.
   The default budget is 512 transitions per call. Exhaustion raises StepLimit.
   In TypeScript, set the limit with `new Machine(actions, { maxSteps: 10 })`.
-- Cancellation is cooperative. Bound I/O in the host. A commit in flight
+  The budget resets on resume. Only storage preserves queued events across calls.
+- Request cooperative cancellation with `machine.cancel()` during an active
+  send or resume. Swift callers await cancel and handle both Machine.Failure.cancelled
+  and native CancellationError. Kotlin hosts must signal the machine when
+  requesting cancellation. Job.cancel() alone can leave non-suspending actions
+  running and completion callbacks can arrive too late. Check ensureActive()
+  in coroutine handlers around I/O. Bound I/O in the host. A commit in flight
   may finish after cancellation. Resume before issuing new work.
 - Storage must provide durable `load()` and atomic
   `compareAndSet(previous,next)`. Return absence only for a fresh key.
@@ -197,8 +208,9 @@ writes and source inclusion in the consuming app.
 
 ## Runtime conformance in this package
 
-[Runtime.tla](formal/Runtime.tla) models durable dispatch, rejection of
-overlapping sends, cancellation, lost acknowledgements and restart.
+[Runtime.tla](formal/Runtime.tla) models one command, durable dispatch,
+cancellation, lost acknowledgements and restart. RejectBusy represents the
+expected result. The replay probes exercise real re-entry during handlers.
 [DeliveryRuntime.tla](formal/DeliveryRuntime.tla) instantiates it with
 the same InitialStates, Events, Decide and Resume as the generated example.
 It adds independent expectations for the fixture's outcomes and checks
@@ -212,7 +224,9 @@ yarn workspace @onekeyfe/tla-decision-codegen verify:runtime
 ```
 
 TLC enumerates every allowed seed and input, with up to two interruptions
-after intent, handler or commit, bounded to six steps per call. The probes
+after intent, handler or commit. Six steps per call suffice for this fixture.
+The model assumes the budget is sufficient and has no StepLimit exit.
+Runtime tests exercise exhaustion separately. The probes
 receive only the seed, command and interruption positions. They run the
 compiled machines and compare observable loads (L), intents (I), handler
 calls with reentrant Busy checks (A), commits (C) and completion (D) to

@@ -2,6 +2,15 @@ typealias Policy = DeliveryDecisions
 
 enum Failure: Error { case handler }
 
+func expectFailure<T>(_ expected: Policy.Machine.Failure, _ run: () async throws -> T) async throws {
+    do {
+        _ = try await run()
+        preconditionFailure("Expected \(expected)")
+    } catch let failure as Policy.Machine.Failure {
+        precondition(failure == expected)
+    }
+}
+
 actor Actions: Policy.Actions {
     private weak var interrupt: Policy.Machine?
     private(set) var downloads = 0
@@ -15,16 +24,16 @@ actor Actions: Policy.Actions {
         checks += 1
         return checks == 1 ? nil : .Persisted
     }
-    func onCheckDownload(_ step: Int) async -> Policy.Event? { preconditionFailure() }
+    func onCheckDownload(_ step: Int) async -> Policy.Event? {
+        steps.append(step)
+        return nil
+    }
 
     func onPersistFallback(_ step: Int) async throws -> Policy.Event? {
         steps.append(step)
         if let machine = interrupt {
             interrupt = nil
-            do {
-                _ = try await machine.send(.Built)
-                preconditionFailure()
-            } catch Policy.Machine.Failure.busy {}
+            try await expectFailure(.busy) { try await machine.send(.Built) }
             await machine.cancel()
         }
         return .Persisted
@@ -42,10 +51,7 @@ actor Actions: Policy.Actions {
 let actions = Actions()
 let machine = Policy.Machine(actions: actions)
 await actions.interruptOnce(machine)
-do {
-    _ = try await machine.send(.BaseMissing)
-    preconditionFailure()
-} catch Policy.Machine.Failure.cancelled {}
+try await expectFailure(.cancelled) { try await machine.send(.BaseMissing) }
 let afterCancel = await machine.state
 let afterCancelDownloads = await actions.downloads
 precondition(afterCancel == .Reconstruct && afterCancelDownloads == 0)
@@ -58,11 +64,8 @@ let repeated = try await machine.send(.BaseMissing)
 let count = await actions.downloads
 precondition(completed == .Full && repeated == .Full && count == 1)
 
-let limited = Policy.Machine(actions: actions, maxSteps: 1)
-do {
-    _ = try await limited.send(.BaseMissing)
-    preconditionFailure()
-} catch Policy.Machine.Failure.stepLimit {}
+let limited = try Policy.Machine(actions: actions, maxSteps: 1)
+try await expectFailure(.stepLimit) { try await limited.send(.BaseMissing) }
 let saved = await limited.state
 let beforeResume = await actions.downloads
 precondition(saved == .Saving && beforeResume == 1)
@@ -71,44 +74,49 @@ let finalCount = await actions.downloads
 precondition(resumed == .Full && finalCount == 2)
 
 actor Journal: Policy.Storage {
-    private var saved: Policy.Machine.Checkpoint?
+    private(set) var saved: Policy.Machine.Checkpoint?
+    private weak var cancelOnLoad: Policy.Machine?
+    private let conflictAt: Int
+    private let loseReplyAt: Int
+    init(conflictAt: Int = 0, loseReplyAt: Int = 0) {
+        self.conflictAt = conflictAt
+        self.loseReplyAt = loseReplyAt
+    }
+    func seed(_ record: Policy.Machine.Checkpoint?, cancel: Policy.Machine? = nil) {
+        saved = record
+        cancelOnLoad = cancel
+    }
     private var writes = 0
 
-    func load() -> Policy.Machine.Checkpoint? { saved }
+    func load() async -> Policy.Machine.Checkpoint? {
+        await cancelOnLoad?.cancel()
+        return saved
+    }
     func compareAndSet(_ previous: Policy.Machine.Checkpoint?, _ next: Policy.Machine.Checkpoint) throws -> Bool {
         precondition(previous == saved)
         writes += 1
-        if writes == 2 { return false }
+        if writes == conflictAt { return false }
         saved = next
-        if writes == 3 { throw Failure.handler }
+        if writes == loseReplyAt { throw Failure.handler }
         return true
     }
 }
 
-let journal = Journal()
+let journal = Journal(conflictAt: 2, loseReplyAt: 3)
 let durableActions = Actions()
 func restart() -> Policy.Machine {
     Policy.Machine(actions: durableActions, storage: journal)
 }
 let first = restart()
-do {
-    _ = try await first.send(.BaseMissing)
-    preconditionFailure()
-} catch Policy.Machine.Failure.conflict {}
+try await expectFailure(.conflict) { try await first.send(.BaseMissing) }
 let uncommitted = await first.state
 precondition(uncommitted == .Reconstruct)
-do {
-    _ = try await restart().resume()
-    preconditionFailure()
-} catch Policy.Machine.Failure.recoveryRequired {}
+try await expectFailure(.recoveryRequired) { try await restart().resume() }
 do {
     _ = try await restart().resume()
     preconditionFailure()
 } catch Failure.handler {}
-do {
-    _ = try await restart().send(.Built)
-    preconditionFailure()
-} catch Policy.Machine.Failure.recoveryRequired {}
+try await expectFailure(.recoveryRequired) { try await restart().send(.Built) }
 let continued = try await restart().resume()
 let restored = try await restart().resume()
 let steps = await durableActions.steps
@@ -120,3 +128,57 @@ let terminal = try await Task {
     return end
 }.value
 precondition(terminal == .Stopped)
+
+func boundaries() async throws {
+    let actions = Actions()
+    let journal = Journal()
+    func make() -> Policy.Machine { Policy.Machine(actions: actions, storage: journal) }
+    for limit in [0, -1] {
+        try await expectFailure(.invalidInput) { try Policy.Machine(actions: actions, maxSteps: limit) }
+    }
+    let machine = make()
+    let id = readLine()!
+    while let line = readLine() {
+        let p = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        let bad = Policy.Machine.Checkpoint(policy: p[0], step: Int(p[1])!, state: p[2], event: p[3], pending: Bool(p[4])!)
+        await journal.seed(bad)
+        try await expectFailure(.invalidCheckpoint) { try await machine.send(.Built) }
+        try await expectFailure(.invalidCheckpoint) { try await machine.resume() }
+        let observed = await (machine.state, journal.saved)
+        precondition(observed == (.Reconstruct, bad))
+    }
+    await journal.seed(nil)
+    let original = try await machine.resume()
+    precondition(original == .Reconstruct)
+    let complete = Policy.Machine.Checkpoint(policy: id, step: 2147483647, state: "Full", event: "", pending: false)
+    await journal.seed(complete, cancel: machine)
+    try await expectFailure(.cancelled) { try await machine.resume() }
+    let cancelled = await machine.state
+    precondition(cancelled == .Reconstruct)
+    for pending in [true, false] {
+        let blocked = make()
+        await journal.seed(.init(policy: id, step: 1, state: "Saving", event: "Persisted", pending: pending))
+        try await expectFailure(.recoveryRequired) { try await blocked.send(.Built) }
+        let restored = await blocked.state
+        precondition(restored == .Saving)
+    }
+    await journal.seed(complete)
+    try await expectFailure(.stepLimit) { try await machine.send(.BundleMissing) }
+    let conflict = Journal(conflictAt: 1)
+    try await expectFailure(.conflict) { try await Policy.Machine(actions: actions, storage: conflict).send(.BaseMissing) }
+    let untouched = await (actions.steps, conflict.saved)
+    precondition(untouched.0.isEmpty && untouched.1 == nil)
+    await journal.seed(.init(policy: id, step: 2147483647, state: "Full", event: "DownloadFinished", pending: true))
+    let end = try await make().resume()
+    precondition(end == .Full)
+    await journal.seed(nil)
+    let first = try await make().send(.BaseMissing)
+    precondition(first == .Full)
+    let second = make()
+    _ = try await second.send(.BundleMissing)
+    let steps = await actions.steps
+    precondition(steps == [2147483647, 1, 2, 3])
+    await journal.seed(nil)
+    try await expectFailure(.invalidCheckpoint) { try await second.resume() }
+}
+try await boundaries()

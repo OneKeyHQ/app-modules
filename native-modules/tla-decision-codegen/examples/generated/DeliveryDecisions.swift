@@ -61,14 +61,18 @@ public enum DeliveryDecisions {
         private var busy = false
         private var cancelled = false
 
-        public init(actions: any Actions, storage: (any Storage)? = nil, maxSteps: Int = 512) {
+        public init(actions: any Actions, storage: (any Storage)? = nil) {
             self.actions = actions
             self.storage = storage
-            self.maxSteps = maxSteps
+            self.maxSteps = 512
+        }
+
+        public init(actions: any Actions, storage: (any Storage)? = nil, maxSteps: Int) throws {
+            try self.init(actions: actions, storage: storage, initialState: DeliveryDecisions.start, maxSteps: maxSteps)
         }
 
         public init(actions: any Actions, storage: (any Storage)? = nil, initialState: State, maxSteps: Int = 512) throws {
-            guard initialStates.contains(initialState) else { throw Failure.invalidInput }
+            guard maxSteps > 0, initialStates.contains(initialState) else { throw Failure.invalidInput }
             self.state = initialState
             self.actions = actions
             self.storage = storage
@@ -111,6 +115,9 @@ public enum DeliveryDecisions {
                       let restored = State(rawValue: record.state),
                       queued != nil || (record.event == noEvent && !record.pending)
                 else { throw Failure.invalidCheckpoint }
+                if record.pending, let queued {
+                    guard let row = DeliveryDecisions.decide(restored, queued), row.effect != .None else { throw Failure.invalidCheckpoint }
+                }
                 state = restored
                 lastStep = record.step
                 if queued != nil && input != nil { throw Failure.recoveryRequired }
@@ -130,7 +137,6 @@ public enum DeliveryDecisions {
                 let step = pending ? lastStep : lastStep + 1
                 let effect: Effect
                 if pending {
-                    guard hasAction else { throw Failure.invalidCheckpoint }
                     guard let selected = restart[row.effect], selected != .None else { throw Failure.recoveryRequired }
                     effect = selected
                 } else {

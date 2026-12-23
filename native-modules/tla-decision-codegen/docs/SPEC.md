@@ -84,7 +84,10 @@ JSON keeps the original symbolic names. Generated modules expose State
 and Event enums. Effect is private. PascalCase labels are preserved. Prefix lowercase
 initials and the Swift names Any, Self, Type and Protocol with an underscore.
 Input labels must start with a letter, keeping this mapping injective.
-Persist symbolic names only.
+Checkpoint state and event strings use the original JSON names. Escaping
+applies only to source identifiers. For example, member _Type persists as
+Type. Reject escaped aliases on load. The unpublished prototype's escaped
+records have no migration path. The empty event still ends the chain.
 
 Each module owns a private start state and a pure decide(state,event) lookup
 returning a Decision with typed nextState and effect. A miss yields null or
@@ -107,13 +110,15 @@ The npm package ships one runtime template per language. Code generation
 embeds the matching implementation alongside the policy in one source file.
 Create a Machine with actions for each transaction. The optional initialState
 selects an allowed state, defaulting to Start. Construction rejects forbidden
-values with InvalidInput before I/O. The explicit initialState initializer in
-Swift throws. Omitting it preserves the nonthrowing initializer.
+values with InvalidInput before I/O. Swift construction with an explicit
+initialState or maxSteps throws. The default initializer with actions and
+optional storage stays nonthrowing.
 In TypeScript, omitting storage selects in-memory execution. JavaScript
 callers passing undefined get the same default. Any other value must provide
 callable load and compareAndSet methods. Reject invalid adapters with
 InvalidInput at construction, before I/O or dispatch. Generated TypeScript
-must compile with strict and exactOptionalPropertyTypes enabled. The machine
+must compile with strict, exactOptionalPropertyTypes and noUncheckedIndexedAccess
+enabled. The machine
 exposes its seed as read-only state until the first load. A valid checkpoint
 always overrides a valid seed, even if its committed state is outside
 InitialStates. Never use a seed to replace pending work or recover from a
@@ -133,11 +138,13 @@ events. JSON declares the event domain, not per-effect result subsets.
   implicit retry or lock held while running user code. TypeScript owns the
   machine in one JS runtime. Swift uses actor isolation. Kotlin/JVM protects
   admission and commits with a monitor. The caller owns task scheduling.
-- The default budget is 512 transitions per send. A positive maxSteps can
-  override it. TypeScript takes maxSteps in the options object. Exhaustion returns a StepLimit error before invoking another
-  handler. A lookup miss raises InvalidInput. Handler errors propagate. The
+- The default budget is 512 transitions per send or resume. Construction
+  rejects nonpositive maxSteps with InvalidInput. TypeScript also rejects
+  values outside the safe integer domain. Exhaustion raises StepLimit
+  before invoking another handler. A lookup miss raises InvalidInput. Handler errors propagate. The
   machine retains completed steps and releases admission on every exit.
-- cancel() requests cancellation of the current send. If a handler returns after cancellation,
+- cancel() requests cancellation of the current send or resume.
+  Idle cancellation has no effect. If a handler returns after cancellation,
   its transition is not committed and no follow-up event runs. The send reports
   Cancelled. For in-memory execution the final state commit completes the send.
   A later cancellation cannot change that success into an error. Cancellation
@@ -148,6 +155,20 @@ events. JSON declares the event domain, not per-effect result subsets.
   external effects before retrying. A later send can reuse the instance.
 - Without storage, a new instance starts at its selected seed. The consumer owns external
   facts, error classification, cleanup and rejection of stale callbacks.
+  Only durable execution retains a follow-up across StepLimit.
+
+| Target | Explicit machine cancellation | Host cancellation |
+| --- | --- | --- |
+| TypeScript | machine.cancel() sets the active call's flag | The host must forward cancellation and interrupt I/O separately. |
+| Swift | await machine.cancel() requests Failure.cancelled | Task cancellation can independently throw CancellationError. Handle both errors. |
+| Kotlin/JVM | machine.cancel() sets the flag under the monitor | No kotlinx.coroutines dependency. Job.cancel() alone may allow non-suspending actions to continue. |
+
+Signal machine.cancel() when requesting cancellation. Waiting for Job
+completion may be too late. Kotlin hosts using kotlinx.coroutines should
+also check ensureActive() in handlers around I/O and before returning.
+Hosts schedule blocking operations off the UI thread. A durable transition
+needs at most one intent write, one action and one commit, with no parallel
+dispatch within a machine.
 
 ## Optional durable execution
 
@@ -165,6 +186,14 @@ Surface read, decode and write errors. Never reset on a read error.
   (up to 2147483647), symbolic state and event names (empty event ends a
   chain) and a pending flag. Reject incompatible or invalid records.
   State and event names must match their ASCII spelling exactly on all targets.
+  Only null (nil on Swift) means absence. An undefined or non-object
+  TypeScript result is invalid. Pending requires an event whose original
+  decision selects an action, even when its restart mapping is None.
+  Both entry points reject bad data with InvalidCheckpoint before changing
+  state or step. Valid pending or queued progress is published before a
+  new send fails with RecoveryRequired. An instance with known committed
+  progress rejects later absence. At step 2147483647 a pending action may
+  still resume at that step, but allocating another step raises StepLimit.
   The fingerprint identifies the generated policy, not the integrity of storage.
   Adapters must preserve every field and reject damage. Only trusted storage
   is supported. Never infer verification or activation rights from a journal.
@@ -197,11 +226,15 @@ Surface read, decode and write errors. Never reset on a read error.
 
 ## Runtime model and trace conformance
 
-Runtime.tla models a single durable owner, dispatch and reentrant rejection,
+Runtime.tla models a single command with one durable owner, dispatch,
 intent, action, atomic commit of state and event, cancellation, interruption
 and resume. DeliveryRuntime.tla instantiates the model with the checked Delivery policy,
 every allowed seed and input, at most two interruptions and six steps per
-call. Check allowed entry, intent before dispatch, no duplicate
+call. The fixture assumes enough budget to finish each call. The model
+has no StepLimit exit. RejectBusy records the expected rejection and
+the three replay programs test actual re-entry. TLC does not prove
+mutual exclusion. These checks do not cover arbitrary consumer policies.
+Check allowed entry, intent before dispatch, no duplicate
 business writes, retained follow-ups, evidence before progress and eventual
 completion under weak fairness, bounded faults and eventual host restart.
 Safe reads can run repeatedly. The initial command remains available until
@@ -244,6 +277,10 @@ concurrency and interruption recovery require consumer tests.
   missing handlers. examples/registration runs a lost download acknowledgement
   and a failed fallback write through send and resume on each target. test/runtime.test.mjs and
   test/runtime exercise cancellation, overlap, step limits and reuse.
+  Shared malformed records exercise send and resume before publication.
+  All three hosts check intent and commit conflicts, cancellation on load,
+  missing storage after progress, step exhaustion and a second command.
+  The CLI probes compare persisted labels against the unescaped TLC rows.
   Node child processes are killed before and after a checkpoint commit and
   while checking evidence on restart.
   Host Swift and Kotlin/JVM use injected commit failures and new instances.

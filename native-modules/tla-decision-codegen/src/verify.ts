@@ -22,9 +22,9 @@ export function verify(dir: string, name: string, pkg: string, policy: Policy) {
   // exposes exactly the first commit, including its durable follow-up.
   for (const [s, e, next, effect] of rows) {
     for (const pending of effect === "None" ? [false] : [false, true]) {
-      cases.push([symbol(s), symbol(e), Number(pending)].join(" "));
+      cases.push([s, e, Number(pending)].join(" "));
       if (!pending && effect !== "None")
-        expected.push(["intent", 2, symbol(s), symbol(e)].join(":"));
+        expected.push(["intent", 2, s, e].join(":"));
       const action = pending ? resume[effect] : effect;
       if (pending && action === "None") {
         expected.push("blocked");
@@ -33,7 +33,7 @@ export function verify(dir: string, name: string, pkg: string, policy: Policy) {
       const step = pending ? 1 : 2;
       if (action !== "None") expected.push(action + "@" + step);
       expected.push(
-        [step, symbol(next), action === "None" ? "-" : first].join(":")
+        [step, next, action === "None" ? "-" : events[0]].join(":")
       );
     }
   }
@@ -72,6 +72,7 @@ export function verify(dir: string, name: string, pkg: string, policy: Policy) {
     "--strict",
     "--noUnusedParameters",
     "--exactOptionalPropertyTypes",
+    "--noUncheckedIndexedAccess",
     "--skipLibCheck",
     "--target",
     "ES2022",
@@ -125,7 +126,7 @@ async function probe() {
       if(e.reason===Machine.Failure.RecoveryRequired) console.log("blocked");
       else if(e.reason!==Machine.Failure.StepLimit) throw e;
     }
-    if(State[machine.state]!==saved.state) throw new Error("stale state");
+    if(State[machine.state].replace(/^_/,"")!==saved.state) throw new Error("stale state");
   }
   for (const e of values(Event)) {
     const machine = new Machine(makeActions(), { maxSteps: 2 });
@@ -186,7 +187,7 @@ while let line = readLine() {
     precondition(state.rawValue == saved.state)
 }
 for e in Policy.Event.allCases {
-    let machine = Policy.Machine(actions: Probe(), maxSteps: 2)
+    let machine = try Policy.Machine(actions: Probe(), maxSteps: 2)
     let end = try await machine.send(e)
     let observed = await machine.state
     precondition(observed == end)
@@ -240,7 +241,7 @@ suspend fun main() {
                 else -> throw e
             }
         }
-        check(machine.state.name == store.saved.state)
+        check(machine.state.name.removePrefix("_") == store.saved.state)
     }
     for (e in Policy.Event.entries) {
         val machine = Policy.Machine(Probe(), maxSteps = 2)

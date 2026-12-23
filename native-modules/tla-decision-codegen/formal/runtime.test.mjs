@@ -147,7 +147,7 @@ test("TLC traces match generated Node, Swift and Kotlin machines", (t) => {
   const path = join(dir, "DeliveryDecisions.ts");
   const source = readFileSync(path, "utf8");
   const mutant = source.replace(
-    "event: next === null ? noEvent : Event[next]",
+    "event: next === null ? noEvent : eventNames[next]",
     "event: noEvent"
   );
   assert.notEqual(mutant, source);

@@ -29,6 +29,9 @@ object DeliveryDecisions {
     private const val policyId = "de99592e0e3ac2d9dcd4ba483df80b1c4af78557c64767f45ef58c92f09b4018"
     private const val noEvent = ""
 
+    // Policy names start with a letter, so only the generator can add a leading underscore.
+    private val Enum<*>.label: String get() = name.removePrefix("_")
+
     interface Storage {
         suspend fun load(): Machine.Checkpoint?
         suspend fun compareAndSet(previous: Machine.Checkpoint?, next: Machine.Checkpoint): Boolean
@@ -48,7 +51,7 @@ object DeliveryDecisions {
         data class Checkpoint(val policy: String, val step: Int, val state: String, val event: String, val pending: Boolean)
 
         init {
-            if (initialState !in initialStates) throw MachineError(Failure.InvalidInput)
+            if (maxSteps <= 0 || initialState !in initialStates) throw MachineError(Failure.InvalidInput)
         }
 
         @Volatile
@@ -84,12 +87,17 @@ object DeliveryDecisions {
                 var event = input
                 if (saved != null) {
                     val record = saved
-                    val queued = Event.entries.find { it.name == record.event }
+                    val queued = Event.entries.find { it.label == record.event }
                     if (record.policy != policyId || record.step < 1 ||
                         (queued == null && (record.event != noEvent || record.pending))
                     ) throw MachineError(Failure.InvalidCheckpoint)
-                    state = State.entries.find { it.name == record.state }
+                    val restored = State.entries.find { it.label == record.state }
                         ?: throw MachineError(Failure.InvalidCheckpoint)
+                    if (record.pending && queued != null) {
+                        val row = decide(restored, queued) ?: throw MachineError(Failure.InvalidCheckpoint)
+                        if (row.effect == Effect.None) throw MachineError(Failure.InvalidCheckpoint)
+                    }
+                    state = restored
                     lastStep = record.step
                     if (queued != null && input != null) throw MachineError(Failure.RecoveryRequired)
                     event = queued ?: input
@@ -107,12 +115,11 @@ object DeliveryDecisions {
                     if (!pending && lastStep == Int.MAX_VALUE) throw MachineError(Failure.StepLimit)
                     val step = if (pending) lastStep else lastStep + 1
                     val effect = if (pending) {
-                        if (!hasAction) throw MachineError(Failure.InvalidCheckpoint)
                         restart[row.effect]?.takeUnless { it == Effect.None }
                             ?: throw MachineError(Failure.RecoveryRequired)
                     } else row.effect
                     if (!pending && storage != null && hasAction) {
-                        val intent = Checkpoint(policyId, step, state.name, event.name, true)
+                        val intent = Checkpoint(policyId, step, state.label, event.label, true)
                         if (!storage.compareAndSet(saved, intent)) throw MachineError(Failure.Conflict)
                         saved = intent
                         checkActive()
@@ -122,7 +129,7 @@ object DeliveryDecisions {
                     checkActive()
                     if (effect != row.effect && next == null) throw MachineError(Failure.RecoveryRequired)
                     if (storage != null) {
-                        val commit = Checkpoint(policyId, step, row.nextState.name, next?.name ?: noEvent, false)
+                        val commit = Checkpoint(policyId, step, row.nextState.label, next?.label ?: noEvent, false)
                         if (!storage.compareAndSet(saved, commit)) throw MachineError(Failure.Conflict)
                         saved = commit
                     }

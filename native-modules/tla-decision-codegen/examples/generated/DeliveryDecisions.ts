@@ -11,6 +11,9 @@ export interface Actions {
   onVerify(step: number): Promise<Event | null>;
 }
 
+// Indexed in declaration order, independently of source identifier escaping.
+const stateNames = ["Full","Reconstruct","Saving","Stopped","Verifying"] as const;
+const eventNames = ["BaseMissing","Built","BundleFound","BundleMissing","DownloadFinished","Persisted","SignatureRejected","WriteFailed"] as const;
 const initialStates = new Set<State>([State.Reconstruct, State.Verifying]);
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
 const row = (nextState: State, effect: Effect) => Object.freeze({ nextState, effect });
@@ -90,13 +93,17 @@ export interface Storage {
 }
 
 function decode(saved: Checkpoint) {
-  const state = State[saved.state as keyof typeof State];
-  const event = saved.event === noEvent ? null : Event[saved.event as keyof typeof Event];
+  if (!saved || typeof saved !== "object") throw new MachineError(MachineFailure.InvalidCheckpoint);
+  const state = stateNames.findIndex(name => name === saved.state);
+  const event = saved.event === noEvent ? null : eventNames.findIndex(name => name === saved.event);
   if (saved.policy !== policyId || !Number.isInteger(saved.step) || saved.step < 1 ||
       saved.step > 2147483647 || typeof saved.pending !== "boolean" ||
-      !Number.isInteger(state) || State[state] !== saved.state ||
-      (event === null ? saved.pending : !Number.isInteger(event) || Event[event] !== saved.event)) {
+      state < 0 || (event !== null && event < 0)) {
     throw new MachineError(MachineFailure.InvalidCheckpoint);
+  }
+  if (saved.pending) {
+    const row = event === null ? null : DeliveryDecisions.decide(state, event);
+    if (!row || row.effect === Effect.None) throw new MachineError(MachineFailure.InvalidCheckpoint);
   }
   return { state, event };
 }
@@ -115,14 +122,14 @@ export class Machine {
   constructor(actions: Actions, options: { storage?: Storage; initialState?: State; maxSteps?: number } = {}) {
     if (!options || typeof options !== "object") throw new MachineError(MachineFailure.InvalidInput);
     const { initialState = DeliveryDecisions.start, storage, maxSteps = 512 } = options;
-    if (!initialStates.has(initialState) ||
+    if (!initialStates.has(initialState) || !Number.isSafeInteger(maxSteps) || maxSteps < 1 ||
         (storage !== undefined && (typeof storage?.load !== "function" || typeof storage?.compareAndSet !== "function"))) {
       throw new MachineError(MachineFailure.InvalidInput);
     }
     this.#actions = actions;
     this.#state = initialState;
     this.#storage = storage;
-    this.#maxSteps = Number.isSafeInteger(maxSteps) ? maxSteps : 0;
+    this.#maxSteps = maxSteps;
   }
 
   get state(): State { return this.#state; }
@@ -172,11 +179,10 @@ export class Machine {
         if (step > 2147483647) throw new MachineError(MachineFailure.StepLimit);
         let effect = row.effect;
         if (saved?.pending) {
-          if (!hasAction) throw new MachineError(MachineFailure.InvalidCheckpoint);
           effect = restart[row.effect];
           if (effect === Effect.None) throw new MachineError(MachineFailure.RecoveryRequired);
         } else if (storage && hasAction) {
-          const intent = { policy: policyId, step, state: State[this.#state], event: Event[event], pending: true };
+          const intent = { policy: policyId, step, state: stateNames[this.#state], event: eventNames[event], pending: true };
           if (!(await storage.compareAndSet(saved, intent))) throw new MachineError(MachineFailure.Conflict);
           saved = intent;
           this.#check();
@@ -186,7 +192,7 @@ export class Machine {
         if (effect !== row.effect && next === null) throw new MachineError(MachineFailure.RecoveryRequired);
         if (next !== null && !DeliveryDecisions.decide(row.nextState, next)) throw new MachineError(MachineFailure.InvalidInput);
         if (storage) {
-          const commit = { policy: policyId, step, state: State[row.nextState], event: next === null ? noEvent : Event[next], pending: false };
+          const commit = { policy: policyId, step, state: stateNames[row.nextState], event: next === null ? noEvent : eventNames[next], pending: false };
           if (!(await storage.compareAndSet(saved, commit))) throw new MachineError(MachineFailure.Conflict);
           saved = commit;
         }

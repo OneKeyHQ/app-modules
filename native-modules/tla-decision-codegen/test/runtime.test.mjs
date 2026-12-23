@@ -12,8 +12,48 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { run } from "../lib/runner.js";
+import { fingerprint } from "../lib/render.js";
 
 const policy = resolve("examples/generated/DeliveryDecisions");
+
+const id = fingerprint(
+  "DeliveryDecisions",
+  readFileSync(policy + ".json", "utf8")
+);
+const complete = {
+  policy: id,
+  step: 1,
+  state: "Full",
+  event: "",
+  pending: false,
+};
+const pending = {
+  ...complete,
+  state: "Saving",
+  event: "Persisted",
+  pending: true,
+};
+// Use the same damaged journals for both entry points on all three hosts.
+const invalidRecords = [
+  { policy: "anotherPolicy" },
+  { step: 0 },
+  { step: -1 },
+  { state: "missing" },
+  { event: "missing" },
+  { state: "_Saving" },
+  { event: "_Persisted" },
+  { event: "" },
+  { state: "Stopped", event: "BaseMissing" },
+].map((change) => ({ ...pending, ...change }));
+const records =
+  id +
+  "\n" +
+  invalidRecords
+    .map(({ policy, step, state, event, pending }) =>
+      [policy, step, state, event, pending].join(",")
+    )
+    .join("\n") +
+  "\n";
 
 function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), "machine-"));
@@ -103,7 +143,7 @@ test("Swift actor handles re-entry, cancellation, action failure and step limit"
     "-o",
     "probe",
   ]);
-  run(dir, join(dir, "probe"), []);
+  run(dir, join(dir, "probe"), [], records);
 });
 
 test("Kotlin machine handles re-entry, cancellation, action failure and step limit", (t) => {
@@ -115,7 +155,7 @@ test("Kotlin machine handles re-entry, cancellation, action failure and step lim
     "-d",
     "probe.jar",
   ]);
-  run(dir, "java", ["-jar", "probe.jar"]);
+  run(dir, "java", ["-jar", "probe.jar"], records);
 });
 
 function compile(t) {
@@ -157,6 +197,113 @@ test("process death before and after commit preserves receipts and follow-up eve
     assert.equal(read("download"), 2);
     assert.equal(read("journal").state, "Full");
   }
+});
+
+test("durable boundaries preserve committed progress, step identity and invalid record isolation", async (t) => {
+  const { Machine, Event, State } = createRequire(import.meta.url)(
+    join(compile(t), "DeliveryDecisions.js")
+  );
+  const {
+    InvalidCheckpoint,
+    StepLimit,
+    Cancelled,
+    Conflict,
+    RecoveryRequired,
+  } = Machine.Failure;
+  let saved = null;
+  const steps = [];
+  const actions = {
+    async onPersistFallback(step) {
+      steps.push(step);
+      return Event.Persisted;
+    },
+    async onDownloadFull(step) {
+      steps.push(step);
+      return null;
+    },
+    async onCheckDownload(step) {
+      steps.push(step);
+      return null;
+    },
+  };
+  let cancelOnLoad,
+    rejectCommit = false;
+  const storage = {
+    async load() {
+      cancelOnLoad?.cancel();
+      return saved;
+    },
+    async compareAndSet(previous, next) {
+      assert.deepEqual(previous, saved);
+      if (rejectCommit && !next.pending) return false;
+      saved = next;
+      return true;
+    },
+  };
+  const make = () => new Machine(actions, { storage });
+  const machine = make();
+  for (const bad of [
+    ...invalidRecords,
+    undefined,
+    42,
+    { ...pending, step: 2147483648 },
+    { ...pending, pending: 1 },
+  ]) {
+    saved = bad;
+    await assert.rejects(machine.send(Event.Built), {
+      reason: InvalidCheckpoint,
+    });
+    await assert.rejects(machine.resume(), { reason: InvalidCheckpoint });
+    assert.equal(machine.state, State.Reconstruct);
+    assert.equal(saved, bad);
+  }
+  saved = null;
+  assert.equal(await machine.resume(), State.Reconstruct);
+  saved = complete;
+  cancelOnLoad = machine;
+  await assert.rejects(machine.resume(), { reason: Cancelled });
+  assert.equal(machine.state, State.Reconstruct);
+  cancelOnLoad = undefined;
+  for (const record of [pending, { ...pending, pending: false }]) {
+    saved = record;
+    const blocked = make();
+    await assert.rejects(blocked.send(Event.Built), {
+      reason: RecoveryRequired,
+    });
+    assert.equal(blocked.state, State.Saving);
+  }
+  saved = { ...complete, step: 2147483647 };
+  await assert.rejects(machine.send(Event.BundleMissing), {
+    reason: StepLimit,
+  });
+  assert.deepEqual(steps, []);
+  saved = {
+    ...complete,
+    step: 2147483647,
+    event: "DownloadFinished",
+    pending: true,
+  };
+  assert.equal(await make().resume(), State.Full);
+  assert.deepEqual(steps, [2147483647]);
+
+  saved = null;
+  steps.length = 0;
+  rejectCommit = true;
+  const first = make();
+  await assert.rejects(first.send(Event.BaseMissing), { reason: Conflict });
+  assert.equal(first.state, State.Reconstruct);
+  assert.equal(saved.pending, true);
+  assert.deepEqual(steps, [1]);
+
+  saved = null;
+  steps.length = 0;
+  rejectCommit = false;
+  assert.equal(await make().send(Event.BaseMissing), State.Full);
+  const second = make();
+  assert.equal(await second.send(Event.BundleMissing), State.Full);
+  assert.deepEqual(steps, [1, 2, 3]);
+  saved = null;
+  await assert.rejects(second.resume(), { reason: InvalidCheckpoint });
 });
 
 test("recovery blocks blind replay, keeps step identity and rejects incompatible storage", async (t) => {
@@ -210,19 +357,6 @@ test("recovery blocks blind replay, keeps step identity and rejects incompatible
   conflict = false;
   await assert.rejects(machine.send(Event.BaseMissing), /before I\/O/);
   const pending = saved;
-  for (const invalid of [
-    { policy: "differentPolicy" },
-    { step: -1 },
-    { event: "" },
-    { state: "missing" },
-    { event: "missing" },
-  ]) {
-    saved = { ...pending, ...invalid };
-    await assert.rejects(make().resume(), {
-      reason: Machine.Failure.InvalidCheckpoint,
-    });
-  }
-  saved = pending;
   await assert.rejects(make().send(Event.Built), {
     reason: Machine.Failure.RecoveryRequired,
   });
@@ -377,7 +511,7 @@ test("invalid storage cannot silently select memory execution", async (t) => {
   assert.equal(calls, 2);
 });
 
-test("initialState is allowlisted and cannot replace stored progress", async (t) => {
+test("construction validates options before I/O and initialState cannot replace stored progress", async (t) => {
   const { Machine, State, Event } = createRequire(import.meta.url)(
     join(compile(t), "DeliveryDecisions.js")
   );
@@ -414,6 +548,12 @@ test("initialState is allowlisted and cannot replace stored progress", async (t)
     "Reconstruct",
   ]) {
     assert.throws(() => new Machine(actions, { storage, initialState }), {
+      reason: Machine.Failure.InvalidInput,
+    });
+  }
+  const invalidLimits = [0, -1, 0.5, NaN, Infinity, 2 ** 53];
+  for (const maxSteps of invalidLimits) {
+    assert.throws(() => new Machine(actions, { storage, maxSteps }), {
       reason: Machine.Failure.InvalidInput,
     });
   }

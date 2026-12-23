@@ -52,9 +52,12 @@ export function render(
     return language === "ts" ? source : source.replace(/^(?=.)/gm, "    ");
   }
   const domains = { State: states, Event: events, Effect: effects };
-  const enums = (print: (kind: string, members: string) => string) =>
+  const enums = (
+    print: (kind: string, members: string) => string,
+    member = symbol
+  ) =>
     Object.entries(domains)
-      .map(([kind, labels]) => print(kind, labels.map(symbol).join(", ")))
+      .map(([kind, labels]) => print(kind, labels.map(member).join(", ")))
       .join("\n");
   const actions = effects.filter((a) => a !== "None");
   const handlers = (print: (label: string) => string) =>
@@ -110,6 +113,9 @@ export interface Actions {
 ${handlers((a) => `  on${a}(step: number): Promise<Event | null>;`)}
 }
 
+// Indexed in declaration order, independently of source identifier escaping.
+const stateNames = ${JSON.stringify(states)} as const;
+const eventNames = ${JSON.stringify(events)} as const;
 const initialStates = new Set<State>([${seeds}]);
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
 const row = (nextState: State, effect: Effect) => Object.freeze({ nextState, effect });
@@ -144,7 +150,8 @@ ${enums(
   (k, m) =>
     `    ${
       k === "Effect" ? "private" : "public"
-    } enum ${k}: String, CaseIterable, Sendable { case ${m} }`
+    } enum ${k}: String, CaseIterable, Sendable { case ${m} }`,
+  (label) => (symbol(label) === label ? label : `${symbol(label)} = "${label}"`)
 )}
 
     public protocol Actions: Sendable {

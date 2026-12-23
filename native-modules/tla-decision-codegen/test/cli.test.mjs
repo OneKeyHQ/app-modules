@@ -196,8 +196,10 @@ test("targets share checkpoint constants and use no quoted decision labels", () 
     const dispatch = code
       .replace(id[0], "")
       .replace('noEvent = ""', "")
+      .replace('name.removePrefix("_")', "")
+      .replace(/^const (state|event)Names = .*;$/gm, "")
       .replace(
-        /typeof (options !== "object"|saved\.pending !== "boolean"|storage\?\.(load|compareAndSet) !== "function")/g,
+        /typeof ((options|saved) !== "object"|saved\.pending !== "boolean"|storage\?\.(load|compareAndSet) !== "function")/g,
         ""
       );
     assert.doesNotMatch(dispatch, /["'`]/);
@@ -436,6 +438,26 @@ test("rejects a table over the size limit before writing any files", (t) => {
     /Expected 1 to 512 state\/event pairs/
   );
   assert.deepEqual(readdirSync(dir), ["Delivery.tla"]);
+});
+
+test("escaped enum members round-trip the original TLC checkpoint names on all targets", (t) => {
+  const dir = scratch(t);
+  const input = join(dir, "Escape.tla");
+  writeFileSync(
+    input,
+    `------------------- MODULE Escape ------------------
+Start == "Type"
+InitialStates == {Start}
+States == {Start, "init", "Protocol", "Any"}
+Events == {"Self", "default"}
+Effects == {"Act", "None"}
+Resume(a) == a
+Decide(s,e) == <<"init", "Act">>
+ValidDecision(s,e,r) == r = <<"init", "Act">>
+====================================================`
+  );
+  invoke("generate", dir, input);
+  assert.match(invoke("verify", dir, input), /8 decisions/);
 });
 
 test("a blocked restart route is enforced through Machine on all targets", (t) => {
