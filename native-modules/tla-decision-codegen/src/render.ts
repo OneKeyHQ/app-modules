@@ -142,6 +142,41 @@ export function render(
       .join(",\n");
   }
 
+  // Follow one send, never a later command or a storage restart. A shared
+  // effect can commit different states, so visit state/event pairs.
+  function scope(command: string) {
+    const selected = new Set<string>();
+    const pending = new Set([start + ":" + command]);
+    for (const pair of pending) {
+      const [state, event] = pair.split(":");
+      const row = table[state][event];
+      if (!row || row.effect === "None") continue;
+      selected.add(row.effect);
+      for (const result of results(row.effect))
+        pending.add(row.nextState + ":" + result);
+    }
+    const names = [...selected].sort();
+    const common = names.length
+      ? results(names[0]).filter((event) =>
+          names.every((a) => results(a).includes(event))
+        )
+      : [];
+    return {
+      key: `[Event.${symbol(command)}]`,
+      names: JSON.stringify(names.map((a) => "on" + a)),
+      errors: common.map((e) => "Event." + symbol(e)).join(" | ") || "never",
+    };
+  }
+  function scopes() {
+    const entries = commands({ events, outcomes }).map(scope);
+    return `const requiredActions = {
+${entries.map(({ key, names }) => `  ${key}: ${names},`).join("\n")}
+} as const;
+type CommandErrors = {
+${entries.map(({ key, errors }) => `  ${key}: ${errors};`).join("\n")}
+};`;
+  }
+
   const files: Record<string, string> = {};
   const unused = actions.length ? "" : "_";
   if (targets.includes("ts"))
@@ -172,6 +207,8 @@ const table: Record<State, ${
     }> = {
 ${entries("ts")}
 };
+
+${scopes()}
 
 ${runtime("ts")}
 

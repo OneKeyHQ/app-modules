@@ -72,6 +72,17 @@ const table: Record<State, Record<Event, Decision>> = {
   }
 };
 
+const requiredActions = {
+  [Event.BaseMissing]: ["onCheckDownload","onDownloadFull","onPersistFallback","onVerify"],
+  [Event.Built]: ["onVerify"],
+  [Event.SignatureRejected]: [],
+} as const;
+type CommandErrors = {
+  [Event.BaseMissing]: never;
+  [Event.Built]: never;
+  [Event.SignatureRejected]: never;
+};
+
 enum MachineFailure {
   Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
 }
@@ -209,6 +220,34 @@ export class Machine {
       this.#busy = false;
     }
   }
+}
+
+type Handler<C extends Command> = (typeof requiredActions)[C][number];
+export type CommandActions<C extends Command> = Pick<Actions, Handler<C>>;
+
+export async function runCommand<C extends Command>(
+  command: C,
+  actions: CommandActions<C>,
+  mapError?: (error: unknown, method: Handler<C>) => CommandErrors[C],
+): Promise<State> {
+  if (!commands.has(command) || !actions || (mapError !== undefined && typeof mapError !== "function"))
+    throw new MachineError(MachineFailure.InvalidInput);
+  const bindings: Partial<Actions> = {};
+  const names: readonly Handler<C>[] = requiredActions[command];
+  for (const name of names) {
+    const handler: (step: number) => Promise<Event | null> = actions[name];
+    if (typeof handler !== "function") throw new MachineError(MachineFailure.InvalidInput);
+    Object.defineProperty(bindings, name, { value: async (step: number) => {
+      try {
+        return await handler.call(actions, step);
+      } catch (error) {
+        if (!mapError) throw error;
+        return mapError(error, name);
+      }
+    } });
+  }
+  // Only this single, preflighted command can reach the private instance.
+  return new Machine(bindings as Actions).send(command);
 }
 
 const restart: Record<Effect, Effect> = {

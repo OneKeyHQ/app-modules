@@ -69,6 +69,87 @@ const compiled = join(out, "DeliveryDecisions.js");
 const api = createRequire(import.meta.url)(compiled);
 const { Machine, Event, State } = api;
 
+test("one-shot commands preflight all branches and preserve the receiver", async (t) => {
+  const dir = scratch(t);
+  copyFileSync(policy + ".ts", join(dir, "DeliveryDecisions.ts"));
+  writeFileSync(
+    join(dir, "Scoped.ts"),
+    `import { Event, runCommand } from "./DeliveryDecisions";
+runCommand(Event.Built, {async onVerify() { return null; }});
+runCommand(Event.SignatureRejected, {});`
+  );
+  compileTypeScript(dir, "Scoped.ts");
+  writeFileSync(
+    join(dir, "Missing.ts"),
+    `import { Event, runCommand } from "./DeliveryDecisions";
+runCommand(Event.BaseMissing, {async onPersistFallback() { return Event.WriteFailed; }});`
+  );
+  assert.throws(() => compileTypeScript(dir, "Missing.ts"), /onCheckDownload/);
+  const actions = {
+    calls: [],
+    async onPersistFallback() {
+      this.calls.push("save");
+      return Event.Persisted;
+    },
+    async onDownloadFull() {
+      this.calls.push("download");
+      return Event.DownloadFinished;
+    },
+    async onCheckDownload() {
+      return this.calls.length === 2 ? Event.BundleMissing : Event.BundleFound;
+    },
+  };
+  await assert.rejects(
+    api.runCommand(Event.BaseMissing, actions),
+    /InvalidInput/
+  );
+  assert.deepEqual(actions.calls, []);
+  actions.onVerify = async function () {
+    this.calls.push("verify");
+    return null;
+  };
+  assert.equal(
+    await api.runCommand(Event.BaseMissing, actions),
+    State.Verifying
+  );
+  assert.deepEqual(actions.calls, ["save", "download", "download", "verify"]);
+  await assert.rejects(
+    api.runCommand(Event.Persisted, actions),
+    /InvalidInput/
+  );
+  assert.equal(
+    await api.runCommand(Event.SignatureRejected, {}),
+    State.Stopped
+  );
+});
+
+test("a one-shot error mapper cannot bypass result validation", async () => {
+  const failed = {
+    onVerify() {
+      throw new Error("host");
+    },
+  };
+  await assert.rejects(api.runCommand(Event.Built, failed), /host/);
+  await assert.rejects(
+    api.runCommand(Event.Built, failed, () => Event.Persisted),
+    /InvalidInput/
+  );
+  await assert.rejects(
+    api.runCommand(
+      Event.Built,
+      {
+        async onVerify() {
+          return undefined;
+        },
+      },
+      () => {
+        throw new Error("not a host error");
+      }
+    ),
+    /InvalidInput/
+  );
+});
+
 test("send owns state, rejects overlap and drops cancelled results", async () => {
   assert.deepEqual(Object.keys(api).sort(), [
     "Event",
@@ -76,6 +157,7 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
     "State",
     "actionFor",
     "destination",
+    "runCommand",
   ]);
   assert.equal(
     api.actionFor(State.Reconstruct, Event.BaseMissing),

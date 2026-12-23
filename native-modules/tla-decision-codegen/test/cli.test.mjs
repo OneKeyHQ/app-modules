@@ -327,6 +327,12 @@ test("targets share checkpoint constants and use no quoted decision labels", () 
       .replace(id[0], "")
       .replace('noEvent = ""', "")
       .replace('name.removePrefix("_")', "")
+      // Scoped preflight contains method names only. Dispatch still uses enums.
+      .replace(
+        /^ {2}\[Event\.\w+\]: \[(?:"on[A-Za-z0-9]+"(?:,"on[A-Za-z0-9]+")*)?\],$/gm,
+        ""
+      )
+      .replace(/typeof (mapError|handler) !== "function"/g, "")
       .replace(/^const (state|event|action)Names = .*;$/gm, "")
       .replace(
         /typeof ((options|saved) !== "object"|saved\.pending !== "boolean"|storage\?\.(load|compareAndSet) !== "function")/g,

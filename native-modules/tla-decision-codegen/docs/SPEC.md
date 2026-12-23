@@ -243,6 +243,28 @@ instance or closure. Use one instance per transaction, with no global
 registry. Swift implementations must be Sendable. Kotlin uses suspend methods.
 Policies with only None must compile with TypeScript `noUnusedParameters` enabled.
 
+### TypeScript command-scoped actions
+
+TypeScript also exposes `CommandActions<C>` and
+`runCommand(command, actions, mapError?)` for a single in-memory send from
+Start. Compute the required handlers from the command and the transitive
+closure of every declared result in its committed state. Stop at waits,
+no-result actions and already visited pairs. Include cycles, omit unrelated
+commands and durable-only recovery handlers. A union of commands requires
+the union of their handlers. Validate and capture every required method
+before dispatch. Reject missing methods and invalid commands with InvalidInput.
+Invoke methods with their original receiver. Each call owns a fresh Machine
+with its normal step budget, no storage, no seed override and no follow-up
+send or resume handle. Use Machine for multi-command or durable ownership.
+
+An optional synchronous mapError(error, methodName) translates a host throw
+or rejected promise to a result common to the reachable handlers. Without a
+mapper the error propagates. Never translate invalid handler results,
+configuration errors or runtime failures. Validate mapped results with the
+same action-specific runtime check. The Swift and Kotlin API, canonical
+table and checkpoint identity are unchanged. The checked Delivery fixture
+covers command-scoped execution, startup validation and invalid outcomes.
+
 ## Machine lifecycle and concurrency
 
 The npm package ships one runtime template per language. Code generation
