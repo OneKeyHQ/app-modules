@@ -268,6 +268,22 @@ same action-specific runtime check. The Swift and Kotlin API, canonical
 table and checkpoint identity are unchanged. The checked Delivery fixture
 covers command-scoped execution, startup validation and invalid outcomes.
 
+### TypeScript snapshot entry
+
+`runFromSnapshot(state, command, actions, mapError?)` runs one fresh send
+from a trusted host snapshot. Generate `SnapshotActions<S,C>` only for
+InitialStates and commands whose first decision changes state or dispatches
+an effect there. Reject an identity wait, a result event or any other seed
+before handler I/O. Infer the required actions from that pair. Apply the
+same preflight and result validation as runCommand, including mapped errors.
+Each action must return only the outcomes of the actual dispatched handler.
+Use distinct actions in Rules for narrower contexts such as a full-only
+download. Possible is a lifecycle assumption, never a runtime permission.
+The host must verify the snapshot's target, attempt and receipt under its
+own lock. Never use user-provided state, pending intents or queued results
+as snapshots. Use durable resume for journaled work. No new checkpoint,
+canonical JSON, Swift or Kotlin API is introduced.
+
 ## Machine lifecycle and concurrency
 
 The npm package ships one runtime template per language. Code generation

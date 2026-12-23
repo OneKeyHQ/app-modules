@@ -72,6 +72,11 @@ const table: Record<State, Record<Event, Decision>> = {
   }
 };
 
+const snapshotScopes = [
+  { state: State.Reconstruct, command: Event.BaseMissing, methods: ["onCheckDownload","onDownloadFull","onPersistFallback","onVerify"] },
+  { state: State.Reconstruct, command: Event.Built, methods: ["onVerify"] },
+  { state: State.Reconstruct, command: Event.SignatureRejected, methods: [] },
+] as const;
 const requiredActions = {
   [Event.BaseMissing]: ["onCheckDownload","onDownloadFull","onPersistFallback","onVerify"],
   [Event.Built]: ["onVerify"],
@@ -230,10 +235,40 @@ export async function runCommand<C extends Command>(
   actions: CommandActions<C>,
   mapError?: (error: unknown, method: Handler<C>) => CommandErrors[C],
 ): Promise<State> {
-  if (!commands.has(command) || !actions || (mapError !== undefined && typeof mapError !== "function"))
+  if (!commands.has(command)) throw new MachineError(MachineFailure.InvalidInput);
+  return dispatchBound<Handler<C>>(DeliveryDecisions.start, command, requiredActions[command], actions, mapError);
+}
+
+type SnapshotScope = (typeof snapshotScopes)[number];
+type Seed = SnapshotScope["state"];
+type AtSeed<S extends Seed> = Extract<SnapshotScope, { state: S }>["command"];
+type RequiredMethod<S extends Seed, C extends Command> =
+  Extract<SnapshotScope, { state: S; command: C }>["methods"][number];
+export type SnapshotActions<S extends Seed, C extends Command> = Pick<Actions, RequiredMethod<S, C>>;
+
+export async function runFromSnapshot<S extends Seed, C extends AtSeed<S>>(
+  state: S,
+  command: C,
+  actions: SnapshotActions<S, C>,
+  mapError?: (error: unknown, method: RequiredMethod<S, C>) => Event,
+): Promise<State> {
+  const scopes: readonly { state: State; command: Command; methods: readonly (keyof Actions)[] }[] = snapshotScopes;
+  const scope = scopes.find(item => item.state === state && item.command === command);
+  if (!scope) throw new MachineError(MachineFailure.InvalidInput);
+  // The lookup above narrows the methods to the generated (state, command) pair.
+  return dispatchBound<RequiredMethod<S, C>>(state, command, scope.methods as readonly RequiredMethod<S, C>[], actions, mapError);
+}
+
+async function dispatchBound<N extends keyof Actions>(
+  initialState: State,
+  command: Command,
+  names: readonly N[],
+  actions: Pick<Actions, N>,
+  mapError?: (error: unknown, method: N) => Event,
+): Promise<State> {
+  if (!actions || (mapError !== undefined && typeof mapError !== "function"))
     throw new MachineError(MachineFailure.InvalidInput);
   const bindings: Partial<Actions> = {};
-  const names: readonly Handler<C>[] = requiredActions[command];
   for (const name of names) {
     const handler: (step: number) => Promise<Event | null> = actions[name];
     if (typeof handler !== "function") throw new MachineError(MachineFailure.InvalidInput);
@@ -247,7 +282,7 @@ export async function runCommand<C extends Command>(
     } });
   }
   // Only this single, preflighted command can reach the private instance.
-  return new Machine(bindings as Actions).send(command);
+  return new Machine(bindings as Actions, { initialState }).send(command);
 }
 
 const restart: Record<Effect, Effect> = {

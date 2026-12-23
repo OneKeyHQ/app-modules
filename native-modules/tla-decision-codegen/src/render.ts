@@ -144,9 +144,9 @@ export function render(
 
   // Follow one send, never a later command or a storage restart. A shared
   // effect can commit different states, so visit state/event pairs.
-  function scope(command: string) {
+  function scope(command: string, seed = start) {
     const selected = new Set<string>();
-    const pending = new Set([start + ":" + command]);
+    const pending = new Set([seed + ":" + command]);
     for (const pair of pending) {
       const [state, event] = pair.split(":");
       const row = table[state][event];
@@ -168,8 +168,25 @@ export function render(
     };
   }
   function scopes() {
-    const entries = commands({ events, outcomes }).map(scope);
-    return `const requiredActions = {
+    const inputs = commands({ events, outcomes });
+    const entries = inputs.map((command) => scope(command));
+    const snapshots = initialStates.flatMap((seed) =>
+      inputs.flatMap((command) => {
+        const row = table[seed][command];
+        if (!row || (row.nextState === seed && row.effect === "None"))
+          return [];
+        const { names } = scope(command, seed);
+        return [
+          `  { state: State.${symbol(seed)}, command: Event.${symbol(
+            command
+          )}, methods: ${names} },`,
+        ];
+      })
+    );
+    return `const snapshotScopes = [
+${snapshots.join("\n")}
+] as const;
+const requiredActions = {
 ${entries.map(({ key, names }) => `  ${key}: ${names},`).join("\n")}
 } as const;
 type CommandErrors = {

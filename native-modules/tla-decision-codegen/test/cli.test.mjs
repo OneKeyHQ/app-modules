@@ -332,6 +332,11 @@ test("targets share checkpoint constants and use no quoted decision labels", () 
         /^ {2}\[Event\.\w+\]: \[(?:"on[A-Za-z0-9]+"(?:,"on[A-Za-z0-9]+")*)?\],$/gm,
         ""
       )
+      .replace(
+        /methods: \[(?:"on[A-Za-z0-9_]+"(?:,"on[A-Za-z0-9_]+")*)?\]/g,
+        ""
+      )
+      .replace(/\["(state|command|methods)"\]/g, "")
       .replace(/typeof (mapError|handler) !== "function"/g, "")
       .replace(/^const (state|event|action)Names = .*;$/gm, "")
       .replace(

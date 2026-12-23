@@ -74,7 +74,8 @@ test("one-shot commands preflight all branches and preserve the receiver", async
   copyFileSync(policy + ".ts", join(dir, "DeliveryDecisions.ts"));
   writeFileSync(
     join(dir, "Scoped.ts"),
-    `import { Event, runCommand } from "./DeliveryDecisions";
+    `import { Event, State, runCommand, runFromSnapshot } from "./DeliveryDecisions";
+runFromSnapshot(State.Reconstruct, Event.Built, {async onVerify() {return null;}});
 runCommand(Event.Built, {async onVerify() { return null; }});
 runCommand(Event.SignatureRejected, {});`
   );
@@ -123,6 +124,42 @@ runCommand(Event.BaseMissing, {async onPersistFallback() { return Event.WriteFai
   );
 });
 
+test("snapshot commands require an allowed seed and a non-idle decision", async () => {
+  let calls = 0;
+  const actions = {
+    async onVerify() {
+      calls += 1;
+      return null;
+    },
+  };
+  for (const [state, event] of [
+    [State.Verifying, Event.Built],
+    [State.Full, Event.BaseMissing],
+    [State.Reconstruct, Event.Persisted],
+  ]) {
+    await assert.rejects(
+      api.runFromSnapshot(state, event, actions),
+      /InvalidInput/
+    );
+  }
+  await assert.rejects(
+    api.runFromSnapshot(State.Reconstruct, Event.BaseMissing, actions),
+    /InvalidInput/
+  );
+  assert.equal(calls, 0);
+  assert.equal(
+    await api.runFromSnapshot(State.Reconstruct, Event.Built, actions),
+    State.Verifying
+  );
+  assert.equal(calls, 1);
+  await assert.rejects(
+    api.runFromSnapshot(State.Reconstruct, Event.Built, {
+      onVerify: async () => Event.Persisted,
+    }),
+    /InvalidInput/
+  );
+});
+
 test("a one-shot error mapper cannot bypass result validation", async () => {
   const failed = {
     onVerify() {
@@ -158,6 +195,7 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
     "actionFor",
     "destination",
     "runCommand",
+    "runFromSnapshot",
   ]);
   assert.equal(
     api.actionFor(State.Reconstruct, Event.BaseMissing),
