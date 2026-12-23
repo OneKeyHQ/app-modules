@@ -995,6 +995,63 @@ final class BundleDiffReconstructionTests: XCTestCase {
         return Data(patch)
     }
 
+    func testSharedBsDiffVectors() throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("fixtures/bsdiffz1.tsv")
+        let rows = try String(contentsOf: fixture, encoding: .utf8).split(whereSeparator: \.isNewline).dropFirst()
+        XCTAssertEqual(rows.count, 76)
+
+        func expand(_ size: Int, _ pattern: String) throws -> Data {
+            if size == 0 { return Data() }
+            let bytes = try XCTUnwrap(Data(base64Encoded: pattern))
+            return Data((0..<size).map { bytes[$0 % bytes.count] })
+        }
+
+        try withTempDir { dir in
+            let old = dir.appendingPathComponent("old")
+            let delta = dir.appendingPathComponent("patch")
+            for (index, row) in rows.enumerated() {
+                let fields = row.components(separatedBy: "\t")
+                guard fields.count == 7 else { return XCTFail("Malformed vector at row \(index + 2)") }
+                let name = fields[0], result = fields[1]
+                let base = try expand(XCTUnwrap(Int(fields[2])), fields[3])
+                let size = try XCTUnwrap(Int(fields[4]))
+                let patch = try XCTUnwrap(Data(base64Encoded: fields[6]))
+                let output = dir.appendingPathComponent("out-\(index)")
+                try base.write(to: old)
+                try patch.write(to: delta)
+
+                func memory() throws -> Data {
+                    try BundleBsPatch.apply(oldData: base, patchData: patch, expectedNewSize: size)
+                }
+                func file() throws -> Int {
+                    try BundleBsPatch.applyToFile(
+                        oldFilePath: old.path, patchFilePath: delta.path,
+                        destinationPath: output.path, expectedNewSize: size
+                    )
+                }
+                if result == "ok" {
+                    let expected = try expand(size, fields[5])
+                    XCTAssertEqual(try memory(), expected, name)
+                    XCTAssertEqual(try file(), size, name)
+                    XCTAssertEqual(try Data(contentsOf: output), expected, name)
+                } else {
+                    func checkError(_ error: Error) {
+                        switch error {
+                        case BundleDiffReconstructionError.fallbackRequired: XCTAssertEqual(result, "corrupt", name)
+                        case BundleDiffReconstructionError.securityRejected: XCTAssertEqual(result, "security", name)
+                        default: XCTFail("\(name) unexpected error: \(error)")
+                        }
+                    }
+                    XCTAssertThrowsError(try memory(), name, checkError)
+                    XCTAssertThrowsError(try file(), name, checkError)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), name)
+                }
+            }
+        }
+    }
+
     func testBsPatchStreamingFileAndSecurityBounds() throws {
         try withTempDir { root in
             // Multi-chunk (> 128 KiB) payload to exercise streaming chunk boundaries and negative seeks.

@@ -49,14 +49,15 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OneKeyHQ/app-modules/{{moduleDirectory}}.git"
+    "url": "git+https://github.com/OneKeyHQ/app-modules.git",
+    "directory": "native-modules/{{moduleDirectory}}"
   },
   "author": "onekeyfe <huanming@onekey.so> (https://github.com/OneKeyHQ/app-modules)",
   "license": "MIT",
   "bugs": {
-    "url": "https://github.com/OneKeyHQ/app-modules/{{moduleDirectory}}/issues"
+    "url": "https://github.com/OneKeyHQ/app-modules/issues"
   },
-  "homepage": "https://github.com/OneKeyHQ/app-modules/{{moduleDirectory}}#readme",
+  "homepage": "https://github.com/OneKeyHQ/app-modules/tree/main/native-modules/{{moduleDirectory}}#readme",
   "publishConfig": {
     "registry": "https://registry.npmjs.org/"
   },

@@ -7,10 +7,54 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.Deflater
+
+private fun checkSharedBsDiffVectors(dir: File, expect: (Boolean, String) -> Unit) {
+    val decoder = Base64.getDecoder()
+    fun expand(size: Int, pattern: String): ByteArray {
+        if (size == 0) return ByteArray(0)
+        val bytes = decoder.decode(pattern)
+        return ByteArray(size) { bytes[it % bytes.size] }
+    }
+
+    val rows = File("tests/fixtures/bsdiffz1.tsv").readLines().drop(1)
+    expect(rows.size == 76, "shared BSDIFFZ1 corpus size")
+    val old = File(dir, "vector.old")
+    val delta = File(dir, "vector.patch")
+    for ((index, row) in rows.withIndex()) {
+        val fields = row.split('\t')
+        require(fields.size == 7)
+        val (name, result, baseSize, basePattern, targetSize) = fields
+        val size = targetSize.toInt()
+        val base = expand(baseSize.toInt(), basePattern)
+        val patch = decoder.decode(fields[6])
+        val output = File(dir, "vector-$index.out")
+        old.writeBytes(base)
+        delta.writeBytes(patch)
+
+        val memory = runCatching { BundleBsPatch.apply(base, patch, expectedNewSize = size) }
+        val file = runCatching { BundleBsPatch.applyToFile(old, delta, output, expectedNewSize = size) }
+        if (result == "ok") {
+            val expected = expand(size, fields[5])
+            expect(memory.getOrThrow().contentEquals(expected), "$name in memory")
+            expect(file.getOrThrow() == size, "$name written size")
+            expect(output.readBytes().contentEquals(expected), "$name on disk")
+        } else {
+            fun matches(error: Throwable?) = when (result) {
+                "corrupt" -> error is BundleDiffReconstructionException.FallbackRequired
+                "security" -> error is BundleDiffReconstructionException.SecurityRejected
+                else -> error("Unknown BSDIFFZ1 result: $result")
+            }
+            expect(matches(memory.exceptionOrNull()), "$name expected $result in memory, got ${memory.exceptionOrNull()}")
+            expect(matches(file.exceptionOrNull()), "$name expected $result on disk, got ${file.exceptionOrNull()}")
+            expect(!output.exists(), "$name left a partial file")
+        }
+    }
+}
 
 // Dependency-free JVM tests compile the shipping BundleDiffReconstruction.kt directly.
 fun main() {
@@ -139,6 +183,7 @@ fun main() {
     // 3. reconstruct + fallback checks
     val tempRoot = Files.createTempDirectory("bundle-diff-reconstruct").toFile()
     try {
+        checkSharedBsDiffVectors(tempRoot, ::expect)
         val staging = File(tempRoot, "staging").apply { mkdirs() }
         val activeOta = File(tempRoot, "activeOta").apply { mkdirs() }
         val olderOta = File(tempRoot, "olderOta").apply { mkdirs() }

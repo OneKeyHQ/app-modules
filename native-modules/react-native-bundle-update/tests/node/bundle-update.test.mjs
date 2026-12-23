@@ -264,7 +264,7 @@ async function fixture(
     progress,
     params,
     store: options.store,
-    makeClient: () => new BundleUpdateNode(options),
+    makeClient: (overrides = {}) => new BundleUpdateNode({ ...options, ...overrides }),
     getInstalled: () => installed,
     getRestarts: () => restarts,
   };
@@ -2055,36 +2055,168 @@ test('verifyBundleASC resumes persisted full fallback even if params.diffSha256 
   );
 });
 
-test('verifyExtractedBundle requires a trusted signature and accepts a caller-provided signature after restart', async (t) => {
+function fullAscPath(f) {
+  return join(
+    dirname(f.bundleDir),
+    '.asc',
+    basename(f.bundleDir),
+    hash('sha256', f.metadata) + '.asc'
+  );
+}
+
+async function verifyFull(f, client = f.makeClient()) {
+  const result = await client.downloadBundle({
+    ...f.params,
+    diffDownloadUrl: undefined,
+  });
+  await client.verifyBundleASC(result);
+  return result;
+}
+
+test('a full ASC survives a process restart before install and download cleanup', async (t) => {
   const f = await fixture(t);
   const client = f.makeClient();
-  const { diffDownloadUrl: _diffUrl, ...fullParams } = f.params;
-  const result = await client.downloadBundle(fullParams);
+  await verifyFull(f, client);
+  await client.clearDownload();
+  assert.equal(f.getInstalled(), undefined);
+  // The new process receives no release signature, store entries or network.
+  const { publicKey } = await keys;
+  execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+    import { BundleUpdateNode } from '@onekeyfe/react-native-bundle-update/node';
+    import { readFileSync } from 'node:fs';
+    const { root, publicKey, appVersion, bundleVersion } = JSON.parse(readFileSync(0, 'utf8'));
+    const client = new BundleUpdateNode({
+      userDataDir: () => root,
+      appVersion: () => appVersion,
+      publicKey,
+      store: { getUpdateBundleData: () => undefined, getFallbackUpdateBundleData: () => [] },
+    });
+    await client.verifyExtractedBundle(appVersion, bundleVersion);
+  `,
+    ],
+    {
+      input: JSON.stringify({
+        root: f.root,
+        publicKey,
+        appVersion,
+        bundleVersion,
+      }),
+      cwd: fileURLToPath(new URL('../..', import.meta.url)),
+      timeout: 10000,
+    }
+  );
+  const file = fullAscPath(f);
+  assert.equal(readFileSync(file, 'utf8'), f.params.signature);
+  if (process.platform !== 'win32')
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(await f.makeClient().listLocalBundles(), [
+    { appVersion, bundleVersion },
+  ]);
+  await client.clearBundleExtract();
+  assert.equal(existsSync(file), false);
+});
+
+test('a stored full ASC is a signature candidate, never a cached verification result', async (t) => {
+  const f = await fixture(t);
+  await verifyFull(f);
+  const verify = (signature) =>
+    f.makeClient().verifyExtractedBundle(appVersion, bundleVersion, signature);
+  const invalid = hasCode('INTEGRITY_FAILED', 'verifyPackage');
+  await assert.rejects(verify(f.params.diffSignature), invalid);
+  const file = fullAscPath(f);
+  for (const bad of [
+    'invalid',
+    f.params.diffSignature,
+    await signDigest('metadata.json', f.metadata, 'wrong-version'),
+  ]) {
+    writeFileSync(file, bad);
+    await assert.rejects(verify(), invalid);
+  }
+  writeFileSync(file, f.params.signature);
+  writeFileSync(join(f.bundleDir, 'build/index.html'), 'changed');
+  await assert.rejects(verify(), invalid);
+  await verifyFull(f);
+  writeFileSync(f.metadataPath, '{}');
+  await assert.rejects(verify(), invalid);
+  writeFileSync(f.metadataPath, f.metadata);
+  rmSync(file);
+  await assert.rejects(verify(), invalid);
+  await verify(f.params.signature);
+});
+
+test('full ASC publication rejects links and oversized records, and handles storage errors', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const result = await verifyFull(f, client);
+  const file = fullAscPath(f);
+  const verify = () =>
+    f.makeClient().verifyExtractedBundle(appVersion, bundleVersion);
+  truncateSync(file, 65537);
+  await assert.rejects(verify(), hasCode('SECURITY_REJECTED', 'verifyPackage'));
+  rmSync(file);
+  symlinkSync(f.metadataPath, file);
+  await assert.rejects(verify(), hasCode('SECURITY_REJECTED', 'verifyPackage'));
+  await assert.rejects(
+    client.verifyBundleASC(result),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+  assert.equal(readFileSync(f.metadataPath, 'utf8'), f.metadata);
+  rmSync(file);
+  await client.clearBundleExtract();
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (src, dst) => {
+    if (dst === file)
+      throw Object.assign(new Error('write failed'), { code: 'ENOSPC' });
+    return rename(src, dst);
+  });
+  await assert.rejects(
+    client.verifyBundleASC(result),
+    hasCode('STORAGE_ERROR', 'verifyASC')
+  );
+  assert.equal(existsSync(f.bundleDir), false);
+  assert.deepEqual(fs.readdirSync(dirname(file)), []);
+});
+
+test('only successful signed verification publishes a full ASC', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const result = await client.downloadBundle({
+    ...f.params,
+    diffDownloadUrl: undefined,
+  });
+  await client.downloadBundleASC(result);
+  assert.equal(existsSync(fullAscPath(f)), false);
+  await assert.rejects(
+    client.verifyBundleASC({ ...result, signature: f.params.diffSignature }),
+    hasCode('INTEGRITY_FAILED', 'verifyASC')
+  );
+  assert.equal(existsSync(fullAscPath(f)), false);
+  await f
+    .makeClient({ isDevelopmentVerificationOverrideEnabled: () => true })
+    .verifyBundleASC(result);
+  assert.equal(existsSync(fullAscPath(f)), false);
+  await assert.rejects(
+    f.makeClient().verifyExtractedBundle(appVersion, bundleVersion),
+    hasCode('INTEGRITY_FAILED', 'verifyPackage')
+  );
+});
+
+test('a diff fallback persists the verified full signature and stale pruning removes it', async (t) => {
+  const f = await fixture(t, { base: false });
+  const client = f.makeClient();
+  const result = await client.downloadBundle(f.params);
   await client.verifyBundleASC(result);
-
-  // Same instance has the verified signature cached from verifyBundleASC.
-  await client.verifyExtractedBundle(appVersion, bundleVersion);
-
-  // Fresh instance (simulating restart before install) has no cached/stored signature:
-  // fails closed without signature and succeeds when caller supplies the signature.
-  const restarted = f.makeClient();
-  await assert.rejects(
-    restarted.verifyExtractedBundle(appVersion, bundleVersion),
-    hasCode('INTEGRITY_FAILED', 'verifyPackage')
-  );
-  await restarted.verifyExtractedBundle(
-    appVersion,
-    bundleVersion,
-    f.params.signature
-  );
-  await assert.rejects(
-    restarted.verifyExtractedBundle(
-      appVersion,
-      bundleVersion,
-      f.params.diffSignature
-    ),
-    hasCode('INTEGRITY_FAILED', 'verifyPackage')
-  );
+  assert.ok(f.calls.includes(downloadUrl));
+  await client.clearDownload();
+  await f.makeClient().verifyExtractedBundle(appVersion, bundleVersion);
+  const newer = f.makeClient({ appVersion: () => '99.0.0' });
+  assert.equal(await newer.pruneStaleAppVersionBundles(), 1);
+  assert.equal(existsSync(fullAscPath(f)), false);
 });
 
 test('verifyExtractedBundle re-verifies a reconstructed diff bundle after restart using its persisted descriptor signature', async (t) => {
@@ -3146,4 +3278,415 @@ test('desktop diff rejects NFC vs NFD Unicode filename and directory collisions'
     () => client.verifyBundleASC(dl),
     hasCode('SECURITY_REJECTED', 'verifyASC')
   );
+});
+
+test('a persisted full release signature survives a fresh client and is rechecked on switch', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const { diffDownloadUrl: _diff, ...params } = f.params;
+  const result = await client.downloadBundle(params);
+  await client.verifyBundleASC(result);
+  const pending = join(f.root, 'pending.json');
+  writeFileSync(
+    pending,
+    JSON.stringify({ appVersion, bundleVersion, signature: result.signature })
+  );
+  const task = JSON.parse(readFileSync(pending, 'utf8'));
+  const restarted = f.makeClient();
+  await restarted.verifyExtractedBundle(
+    appVersion,
+    bundleVersion,
+    task.signature
+  );
+  await restarted.setCurrentUpdateBundleData(task);
+  await f.makeClient().verifyExtractedBundle(appVersion, bundleVersion);
+  writeFileSync(f.metadataPath, '{}');
+  await assert.rejects(
+    f.makeClient().setCurrentUpdateBundleData(task),
+    hasCode('INTEGRITY_FAILED', 'install')
+  );
+  assert.equal(f.getRestarts(), 1);
+});
+
+test('installed metadata is authenticated and parsed from one read per verification', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const { diffDownloadUrl: _diff, ...params } = f.params;
+  const result = await client.downloadBundle(params);
+  await client.verifyBundleASC(result);
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (file === f.metadataPath) reads += 1;
+    return open(file, ...args);
+  });
+  await client.verifyExtractedBundle(appVersion, bundleVersion);
+  assert.equal(reads, 1);
+  await client.installBundle(result);
+  assert.equal(reads, 2);
+});
+
+test(
+  'BSDIFFZ1 file reader finishes on aligned control stream boundaries',
+  { timeout: 10000 },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'ctrl-alignment-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const old = join(dir, 'old');
+    const patch = join(dir, 'patch');
+    const out = join(dir, 'out');
+    for (const count of [2047, 2048, 2049]) {
+      writeFileSync(old, Buffer.alloc(count, 1));
+      writeFileSync(
+        patch,
+        buildTestBsdiffZ1({
+          triples: Array.from({ length: count }, () => [1, 0, 0]),
+          diffBytes: Buffer.alloc(count, 2),
+          extraBytes: Buffer.alloc(0),
+          newSize: count,
+        })
+      );
+      await applyBsdiffZ1PatchToFile(old, patch, out);
+      assert.deepEqual(readFileSync(out), Buffer.alloc(count, 3));
+      rmSync(out);
+    }
+  }
+);
+
+test('diff ZIP length changes after hashing respect the archive budget', async (t) => {
+  for (const change of ['grow', 'shrink', 'over budget']) {
+    await t.test(change, async (subtest) => {
+      const f = await fixture(subtest);
+      const result = await f.makeClient().downloadBundle(f.params);
+      const archive = join(f.diffDir, `${outputName}.diff.zip`);
+      const overBudget = change === 'over budget';
+      const size = overBudget
+        ? 2 * 1024 * 1024 * 1024 + 1
+        : f.diff.length + (change === 'grow' ? 1 : -1);
+      let resized = false;
+      const client = f.makeClient({
+        logger: {
+          info(source, expected, actual) {
+            // The streaming digest is complete, but the ZIP has yet to be opened.
+            if (
+              source === 'bundle-download-verifySha256' &&
+              actual === f.params.diffSha256.toLowerCase() &&
+              expected === actual
+            ) {
+              truncateSync(archive, size);
+              resized = true;
+            }
+          },
+          warn() {},
+          error() {},
+        },
+      });
+      const verify = client.verifyBundleASC(result);
+      if (overBudget) {
+        await assert.rejects(verify, hasCode('SECURITY_REJECTED', 'verifyASC'));
+        assert.equal(f.calls.includes(downloadUrl), false);
+        assert.equal(existsSync(f.bundleDir), false);
+      } else {
+        await verify;
+        assert.equal(f.calls.includes(downloadUrl), true);
+        assert.equal(readFileSync(f.metadataPath, 'utf8'), f.metadata);
+        await f.makeClient().verifyExtractedBundle(appVersion, bundleVersion);
+      }
+      assert.equal(resized, true);
+    });
+  }
+});
+
+test('ZIP extraction rejects a different same-size snapshot after streaming verification', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const target = join(client.getDownloadDir(), `${outputName}.zip`);
+  writeFileSync(target, f.full);
+  // Simulate the streaming hash seeing an earlier revision of the archive.
+  const earlier = Buffer.from(f.full);
+  earlier[10] ^= 1; // Local header modification time.
+  const originalRead = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (file, options) =>
+    file === target ? Readable.from([earlier]) : originalRead(file, options)
+  );
+  await assert.rejects(
+    client.verifyBundleASC({ ...f.params, sha256: hash('sha256', earlier) }),
+    hasCode('INTEGRITY_FAILED', 'verifyASC')
+  );
+  assert.equal(existsSync(f.bundleDir), false);
+  assert.equal(existsSync(fullAscPath(f)), false);
+});
+
+test('ZIP preflight rejects conflicting entries and unsafe file types before promotion', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const target = join(client.getDownloadDir(), `${outputName}.zip`);
+  const release = { ...f.params, diffDownloadUrl: undefined };
+  const original = 'build/a.txt';
+  const payload = Buffer.from('content');
+  const metadata = JSON.stringify({
+    'a.txt': hash('sha512', payload),
+    'b.txt': hash('sha512', payload),
+  });
+  const signature = await signDigest('metadata.json', metadata);
+  // Use a normal archive and edit only the field under test. The writer
+  // otherwise normalizes names and recalculates the STORED lengths.
+  const cases = [
+    {
+      label: 'duplicate',
+      change: (a, b) => {
+        b.entryName = original;
+      },
+    },
+    {
+      label: 'normalized duplicate',
+      change: (a, b) => {
+        b.entryName = './build/a.txt';
+      },
+    },
+    { label: 'file as directory', name: 'build/a.txt/file' },
+    {
+      label: 'overlap',
+      edit: (bytes, first) => {
+        const second =
+          first +
+          46 +
+          bytes.readUInt16LE(first + 28) +
+          bytes.readUInt16LE(first + 30) +
+          bytes.readUInt16LE(first + 32);
+        bytes.writeUInt32LE(bytes.readUInt32LE(first + 42), second + 42);
+      },
+    },
+    {
+      label: 'symlink',
+      change: (a) => {
+        a.attr = (0o120777 << 16) >>> 0;
+      },
+    },
+    {
+      label: 'stored size mismatch',
+      change: (a) => {
+        a.header.method = 0;
+      },
+      edit: (bytes, first) => {
+        bytes.writeUInt32LE(1, first + 24);
+      },
+    },
+    {
+      label: 'bad CRC',
+      change: (a) => {
+        a.header.crc = 1;
+      },
+      code: 'INTEGRITY_FAILED',
+    },
+    {
+      label: 'short output',
+      edit: (bytes, first) => {
+        bytes.writeUInt32LE(payload.length + 1, first + 24);
+      },
+      code: 'INTEGRITY_FAILED',
+    },
+    {
+      label: 'empty declared output',
+      edit: (bytes, first) => {
+        bytes.writeUInt32LE(0, first + 24);
+      },
+    },
+    {
+      label: 'excess output',
+      edit: (bytes, first) => {
+        bytes.writeUInt32LE(payload.length - 1, first + 24);
+      },
+    },
+  ];
+  for (const {
+    label,
+    name = 'build/b.txt',
+    change,
+    code = 'SECURITY_REJECTED',
+    edit,
+  } of cases) {
+    const archive = new AdmZip();
+    archive.addFile('metadata.json', Buffer.from(metadata));
+    const a = archive.addFile(original, payload);
+    const b = archive.addFile(name, payload);
+    change?.(a, b);
+    const bytes = archive.toBuffer();
+    edit?.(bytes, bytes.readUInt32LE(bytes.length - 6));
+    writeFileSync(target, bytes);
+    await assert.rejects(
+      client.verifyBundleASC({
+        ...release,
+        signature,
+        sha256: hash('sha256', bytes),
+      }),
+      hasCode(code, 'verifyASC'),
+      label
+    );
+    assert.equal(existsSync(f.bundleDir), false);
+  }
+});
+
+test('full ZIP extraction creates private files and directories on POSIX', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  writeFileSync(join(client.getDownloadDir(), `${outputName}.zip`), f.full);
+  await client.verifyBundleASC(f.params);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(f.metadataPath).mode & 0o777, 0o600);
+    assert.equal(
+      fs.statSync(join(f.bundleDir, 'build/index.html')).mode & 0o777,
+      0o600
+    );
+    assert.equal(fs.statSync(join(f.bundleDir, 'build')).mode & 0o777, 0o700);
+  }
+});
+
+test('hasSymlinkOnPathWithinRoot fails closed on real filesystem errors (EACCES/ELOOP)', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const fullPath = join(client.getDownloadDir(), `${outputName}.zip`);
+  writeFileSync(fullPath, f.full);
+
+  const origLstat = fs.lstatSync;
+  let fullPathCalls = 0;
+  const lstatMock = t.mock.method(fs, 'lstatSync', (p, opts) => {
+    if (p === fullPath) {
+      fullPathCalls += 1;
+      // 1st call checks archive existence in runVerifyBundleASC; 2nd call is inside hasSymlinkOnPathWithinRoot
+      if (fullPathCalls === 2) {
+        throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+      }
+    }
+    return origLstat(p, opts);
+  });
+  await assert.rejects(
+    client.verifyBundleASC(f.params),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+  assert.ok(fullPathCalls >= 2);
+  lstatMock.mock.restore();
+
+  const origRealpath = fs.realpathSync;
+  const realpathMock = t.mock.method(fs, 'realpathSync', (p, opts) => {
+    if (p === fullPath) {
+      throw Object.assign(new Error('Too many symlinks'), { code: 'ELOOP' });
+    }
+    return origRealpath(p, opts);
+  });
+  await assert.rejects(
+    client.verifyBundleASC(f.params),
+    hasCode('SECURITY_REJECTED', 'verifyASC')
+  );
+  realpathMock.mock.restore();
+});
+
+test('ZIP entries and diff manifest paths reject ambiguous Windows and control names', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const fullPath = join(client.getDownloadDir(), `${outputName}.zip`);
+  const payload = Buffer.from('hello');
+
+  // Archive-root case-variant control files & unsafe Windows ZIP entry paths are rejected
+  const badArchiveEntries = [
+    { 'Metadata.json': f.metadata, 'build/index.html': 'hi' },
+    {
+      'metadata.json': f.metadata,
+      'Diff-Manifest.json': '{}',
+      'build/index.html': 'hi',
+    },
+    {
+      'metadata.json': f.metadata,
+      '.Patches/p0.bsdiff': 'x',
+      'build/index.html': 'hi',
+    },
+    { 'metadata.json': f.metadata, 'build/C:evil.js': 'hi' },
+    { 'metadata.json': f.metadata, 'build/index.html:ads': 'hi' },
+    { 'metadata.json': f.metadata, 'build/trailing.': 'hi' },
+    { 'metadata.json': f.metadata, 'build/trailing ': 'hi' },
+    { 'metadata.json': f.metadata, 'build/CON': 'hi' },
+    { 'metadata.json': f.metadata, 'build/assets/nul.txt': 'hi' },
+    { 'metadata.json': f.metadata, 'build/COM1.js': 'hi' },
+    { 'metadata.json': f.metadata, 'build/LPT9': 'hi' },
+  ];
+
+  for (const entries of badArchiveEntries) {
+    const badZip = zip(entries);
+    writeFileSync(fullPath, badZip);
+    await assert.rejects(
+      client.verifyBundleASC({
+        latestVersion: appVersion,
+        bundleVersion,
+        sha256: hash('sha256', badZip),
+        signature: f.params.signature,
+      }),
+      hasCode('SECURITY_REJECTED', 'verifyASC'),
+      `expected SECURITY_REJECTED for ${Object.keys(entries).join(', ')}`
+    );
+  }
+
+  // Diff manifest rejects Windows-unsafe & case-variant control paths in reusedFiles/changedFiles
+  const badManifestPaths = [
+    'C:foo.js',
+    'file.txt:stream',
+    'dir/name.',
+    'dir/name ',
+    'PRN',
+    'AUX.js',
+    'COM9.bin',
+    'LPT1.txt',
+    'Diff-Manifest.json',
+    '.Patches/p0.bsdiff',
+  ];
+  for (let i = 0; i < badManifestPaths.length; i += 1) {
+    const badPath = badManifestPaths[i];
+    const targetVer = `500${i}`;
+    const targetMeta = JSON.stringify({ [badPath]: hash('sha512', payload) });
+    const diffManifest = JSON.stringify({
+      schemaVersion: 1,
+      patchAlgorithm: PATCH_ALGORITHM_BSDIFF_ZLIB_1,
+      appType: 'electron',
+      appVersion,
+      targetBundleVersion: targetVer,
+      hashAlgorithm: 'sha512',
+      targetMetadataSha256: hash('sha256', targetMeta),
+      changedFiles: {},
+      reusedFiles: { [badPath]: hash('sha512', payload) },
+      patchedFiles: {},
+      deletedFiles: [],
+    });
+    const diffBuf = zip({
+      'metadata.json': targetMeta,
+      'diff-manifest.json': diffManifest,
+    });
+    const diffPath = join(f.diffDir, `${appVersion}-${targetVer}.diff.zip`);
+    mkdirSync(f.diffDir, { recursive: true });
+    writeFileSync(diffPath, diffBuf);
+    writeFileSync(
+      `${diffPath}.meta.json`,
+      JSON.stringify({
+        appVersion,
+        bundleVersion: targetVer,
+        downloadUrl,
+        sha256: f.params.sha256,
+        diffSha256: hash('sha256', diffBuf),
+      })
+    );
+    await assert.rejects(
+      client.verifyBundleASC({
+        latestVersion: appVersion,
+        bundleVersion: targetVer,
+        sha256: f.params.sha256,
+        signature: await signDigest('metadata.json', targetMeta, targetVer),
+        diffSha256: hash('sha256', diffBuf),
+        diffSignature: await signDigest(
+          'diff-manifest.json',
+          diffManifest,
+          targetVer
+        ),
+      }),
+      hasCode('SECURITY_REJECTED', 'verifyASC'),
+      `expected SECURITY_REJECTED for manifest path ${badPath}`
+    );
+  }
 });
