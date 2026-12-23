@@ -51,6 +51,7 @@ export const DIFF_DOWNLOAD_DIR_NAME = '.diff';
 export const DIFF_STAGING_DIR_NAME = '.diff-staging';
 export const PATCHES_DIR_NAME = '.patches';
 const MAX_SOURCE_PATH_HINTS = 16;
+const MAX_ASC_BYTES = 64 * 1024;
 
 // Keep the download boundary limited to the shared updater payload.
 function wrapDownloadError(error: unknown) {
@@ -804,9 +805,74 @@ export class BundleUpdateNode {
     );
   }
 
+  // Keep host-owned signatures outside the signed tree. The digest separates
+  // replacement releases until the new staging directory has been promoted.
+  private fullAscPath(
+    extractDir: string,
+    metadata: Buffer,
+    step: TUpdateErrorStep
+  ) {
+    const root = path.dirname(extractDir);
+    const file = path.join(
+      root,
+      '.asc',
+      path.basename(extractDir),
+      calculateBufferSHA256(metadata) + '.asc'
+    );
+    if (hasSymlinkOnPathWithinRoot(root, file)) rejectArchive(step);
+    return file;
+  }
+
+  private persistFullAsc(
+    extractDir: string,
+    metadata: Buffer,
+    signature: string
+  ) {
+    const step = 'verifyASC';
+    if (Buffer.byteLength(signature) > MAX_ASC_BYTES) rejectArchive(step);
+    const file = this.fullAscPath(extractDir, metadata, step);
+    const dir = path.dirname(file);
+    const temp = path.join(dir, crypto.randomUUID() + '.tmp');
+    let created = false;
+    try {
+      mkdirNoFollowSync(path.dirname(extractDir), dir, step);
+      const fd = fs.openSync(temp, 'wx', 0o600);
+      created = true;
+      try {
+        fs.writeFileSync(fd, signature, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(temp, file);
+    } catch (error) {
+      if (created) {
+        try {
+          fs.rmSync(temp, { force: true });
+        } catch {
+          // Preserve the publication failure.
+        }
+      }
+      if (
+        getUpdateError(error, step).code === EUpdateErrorCode.securityRejected
+      )
+        throw error;
+      throw createUpdateError({ code: EUpdateErrorCode.storageError, step });
+    }
+  }
+
+  private removeFullAsc(extractDir: string) {
+    const root = path.dirname(extractDir);
+    const dir = path.join(root, '.asc', path.basename(extractDir));
+    if (!hasSymlinkOnPathWithinRoot(root, dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   private async verifySignedMetadata(
     { appVersion, bundleVersion, signature }: IInstalledBundle,
-    step: TUpdateErrorStep
+    step: TUpdateErrorStep,
+    metadata?: Buffer
   ) {
     try {
       const metadataFilePath = this.getMetadataFilePath({
@@ -817,7 +883,7 @@ export class BundleUpdateNode {
         appVersion,
         bundleVersion,
       });
-      const bytes = this.readControlFile(metadataFilePath, step);
+      const bytes = metadata ?? this.readControlFile(metadataFilePath, step);
       if (!verifyBufferSha256(bytes, hash)) {
         throw new SignedMetadataError('Invalid metadata hash');
       }
@@ -1627,16 +1693,23 @@ export class BundleUpdateNode {
   private validateAndGetZipEntries(
     filePath: string,
     verifiedSize: number,
+    expectedSha256: string,
     stagingDir: string,
     step: TUpdateErrorStep
   ) {
     this.assertManagedArchive(filePath, step);
-    if (fs.lstatSync(filePath).size !== verifiedSize) {
+    // AdmZip consumes the entire archive. Bind this exact snapshot to the
+    // release digest, including when the download path changed after hashing.
+    const bytes = this.readBoundedFile(filePath, step, verifiedSize);
+    if (
+      bytes.length !== verifiedSize ||
+      !verifyBufferSha256(bytes, expectedSha256)
+    ) {
       throw createUpdateError({ code: EUpdateErrorCode.integrityFailed, step });
     }
     let raw: AdmZip.IZipEntry[];
     try {
-      const zip = new AdmZip(filePath);
+      const zip = new AdmZip(bytes);
       if (zip.getEntryCount() > MAX_BUNDLE_ENTRY_COUNT) rejectArchive(step);
       raw = zip.getEntries();
     } catch (error) {
@@ -2133,6 +2206,7 @@ export class BundleUpdateNode {
       entries = this.validateAndGetZipEntries(
         diffZipPath,
         size,
+        diffSha256,
         stagingDir,
         'verifyASC'
       );
@@ -3126,6 +3200,10 @@ export class BundleUpdateNode {
       const bytes = this.readControlFile(path.join(dir, 'metadata.json'), step);
       verifyMetadata(bytes);
       this.verifyExtractedFiles(dir, step, bytes);
+      throwIfCancelled(signal, step);
+      if (!allowSkipGPG && signature) {
+        this.persistFullAsc(extractDir, bytes, signature);
+      }
     };
     if (isInstalled && exists) {
       verifyTree(extractDir);
@@ -3146,6 +3224,7 @@ export class BundleUpdateNode {
       const entries = this.validateAndGetZipEntries(
         downloadedFile,
         size,
+        sha256,
         stagingDir,
         step
       );
@@ -3203,7 +3282,11 @@ export class BundleUpdateNode {
     }
   }
 
-  private assertControlFilePath(metadataPath: string, step: TUpdateErrorStep) {
+  private assertControlFilePath(
+    metadataPath: string,
+    step: TUpdateErrorStep,
+    limit = MAX_CONTROL_JSON_BYTES
+  ) {
     const extractDir = path.dirname(metadataPath);
     const stat = fs.lstatSync(metadataPath, { throwIfNoEntry: false });
     if (!stat) {
@@ -3212,7 +3295,7 @@ export class BundleUpdateNode {
     if (
       fs.lstatSync(extractDir).isSymbolicLink() ||
       !stat.isFile() ||
-      stat.size > MAX_CONTROL_JSON_BYTES
+      stat.size > limit
     ) {
       throw createUpdateError({
         code: EUpdateErrorCode.securityRejected,
@@ -3224,15 +3307,27 @@ export class BundleUpdateNode {
     }
   }
 
-  private readControlFile(file: string, step: TUpdateErrorStep): Buffer {
-    this.assertControlFilePath(file, step);
+  private readControlFile(
+    file: string,
+    step: TUpdateErrorStep,
+    limit = MAX_CONTROL_JSON_BYTES
+  ): Buffer {
+    this.assertControlFilePath(file, step, limit);
+    return this.readBoundedFile(file, step, limit);
+  }
+
+  private readBoundedFile(
+    file: string,
+    step: TUpdateErrorStep,
+    limit: number
+  ): Buffer {
     const fd = fs.openSync(
       file,
       fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)
     );
     try {
       const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.size > MAX_CONTROL_JSON_BYTES) {
+      if (!stat.isFile() || stat.size > limit) {
         rejectArchive(step);
       }
       const bytes = Buffer.alloc(stat.size);
@@ -3544,6 +3639,7 @@ export class BundleUpdateNode {
             try {
               fs.rmSync(dirPath, { recursive: true, force: true });
               deletedDirCount += 1;
+              this.removeFullAsc(dirPath);
               this.options.logger?.info(
                 'bundle-prune',
                 `Deleted stale extract dir: ${entry.name}`
@@ -3720,6 +3816,18 @@ export class BundleUpdateNode {
         )?.signature;
       }
     }
+    let metadata: Buffer | undefined;
+    if (!effectiveSignature && !this.isSkipGPGAllowed()) {
+      metadata = this.readControlFile(metadataFilePath, 'verifyPackage');
+      const file = this.fullAscPath(extractDir, metadata, 'verifyPackage');
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+        effectiveSignature = this.readControlFile(
+          file,
+          'verifyPackage',
+          MAX_ASC_BYTES
+        ).toString('utf8');
+      }
+    }
     if (!effectiveSignature) {
       const diffZipPath = resolveBundlePath(
         path.join(this.getDownloadDirPath(), DIFF_DOWNLOAD_DIR_NAME),
@@ -3748,7 +3856,8 @@ export class BundleUpdateNode {
       }
       verifiedBytes = await this.verifySignedMetadata(
         { appVersion, bundleVersion, signature: effectiveSignature },
-        'verifyPackage'
+        'verifyPackage',
+        metadata
       );
     }
     this.verifyExtractedFiles(extractDir, 'verifyPackage', verifiedBytes);
@@ -3900,6 +4009,7 @@ export class BundleUpdateNode {
           recursive: true,
           force: true,
         });
+        this.removeFullAsc(evictedDir);
       } catch (error) {
         this.options.logger?.warn('Failed to remove evicted bundle:', error);
       }

@@ -61,10 +61,26 @@ Real filesystem errors cannot be treated as missing symlinks.
 
 Each verification reads bounded control JSON and parses the same bytes it
 authenticates. Installation and switching still recheck disk contents.
-Before installation, a fresh Desktop instance requires the caller to supply
-the full bundle's metadata signature if no matching persisted record exists.
-A verified diff can recover it from its descriptor. Recheck signatures on
-use, including those from active or fallback records.
+The bytes parsed as a full or diff ZIP must match the checked archive
+length and SHA-256. Changing the file between reads cannot substitute a
+different payload of equal size.
+
+After full verification (including full fallback), Desktop saves the original
+signed metadata message under
+`onekey-bundle/.asc/<appVersion>-<bundleVersion>/<metadataSha256>.asc`.
+This managed cache sits outside the extracted tree. Write at most 64 KiB
+through a private temporary file and rename before publishing the tree.
+A failed write rejects publication with `STORAGE_ERROR`. Unsafe paths and
+oversize records are rejected with `SECURITY_REJECTED`. Development verification
+overrides never populate the cache. Download cleanup retains the signature.
+Extract cleanup, stale pruning and fallback eviction remove it with the tree.
+
+After restart, `verifyExtractedBundle` can recover a matching full signature
+without the caller, active or fallback state. An explicit signature takes
+precedence. Verified diffs keep their descriptor recovery path. Every recovered
+signature must verify against the configured key, signed identity and exact
+metadata bytes, followed by the usual file checks. Missing or invalid trust
+fails closed. Install and switch still require explicit signatures.
 
 Same-destination downloads join for the same checksum, including full
 downloads initiated by verification fallback. If a managed full ZIP already
@@ -168,7 +184,7 @@ listing behavior and require an explicit record before stale pruning can delete
 them. Full downloads strip the `.zip` extension and diff downloads strip the
 `.diff.zip` extension within their respective directories.
 `downloadBundleASC` validates the signature and its managed destination; the
-installed signature sidecar (`asc/<latestVersion>-<bundleVersion>-signature.asc`)
+mobile installed signature sidecar (`asc/<latestVersion>-<bundleVersion>-signature.asc`)
 is committed only when installation succeeds.
 
 ## Incremental diff update contract
