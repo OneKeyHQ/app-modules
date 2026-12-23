@@ -2044,16 +2044,14 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 expectedAppVersion: appVersion,
                 expectedBundleVersion: bundleVersion
             )
-            let isFallbackMarked = self.isDiffFallbackMarked(bundleKey, sha256: sha256) ||
-                (existingDesc?.fallbackRequired == true &&
-                 BundleDiffReconstruction.constantTimeEqualHex(existingDesc?.sha256 ?? "", sha256))
-
             // Priority 1: Incremental diff download if usable diff params are provided
             let usableDiff = BundleDiffReconstruction.isUsableDiffParams(
                 diffDownloadUrl: params.diffDownloadUrl,
                 diffSha256: params.diffSha256,
                 diffSignature: params.diffSignature,
-                isFallbackMarked: isFallbackMarked
+                isFallbackMarked: self.isDiffFallbackMarked(bundleKey, sha256: sha256),
+                persistedFallback: existingDesc?.fallbackRequired == true &&
+                    BundleDiffReconstruction.constantTimeEqualHex(existingDesc?.sha256 ?? "", sha256)
             )
             if usableDiff,
                let diffUrl = params.diffDownloadUrl,
@@ -2127,17 +2125,17 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                     let updateError = intentionallyCancelled
                         ? BundleUpdateError(.cancelled, .download)
                         : bundleUpdateError(error, step: .download)
-                    if updateError.code == .cancelled || updateError.code == .storage {
-                        throw updateError
-                    }
-                    if BundleDiffReconstruction.isRetryableDiffDownloadError(
-                        code: updateError.code.rawValue, httpStatus: updateError.httpStatus
-                    ) {
+                    let recovery = OtaPolicy.downloadRecovery(
+                        code: updateError.code.rawValue, status: updateError.httpStatus ?? 0,
+                        cancelled: intentionallyCancelled
+                    )
+                    if recovery == .resume {
                         OneKeyLog.warn("BundleUpdate", "downloadBundle: transient diff download interruption for \(bundleKey), preserving resume progress: \(updateError)")
                         BundleDiffReconstruction.writeDescriptor(diffDescriptor, toPath: diffMetaPath)
                         self.sendEvent(type: "update/error", message: updateError.description)
                         throw updateError
                     }
+                    guard recovery == .full else { throw updateError }
                     OneKeyLog.warn("BundleUpdate", "downloadBundle: diff download failed for \(bundleKey), falling back to full bundle: \(error)")
                     self.markDiffFallback(bundleKey, sha256: sha256)
                     let persistedFallback = BundleDiffReconstruction.writeDescriptor(
@@ -3046,7 +3044,10 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 self.sendEvent(type: "update/complete")
             }
 
-            if persistedDesc?.fallbackRequired == true || self.isDiffFallbackMarked(folderName, sha256: sha256) {
+            if OtaPolicy.requiresFull(
+                session: self.isDiffFallbackMarked(folderName, sha256: sha256),
+                persisted: persistedDesc?.fallbackRequired == true
+            ) {
                 if let persistedDesc {
                     guard persistedDesc.sha256 == sha256 else {
                         throw BundleUpdateError(.integrity, .verifyASC)
@@ -3088,40 +3089,39 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 } catch let error as BundleUpdateError {
                     throw error
                 } catch let error as BundleDiffReconstructionError {
+                    let rejection: BundleUpdateCode?
                     switch error {
-                    case .integrityFailed(let reason):
-                        OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff integrity failed (\(reason))")
-                        let currentDesc = BundleDiffReconstruction.readDescriptor(
-                            fromPath: diffMetaPath,
-                            expectedAppVersion: appVersion,
-                            expectedBundleVersion: bundleVersion
-                        )
-                        if currentDesc == nil || (currentDesc?.sha256 == persistedDesc.sha256 && currentDesc?.diffSha256 == persistedDesc.diffSha256) {
-                            try? fm.removeItem(atPath: diffFilePath)
-                            try? fm.removeItem(atPath: "\(diffFilePath).resume")
-                            try? fm.removeItem(atPath: diffMetaPath)
-                            RangeDownloader.shared.discardArtifacts(filePath: diffFilePath)
-                        }
-                        throw BundleUpdateError(.integrity, .verifyASC)
-                    case .securityRejected(let reason):
-                        OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff security rejected (\(reason))")
-                        let currentDesc = BundleDiffReconstruction.readDescriptor(
-                            fromPath: diffMetaPath,
-                            expectedAppVersion: appVersion,
-                            expectedBundleVersion: bundleVersion
-                        )
-                        if currentDesc == nil || (currentDesc?.sha256 == persistedDesc.sha256 && currentDesc?.diffSha256 == persistedDesc.diffSha256) {
-                            try? fm.removeItem(atPath: diffFilePath)
-                            try? fm.removeItem(atPath: "\(diffFilePath).resume")
-                            try? fm.removeItem(atPath: diffMetaPath)
-                            RangeDownloader.shared.discardArtifacts(filePath: diffFilePath)
-                        }
-                        throw BundleUpdateError(.security, .verifyASC)
-                    case .fallbackRequired(let reason):
-                        OneKeyLog.warn("BundleUpdate", "verifyBundleASC: diff reconstruction failed (\(reason)), falling back to full bundle")
+                    case .securityRejected: rejection = .security
+                    case .integrityFailed: rejection = .integrity
+                    case .fallbackRequired: rejection = nil
+                    }
+                    let recovery = OtaPolicy.reconstructionRecovery(
+                        code: rejection?.rawValue ?? "FALLBACK_REQUIRED",
+                        integrityRejected: rejection == .integrity,
+                        cancelled: verificationContext.wasCancelledByClear
+                    )
+                    if recovery == .full {
+                        OneKeyLog.warn("BundleUpdate", "verifyBundleASC: diff reconstruction failed, falling back to full bundle")
                         try await downloadAndVerifyFullFallback(expectedDiffSha: diffSha256)
                         return
                     }
+                    if verificationContext.wasCancelledByClear {
+                        throw BundleUpdateError(.cancelled, .verifyASC)
+                    }
+                    if recovery == .discard {
+                        let currentDesc = BundleDiffReconstruction.readDescriptor(
+                            fromPath: diffMetaPath,
+                            expectedAppVersion: appVersion,
+                            expectedBundleVersion: bundleVersion
+                        )
+                        if currentDesc == nil || (currentDesc?.sha256 == persistedDesc.sha256 && currentDesc?.diffSha256 == persistedDesc.diffSha256) {
+                            try? fm.removeItem(atPath: diffFilePath)
+                            try? fm.removeItem(atPath: "\(diffFilePath).resume")
+                            try? fm.removeItem(atPath: diffMetaPath)
+                            RangeDownloader.shared.discardArtifacts(filePath: diffFilePath)
+                        }
+                    }
+                    throw BundleUpdateError(rejection ?? .unknown, .verifyASC)
                 }
             }
 

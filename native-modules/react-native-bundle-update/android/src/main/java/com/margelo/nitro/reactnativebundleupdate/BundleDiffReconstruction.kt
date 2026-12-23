@@ -473,10 +473,6 @@ internal object BundleDiffReconstruction {
         val fallbackRequired: Boolean = false,
     )
 
-    fun isRetryableDiffDownloadError(code: String): Boolean {
-        return code == "NETWORK_ERROR" || code == "TIMEOUT"
-    }
-
     fun isRetryableNetworkIOException(error: Throwable): Boolean {
         return error is java.net.SocketTimeoutException ||
             error is java.net.UnknownHostException ||
@@ -755,15 +751,17 @@ internal object BundleDiffReconstruction {
         diffSha256: String?,
         diffSignature: String?,
         isFallbackMarked: Boolean,
+        persistedFallback: Boolean = false,
     ): Boolean {
-        if (isFallbackMarked) return false
         if (diffDownloadUrl.isNullOrEmpty() || !diffDownloadUrl.startsWith("https://")) return false
         val afterScheme = diffDownloadUrl.removePrefix("https://")
         val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
         if (authority.isEmpty()) return false
-        if (!isHex64(diffSha256)) return false
-        if (diffSignature.isNullOrEmpty()) return false
-        return true
+        return OtaPolicy.shouldUseDiff(
+            eligible = isHex64(diffSha256) && !diffSignature.isNullOrEmpty(),
+            fullPresent = false, forced = false,
+            session = isFallbackMarked, persisted = persistedFallback,
+        )
     }
 
     fun isSafeRelativeBundlePath(relPath: String): Boolean {

@@ -198,6 +198,13 @@ final class BundleDiffReconstructionTests: XCTestCase {
             isFallbackMarked: true
         ))
         XCTAssertFalse(BundleDiffReconstruction.isUsableDiffParams(
+            diffDownloadUrl: "https://cdn.example.com/diff.zip",
+            diffSha256: validHash,
+            diffSignature: "sig",
+            isFallbackMarked: false,
+            persistedFallback: true
+        ))
+        XCTAssertFalse(BundleDiffReconstruction.isUsableDiffParams(
             diffDownloadUrl: "http://cdn.example.com/diff.zip",
             diffSha256: validHash,
             diffSignature: "sig",
@@ -993,6 +1000,37 @@ final class BundleDiffReconstructionTests: XCTestCase {
         patch.append(contentsOf: diffComp)
         patch.append(contentsOf: extraComp)
         return Data(patch)
+    }
+
+    func testGeneratedRecoveryPolicy() throws {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("fixtures/ota-policy.tsv")
+        let rows = try String(contentsOf: fixture, encoding: .utf8).split(whereSeparator: \.isNewline).dropFirst()
+        XCTAssertEqual(rows.count, 88)
+        for row in rows {
+            let fields = row.split(separator: "\t").map(String.init)
+            let cancelled = try XCTUnwrap(Bool(fields[2]))
+            let rejected = try XCTUnwrap(Bool(fields[3]))
+            let transfer = OtaPolicy.downloadRecovery(
+                code: fields[0], status: try XCTUnwrap(Int(fields[1])), cancelled: cancelled
+            )
+            let reconstruction = OtaPolicy.reconstructionRecovery(
+                code: fields[0], integrityRejected: rejected, cancelled: cancelled
+            )
+            XCTAssertEqual(String(describing: transfer), fields[4], String(row))
+            XCTAssertEqual(String(describing: reconstruction), fields[6], String(row))
+        }
+        let selection = fixture.deletingLastPathComponent().appendingPathComponent("ota-selection.tsv")
+        let selections = try String(contentsOf: selection, encoding: .utf8).split(whereSeparator: \.isNewline).dropFirst()
+        XCTAssertEqual(selections.count, 32)
+        for row in selections {
+            let f = try row.split(separator: "\t").map { try XCTUnwrap(Bool(String($0))) }
+            XCTAssertEqual(OtaPolicy.shouldUseDiff(
+                eligible: f[0], fullPresent: f[1], forced: f[2], session: f[3], persisted: f[4]
+            ), f[5], String(row))
+            XCTAssertEqual(OtaPolicy.requiresFull(session: f[3], persisted: f[4]), f[6], String(row))
+        }
     }
 
     func testSharedBsDiffVectors() throws {

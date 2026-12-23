@@ -61,6 +61,26 @@ jobs:
           path: ${{ runner.temp }}/native-ci-plan.json
           if-no-files-found: error
 
+  ota-policy:
+    needs: plan
+    if: ${{ contains(fromJSON(needs.plan.outputs.native).affectedModules, 'react-native-bundle-update') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prove OTA rules and compare generated sources
+        working-directory: native-modules/react-native-bundle-update/formal
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/lean.tar.zst"
+          curl -fsSL --retry 3 https://github.com/leanprover/lean4/releases/download/v4.24.0/lean-4.24.0-linux.tar.zst -o "$archive"
+          echo "b14f5e5159219dd1a1956c3b806813319f5e94ccd5bdfd56f54520609a5bb5ec  $archive" | sha256sum --check
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/lean-4.24.0-linux/bin:$PATH" bash generate.sh --check
+
   native-linux:
     needs: plan
     if: ${{ fromJSON(needs.plan.outputs.native).jobs['native-linux'] }}
@@ -569,6 +589,7 @@ jobs:
           "$RUNNER_TEMP/kotlin-compiler/kotlinc/bin/kotlinc" \
             android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleBsPatch.kt \
             android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleDiffReconstruction.kt \
+            android/src/main/java/com/margelo/nitro/reactnativebundleupdate/OtaPolicy.generated.kt \
             ../react-native-bundle-crypto/android/src/main/java/com/margelo/nitro/reactnativebundlecrypto/BundleFileSystem.kt \
             ../react-native-bundle-crypto/android/src/test/java/com/margelo/nitro/reactnativebundlecrypto/JvmBundleFileSystem.kt \
             tests/kotlin/BundleDiffReconstructionTest.kt \
@@ -983,7 +1004,7 @@ jobs:
 
   ios-xctest:
     if: ${{ always() }}
-    needs: [plan, native-linux, ios-native, device-utils-store]
+    needs: [plan, native-linux, ios-native, device-utils-store, ota-policy]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -991,6 +1012,9 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24.x'
+      - name: Require OTA proofs and generated source parity
+        if: ${{ contains(fromJSON(needs.plan.outputs.native).affectedModules, 'react-native-bundle-update') }}
+        run: test "${{ needs.ota-policy.result }}" = success
       - name: Require iOS native tests to succeed
         id: gate
         env:

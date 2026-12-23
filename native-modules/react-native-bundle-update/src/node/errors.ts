@@ -135,27 +135,6 @@ export function getUpdateError(
   }
 }
 
-export function isRetryableUpdateError(dto: IUpdateErrorDTO): boolean {
-  if (
-    dto.code === EUpdateErrorCode.networkError ||
-    dto.code === EUpdateErrorCode.timeout
-  ) {
-    return true;
-  }
-  if (dto.code !== EUpdateErrorCode.httpError) return false;
-  const status = dto.httpStatus;
-  return (
-    status === 408 ||
-    status === 416 ||
-    status === 429 ||
-    (status !== undefined &&
-      status >= 500 &&
-      status <= 599 &&
-      status !== 501 &&
-      status !== 505)
-  );
-}
-
 export class BundleUpdateNodeError extends Error {
   readonly data: { updateError: IUpdateErrorDTO };
 

@@ -1675,16 +1675,14 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 resolveManagedFile(downloadDir, File(diffFilePath), "download")
                 resolveManagedFile(downloadDir, diffMetaFile, "download")
                 val existingDesc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
-                val isFallbackMarked = diffFallbackDigests[release] == sha256 ||
-                    (existingDesc?.fallbackRequired == true &&
-                        BundleDiffReconstruction.constantTimeEqualHex(existingDesc.sha256, sha256))
-
                 // Priority 1: Incremental diff download if usable diff params are provided
                 val usableDiff = BundleDiffReconstruction.isUsableDiffParams(
                     diffDownloadUrl = params.diffDownloadUrl,
                     diffSha256 = params.diffSha256,
                     diffSignature = params.diffSignature,
-                    isFallbackMarked = isFallbackMarked,
+                    isFallbackMarked = diffFallbackDigests[release] == sha256,
+                    persistedFallback = existingDesc?.fallbackRequired == true &&
+                        BundleDiffReconstruction.constantTimeEqualHex(existingDesc.sha256, sha256),
                 )
                 if (usableDiff) {
                     if (!diffDir.exists()) diffDir.mkdirs()
@@ -1753,12 +1751,13 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                     } catch (e: Exception) {
                         run.ensureActive()
                         val updateError = bundleUpdateError(e, "download")
-                        if (updateError.code == "CANCELLED" || updateError.code == "STORAGE_ERROR") throw updateError
-                        if (BundleDiffReconstruction.isRetryableDiffDownloadError(updateError.code)) {
+                        val recovery = OtaPolicy.downloadRecovery(updateError.code, run.cancelled)
+                        if (recovery == OtaRecovery.RESUME) {
                             OneKeyLog.warn("BundleUpdate", "downloadBundle: transient diff download interruption for $bundleKey, preserving resume progress: ${updateError.code}")
                             BundleDiffReconstruction.writeDescriptor(diffDescriptor, diffMetaFile, AndroidBundleFileSystem)
                             throw updateError
                         }
+                        if (recovery != OtaRecovery.FULL) throw updateError
                         OneKeyLog.warn("BundleUpdate", "downloadBundle: diff download failed for $bundleKey, falling back to full bundle: ${e.message}")
                         diffFallbackDigests[release] = sha256
                         val persistedFallback = BundleDiffReconstruction.writeDescriptor(
@@ -2547,9 +2546,11 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                     verifyFullZip(downloadedFallback = true)
                 }
 
-                if (diffFallbackDigests[release] == sha256 ||
-                    (descriptor?.fallbackRequired == true && descriptor.sha256 == sha256)
-                ) {
+                val resumeFull = OtaPolicy.requiresFull(
+                    session = diffFallbackDigests[release] == sha256,
+                    persisted = descriptor?.fallbackRequired == true && descriptor.sha256 == sha256,
+                )
+                if (resumeFull) {
                     downloadAndVerifyFullFallback()
                     return@updatePromise
                 }
@@ -2629,44 +2630,33 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                         perfErrorCode = "none"
                         emitPerfLog()
                         return@updatePromise
-                    } catch (e: BundleDiffReconstructionException.IntegrityFailed) {
-                        perfOutcome = "integrity_failed"
-                        perfFallback = false
-                        perfErrorCode = "integrity_failed"
-                        emitPerfLog()
-                        OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff integrity failed: ${e.message}")
-                        val currentDesc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
-                        if (currentDesc == null || (currentDesc.sha256 == matchingDescriptor.sha256 && currentDesc.diffSha256 == matchingDescriptor.diffSha256)) {
-                            cleanupDownloadArtifacts(diffFile.absolutePath)
-                            diffMetaFile.delete()
+                    } catch (e: BundleDiffReconstructionException) {
+                        val rejection = when (e) {
+                            is BundleDiffReconstructionException.SecurityRejected -> "SECURITY_REJECTED"
+                            is BundleDiffReconstructionException.IntegrityFailed -> "INTEGRITY_FAILED"
+                            is BundleDiffReconstructionException.FallbackRequired -> null
                         }
-                        throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
-                    } catch (e: BundleDiffReconstructionException.SecurityRejected) {
-                        perfOutcome = "security_rejected"
-                        perfFallback = false
-                        perfErrorCode = "security_rejected"
-                        emitPerfLog()
-                        OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff security rejected: ${e.message}")
-                        val currentDesc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
-                        if (currentDesc == null || (currentDesc.sha256 == matchingDescriptor.sha256 && currentDesc.diffSha256 == matchingDescriptor.diffSha256)) {
-                            cleanupDownloadArtifacts(diffFile.absolutePath)
-                            diffMetaFile.delete()
-                        }
-                        throw BundleUpdateError("SECURITY_REJECTED", "verifyASC")
-                    } catch (e: BundleDiffReconstructionException.FallbackRequired) {
-                        // Distinguish clear/cancellation from real diff fallback.
-                        val cancelled = try {
-                            operation.ensureActive()
-                            false
-                        } catch (_: Exception) {
-                            true
-                        }
-                        if (cancelled) {
-                            perfOutcome = "cancelled"
+                        val recovery = OtaPolicy.reconstructionRecovery(
+                            code = rejection ?: "FALLBACK_REQUIRED",
+                            integrityRejected = rejection == "INTEGRITY_FAILED",
+                            cancelled = operation.cancelled,
+                        )
+                        if (recovery != OtaRecovery.FULL) {
+                            val code = rejection ?: "UNKNOWN"
+                            perfOutcome = if (operation.cancelled) "cancelled" else code.lowercase()
                             perfFallback = false
-                            perfErrorCode = "cancelled"
+                            perfErrorCode = perfOutcome
                             emitPerfLog()
                             operation.ensureActive()
+                            OneKeyLog.error("BundleUpdate", "verifyBundleASC: diff rejected: $code")
+                            if (recovery == OtaRecovery.DISCARD) {
+                                val currentDesc = BundleDiffReconstruction.readDescriptor(diffMetaFile, appVersion, bundleVersion)
+                                if (currentDesc == null || (currentDesc.sha256 == matchingDescriptor.sha256 && currentDesc.diffSha256 == matchingDescriptor.diffSha256)) {
+                                    cleanupDownloadArtifacts(diffFile.absolutePath)
+                                    diffMetaFile.delete()
+                                }
+                            }
+                            throw BundleUpdateError(code, "verifyASC")
                         }
                         perfOutcome = "fallback"
                         perfFallback = true

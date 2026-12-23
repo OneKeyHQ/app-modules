@@ -22,8 +22,13 @@ import {
   EUpdateErrorCode,
   createUpdateError,
   getUpdateError,
-  isRetryableUpdateError,
 } from './errors.js';
+import {
+  downloadRecovery,
+  reconstructionRecovery,
+  requiresFull,
+  shouldUseDiff,
+} from './otaPolicy.generated.js';
 import { assertSafeBundleVersion, resolveBundlePath } from './paths.js';
 import {
   calculateBufferSHA256,
@@ -1330,16 +1335,16 @@ export class BundleUpdateNode {
       bundleVersion,
       normalizedSha256
     );
-    const isDiffEligible =
-      !forceFull &&
-      !hasFullArchive &&
-      isValidHttpsUrl(diffDownloadUrl) &&
-      Boolean(normalizedDiffSha256) &&
-      hasValidDiffSignature &&
-      !this.diffFallbackTargets.has(releaseKey) &&
-      !existingDescriptor?.fallbackRequired;
+    const validDiffUrl = isValidHttpsUrl(diffDownloadUrl);
+    const isDiffEligible = shouldUseDiff(
+      validDiffUrl && Boolean(normalizedDiffSha256) && hasValidDiffSignature,
+      Boolean(hasFullArchive),
+      forceFull,
+      this.diffFallbackTargets.has(releaseKey),
+      existingDescriptor?.fallbackRequired === true
+    );
 
-    if (isDiffEligible) {
+    if (isDiffEligible && validDiffUrl) {
       try {
         await this.downloadArchiveFile({
           url: diffDownloadUrl,
@@ -1380,14 +1385,12 @@ export class BundleUpdateNode {
       } catch (diffError) {
         const wrappedDiffError = wrapDownloadError(diffError);
         const updateError = getUpdateError(wrappedDiffError, 'download');
-        if (
-          signal.aborted ||
-          updateError.code === EUpdateErrorCode.cancelled ||
-          updateError.code === EUpdateErrorCode.storageError ||
-          isRetryableUpdateError(updateError)
-        ) {
-          throw wrappedDiffError;
-        }
+        const recovery = downloadRecovery(
+          updateError.code,
+          updateError.httpStatus ?? 0,
+          signal.aborted
+        );
+        if (recovery !== 'full') throw wrappedDiffError;
         this.options.logger?.warn(
           'bundle-download',
           'Diff bundle download failed, falling back to full bundle',
@@ -2977,9 +2980,10 @@ export class BundleUpdateNode {
       );
       const hasDiffZip = fs.lstatSync(diffZipPath, { throwIfNoEntry: false });
       if (hasDiffZip) this.assertManagedArchive(diffZipPath, step);
-      const fallbackRequired =
-        descriptor?.fallbackRequired ||
-        this.diffFallbackTargets.has(releaseKey);
+      const fallbackRequired = requiresFull(
+        this.diffFallbackTargets.has(releaseKey),
+        descriptor?.fallbackRequired === true
+      );
       if (
         !fallbackRequired &&
         ((hasDiffZip && !descriptor) ||
@@ -3067,31 +3071,26 @@ export class BundleUpdateNode {
             ? EUpdateErrorCode.cancelled
             : getUpdateError(error, step).code;
           diffErrorCode = code.toLowerCase();
-          if (signal.aborted || code === EUpdateErrorCode.cancelled) {
-            diffOutcome = 'cancelled';
+          const recovery = reconstructionRecovery(
+            code,
+            typeof error === 'object' &&
+              error !== null &&
+              diffGpgErrors.has(error),
+            signal.aborted
+          );
+          if (recovery !== 'full' && recovery !== 'discard') {
+            diffOutcome =
+              code === EUpdateErrorCode.cancelled ? 'cancelled' : 'error';
             throwIfCancelled(signal, step);
-          }
-          if (
-            code === EUpdateErrorCode.storageError ||
-            code === EUpdateErrorCode.incompatible
-          ) {
-            diffOutcome = 'error';
             throw error;
           }
-          if (
-            (error && typeof error === 'object' && diffGpgErrors.has(error)) ||
-            code === EUpdateErrorCode.securityRejected ||
-            code === EUpdateErrorCode.cancelled
-          ) {
+          if (recovery === 'discard') {
             diffOutcome =
               code === EUpdateErrorCode.securityRejected
                 ? 'security_rejected'
-                : code === EUpdateErrorCode.cancelled
-                ? 'cancelled'
                 : 'integrity_failed';
             const writer = this.inflightDownloads.get(downloadedFile);
             if (
-              code !== EUpdateErrorCode.cancelled &&
               (!writer || writer.fullWriter) &&
               sameDiffDescriptorOwner(
                 this.readDiffDescriptor(diffZipPath),

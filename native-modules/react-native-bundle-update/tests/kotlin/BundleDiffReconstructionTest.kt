@@ -64,6 +64,23 @@ fun main() {
         assertions += 1
     }
 
+    val policyRows = File("tests/fixtures/ota-policy.tsv").readLines().drop(1)
+    expect(policyRows.size == 88, "Lean recovery fixture size")
+    for (row in policyRows) {
+        val fields = row.split('\t')
+        val cancelled = fields[2].toBooleanStrict()
+        val rejected = fields[3].toBooleanStrict()
+        expect(OtaPolicy.downloadRecovery(fields[0], cancelled).name.lowercase() == fields[5], row)
+        expect(OtaPolicy.reconstructionRecovery(fields[0], rejected, cancelled).name.lowercase() == fields[6], row)
+    }
+    val selectionRows = File("tests/fixtures/ota-selection.tsv").readLines().drop(1)
+    expect(selectionRows.size == 32, "Lean selection fixture size")
+    for (row in selectionRows) {
+        val f = row.split('\t').map(String::toBooleanStrict)
+        expect(OtaPolicy.shouldUseDiff(f[0], f[1], f[2], f[3], f[4]) == f[5], row)
+        expect(OtaPolicy.requiresFull(f[3], f[4]) == f[6], row)
+    }
+
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
@@ -114,6 +131,14 @@ fun main() {
             false,
         ),
         "non-64-hex sha256 rejected",
+    )
+
+    expect(
+        !BundleDiffReconstruction.isUsableDiffParams(
+            "https://cdn.example.com/diff.zip", hashA, "sig",
+            isFallbackMarked = false, persistedFallback = true,
+        ),
+        "persisted fallback survives restart without session state",
     )
 
     // 2. parseAndValidateManifest checks
@@ -329,9 +354,9 @@ fun main() {
         val upperHex = "A1B2C3D4".repeat(8)
         expect(BundleDiffReconstruction.normalizeSha256(upperHex) == upperHex.lowercase(), "uppercase sha256 normalized to lowercase")
         expect(BundleDiffReconstruction.normalizeSha256("invalid") == null, "invalid sha256 returns null")
-        expect(BundleDiffReconstruction.isRetryableDiffDownloadError("NETWORK_ERROR"), "NETWORK_ERROR is retryable")
-        expect(BundleDiffReconstruction.isRetryableDiffDownloadError("TIMEOUT"), "TIMEOUT is retryable")
-        expect(!BundleDiffReconstruction.isRetryableDiffDownloadError("HTTP_ERROR"), "HTTP_ERROR is not retryable")
+        expect(OtaPolicy.downloadRecovery("NETWORK_ERROR", false) == OtaRecovery.RESUME, "NETWORK_ERROR is retryable")
+        expect(OtaPolicy.downloadRecovery("TIMEOUT", false) == OtaRecovery.RESUME, "TIMEOUT is retryable")
+        expect(OtaPolicy.downloadRecovery("HTTP_ERROR", false) == OtaRecovery.FULL, "HTTP_ERROR is not retryable")
 
         // 8. Cumulative entry count and byte limits across changedFiles + reusedFiles
         val entryLimitErr = runCatching {

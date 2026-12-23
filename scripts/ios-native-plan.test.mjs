@@ -72,8 +72,8 @@ test("iOS plan CLI produces each group's full plan and rejects unexpected argume
   }
 });
 
-test("existing required gate waits for both iOS groups", () => {
-  assert.deepEqual(gate.needs, ["plan", "native-linux", ...requiredIosJobs]);
+test("existing required gate waits for both iOS groups and the OTA policy", () => {
+  assert.deepEqual(gate.needs, ["plan", "native-linux", ...requiredIosJobs, "ota-policy"]);
   assert.equal(gateStep.env.NATIVE_LINUX_RESULT, "${{ needs.native-linux.result }}");
   assert.equal(workflow.jobs["native-linux"]["runs-on"], "ubuntu-24.04");
   assert.equal(gateStep.env.NATIVE_PLAN_RESULT, "${{ needs.plan.result }}");
@@ -82,6 +82,22 @@ test("existing required gate waits for both iOS groups", () => {
   assert.equal(gate.if, "${{ always() }}");
   assert.equal(gateStep.env.IOS_NATIVE_RESULT, "${{ needs.ios-native.result }}");
   assert.equal(gateStep.env.DEVICE_UTILS_STORE_RESULT, "${{ needs.device-utils-store.result }}");
+});
+
+test("a change to any generated policy or its Lean definition requires proof verification", () => {
+  const ota = workflow.jobs["ota-policy"];
+  const check = gate.steps.find((step) => step.run?.includes("needs.ota-policy.result"));
+  assert.equal(check.if, ota.if);
+  assert.equal(ota.if, "${{ contains(fromJSON(needs.plan.outputs.native).affectedModules, 'react-native-bundle-update') }}");
+  const dependents = readNativeDependents();
+  for (const file of [
+    "formal/Policy.lean", "formal/Generate.lean", "src/node/otaPolicy.generated.ts",
+    "ios/OtaPolicy.generated.swift",
+    "android/src/main/java/com/margelo/nitro/reactnativebundleupdate/OtaPolicy.generated.kt",
+  ]) {
+    const plan = planNativeCI(["native-modules/react-native-bundle-update/" + file], dependents);
+    assert.ok(plan.affectedModules.includes("react-native-bundle-update"), file);
+  }
 });
 
 const fullSelection = JSON.stringify({ jobs: { "native-linux": true, "ios-native": true, "device-utils-store": true } });

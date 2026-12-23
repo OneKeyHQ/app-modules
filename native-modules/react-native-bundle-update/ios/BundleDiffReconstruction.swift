@@ -386,27 +386,11 @@ enum BundleDiffReconstruction {
     }
 
     static func isRetryableDiffDownloadError(code: String, httpStatus: Int? = nil) -> Bool {
-        switch code {
-        case "NETWORK_ERROR", "TIMEOUT":
-            return true
-        case "HTTP_ERROR":
-            return isRetryableHTTPStatus(httpStatus)
-        default:
-            return false
-        }
+        OtaPolicy.downloadRecovery(code: code, status: httpStatus ?? 0, cancelled: false) == .resume
     }
 
     static func isRetryableHTTPStatus(_ status: Int?) -> Bool {
-        switch status {
-        case 408, 416, 429:
-            return true
-        case 501, 505:
-            return false
-        case let status?:
-            return (500...599).contains(status)
-        case nil:
-            return false
-        }
+        isRetryableDiffDownloadError(code: "HTTP_ERROR", httpStatus: status)
     }
 
     struct SingleStreamResumeSnapshot {
@@ -705,9 +689,9 @@ enum BundleDiffReconstruction {
         diffDownloadUrl: String?,
         diffSha256: String?,
         diffSignature: String?,
-        isFallbackMarked: Bool
+        isFallbackMarked: Bool,
+        persistedFallback: Bool = false
     ) -> Bool {
-        guard !isFallbackMarked else { return false }
         guard let urlStr = diffDownloadUrl, !urlStr.isEmpty,
               urlStr.hasPrefix("https://"),
               let url = URL(string: urlStr),
@@ -715,9 +699,11 @@ enum BundleDiffReconstruction {
               url.host?.isEmpty == false else {
             return false
         }
-        guard isHex64(diffSha256) else { return false }
-        guard let sig = diffSignature, !sig.isEmpty else { return false }
-        return true
+        return OtaPolicy.shouldUseDiff(
+            eligible: isHex64(diffSha256) && diffSignature?.isEmpty == false,
+            fullPresent: false, forced: false,
+            session: isFallbackMarked, persisted: persistedFallback
+        )
     }
 
     static func isSafeRelativeBundlePath(_ relPath: String) -> Bool {

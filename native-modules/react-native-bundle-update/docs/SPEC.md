@@ -195,6 +195,30 @@ partition validation, built-in path mapping, cumulative payload limits, and
 restart/fallback descriptor resolution. Full Nitro bridge and real-device
 lifecycle acceptance remain pending.
 
+### Shared recovery policy
+
+`formal/Policy.lean` owns the pure decisions for Node, Swift and Kotlin.
+The checked-in generated code runs without Lean at runtime. Adapters validate
+identity, digest, signature availability and URLs before submitting facts.
+A forced full transfer, an existing full archive, invalid diff inputs or a
+matching session/disk fallback marker excludes diff selection. The marker also
+resumes an interrupted full fallback at ASC verification.
+
+On a diff transfer interruption, cancellation and storage failure stop the
+operation. Network/timeouts keep the diff resumable. HTTP 408, 416, 429 and
+500–599 except 501/505 also keep it resumable on iOS and Desktop. Android
+keeps its existing transport-specific HTTP policy. Other download failures
+select the existing full-transfer path. Resuming means returning the typed
+error to the caller, never looping inside the policy.
+
+During reconstruction, cancellation, storage failure and incompatibility stop
+the operation. A signed metadata failure or security rejection is terminal.
+Only a recoverable reconstruction failure can request a verified full bundle.
+Adapters retain ownership of cancellation checks at publication, error mapping,
+descriptor persistence, cleanup, and verification of the full fallback.
+This policy does not authorize activation, change signature checks, or set
+the consuming application's retry budget.
+
 1. **Download selection and fallback**:
    - When `diffDownloadUrl` (HTTPS), `diffSha256` (64-char hex, normalized to
      lowercase), and `diffSignature` (non-empty) are provided and the target
