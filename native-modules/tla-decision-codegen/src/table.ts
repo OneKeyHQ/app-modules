@@ -3,7 +3,6 @@ import type { Policy, Row } from "./export.js";
 
 type Decision = { nextState: string; effect: string };
 export type Table = Omit<Policy, "rows"> & {
-  schemaVersion: 3;
   table: Record<string, Record<string, Decision>>;
 };
 
@@ -23,7 +22,6 @@ export function serialize({
   return (
     JSON.stringify(
       {
-        schemaVersion: 3,
         start,
         initialStates,
         states,
@@ -57,7 +55,10 @@ function domain(items: unknown): asserts items is string[] {
 // Reconstruct the input/output vectors independently of the source templates.
 export function readTable(text: string, oracle?: Policy): Table {
   const data = JSON.parse(text);
-  assert(data?.schemaVersion === 3, "Unsupported decision schema version");
+  assert(
+    data && typeof data === "object" && !Array.isArray(data),
+    "Invalid decision table"
+  );
   const { states, events, effects, resume, start, initialStates, table } = data;
   domain(states);
   domain(initialStates);

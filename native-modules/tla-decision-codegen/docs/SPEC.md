@@ -1,7 +1,7 @@
 # TLA+ decision code generation contract
 
-Status: v3 implemented and tested on Node, host Swift and Kotlin/JVM. This build-time CLI turns finite, deterministic decisions
-into versioned data, embedded lookup tables and a per-policy runtime. It implements no updater.
+Status: implemented and tested on Node, host Swift and Kotlin/JVM. This build-time CLI turns finite, deterministic decisions
+into canonical JSON, embedded lookup tables and a per-policy runtime. It implements no updater.
 Consumers own policy correctness and host behavior.
 
 ## Design principles and public surface
@@ -70,20 +70,20 @@ Every policy must declare a nonempty InitialStates subset of States containing
 Start. Use {Start} when only the default is safe. The allowlist applies to
 fresh instances, never to the set of states reachable by transitions.
 
-JSON v3 contains schemaVersion, start, sorted initialStates, sorted states, events, effects,
+The JSON contains only start, sorted initialStates, states, events, effects,
 resume[effect] and table[state][event] = { nextState, effect }. Every pair appears exactly once,
 including unreachable pairs. Sorted keys, stable formatting, UTF-8 and LF
-make artifacts reproducible. Reject unknown versions, malformed or incomplete
+make artifacts reproducible. Reject extra fields, malformed or incomplete
 tables and out-of-domain results. A standalone build validates structure only.
 CI must verify against TLA+ before accepting generated outputs.
 
 ## Platform behavior and limits
 
-JSON v3 keeps the original symbolic names. Generated modules expose State
+JSON keeps the original symbolic names. Generated modules expose State
 and Event enums. Effect is private. PascalCase labels are preserved. Prefix lowercase
 initials and the Swift names Any, Self, Type and Protocol with an underscore.
 Input labels must start with a letter, keeping this mapping injective.
-Never persist enum numbers or ordinals across policy versions.
+Persist symbolic names only.
 
 Each module owns a private start state and a pure decide(state,event) lookup
 returning a Decision with typed nextState and effect. A miss yields null or
@@ -120,14 +120,14 @@ handler, commits the next state and feeds any returned Event into the next
 iteration. None invokes no handler. A null or nil result ends this send and
 returns the committed state. It does not imply installation success. Further
 sends continue from that state. The host neither advances state nor pumps
-events. JSON v3 declares the event domain, not per-effect result subsets.
+events. JSON declares the event domain, not per-effect result subsets.
 
 - A busy instance rejects overlapping and reentrant sends with Busy. No queue,
   implicit retry or lock held while running user code. TypeScript owns the
   machine in one JS runtime. Swift uses actor isolation. Kotlin/JVM protects
   admission and commits with a monitor. The caller owns task scheduling.
 - The default budget is 512 transitions per send. A positive maxSteps can
-  override it. Exhaustion returns a StepLimit error before invoking another
+  override it. TypeScript takes maxSteps in the options object. Exhaustion returns a StepLimit error before invoking another
   handler. A lookup miss raises InvalidInput. Handler errors propagate. The
   machine retains completed steps and releases admission on every exit.
 - cancel() invalidates the current send. If a handler returns after cancellation,
@@ -148,10 +148,10 @@ heaps and separate processes. The adapter owns locking and durable I/O.
 load returns absence only for a fresh transaction. compareAndSet atomically
 compares the entire prior Checkpoint (including absence) and durably replaces
 it, returning false on conflict. Never delete, roll back or reuse a live key.
-Surface read, decode and write errors. No implicit reset or migration.
+Surface read, decode and write errors. Never reset on a read error.
 
 - Each send and resume reloads one checkpoint. State before first load is the seed.
-  A checkpoint carries a versioned policy fingerprint, positive step number
+  A checkpoint carries a policy fingerprint, positive step number
   (up to 2147483647), symbolic state and event names (empty event ends a
   chain) and a pending flag. Reject incompatible or invalid records. The
   fingerprint identifies the generated policy, not the integrity of storage.
@@ -176,14 +176,13 @@ Surface read, decode and write errors. No implicit reset or migration.
   keeps the original nullable result contract.
 - New sends cannot replace pending or queued work. A fresh send after
   completion is a new command. Callers deduplicate external inputs. Each
-  resume has its own step budget. The v3 policy fingerprint includes restart
-  mappings. Reject older tables and checkpoints. Finish or migrate existing
-  transactions with the old policy before upgrading.
+  resume has its own step budget. The fingerprint binds a checkpoint to
+  the policy name and complete canonical table, including restart mappings.
 - No generic exactly-once guarantee for external I/O. Use an atomic business
   receipt or a target that deduplicates requests and retains their outcomes.
   A missing receipt alone need not prove absence. Cancellation, handler
-  errors and process exit may leave pending work. Production adapters, device crash tests, timeouts and
-  migration between policy versions belong to consumers.
+  errors and process exit may leave pending work. Production adapters,
+  device crash tests and timeouts belong to consumers.
 
 ## Runtime model and trace conformance
 

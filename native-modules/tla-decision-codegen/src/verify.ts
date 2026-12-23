@@ -126,7 +126,7 @@ async function probe() {
     if(State[machine.state]!==saved.state) throw new Error("stale state");
   }
   for (const e of values(Event)) {
-    const machine = new Machine(makeActions(), 2);
+    const machine = new Machine(makeActions(), { maxSteps: 2 });
     const end = await machine.send(e);
     if (machine.state !== end) throw new Error('stale machine state');
     console.log(State[end]);

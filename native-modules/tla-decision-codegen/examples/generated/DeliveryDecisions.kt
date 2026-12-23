@@ -26,7 +26,7 @@ object DeliveryDecisions {
 
     private data class Decision(val nextState: State, val effect: Effect)
 
-    private const val policyId = "77abd096f34a191073be056e18a90eb21ac67afef0fe48b6c0ee2577a381e640"
+    private const val policyId = "de99592e0e3ac2d9dcd4ba483df80b1c4af78557c64767f45ef58c92f09b4018"
     private const val noEvent = ""
 
     interface Storage {

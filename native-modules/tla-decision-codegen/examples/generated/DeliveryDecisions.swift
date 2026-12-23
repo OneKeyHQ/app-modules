@@ -32,7 +32,7 @@ public enum DeliveryDecisions {
         .Verify: .Verify
     ]
 
-    private static let policyId = "77abd096f34a191073be056e18a90eb21ac67afef0fe48b6c0ee2577a381e640"
+    private static let policyId = "de99592e0e3ac2d9dcd4ba483df80b1c4af78557c64767f45ef58c92f09b4018"
     private static let noEvent = ""
 
     public protocol Storage: Sendable {

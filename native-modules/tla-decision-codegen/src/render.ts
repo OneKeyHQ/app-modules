@@ -15,7 +15,7 @@ export function symbol(label: string) {
 
 export function fingerprint(name: string, canonical: string) {
   return createHash("sha256")
-    .update("checkpoint-v3:")
+    .update("checkpoint:")
     .update(name)
     .update(canonical)
     .digest("hex");

@@ -120,9 +120,19 @@ test("the build contract rejects malformed and noncanonical data", () => {
     fn(data);
     return JSON.stringify(data, null, 2) + "\n";
   };
+  assert.deepEqual(Object.keys(readTable(text)), [
+    "start",
+    "initialStates",
+    "states",
+    "events",
+    "effects",
+    "resume",
+    "table",
+  ]);
+  assert.throws(() => readTable("null"), /Invalid decision table/);
   assert.throws(
-    () => readTable(mutate((d) => (d.schemaVersion = 1))),
-    /schema version/
+    () => readTable(mutate((d) => (d.extra = true))),
+    /Noncanonical/
   );
   assert.throws(
     () => readTable(mutate((d) => delete d.table.Full.Built)),
@@ -163,8 +173,8 @@ test("the build contract rejects malformed and noncanonical data", () => {
     () =>
       readTable(
         text.replace(
-          '  "schemaVersion": 3,',
-          '  "schemaVersion": 3, "schemaVersion": 3,'
+          '  "start": "Reconstruct",',
+          '  "start": "Reconstruct", "start": "Reconstruct",'
         )
       ),
     /Noncanonical/
@@ -186,7 +196,7 @@ test("targets share checkpoint constants and use no quoted decision labels", () 
       .replace(id[0], "")
       .replace('noEvent = ""', "")
       .replace(
-        /typeof (options|saved\.pending) [!=]== "(number|boolean)"/g,
+        /typeof (options !== "object"|saved\.pending !== "boolean")/g,
         ""
       );
     assert.doesNotMatch(dispatch, /["'`]/);

@@ -77,7 +77,7 @@ class MachineError extends Error {
   }
 }
 
-const policyId = "77abd096f34a191073be056e18a90eb21ac67afef0fe48b6c0ee2577a381e640";
+const policyId = "de99592e0e3ac2d9dcd4ba483df80b1c4af78557c64767f45ef58c92f09b4018";
 const noEvent = "";
 
 type Checkpoint = Readonly<{
@@ -112,16 +112,14 @@ export class Machine {
   readonly #maxSteps: number;
   readonly #storage?: Storage;
 
-  constructor(actions: Actions, options: number | { storage?: Storage; initialState?: State; maxSteps?: number } = 512) {
+  constructor(actions: Actions, options: { storage?: Storage; initialState?: State; maxSteps?: number } = {}) {
+    if (!options || typeof options !== "object") throw new MachineError(MachineFailure.InvalidInput);
+    const { initialState = DeliveryDecisions.start, storage, maxSteps = 512 } = options;
+    if (!initialStates.has(initialState) || storage === null) throw new MachineError(MachineFailure.InvalidInput);
     this.#actions = actions;
-    const limit = typeof options === "number" ? options : options.maxSteps ?? 512;
-    this.#maxSteps = Number.isSafeInteger(limit) ? limit : 0;
-    if (typeof options !== "number") {
-      const { initialState = DeliveryDecisions.start } = options;
-      if (!initialStates.has(initialState) || options.storage === null) throw new MachineError(MachineFailure.InvalidInput);
-      this.#state = initialState;
-      this.#storage = options.storage;
-    }
+    this.#state = initialState;
+    this.#storage = storage;
+    this.#maxSteps = Number.isSafeInteger(maxSteps) ? maxSteps : 0;
   }
 
   get state(): State { return this.#state; }

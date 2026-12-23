@@ -62,7 +62,7 @@ test("send owns state, rejects overlap and drops cancelled results", async (t) =
   assert.equal(await machine.send(Event.BaseMissing), State.Full);
   assert.equal(downloads, 1);
 
-  const limited = new Machine(actions, 1);
+  const limited = new Machine(actions, { maxSteps: 1 });
   await assert.rejects(
     limited.send(Event.BaseMissing),
     failed(Machine.Failure.StepLimit)
@@ -189,7 +189,7 @@ test("recovery blocks blind replay, keeps step identity and rejects incompatible
   await assert.rejects(machine.send(Event.BaseMissing), /before I\/O/);
   const pending = saved;
   for (const invalid of [
-    { policy: "old" },
+    { policy: "differentPolicy" },
     { step: -1 },
     { event: "" },
     { state: "missing" },
@@ -369,7 +369,7 @@ test("initialState is allowlisted and cannot replace stored progress", async (t)
     State.Stopped
   );
   assert.equal(await fresh().resume(), State.Stopped);
-  saved = { ...saved, policy: "obsolete" };
+  saved = { ...saved, policy: "anotherPolicy" };
   await assert.rejects(fresh().resume(), {
     reason: Machine.Failure.InvalidCheckpoint,
   });

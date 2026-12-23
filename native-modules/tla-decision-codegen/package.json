@@ -1,7 +1,7 @@
 {
   "name": "@onekeyfe/tla-decision-codegen",
   "version": "6.9.0-1",
-  "description": "Generate embedded TypeScript, Swift and Kotlin decision tables from versioned JSON and check them against TLA+",
+  "description": "Generate embedded TypeScript, Swift and Kotlin decision tables from canonical JSON and check them against TLA+",
   "type": "module",
   "bin": {
     "tla-decisions": "lib/cli.js"

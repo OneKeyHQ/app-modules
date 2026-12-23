@@ -1,6 +1,6 @@
 # @onekeyfe/tla-decision-codegen
 
-Turn a finite [TLA+ policy](examples/Delivery.tla) into a [versioned decision table](examples/generated/DeliveryDecisions.json).
+Turn a finite [TLA+ policy](examples/Delivery.tla) into a [canonical decision table](examples/generated/DeliveryDecisions.json).
 The build embeds the table and a machine runtime in [TypeScript](examples/generated/DeliveryDecisions.ts),
 [Swift](examples/generated/DeliveryDecisions.swift) and [Kotlin](examples/generated/DeliveryDecisions.kt).
 The app needs no JSON asset, parser, Java or npm runtime dependency.
@@ -40,7 +40,7 @@ yarn tla-decisions export formal/Delivery.tla --out generated
 yarn tla-decisions build generated/DeliveryDecisions.json --out generated
 ```
 
-The JSON fixes the schema version, start state, three sorted domains, restart entries and the
+The JSON records the start state, allowed initial states, three sorted domains, restart entries and the
 complete state/event matrix. Each entry contains nextState and effect. Preserve
 the canonical bytes and exclude the generated directory from formatters.
 Keep the TLA+ policy and all four artifacts under version control.
@@ -158,6 +158,7 @@ automatically. A fresh send cannot overwrite unfinished durable work.
   Read `machine.state` after resume. Swift uses an actor.
 - One send or resume per instance. Overlap and re-entry fail with Busy.
   The default budget is 512 transitions per call. Exhaustion raises StepLimit.
+  In TypeScript, set the limit with `new Machine(actions, { maxSteps: 10 })`.
 - Cancellation is cooperative. Bound I/O in the host. A commit in flight
   may finish after cancellation. Resume before issuing new work.
 - Storage must provide durable `load()` and atomic
@@ -167,16 +168,6 @@ automatically. A fresh send cannot overwrite unfinished durable work.
   command delivery separately.
 - External effects need atomic receipts or idempotency. The runtime cannot
   guarantee exactly-once I/O or schedule its own restart after process death.
-
-## Upgrading the preview
-
-JSON v3 fingerprints both the resume mapping and the initial state allowlist.
-Add InitialStates and Resume,
-regenerate all targets and move restart checks into ordinary Actions.
-Replace callback-based recovery with parameterless resume. Import Machine
-directly in TypeScript. Checkpoint and error types on Swift and Kotlin are
-nested under Machine. Old JSON and checkpoints are rejected. Finish or
-explicitly migrate old transactions before switching policies.
 
 ## Consumer CI
 
