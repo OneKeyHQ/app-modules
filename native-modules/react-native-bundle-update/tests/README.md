@@ -28,6 +28,40 @@ Rejecting legacy OTA bundles after migration is intentional data protection, not
 an API-compatibility break. Shipping the module in an old, unmigrated app leaves
 its legacy calls and unmarked OTA bundles supported.
 
+## Shared BSDIFFZ1 decoder tests
+
+[bsdiffz1.tsv](fixtures/bsdiffz1.tsv) is the common input to the Node, Swift
+and Kotlin tests. Each reader runs the memory and file APIs on every row.
+Successful cases must match the target bytes and written size. Corrupt data
+must be eligible for full fallback. Resource limit violations must produce
+a security rejection. Both errors must leave the destination absent.
+
+The first 32 cases use the [App producer](https://github.com/OneKeyHQ/app-monorepo/blob/43ba2321b21f9990e6cc669d1d33d453152a8822/development/scripts/bsdiff.js).
+Four synthetic successes exercise control alignment and byte wraparound.
+The 40 negative cases cover header limits, malformed triples, stream
+exhaustion, zlib errors and output bounds. Base and target patterns are
+Base64 bytes repeated to their indicated byte lengths. A dash marks empty
+or unused bytes. The patch column holds the entire patch in Base64.
+
+CI runs these checks in the existing `test-integrity`, `native-linux` and
+`android-unit` jobs. The checked-in data needs no App checkout during tests.
+Use the Swift and Kotlin commands below from the module directory. For Node,
+build the range downloader and this module, then run `yarn test:node`.
+
+To review a fixture refresh, use Node 24.13.0 and an app-monorepo checkout
+containing the pinned commit. From the module directory, set `APP_REPO` to
+that checkout and run the following commands.
+
+```sh
+tmp=$(mktemp -d)
+git -C "$APP_REPO" show 43ba2321b21f9990e6cc669d1d33d453152a8822:development/scripts/bsdiff.js > "$tmp/bsdiff.cjs"
+node tests/fixtures/generate-bsdiffz1.mjs "$tmp/bsdiff.cjs" > "$tmp/bsdiffz1.tsv"
+diff -u tests/fixtures/bsdiffz1.tsv "$tmp/bsdiffz1.tsv"
+```
+
+Review any changes before replacing the TSV. Preserve older release samples
+when the producer evolves. Update the case counts when adding rows.
+
 ## Run the tests
 
 From this module directory:
