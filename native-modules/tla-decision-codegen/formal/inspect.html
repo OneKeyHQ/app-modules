@@ -2058,6 +2058,176 @@
         .return-grid { padding: 8px 3px; gap: 6px; font-size: 12px; }
         .return-grid code { font-size: 11px; }
       }
+      /* Flow lanes share only a junction, never a label or a horizontal track. */
+      .branch-view {
+        --flow-columns: minmax(0, 29fr) minmax(0, 18fr) minmax(0, 53fr);
+        --flow-out: minmax(0, 43fr) minmax(0, 26fr) 28px minmax(0, 31fr);
+        --line: var(--scrollbar-thumb);
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        background: var(--canvas-bg);
+        font-size: 13px;
+      }
+      .branch-tools {
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+        padding: 10px 18px;
+      }
+      #branchJump { width: 235px; }
+      #diagramScroll {
+        flex: 1;
+        overflow: auto;
+        position: relative;
+        padding: 0 18px 16px;
+        background: radial-gradient(var(--canvas-dot) .8px, transparent 1px) 0 0 / 22px 22px;
+      }
+      .branch-head, .branch-diagram {
+        display: grid;
+        grid-template-columns: var(--flow-columns);
+        align-items: center;
+        min-width: 990px;
+        max-width: 1680px;
+        margin: 0 auto;
+        text-align: center;
+        padding: 12px 16px;
+        border: 1px solid transparent;
+      }
+      .branch-head {
+        position: sticky;
+        top: 0;
+        background: var(--canvas-bg);
+        color: var(--ink-2);
+        font-size: 12px;
+        z-index: 2;
+      }
+      .branch-head > div, .branch-in, .branch-out, .branch-direct {
+        display: grid;
+        align-items: center;
+        grid-template-columns: minmax(0, 43fr) minmax(0, 57fr);
+      }
+      .branch-head > div:last-child, .branch-out { grid-template-columns: var(--flow-out); }
+      .branch-head > div:last-child b:last-child { grid-column: 4; }
+      .branch-diagram {
+        margin-bottom: 14px;
+        border-color: var(--border-strong);
+        border-radius: 14px;
+        background: var(--surface);
+        box-shadow: var(--shadow-sm);
+        padding-block: 14px;
+      }
+      .branch-diagram[hidden] { display: none; }
+      .branch-diagram.highlight { border-color: var(--violet); }
+      .branch-diagram button, .branch-diagram .branch-effect {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        min-width: 0;
+        overflow-wrap: anywhere;
+        font-size: 13px;
+        padding: 7px;
+        line-height: 1.35;
+        gap: 2px;
+        border-radius: 9px;
+      }
+      .branch-diagram button:hover { box-shadow: var(--shadow-md); border-color: currentColor; }
+      .branch-diagram button.matched { outline: 2px solid var(--amber-bright); }
+      .branch-diagram code { color: var(--mute); font-size: 11px; }
+      .branch-diagram small { font-size: 11px; }
+      .branch-diagram .branch-state {
+        color: var(--accent-ink);
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+      }
+      .branch-diagram .branch-terminal {
+        background: var(--surface-2);
+        border: 1px solid var(--border-strong);
+        border-left: 4px double var(--mute);
+        color: var(--ink-2);
+      }
+      .branch-terminal small::before { content: "■ "; }
+      .branch-diagram .branch-effect {
+        color: var(--violet);
+        background: var(--violet-soft);
+        border: 1px solid color-mix(in srgb, var(--violet) 38%, var(--surface));
+      }
+      .branch-effect strong::before { content: "ϟ "; font-size: 15px; }
+      .branch-diagram .branch-skip { color: var(--mute); font-size: 12px; }
+      .dispatch {
+        position: relative;
+        margin-inline: 23px;
+        display: grid;
+        align-content: center;
+        gap: 6px;
+        padding: 8px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+      }
+      .dispatch::before, .dispatch::after {
+        content: "";
+        position: absolute;
+        top: 50%;
+        width: 24px;
+        border-top: 2px solid var(--line);
+      }
+      .dispatch::before { right: 100%; }
+      .dispatch::after { left: 100%; }
+      .branch-in, .branch-out, .branch-direct {
+        position: relative;
+        padding: 5px 0;
+        min-height: 62px;
+      }
+      .branch-in::before, .branch-out::before {
+        content: "";
+        position: absolute;
+        right: -1px;
+        top: 0;
+        bottom: 0;
+        width: 2px;
+        background: var(--line);
+      }
+      .branch-out::before { right: auto; left: -1px; }
+      .branch-in:first-child::before, .branch-out:first-child::before { top: 50%; }
+      .branch-in:last-child::before, .branch-out:last-child::before { bottom: 50%; }
+      .lane {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        position: relative;
+        background: linear-gradient(var(--line),var(--line)) center / 100% 2px no-repeat;
+        padding: 0 15px;
+      }
+      .lane::after {
+        content: "";
+        position: absolute;
+        right: 0;
+        width: 0;
+        border-block: 5px solid transparent;
+        border-left: 7px solid var(--line);
+      }
+      .lane.end-line, .branch-direct .lane { height: 12px; padding: 0; }
+      .branch-diagram .branch-event {
+        color: var(--blue);
+        background: var(--blue-soft);
+        border: 1px solid var(--indigo-border);
+        padding: 5px 8px;
+        max-width: 100%;
+      }
+      .lane.through::after { display: none; }
+      .branch-out .branch-skip {
+        background: linear-gradient(var(--line),var(--line)) center / 100% 2px no-repeat;
+      }
+      .branch-skip > span { background: var(--surface); padding: 0 9px; }
+      .branch-event .not-seen { color: var(--amber); }
+      .branch-direct { grid-template-columns: 70% 30%; }
+      .branch-direct .lane { margin-left: -1px; }
+      @media (max-width: 900px) {
+        .branch-tools > small { display: none; }
+        #diagramScroll { padding-inline: 8px; }
+        .branch-tools input, #branchJump { max-width: 38vw; }
+      }
     </style>
   </head>
   <body>

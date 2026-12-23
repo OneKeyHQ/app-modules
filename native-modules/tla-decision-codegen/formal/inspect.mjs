@@ -37,7 +37,8 @@ const captions = {
 };
 const colors = { handled: "#0f766e", wait: "#4f46e5", open: "#d97706" };
 const tabs = {
-  overview: "全流程图",
+  branches: "全流程图",
+  overview: "拓扑图",
   rules: "流转规则",
   ...(model.guide.questions.length ? { walk: "分支审查" } : {}),
   matrix: "命令矩阵",
@@ -121,7 +122,7 @@ let focus =
   cells.find((c) => relevant(c) && c.status === "wait") ??
   cells.find(relevant) ??
   cells[0];
-let tab = "overview",
+let tab = "branches",
   filter = "",
   query = "",
   scope = "inputs",
@@ -600,7 +601,8 @@ function highlight() {
 function render() {
   const shell = $("mainShell");
   if (shell) {
-    shell.className = tab === "overview" ? "is-canvas" : "is-page";
+    shell.className =
+      tab === "overview" || tab === "branches" ? "is-canvas" : "is-page";
   }
   $("tabs").replaceChildren(
     ...Object.entries(tabs).map(([id, title]) => {
@@ -619,7 +621,9 @@ function render() {
       }">${title}${pill}</button>`;
     })
   );
-  ({ overview, rules, walk, matrix, flow, actions, diff, source })[tab]();
+  ({ branches, overview, rules, walk, matrix, flow, actions, diff, source })[
+    tab
+  ]();
 }
 
 document.addEventListener("click", (event) => {
@@ -957,7 +961,7 @@ function walkClick(d) {
   return true;
 }
 
-const { rules, choose, strip, selectedRule } = window.createRuleView({
+const { rules, choose, strip, selectedRule, seen } = window.createRuleView({
   $,
   model,
   markup,
@@ -967,6 +971,18 @@ const { rules, choose, strip, selectedRule } = window.createRuleView({
   stateName,
   eventName,
   actionName,
+});
+const branches = window.createBranches({
+  $,
+  model,
+  markup,
+  pair,
+  all,
+  option,
+  stateName,
+  eventName,
+  actionName,
+  seen,
 });
 const { overview, mapClick, locate } = window.createOverview({
   strip,

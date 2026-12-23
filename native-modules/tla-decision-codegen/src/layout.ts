@@ -59,7 +59,7 @@ const SAT_H = 94;
 const SAT_GAP = 44;
 const BASE_GUTTER = 176;
 const MIN_ROW_GAP = 28;
-const TRACK_STEP = 9;
+const TRACK_STEP = 26;
 const PAD_X = 52;
 const PAD_Y = 52;
 const NODE_CLEARANCE = 12;
@@ -406,7 +406,7 @@ export function layout(
       (p) => !hubSet.has(p) && satellites.get(p) !== s
     ).length;
     const ports = Math.max(nonHubOut, nonHubIn);
-    nodeHeightOf.set(s, Math.max(NODE_H, ports > 4 ? ports * 9 + 14 : NODE_H));
+    nodeHeightOf.set(s, Math.max(NODE_H, ports > 4 ? ports * 18 + 14 : NODE_H));
   }
 
   const clusterHeight = (s: string) => {

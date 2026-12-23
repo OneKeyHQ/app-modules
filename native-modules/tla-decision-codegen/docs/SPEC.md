@@ -106,7 +106,16 @@ the same inspection as `tla-decisions inspect` and returns an absolute
 HTML path. The local `yarn inspect:policy` script builds and runs this CLI.
 All three require the pinned TLC jar and Java.
 
-Build a navigable left-to-right layered overview of the complete policy from
+Open the report on a branch diagram. Label the incoming connections with
+the source state and triggering command or queued result. Fan each action
+out into one visible, non-overlapping lane per allowed return value, with
+the decision taken in the committed state. Preserve all results, including
+stops, retries and rejections. Do not guess success from terminal status.
+Keep separate recovery checks distinct and mark contract results absent
+from the relevant TLC edges. Include commands that dispatch no action.
+Use only evaluated policy data and optional display labels.
+
+Also build a navigable left-to-right layered overview of the complete policy from
 TLC decisions and lifecycle nodes, computed at build/inspect time using
 Dagre (`@dagrejs/dagre`) plus generic topological structuring and
 obstacle-avoiding orthogonal channel routing (no hardcoded policy topology,

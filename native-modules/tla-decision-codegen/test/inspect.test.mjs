@@ -76,6 +76,11 @@ ValidDecision(s,e,r) == TRUE
   window.scrollTo = () => {};
   const find = (selector) => window.document.querySelector(selector);
   window.eval(find('script[type="module"]').textContent);
+  assert.match(find('[data-dispatch="Ping"]').textContent, /无返回事件/);
+  assert.match(find('[data-input="Idle:Ignore"]').textContent, /明确等待/);
+  assert.match(find('[data-input="Idle:Go"]').textContent, /等待输入 <示例>/);
+  assert.equal(find('[data-input="Idle:Ack"]'), null);
+  find('[data-tab="overview"]').click();
   assert.equal(window.document.querySelectorAll(".vertex").length, 2);
   assert.equal(report.guide.questions.length, 4);
   assert.equal(find('[data-vertex="Idle"] .v-role b').textContent, "状态");
@@ -153,6 +158,37 @@ test("the policy API derives the map, questions and recovery from one TLA file",
     });
   }
   window.eval(find('script[type="module"]').textContent);
+  window.scrollTo = () => {};
+  const diagram = find('[data-dispatch="PersistFallback"]');
+  assert.equal(diagram.dataset.commit, "Saving");
+  assert.ok(diagram.querySelector('[data-input="Reconstruct:BaseMissing"]'));
+  assert.deepEqual(
+    [...diagram.querySelectorAll("[data-result]")]
+      .map((row) => row.dataset.result)
+      .sort(),
+    ["Persisted", "WriteFailed"]
+  );
+  const failed = diagram.querySelector('[data-result="WriteFailed"]');
+  assert.equal(
+    failed.querySelector(".branch-state").dataset.mapstate,
+    "Stopped"
+  );
+  assert.equal(
+    failed.querySelector(".branch-event").dataset.rule,
+    "Saving:WriteFailed"
+  );
+  assert.match(
+    find('[data-dispatch="CheckFallback"]').textContent,
+    /中断后执行/
+  );
+  diagram.querySelector('[data-result="Persisted"] [data-jump]').click();
+  assert.equal(
+    find(".branch-diagram.highlight").dataset.dispatch,
+    "DownloadFull"
+  );
+  failed.querySelector(".branch-event").click();
+  assert.match(find(".rule-chain").textContent, /WriteFailed/);
+  find('[data-tab="overview"]').click();
   assert.equal(
     window.document.querySelectorAll(".vertex").length,
     report.states.length
@@ -161,7 +197,6 @@ test("the policy API derives the map, questions and recovery from one TLA file",
     new Set(Object.values(report.layout.positions).map(String)).size,
     report.states.length
   );
-  window.scrollTo = () => {};
   const persist = find('[data-transition="Reconstruct:Saving"]');
   assert.match(persist.title, /PersistFallback/);
   persist.click();

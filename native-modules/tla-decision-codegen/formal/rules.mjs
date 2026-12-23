@@ -240,5 +240,11 @@ window.createRuleView = ({
         window.scrollTo(0, 0);
       };
   }
-  return { rules, choose, strip, selectedRule: () => current };
+  return {
+    rules,
+    choose,
+    strip,
+    selectedRule: () => current,
+    seen: (c, a, e) => observed.get(pair(key(c), a))?.has(e) ?? false,
+  };
 };

@@ -176,7 +176,7 @@ export function saveReport(dir: string, report: ReturnType<typeof inspect>) {
   const model = JSON.stringify(report).replace(/</g, "\\u003c");
   const html = asset("inspect.html")
     .replace("__BROWSER__", () =>
-      ["labels.mjs", "overview.mjs", "rules.mjs", "inspect.mjs"]
+      ["labels.mjs", "overview.mjs", "rules.mjs", "branches.mjs", "inspect.mjs"]
         .map(asset)
         .join("\n")
     )
