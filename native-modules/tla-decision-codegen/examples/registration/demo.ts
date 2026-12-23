@@ -26,18 +26,6 @@ function register(
   };
 }
 
-async function deliver(actions: Actions): Promise<State> {
-  let state: State = Policy.start;
-  let event: Event | null = Event.BaseMissing;
-  while (event !== null) {
-    const step = Policy.decide(state, event);
-    if (!step) throw new Error();
-    state = step.nextState;
-    event = await Policy.execute(step.effect, actions);
-  }
-  return state;
-}
-
 async function demo() {
   for (const saved of [true, false]) {
     let downloads = 0;
@@ -50,7 +38,8 @@ async function demo() {
         throw new Error();
       }
     );
-    const state = await deliver(actions);
+    const machine = new Policy.Machine(actions);
+    const state = await machine.send(Event.BaseMissing);
     if (
       state !== (saved ? State.Full : State.Stopped) ||
       downloads !== (saved ? 1 : 0)

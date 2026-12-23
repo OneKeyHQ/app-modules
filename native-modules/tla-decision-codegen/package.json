@@ -11,6 +11,7 @@
   },
   "files": [
     "lib",
+    "runtime",
     "docs",
     "examples"
   ],

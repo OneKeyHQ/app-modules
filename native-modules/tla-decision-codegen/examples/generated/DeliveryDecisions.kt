@@ -14,6 +14,51 @@ object DeliveryDecisions {
 
     data class Decision(val nextState: State, val effect: Effect)
 
+    enum class MachineFailure { Busy, Cancelled, InvalidInput, StepLimit }
+    class MachineError(val reason: MachineFailure) : IllegalStateException(reason.name)
+
+    class Machine(private val actions: Actions, private val maxSteps: Int = 512) {
+        @Volatile
+        var state: State = start
+            private set
+
+        private val gate = Any()
+        private var busy = false
+        private var cancelled = false
+
+        fun cancel() = synchronized(gate) {
+            if (busy) cancelled = true
+        }
+
+        suspend fun send(input: Event): State {
+            synchronized(gate) {
+                if (busy) throw MachineError(MachineFailure.Busy)
+                busy = true
+                cancelled = false
+            }
+            try {
+                var event = input
+                var remaining = maxSteps
+                while (remaining > 0) {
+                    remaining--
+                    val step = synchronized(gate) {
+                        if (cancelled) throw MachineError(MachineFailure.Cancelled)
+                        decide(state, event) ?: throw MachineError(MachineFailure.InvalidInput)
+                    }
+                    val next = execute(step.effect, actions)
+                    synchronized(gate) {
+                        if (cancelled) throw MachineError(MachineFailure.Cancelled)
+                        state = step.nextState
+                    }
+                    event = next ?: return state
+                }
+                throw MachineError(MachineFailure.StepLimit)
+            } finally {
+                synchronized(gate) { busy = false }
+            }
+        }
+    }
+
     val start = State.Reconstruct
     private val table = mapOf(
         State.Full to mapOf(

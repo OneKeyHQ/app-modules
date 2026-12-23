@@ -1,7 +1,7 @@
 # @onekeyfe/tla-decision-codegen
 
 Turn a finite [TLA+ policy](examples/Delivery.tla) into a [versioned decision table](examples/generated/DeliveryDecisions.json).
-The build embeds that table in [TypeScript](examples/generated/DeliveryDecisions.ts),
+The build embeds the table and a machine runtime in [TypeScript](examples/generated/DeliveryDecisions.ts),
 [Swift](examples/generated/DeliveryDecisions.swift) and [Kotlin](examples/generated/DeliveryDecisions.kt).
 The app needs no JSON asset, parser, Java or npm runtime dependency.
 
@@ -73,30 +73,46 @@ const actions = {
   },
 } satisfies Actions;
 
-const step = Policy.decide(Policy.start, Event.BaseMissing);
-if (!step) throw new Error();
-const nextEvent = await Policy.execute(step.effect, actions);
+const machine = new Policy.Machine(actions);
+const state = await machine.send(Event.BaseMissing);
 ```
 
-The example assumes the storage adapter returns a boolean. After the write
-completes, feed nextEvent back into decide with step.nextState. Do not treat
-null or nil as success. It ends this turn of the loop. The example hands off
-at download or verification and does not model their completion. The host
-must handle thrown errors, cancellation and stale callbacks. Keep handlers
-bound to the transaction that produced the effect. Never persist enum ordinals.
+Create one machine per transaction. It starts at the policy's Start state.
+Each send awaits a handler, commits the resulting state and automatically
+processes the returned event. When a handler returns null or nil, or the
+effect is None, send returns the current state. The next send continues
+from that state. Do not call send recursively from an action.
 
-| Target | Bind the external functions | Call |
+| Target | Register once | Send an event |
 | --- | --- | --- |
-| [TypeScript](examples/registration/demo.ts) | Provide an Actions object with async methods | `await Policy.execute(step.effect, actions)` |
-| [Swift](examples/registration/main.swift) | Conform to Policy.Actions with Sendable closures | `try await Policy.execute(step.effect, using: actions)` |
-| [Kotlin](examples/registration/Demo.kt) | Implement Policy.Actions with suspend methods | `Policy.execute(step.effect, actions)` |
+| [TypeScript](examples/registration/demo.ts) | `const machine = new Policy.Machine(actions)` | `await machine.send(Event.BaseMissing)` |
+| [Swift](examples/registration/main.swift) | `let machine = Policy.Machine(actions: actions)` | `try await machine.send(.BaseMissing)` |
+| [Kotlin](examples/registration/Demo.kt) | `val machine = Policy.Machine(actions)` | `machine.send(Policy.Event.BaseMissing)` |
 
 Run `yarn workspace @onekeyfe/tla-decision-codegen demo` in app-modules.
-Each demo injects a simulated storage result and a counting downloader.
-Expect Full with one download for success and Stopped with zero for failure.
-The generated dispatcher awaits one handler at a time. A host loop like
-deliver in the examples decides when to send the next event. The reserved
-None effect needs no handler.
+Each example calls send once per transaction. A simulated successful write
+returns Persisted and triggers exactly one download. WriteFailed stops with
+zero downloads. Full means the request was handed to the downloader. It does
+not mean the new version has been installed.
+
+## Runtime behavior
+
+The generator embeds the [runtime templates](runtime) in each module.
+Business code only binds actions and sends events. There is no separate
+event pump, npm runtime import or JSON asset to bundle.
+
+- Read the last committed state through `machine.state` (await it on Swift).
+  An overlapping or reentrant send fails with Busy. Return an event from
+  the handler to continue the current chain.
+- Expected outcomes such as WriteFailed should be events. An unexpected
+  exception propagates to the caller. Earlier completed steps are retained.
+- `machine.cancel()` (await on Swift) discards a pending handler's result.
+  The handler must still return or throw. Bound and cancel actual I/O in
+  your adapter. Reconcile writes before retrying.
+- Each send is limited to 512 steps by default. Pass maxSteps to the
+  constructor to adjust the limit. No extra handler runs after exhaustion.
+- The state is in memory. After restart, use observed durable facts to
+  drive recovery in the policy. Never persist enum ordinals.
 
 ## Consumer CI
 
@@ -114,11 +130,12 @@ Both commands evaluate every input with TLC, compare the decoded JSON to
 those results and reject byte drift in JSON and source. Verify compiles the
 checked files in isolation and compares the actual outputs with the original
 TLC vectors. It exercises the initial state, all pairs and each effect with
-a probe handler. The probe records its identity and returns a known enum
-event. These checks cover dispatch and event forwarding, not real storage.
+a probe handler. It also sends every event from Start, allows the first handler
+to produce a follow-up event and checks the action sequence and final state
+against TLC. Probes do not access real storage.
 A standalone JSON build cannot establish agreement with the TLA+ policy.
 
-The check covers one decision at a time. Reuse Decide in a separate lifecycle
+The probe traces are bounded. Reuse Decide in a separate lifecycle
 model for concurrency and crash recovery. Test event classification, resource
 writes and source inclusion in the consuming app.
 

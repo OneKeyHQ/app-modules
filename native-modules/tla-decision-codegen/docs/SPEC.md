@@ -1,7 +1,7 @@
 # TLA+ decision code generation contract
 
 Status: implemented and tested on Node, host Swift and Kotlin/JVM. This build-time CLI turns finite, deterministic decisions
-into versioned data and embedded lookup tables. It implements no updater.
+into versioned data, embedded lookup tables and a per-policy runtime. It implements no updater.
 Consumers own policy correctness and host behavior.
 
 ## Ownership and scaffold exception
@@ -68,25 +68,53 @@ or policy interpreter is needed at runtime.
 ## External actions
 
 The generated Actions interface (Swift protocol) requires one async method
-named on<Effect> per declared effect except the reserved no-op None. Register
-by passing a conforming value to execute for a single step. Missing methods
+named on<Effect> per declared effect except the reserved no-op None. Register once by passing a conforming value to Machine. The low-level
+execute function remains available for single steps. Missing methods
 are compile errors for typed clients. Methods capture dependencies in an
 instance or closure. Use one instance per transaction, with no global
 registry. Swift implementations must be Sendable. Kotlin uses suspend methods.
 
-The dispatcher awaits the handler and returns its Event or null (Swift nil).
-None performs no work and returns null. Errors propagate to the caller.
-Null means no immediate event, never success by itself. The host owns the
-state, input classification, serialization, cancellation, event loop, side
-effects, storage, stale-result checks and recovery. No background task starts
-when a module is loaded. JSON v1 declares the event domain, but does not
-encode a result subset for each effect.
+## Machine lifecycle and concurrency
+
+The npm package ships one runtime template per language. Code generation
+embeds the matching implementation alongside the policy in one source file.
+Create a Machine with actions for each transaction. It starts at Start, owns
+one read-only observable state, and retains its handlers for its lifetime.
+Instances have no global, cross-heap, process or disk synchronization. The
+host must route a transaction to one owner. Do not persist enum ordinals.
+
+Await send(event). The machine looks up a transition, awaits the selected
+handler, commits the next state and feeds any returned Event into the next
+iteration. None invokes no handler. A null or nil result ends this send and
+returns the committed state. It does not imply installation success. Further
+sends continue from that state. The host neither advances state nor pumps
+events. JSON v1 declares the event domain, not per-effect result subsets.
+
+- A busy instance rejects overlapping and reentrant sends with Busy. No queue,
+  implicit retry or lock held while running user code. TypeScript owns the
+  machine in one JS runtime. Swift uses actor isolation. Kotlin/JVM protects
+  admission and commits with a monitor. The caller owns task scheduling.
+- The default budget is 512 transitions per send. A positive maxSteps can
+  override it. Exhaustion returns a StepLimit error before invoking another
+  handler. A lookup miss raises InvalidInput. Handler errors propagate. The
+  machine retains completed steps and releases admission on every exit.
+- cancel() invalidates the current send. If a handler returns after cancellation,
+  its transition is not committed and no follow-up event runs. The send reports
+  Cancelled. Handlers that throw still propagate their error. Cancellation is
+  cooperative. It cannot undo I/O, terminate a hung handler or unlock the
+  machine before that handler settles. Hosts must bound I/O and reconcile
+  external effects before retrying. A later send can reuse the instance.
+- A new instance always starts from the policy's initial state. The consumer
+  supplies observed recovery events, persists external facts, classifies
+  failures, owns resource cleanup and rejects callbacks for stale targets.
 
 ## Conformance and acceptance
 
 A failed invocation exits nonzero. Check and verify never refresh outputs.
 Verify compares the start value, every pair and the selected handler on Node, host
-Swift and Kotlin/JVM. Check the committed example before regenerating anything
+Swift and Kotlin/JVM. It also runs send from Start for every event, with
+one follow-up event from the first handler. It compares action order and
+final state with the TLC rows. Check the committed example before regenerating anything
 in CI. Failure cases include invalid policies, malformed data, artifact drift
 and a wrong effect in compilable code. Neither a deterministic expression nor
 correct input classification follows from this finite check. Verify temporal
@@ -97,9 +125,10 @@ concurrency and interruption recovery require consumer tests.
 
 - src/export.ts enumerates the input product and evaluates ValidDecision.
 - src/table.ts checks the interchange format and compares decoded rows to TLC.
-- src/render.ts emits enums, tables and dispatchers. src/verify.ts and src/runner.ts
+- src/render.ts embeds runtime templates, enums, tables and dispatchers. src/verify.ts and src/runner.ts
   compile and run independent probes. src/cli.ts owns outputs and cleanup.
 - examples/Delivery.tla and examples/generated are the checked-in reference.
   test/cli.test.mjs covers the split build, invalid data, drift controls and
   missing handlers. examples/registration runs simulated success and write
-  failure through the generated dispatcher on each target.
+  failure through Machine.send on each target. test/runtime.test.mjs and
+  test/runtime exercise cancellation, overlap, step limits and reuse.

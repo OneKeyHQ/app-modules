@@ -19,17 +19,6 @@ class Handlers(
     }
 }
 
-suspend fun deliver(actions: Policy.Actions): Policy.State {
-    var state = Policy.start
-    var event: Policy.Event? = Policy.Event.BaseMissing
-    while (event != null) {
-        val step = checkNotNull(Policy.decide(state, event))
-        state = step.nextState
-        event = Policy.execute(step.effect, actions)
-    }
-    return state
-}
-
 class Downloader {
     var count = 0
     suspend fun download() { count++ }
@@ -43,7 +32,8 @@ suspend fun main() {
             download = downloader::download,
             verify = { throw IllegalStateException() },
         )
-        val state = deliver(actions)
+        val machine = Policy.Machine(actions)
+        val state = machine.send(Policy.Event.BaseMissing)
         check(state == (if (saved) Policy.State.Full else Policy.State.Stopped))
         check(downloader.count == (if (saved) 1 else 0))
         println(listOf(state, downloader.count).joinToString(" "))

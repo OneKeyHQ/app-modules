@@ -20,6 +20,51 @@ public enum DeliveryDecisions {
         }
     }
 
+    public enum MachineError: Error {
+        case busy, cancelled, invalidInput, stepLimit
+    }
+
+    public actor Machine {
+        public private(set) var state = DeliveryDecisions.start
+        private let actions: any Actions
+        private let maxSteps: Int
+        private var busy = false
+        private var cancelled = false
+
+        public init(actions: any Actions, maxSteps: Int = 512) {
+            self.actions = actions
+            self.maxSteps = maxSteps
+        }
+
+        public func cancel() {
+            if busy { cancelled = true }
+        }
+
+        public func send(_ input: Event) async throws -> State {
+            guard !busy else { throw MachineError.busy }
+            busy = true
+            cancelled = false
+            defer { busy = false }
+
+            var event = input
+            var remaining = maxSteps
+            while remaining > 0 {
+                remaining -= 1
+                try Task.checkCancellation()
+                guard let step = DeliveryDecisions.decide(state, event) else {
+                    throw MachineError.invalidInput
+                }
+                let next = try await DeliveryDecisions.execute(step.effect, using: actions)
+                guard !cancelled else { throw MachineError.cancelled }
+                try Task.checkCancellation()
+                state = step.nextState
+                guard let followUp = next else { return state }
+                event = followUp
+            }
+            throw MachineError.stepLimit
+        }
+    }
+
     public static let start = State.Reconstruct
     private static let table: [State: [Event: Decision]] = [
         State.Full: [
@@ -63,7 +108,7 @@ public enum DeliveryDecisions {
         table[state]?[event]
     }
 
-    public static func execute(_ effect: Effect, using actions: some Actions) async throws -> Event? {
+    public static func execute(_ effect: Effect, using actions: any Actions) async throws -> Event? {
         switch effect {
         case .DownloadFull: return try await actions.onDownloadFull()
         case .None: return nil

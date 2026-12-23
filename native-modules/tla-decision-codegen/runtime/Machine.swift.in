@@ -1,0 +1,44 @@
+public enum MachineError: Error {
+    case busy, cancelled, invalidInput, stepLimit
+}
+
+public actor Machine {
+    public private(set) var state = __POLICY__.start
+    private let actions: any Actions
+    private let maxSteps: Int
+    private var busy = false
+    private var cancelled = false
+
+    public init(actions: any Actions, maxSteps: Int = 512) {
+        self.actions = actions
+        self.maxSteps = maxSteps
+    }
+
+    public func cancel() {
+        if busy { cancelled = true }
+    }
+
+    public func send(_ input: Event) async throws -> State {
+        guard !busy else { throw MachineError.busy }
+        busy = true
+        cancelled = false
+        defer { busy = false }
+
+        var event = input
+        var remaining = maxSteps
+        while remaining > 0 {
+            remaining -= 1
+            try Task.checkCancellation()
+            guard let step = __POLICY__.decide(state, event) else {
+                throw MachineError.invalidInput
+            }
+            let next = try await __POLICY__.execute(step.effect, using: actions)
+            guard !cancelled else { throw MachineError.cancelled }
+            try Task.checkCancellation()
+            state = step.nextState
+            guard let followUp = next else { return state }
+            event = followUp
+        }
+        throw MachineError.stepLimit
+    }
+}

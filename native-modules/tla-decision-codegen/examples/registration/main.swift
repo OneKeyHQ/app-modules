@@ -20,17 +20,6 @@ struct Handlers: Policy.Actions {
     }
 }
 
-func deliver(_ actions: some Policy.Actions) async throws -> Policy.State {
-    var state = Policy.start
-    var event: Policy.Event? = .BaseMissing
-    while let input = event {
-        guard let step = Policy.decide(state, input) else { preconditionFailure() }
-        state = step.nextState
-        event = try await Policy.execute(step.effect, using: actions)
-    }
-    return state
-}
-
 actor Downloader {
     private(set) var count = 0
     func download() { count += 1 }
@@ -43,7 +32,8 @@ for saved in [true, false] {
         download: { await downloader.download() },
         verify: { preconditionFailure() }
     )
-    let state = try await deliver(actions)
+    let machine = Policy.Machine(actions: actions)
+    let state = try await machine.send(.BaseMissing)
     let downloads = await downloader.count
     precondition(state == (saved ? .Full : .Stopped) && downloads == (saved ? 1 : 0))
     print(state, downloads)

@@ -18,6 +18,19 @@ export function verify(
     ...rows.map((r) => r.map(symbol).join(":")),
     ...effects.flatMap((a) => (a === "None" ? ["-"] : [a, first])),
   ];
+  // Each new probe returns the first event once, then stops. Derive the
+  // handler trace and final state directly from the independent TLC rows.
+  for (const event of events) {
+    const initial = rows.find(([s, e]) => s === start && e === event)!;
+    let end = initial[2];
+    if (initial[3] !== "None") {
+      expected.push(initial[3]);
+      const follow = rows.find(([s, e]) => s === end && e === events[0])!;
+      if (follow[3] !== "None") expected.push(follow[3]);
+      end = follow[2];
+    }
+    expected.push(symbol(end));
+  }
   const handlers = (print: (action: string) => string) =>
     effects
       .filter((a) => a !== "None")
@@ -51,11 +64,13 @@ export function verify(
     `
 const { ${name}: policy, State, Event, Effect } = require('./${name}.js');
 const values = domain => Object.values(domain).filter(x => typeof x === 'number');
-const actions = {
-${handlers(
-  (a) => `  async on${a}() { console.log('${a}'); return Event.${first}; },`
-)}
-};
+function makeActions() {
+  let next = Event.${first};
+  function take() { const event = next; next = null; return event; }
+  return {
+${handlers((a) => `  async on${a}() { console.log('${a}'); return take(); },`)}
+  };
+}
 async function probe() {
   console.log(State[policy.start]);
   for (const s of values(State)) for (const e of values(Event)) {
@@ -64,8 +79,14 @@ async function probe() {
   }
   if (policy.decide(-1,0)!==null || policy.decide(0,-1)!==null) throw new Error('unknown input');
   for (const a of values(Effect)) {
-    const event = await policy.execute(a,actions);
+    const event = await policy.execute(a,makeActions());
     console.log(event === null ? '-' : Event[event]);
+  }
+  for (const e of values(Event)) {
+    const machine = new policy.Machine(makeActions(), 2);
+    const end = await machine.send(e);
+    if (machine.state !== end) throw new Error('stale machine state');
+    console.log(State[end]);
   }
 }
 probe().catch(err => { console.error(err); process.exitCode = 1; });
@@ -77,10 +98,12 @@ probe().catch(err => { console.error(err); process.exitCode = 1; });
     join(dir, "main.swift"),
     `
 typealias Policy = ${name}
-struct Probe: Policy.Actions {
+actor Probe: Policy.Actions {
+    private var next: Policy.Event? = .${first}
+    private func take() -> Policy.Event? { defer { next = nil }; return next }
 ${handlers(
   (a) =>
-    `    func on${a}() async throws -> Policy.Event? { print("${a}"); return .${first} }`
+    `    func on${a}() async throws -> Policy.Event? { print("${a}"); return take() }`
 )}
 }
 print(Policy.start)
@@ -94,6 +117,13 @@ for a in Policy.Effect.allCases {
     let event = try await Policy.execute(a, using: Probe())
     print(event.map { String(describing: $0) } ?? "-")
 }
+for e in Policy.Event.allCases {
+    let machine = Policy.Machine(actions: Probe(), maxSteps: 2)
+    let end = try await machine.send(e)
+    let observed = await machine.state
+    precondition(observed == end)
+    print(end)
+}
 `
   );
   run(dir, "swiftc", [name + ".swift", "main.swift", "-o", "probe"]);
@@ -103,10 +133,11 @@ for a in Policy.Effect.allCases {
     join(dir, "Probe.kt"),
     `
 import ${pkg}.${name} as Policy
-private object Probe : Policy.Actions {
+private class Probe : Policy.Actions {
+    private var next: Policy.Event? = Policy.Event.${first}
 ${handlers(
   (a) =>
-    `    override suspend fun on${a}(): Policy.Event? { println("${a}"); return Policy.Event.${first} }`
+    `    override suspend fun on${a}(): Policy.Event? { println("${a}"); return next.also { next = null } }`
 )}
 }
 suspend fun main() {
@@ -115,7 +146,13 @@ suspend fun main() {
         val r = checkNotNull(Policy.decide(s,e))
         println(listOf(s.name,e.name,r.nextState.name,r.effect.name).joinToString(":"))
     }
-    for (a in Policy.Effect.entries) println(Policy.execute(a, Probe)?.name ?: "-")
+    for (a in Policy.Effect.entries) println(Policy.execute(a, Probe())?.name ?: "-")
+    for (e in Policy.Event.entries) {
+        val machine = Policy.Machine(Probe(), maxSteps = 2)
+        val end = machine.send(e)
+        check(machine.state == end)
+        println(end.name)
+    }
 }
 `
   );

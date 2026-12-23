@@ -49,7 +49,55 @@ const table: Record<State, Record<Event, Decision>> = {
   }
 };
 
+export enum MachineFailure { Busy, Cancelled, InvalidInput, StepLimit }
+
+export class MachineError extends Error {
+  constructor(readonly reason: MachineFailure) {
+    super(MachineFailure[reason]);
+  }
+}
+
+export class Machine {
+  #state: State = DeliveryDecisions.start;
+  #busy = false;
+  #cancelled = false;
+  readonly #actions: Actions;
+  readonly #maxSteps: number;
+
+  constructor(actions: Actions, maxSteps = 512) {
+    this.#actions = actions;
+    this.#maxSteps = Number.isSafeInteger(maxSteps) ? maxSteps : 0;
+  }
+
+  get state(): State { return this.#state; }
+
+  cancel(): void {
+    if (this.#busy) this.#cancelled = true;
+  }
+
+  async send(event: Event): Promise<State> {
+    if (this.#busy) throw new MachineError(MachineFailure.Busy);
+    this.#busy = true;
+    this.#cancelled = false;
+    try {
+      for (let remaining = this.#maxSteps; remaining > 0; remaining--) {
+        const step = DeliveryDecisions.decide(this.#state, event);
+        if (!step) throw new MachineError(MachineFailure.InvalidInput);
+        const next = await DeliveryDecisions.execute(step.effect, this.#actions);
+        if (this.#cancelled) throw new MachineError(MachineFailure.Cancelled);
+        this.#state = step.nextState;
+        if (next === null) return this.#state;
+        event = next;
+      }
+      throw new MachineError(MachineFailure.StepLimit);
+    } finally {
+      this.#busy = false;
+    }
+  }
+}
+
 export const DeliveryDecisions = {
+  Machine,
   start: State.Reconstruct,
   decide(state: State, event: Event): Decision | null {
     if (!Number.isInteger(state) || !Number.isInteger(event)) return null;

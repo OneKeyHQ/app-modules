@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { Table } from "./table.js";
 
 const header =
@@ -16,6 +17,13 @@ export function render(
   pkg: string,
   { start, states, events, effects, table }: Table
 ) {
+  function runtime(language: "ts" | "swift" | "kt") {
+    const file = new URL(`../runtime/Machine.${language}.in`, import.meta.url);
+    const source = readFileSync(file, "utf8")
+      .trim()
+      .replaceAll("__POLICY__", name);
+    return language === "ts" ? source : source.replace(/^(?=.)/gm, "    ");
+  }
   const domains = { State: states, Event: events, Effect: effects };
   const enums = (print: (kind: string, members: string) => string) =>
     Object.entries(domains)
@@ -82,7 +90,10 @@ const table: Record<State, Record<Event, Decision>> = {
 ${entries("ts")}
 };
 
+${runtime("ts")}
+
 export const ${name} = {
+  Machine,
   start: State.${symbol(start)},
   decide(state: State, event: Event): Decision | null {
     if (!Number.isInteger(state) || !Number.isInteger(event)) return null;
@@ -115,6 +126,8 @@ ${handlers((a) => `        func on${a}() async throws -> Event?`)}
         }
     }
 
+${runtime("swift")}
+
     public static let start = State.${symbol(start)}
     private static let table: [State: [Event: Decision]] = [
 ${entries("swift")}
@@ -124,7 +137,7 @@ ${entries("swift")}
         table[state]?[event]
     }
 
-    public static func execute(_ effect: Effect, using actions: some Actions) async throws -> Event? {
+    public static func execute(_ effect: Effect, using actions: any Actions) async throws -> Event? {
         switch effect {
 ${dispatch(
   (e, call) =>
@@ -146,6 +159,8 @@ ${handlers((a) => `        suspend fun on${a}(): Event?`)}
     }
 
     data class Decision(val nextState: State, val effect: Effect)
+
+${runtime("kt")}
 
     val start = State.${symbol(start)}
     private val table = mapOf(
