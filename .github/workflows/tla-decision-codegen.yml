@@ -55,6 +55,7 @@ jobs:
             baseline=(--baseline "$RUNNER_TEMP/base/BundleFallback.tla")
           fi
           cli=native-modules/tla-decision-codegen/lib/cli.js
+          export PATH="$PWD/node_modules/.bin:$PATH"
           node "$cli" generate "$policy" --out "$RUNNER_TEMP/contract"
           node "$cli" verify "$policy" --out "$RUNNER_TEMP/contract" --report "$RUNNER_TEMP/policy-review" "${baseline[@]}"
       - uses: actions/upload-artifact@v4
