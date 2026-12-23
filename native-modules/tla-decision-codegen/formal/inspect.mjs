@@ -35,7 +35,7 @@ const captions = {
   outside: "无可达输入",
   terminal: "已终止",
 };
-const colors = { handled: "#198f78", wait: "#727acc", open: "#e8b354" };
+const colors = { handled: "#0f766e", wait: "#4f46e5", open: "#d97706" };
 const tabs = {
   overview: "全流程图",
   ...(model.guide.questions.length ? { walk: "分支审查" } : {}),
@@ -45,6 +45,7 @@ const tabs = {
   diff: "版本差异",
   source: "策略源码",
 };
+
 // Parse only static template literals. Never feed model or input values to
 // the HTML parser. Comments also work as slots between table rows.
 const templates = new WeakMap();
@@ -53,7 +54,7 @@ function markup(parts, ...values) {
   if (!template) {
     template = document.createElement("template");
     template.innerHTML = parts.reduce(
-      (markup, part, i) => markup + "<!--slot:" + (i - 1) + "-->" + part
+      (acc, part, i) => acc + "<!--slot:" + (i - 1) + "-->" + part
     );
     templates.set(parts, template);
   }
@@ -130,19 +131,18 @@ let tab = "overview",
   onlyLosses = false;
 const targetNames = { ts: "TypeScript", swift: "Swift", kotlin: "Kotlin" };
 const total = available.length * inputs.length;
+
 $("title").textContent = model.name;
 document.title = model.name + " · 策略审查";
 $("meta").replaceChildren(
-  markup`<span class="muted">${states.length} 个状态&ensp;/&ensp;${
-    inputs.length
-  } 个命令&ensp;/&ensp;${
-    model.events.length - inputs.length
-  } 个动作结果</span><span class="tag">✓&ensp;${
+  markup`<span class="stat-chip">${states.length} 状态 · ${
+    model.guide.questions.length
+  } 分支</span><span class="tag">✓ ${
     model.verified
       ? "TLC 与 " +
         model.verifiedTargets.map((target) => targetNames[target]).join("、") +
         " 回放通过"
-      : "TLC 模型分析 · 未运行代码回放"
+      : "TLC 模型分析"
   }</span>`
 );
 $(
@@ -150,6 +150,21 @@ $(
 ).textContent = `TLC 探索了 ${graph.states.toLocaleString()} 个节点和 ${graph.edges.toLocaleString()} 条边。${
   graph.monitored ? "已应用策略的环境假设。" : "未启用生命周期监视器。"
 }路径仅展示模型中的一种可能，无法证明业务需求齐全或设备安装成功。`;
+
+// Light / Dark theme toggle (defaults to crisp light, honors explicit toggle)
+let darkTheme = false;
+const themeBtn = document.createElement("button");
+themeBtn.className = "btn";
+themeBtn.textContent = "深色";
+themeBtn.setAttribute("aria-label", "切换浅色或深色主题");
+themeBtn.onclick = (e) => {
+  e.stopPropagation();
+  darkTheme = !darkTheme;
+  document.documentElement.dataset.theme = darkTheme ? "dark" : "light";
+  themeBtn.textContent = darkTheme ? "浅色" : "深色";
+  if (tab === "overview") render();
+};
+$("meta").append(themeBtn);
 
 function path(state, queued = "") {
   const steps = examples[pair(state, queued)];
@@ -230,7 +245,7 @@ function detail() {
          a
        )}</dd><dt>可能结果</dt><dd>${outcomeLinks(a, n)}</dd>`
  }</dl>
- <div class="row" style="margin-top:14px"><button class="btn primary" data-node="${s}">查看流程 ↗</button><button class="btn" data-source="${e}">查找 ${e}</button></div></section>
+ <div class="row" style="margin-top:14px"><button class="btn primary" data-mapstate="${s}">在全图中定位 ↗</button><button class="btn" data-node="${s}">状态关系</button><button class="btn" data-source="${e}">源码 ${e}</button></div></section>
  ${
    k === "open" || wait
      ? markup`<section><h3>同一个输入在哪里生效？</h3><p class="muted">${
@@ -249,6 +264,7 @@ function detail() {
   view.querySelector("details").open = trail?.length < 5;
   return view;
 }
+
 function matrix() {
   const explanations = {
     handled: "转移状态或调用动作",
@@ -305,6 +321,7 @@ function matrix() {
   };
   draw();
 }
+
 function draw() {
   const q = query.trim().toLowerCase();
   const match = (x) => x.toLowerCase().includes(q);
@@ -340,8 +357,11 @@ function draw() {
   }
   $("size").textContent = `${rows.length} 行 × ${cols.length} 列`;
   $("matrix").replaceChildren(
-    markup`<table class="matrix"><thead><tr><th>状态 / 输入</th>${cols.map(
-      (e) => markup`<th class="${e === focus.event ? "focus" : ""}">${e}</th>`
+    markup`<table class="matrix"><thead><tr><th scope="col">状态 / 输入</th>${cols.map(
+      (e) =>
+        markup`<th scope="col" class="${
+          e === focus.event ? "focus" : ""
+        }">${e}</th>`
     )}</tr></thead><tbody>${rows.map(
       (s) =>
         markup`<tr class="${s === focus.state ? "focus" : ""}"><td>${buttons(
@@ -376,6 +396,7 @@ function draw() {
   $("detail").replaceChildren(detail());
   $("detail").scrollTop = 0;
 }
+
 function resume(a) {
   const r = model.resume[a];
   return r === "None" ? "阻止自动重放" : r === a ? "原动作重试" : actionLink(r);
@@ -389,6 +410,7 @@ function outcomeLinks(a, s) {
         )
   }</div>`;
 }
+
 function flow() {
   const incoming = cells.filter(
     (c) => c.next === node && c.status === "handled" && c.state !== node
@@ -417,10 +439,10 @@ function flow() {
     (s) => option(s, s, node)
   )}</select><button class="btn" data-node="${
     model.start
-  }">回到起点</button></div><small>点击事件查看决策，点击状态继续探索</small></div>
+  }">回到起点</button><button class="btn" data-mapstate="${node}">在全图中定位 ↗</button></div><small>点击事件查看决策，点击状态继续探索</small></div>
  <div class="flow long"><div><h3>上游状态 · ${incoming.length}</h3>${
     !incoming.length
-      ? markup`<p>无其他上游状态</p>`
+      ? markup`<p class="muted">无其他上游状态</p>`
       : incoming.map((c) => branch(c, false))
   }</div>
  <div class="node"><small>${
@@ -436,7 +458,7 @@ function flow() {
   } 条规则</p><button class="btn" data-source="${node}">查阅源码</button></div>
  <div><h3>命令与结果 · ${outgoing.length}</h3>${
     !outgoing.length
-      ? markup`<p>无其他后续状态</p>`
+      ? markup`<p class="muted">无其他后续状态</p>`
       : outgoing.map((c) => branch(c, true))
   }</div></div></div>
  <div class="panel pad" style="margin-top:14px"><h3>抵达 ${node} 的一条路径</h3>${path(
@@ -448,6 +470,7 @@ function flow() {
     flow();
   };
 }
+
 function actions() {
   if (!action) {
     $("app").replaceChildren(
@@ -489,7 +512,7 @@ function actions() {
    model.outcomes[action].length
  }</h3>
  <p class="muted">结果由调用后的状态消费。点击结果查看对应决策和路径。</p>
- <div style="overflow:auto"><table class="list"><thead><tr><th>消费状态</th><th>结果</th><th>下一状态</th><th>执行动作</th></tr></thead><tbody>${results.map(
+ <div style="overflow:auto"><table class="list"><thead><tr><th scope="col">消费状态</th><th scope="col">结果</th><th scope="col">下一状态</th><th scope="col">执行动作</th></tr></thead><tbody>${results.map(
    (c) =>
      markup`<tr><td>${buttons(
        [c.state],
@@ -503,8 +526,10 @@ function actions() {
     !results.length ? markup`<p>没有后续结果分支。</p>` : ""
   }</div></div></div>`);
   const current = $("list").querySelector(".chosen");
-  $("list").scrollTop = current.offsetTop - $("list").offsetTop - 105;
+  if (current)
+    $("list").scrollTop = current.offsetTop - $("list").offsetTop - 105;
 }
+
 function diff() {
   if (!changes) {
     $("app").replaceChildren(
@@ -519,7 +544,7 @@ function diff() {
   } 项差异 · ${losses.size} 项疑似遗漏</h2><button class="btn" data-loss>${
     onlyLosses ? "查看全部" : "只看疑似遗漏"
   }</button></div>
- <div class="pad"><p>旧版有规则，本版只剩默认行为或输入已移除时，标记为疑似遗漏。新增显式等待可能只改变审查依据，运行结果保持不变。</p><div style="overflow:auto"><table class="list"><thead><tr><th>类型</th><th>状态与输入 / 契约</th><th>旧版</th><th>当前版本</th></tr></thead><tbody>${visible.map(
+ <div class="pad"><p>旧版有规则，本版只剩默认行为或输入已移除时，标记为疑似遗漏。新增显式等待可能只改变审查依据，运行结果保持不变。</p><div style="overflow:auto"><table class="list"><thead><tr><th scope="col">类型</th><th scope="col">状态与输入 / 契约</th><th scope="col">旧版</th><th scope="col">当前版本</th></tr></thead><tbody>${visible.map(
    (d) =>
      markup`<tr><td>${badge(d.kind, changesLabel[d.kind])}</td><td>${
        d.state && all.has(pair(d.state, d.event))
@@ -533,6 +558,7 @@ function diff() {
     !visible.length ? markup`<p class="empty">当前范围内没有差异。</p>` : ""
   }</div></div>`);
 }
+
 function source() {
   $("app").replaceChildren(
     markup`<div class="panel"><div class="row split tool"><div><b>${model.name}.tla</b><small>&ensp;文本命中仅供定位，规则归属由 TLC 求值。</small></div><div class="row"><input id="search" aria-label="搜索策略源码" placeholder="搜索策略源码…" value="${sourceQuery}"><small id="hits"></small><button class="btn" data-step="-1">上一个</button><button class="btn" data-step="1">下一个</button></div></div><div id="source" class="source"></div></div>`
@@ -544,6 +570,7 @@ function source() {
   };
   highlight();
 }
+
 function highlight() {
   const lines = model.source.split("\n");
   let count = 0;
@@ -565,23 +592,32 @@ function highlight() {
   }
   $("hits").textContent = count ? `${hit + 1} / ${count} 行` : "0 行";
 }
+
 function render() {
+  const shell = $("mainShell");
+  if (shell) {
+    shell.className = tab === "overview" ? "is-canvas" : "is-page";
+  }
   $("tabs").replaceChildren(
-    ...Object.entries(tabs).map(
-      ([id, title]) =>
-        markup`<button data-tab="${id}" class="${
-          tab === id ? "active" : ""
-        }">${title}${
-          id === "diff" && changes
-            ? losses.size
-              ? " · " + losses.size + " 项疑似遗漏"
-              : " · " + changes.length
-            : ""
-        }</button>`
-    )
+    ...Object.entries(tabs).map(([id, title]) => {
+      let pill = "";
+      if (id === "walk") {
+        pill = markup`<span class="tab-pill">${model.guide.questions.length}</span>`;
+      } else if (id === "matrix" && counts.open) {
+        pill = markup`<span class="tab-pill">${counts.wait}⊘ ${counts.open}?</span>`;
+      } else if (id === "diff" && changes) {
+        pill = markup`<span class="tab-pill ${losses.size ? "danger" : ""}">${
+          losses.size ? losses.size + " 遗漏" : changes.length
+        }</span>`;
+      }
+      return markup`<button data-tab="${id}" class="${
+        tab === id ? "active" : ""
+      }">${title}${pill}</button>`;
+    })
   );
   ({ overview, walk, matrix, flow, actions, diff, source })[tab]();
 }
+
 document.addEventListener("click", (event) => {
   const b = event.target.closest("button");
   if (!b) return;
@@ -654,13 +690,14 @@ document.addEventListener("click", (event) => {
         .querySelector(".selected")
         ?.scrollIntoView({ block: "center", inline: "center" });
     }
-    if (window.innerWidth <= 860)
+    if (window.innerWidth <= 900)
       $("detail").scrollIntoView({ block: "start" });
     return;
   }
   render();
   window.scrollTo(0, 0);
 });
+
 // A line represents one evaluated decision. An outcome can only be
 // changed by following a sibling edge of the preceding action.
 const guide = model.guide;
@@ -679,6 +716,7 @@ const actionName = (a) => label("actions", a);
 const cellFor = (r) => all.get(pair(guide.nodes[r.at].state, r.event));
 const effectOf = (r) =>
   r.recovery ? model.resume[cellFor(r).action] : cellFor(r).action;
+
 function consequence(r) {
   const c = cellFor(r),
     a = effectOf(r);
@@ -730,6 +768,7 @@ function follow(row) {
     selected++;
   }
 }
+
 function walk() {
   const q = guide.questions[story],
     row = steps[selected];
@@ -750,8 +789,6 @@ function walk() {
     ? guide.nodes[last.at].pending
       ? "等待选择"
       : stateName(guide.nodes[last.at].state)
-    : ["open", "wait"].includes(cellFor(last).status) && ext(cellFor(last))
-    ? consequence(last)
     : consequence(last);
   const rows = steps.map((r, i) => {
     const c = r.event ? cellFor(r) : null;
@@ -791,18 +828,18 @@ function walk() {
     markup`<div class="journey">${panel}${answer}${row ? fork(row) : ""}</div>`
   );
   $("findQuestion").oninput = (e) => {
-    const query = e.target.value.trim().toLowerCase();
-    const match = (q) => {
-      const c = all.get(pair(q.state, q.event));
+    const qText = e.target.value.trim().toLowerCase();
+    const match = (itemQ) => {
+      const c = all.get(pair(itemQ.state, itemQ.event));
       return [
-        q.title,
+        itemQ.title,
         c.state,
         c.event,
         c.action,
         c.next,
         actionName(c.action),
         stateName(c.next),
-      ].some((v) => v.toLowerCase().includes(query));
+      ].some((v) => v.toLowerCase().includes(qText));
     };
     for (const btn of $("questions").children)
       btn.hidden = !match(guide.questions[Number(btn.dataset.story)]);
@@ -819,6 +856,7 @@ function walk() {
     if (active) box.scrollTop = active.offsetTop - box.clientHeight * 0.42;
   }
 }
+
 function fork(row) {
   const n = guide.nodes[row.at],
     prev = steps[selected - 1];
@@ -844,7 +882,7 @@ function fork(row) {
   };
   const open = choices.filter((r) => weight(r) === 0 && r.event !== row.event);
   const effect = row.event && cellFor(row).action;
-  const resume = effect && model.resume[effect];
+  const resumeAction = effect && model.resume[effect];
   return markup`<div class="panel fork" id="fork"><div class="row split"><b>第 ${
     selected + 1
   } 步</b>${
@@ -871,14 +909,14 @@ function fork(row) {
  ${
    effect && effect !== "None"
      ? markup`<div class="recovery"><b>如果执行到一半中断</b><p>${
-         resume === "None"
+         resumeAction === "None"
            ? "不能自动重试"
-           : resume === effect
+           : resumeAction === effect
            ? "恢复时重新执行这一步。"
-           : "恢复时先" + actionName(resume) + "。"
+           : "恢复时先" + actionName(resumeAction) + "。"
        }</p>
  ${
-   resume !== effect &&
+   resumeAction !== effect &&
    guide.nodes[row.at].ways.some((w) => w.event === row.event && w.recovery)
      ? markup`<button class="btn" data-interrupt>查看中断后的路径 →</button>`
      : ""
@@ -887,6 +925,7 @@ function fork(row) {
  }
  </div></div>`;
 }
+
 function walkClick(d) {
   if ("story" in d || "again" in d) chooseStory(Number(d.story ?? story));
   else if ("line" in d) selected = Number(d.line);
@@ -902,7 +941,7 @@ function walkClick(d) {
     else follow(choice);
   } else return false;
   walk();
-  if (window.innerWidth <= 960) $("fork")?.scrollIntoView({ block: "nearest" });
+  if (window.innerWidth <= 900) $("fork")?.scrollIntoView({ block: "nearest" });
   return true;
 }
 
@@ -915,6 +954,7 @@ const { overview, mapClick, locate } = window.createOverview({
   eventName,
   actionName,
 });
+
 function updateTitles() {
   for (const q of guide.questions)
     q.title =
@@ -924,19 +964,22 @@ function updateTitles() {
       eventName(q.event) +
       "」会怎样？";
 }
+
 if (labels) {
   const toggle = document.createElement("button");
-  toggle.textContent = "显示原名";
+  toggle.textContent = "原名";
   toggle.className = "btn";
+  toggle.setAttribute("aria-label", "切换中文显示或 TLA+ 原名");
   toggle.onclick = (e) => {
     e.stopPropagation();
     translated = !translated;
-    toggle.textContent = translated ? "显示原名" : "显示中文";
+    toggle.textContent = translated ? "原名" : "中文";
     updateTitles();
     render();
   };
   $("meta").prepend(toggle);
 }
+
 updateTitles();
 if (guide.questions.length) chooseStory(0);
 render();

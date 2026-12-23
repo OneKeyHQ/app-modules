@@ -99,12 +99,24 @@ the same inspection as `tla-decisions inspect` and returns an absolute
 HTML path. The local `yarn inspect:policy` script builds and runs this CLI.
 All three require the pinned TLC jar and Java.
 
-Build a navigable overview of the complete policy from TLC decisions
-and lifecycle nodes. Group parallel transitions, mark self-loops, and
-distinguish terminal, waiting and unreachable states. The overview projects
-away monitor history. Selecting a branch must use a real history, preserving
-queued results and recovery choices. Generate one review question per
-reachable handled or explicitly waiting state and event pair. Identity
+Build a navigable left-to-right layered overview of the complete policy from
+TLC decisions and lifecycle nodes, computed at build/inspect time using
+Dagre (`@dagrejs/dagre`) plus generic topological structuring and
+obstacle-avoiding orthogonal channel routing (no hardcoded policy topology,
+coordinates or companion layout files). Group parallel transitions, mark
+self-loops, dock pure two-cycle local retry/wait satellites beside their host
+state, classify cross-branch fallback bridges, return/recovery cycles and
+high-fan-in hub terminals solely from graph structure, and distinguish
+terminal, waiting, processing and unreachable states. Route visible edges on
+non-overlapping tracks with spaced ports so connectors avoid crossing nodes
+and colliding on shared segments. The standalone offline HTML embeds the
+precomputed layout with no external scripts, fonts or CDN requests, and
+supports zoom, pan, fit, fullscreen, search, MiniMap, semantic zoom,
+progressive disclosure (such as folding local satellites or toggling hub
+termination lines), and focused upstream/downstream inspection. The overview
+projects away monitor history. Selecting a branch must use a real history,
+preserving queued results and recovery choices. Generate one review question
+per reachable handled or explicitly waiting state and event pair. Identity
 commands are inspected at an idle boundary without inventing TLC edges.
 A removed decision may be reported with a baseline. A never-declared
 requirement cannot be inferred. Labels are presentation only. No companion

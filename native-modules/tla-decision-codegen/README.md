@@ -30,12 +30,14 @@ From this generator directory, run the following command after setup.
 yarn inspect:policy examples/Delivery.tla --out build/policy
 ```
 
-Open `build/policy/Delivery.html` to explore the full state graph.
-Pan, zoom, select a state or expand the canvas. Parallel decisions share
-an arrow. A loop count includes same-state actions and explicit waits.
-Diamonds condense edges to common terminal states. Toggle these edges
-to see them all. The graph combines different histories. Use the drill-down
-to follow a particular branch with its real TLC history and recovery options.
+Open `build/policy/Delivery.html` to explore the full left-to-right layered
+state graph. Pan, zoom, search, use the MiniMap, select a state or expand the
+canvas. Parallel decisions share a non-overlapping orthogonal route, while
+fallback bridges, recovery back-edges, local retry loops and hub terminations
+use distinct line styles. Local retry satellites dock beside their host and can
+be folded; coral corner dots condense edges to common terminal hubs and can be
+toggled on. The graph combines different histories. Use the drill-down to follow
+a particular branch with its real TLC history and recovery options.
 
 Consumers can import the same Node API from their development scripts.
 It returns the absolute filename and requires the same pinned TLC jar.

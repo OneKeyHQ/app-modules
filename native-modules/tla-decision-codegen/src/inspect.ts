@@ -137,7 +137,7 @@ export function inspect(
   );
   return {
     name,
-    layout: layout(policy.states, policy.start, terminal, cells),
+    layout: layout(policy.states, policy.start, terminal, cells, inputs),
     guide: journeys(parts, paths, cells, inputs, available),
     source,
     verified: verifiedTargets.length > 0,

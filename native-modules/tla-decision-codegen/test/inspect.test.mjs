@@ -164,3 +164,139 @@ test("the policy API derives the map, questions and recovery from one TLA file",
   find("[data-interrupt]").click();
   assert.match(find("#fork h2").textContent, /CheckFallback/);
 });
+
+test("layered layout avoids node overlaps, pass-throughs and collinear edge overlaps", async () => {
+  const { layout } = await import("../lib/layout.js");
+  // Synthetic generic policy with parallel lanes, a fallback bridge, a 2-cycle
+  // retry satellite, a recovery back-edge and a high-fan-in stop hub.
+  const states = [
+    "Start",
+    "Fork",
+    "LaneA1",
+    "RetryA",
+    "LaneA2",
+    "Bridge",
+    "LaneB1",
+    "LaneB2",
+    "Join",
+    "Recover",
+    "Done",
+    "Stop",
+  ];
+  const edges = [
+    ["Start", "Go", "Fork"],
+    ["Fork", "UseA", "LaneA1"],
+    ["Fork", "UseB", "LaneB1"],
+    ["LaneA1", "Ok", "LaneA2"],
+    ["LaneA1", "Fail", "RetryA"],
+    ["RetryA", "Retry", "LaneA1"],
+    ["LaneA2", "Ok", "Join"],
+    ["LaneA2", "Fallback", "Bridge"],
+    ["Bridge", "Switch", "LaneB1"],
+    ["LaneB1", "Ok", "LaneB2"],
+    ["LaneB2", "Ok", "Join"],
+    ["Join", "Finish", "Done"],
+    ["Join", "Broken", "Recover"],
+    ["Recover", "Restart", "Fork"],
+    // High fan-in into Stop (> max(5, 12/3) = 5)
+    ["Start", "Abort", "Stop"],
+    ["Fork", "Abort", "Stop"],
+    ["LaneA1", "Abort", "Stop"],
+    ["LaneA2", "Abort", "Stop"],
+    ["LaneB1", "Abort", "Stop"],
+    ["LaneB2", "Abort", "Stop"],
+    ["Join", "Abort", "Stop"],
+  ];
+  const cells = edges.map(([state, event, next]) => ({
+    state,
+    event,
+    next,
+    reachable: true,
+    status: "handled",
+  }));
+  const res = layout(states, "Start", new Set(["Done", "Stop"]), cells, [
+    "Go",
+    "Retry",
+    "Restart",
+    "Abort",
+  ]);
+  assert.deepEqual(res.hubs, ["Stop"]);
+  assert.equal(res.satellites.RetryA, "LaneA1");
+  assert.equal(res.nodes.LaneA1.col, res.nodes.LaneB1.col);
+  assert.ok(res.nodes.Done.col >= res.nodes.Join.col);
+  assert.equal(
+    res.edges.find((e) => e.from === "Bridge" && e.to === "LaneB1")?.kind,
+    "fallback"
+  );
+  assert.equal(
+    res.edges.find((e) => e.from === "Recover" && e.to === "Fork")?.kind,
+    "back"
+  );
+  assert.equal(
+    res.edges.find((e) => e.from === "LaneA1" && e.to === "RetryA")?.kind,
+    "retry"
+  );
+
+  // Verify zero node overlaps, zero node pass-throughs, zero collinear overlaps.
+  const entries = Object.entries(res.nodes);
+  for (let i = 0; i < entries.length; i++) {
+    for (let j = i + 1; j < entries.length; j++) {
+      const [na, a] = entries[i];
+      const [nb, b] = entries[j];
+      const overlaps =
+        a.x < b.x + b.w &&
+        a.x + a.w > b.x &&
+        a.y < b.y + b.h &&
+        a.y + a.h > b.y;
+      assert.equal(overlaps, false, `Nodes overlap: ${na} vs ${nb}`);
+    }
+  }
+  const visEdges = res.edges.filter((e) => e.kind !== "hub");
+  const segs = [];
+  for (const e of visEdges) {
+    for (let i = 0; i < e.points.length - 1; i++) {
+      const [x1, y1] = e.points[i];
+      const [x2, y2] = e.points[i + 1];
+      const sx1 = Math.min(x1, x2);
+      const sx2 = Math.max(x1, x2);
+      const sy1 = Math.min(y1, y2);
+      const sy2 = Math.max(y1, y2);
+      for (const [sn, box] of entries) {
+        if (sn === e.from || sn === e.to) continue;
+        const hits =
+          sx2 > box.x + 1 &&
+          sx1 < box.x + box.w - 1 &&
+          sy2 > box.y + 1 &&
+          sy1 < box.y + box.h - 1;
+        assert.equal(hits, false, `Edge ${e.from}->${e.to} crosses ${sn}`);
+      }
+      segs.push({
+        edge: `${e.from}->${e.to}`,
+        horiz: y1 === y2,
+        sx1,
+        sx2,
+        sy1,
+        sy2,
+      });
+    }
+  }
+  for (let i = 0; i < segs.length; i++) {
+    for (let j = i + 1; j < segs.length; j++) {
+      const a = segs[i];
+      const b = segs[j];
+      if (a.edge === b.edge || a.horiz !== b.horiz) continue;
+      if (a.horiz && Math.abs(a.sy1 - b.sy1) <= 1) {
+        assert.ok(
+          Math.min(a.sx2, b.sx2) - Math.max(a.sx1, b.sx1) <= 0,
+          `Horizontal overlap: ${a.edge} vs ${b.edge}`
+        );
+      }
+      if (!a.horiz && Math.abs(a.sx1 - b.sx1) <= 1) {
+        assert.ok(
+          Math.min(a.sy2, b.sy2) - Math.max(a.sy1, b.sy1) <= 0,
+          `Vertical overlap: ${a.edge} vs ${b.edge}`
+        );
+      }
+    }
+  }
+});
