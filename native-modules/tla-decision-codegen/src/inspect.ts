@@ -1,7 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, resolve, join } from "node:path";
 import type { Evidence, Policy, Row, flowModel } from "./export.js";
 import { graphParts, routes } from "./flow.js";
+import { evaluate } from "./export.js";
+import { journeys, guideFor } from "./guide.js";
 import { commands } from "./table.js";
 
 type Snapshot = { policy: Policy; evidence: Evidence };
@@ -85,10 +87,12 @@ export function inspect(
   snapshot: Snapshot,
   graph: ReturnType<typeof flowModel>,
   verified: boolean,
-  baseline?: Snapshot
+  baseline?: Snapshot,
+  guide?: ReturnType<typeof guideFor>
 ) {
   const { policy, evidence } = snapshot;
-  const { seeds, ends, edges } = graphParts(graph);
+  const parts = graphParts(graph);
+  const { seeds, ends, edges } = parts;
   const paths = routes(seeds, edges);
   const terminal = new Set(ends.map((n) => n.split(":")[0]));
   const available = new Set<string>();
@@ -132,6 +136,7 @@ export function inspect(
   );
   return {
     name,
+    guide: guide ? journeys(guide, parts) : undefined,
     source,
     verified,
     states: policy.states,
@@ -174,5 +179,59 @@ export function saveReport(dir: string, report: ReturnType<typeof inspect>) {
   const { handled, wait, open } = report.counts;
   console.log(
     `Review ${file} · ${handled} handled, ${wait} explicit ignores, ${open} unconfirmed commands`
+  );
+  return resolve(file);
+}
+
+export function policyName(input: string, suffix: string) {
+  const moduleName = basename(input, suffix);
+  if (
+    !input.endsWith(suffix) ||
+    !/^[A-Z][A-Za-z0-9]{0,63}$/.test(moduleName) ||
+    [
+      "OneKeyDecisionExport",
+      "OneKeyReplay",
+      "OneKeyFlow",
+      "DecisionGraph",
+      "Runtime",
+    ].includes(moduleName)
+  )
+    throw new Error("Expected a PascalCase filename ending in " + suffix);
+  return moduleName;
+}
+
+export function writeReview(
+  input: string,
+  moduleName: string,
+  tmp: string,
+  snapshot: Snapshot,
+  graph: ReturnType<typeof flowModel>,
+  verified: boolean,
+  outDir: string,
+  previous?: string
+) {
+  let baseline;
+  if (previous) {
+    if (basename(previous) !== basename(input))
+      throw new Error("Baseline must have the same filename");
+    const dir = join(tmp, "previous");
+    mkdirSync(dir);
+    const evidence: Evidence = {};
+    baseline = {
+      policy: evaluate(resolve(previous), moduleName, dir, evidence),
+      evidence,
+    };
+  }
+  return saveReport(
+    outDir,
+    inspect(
+      moduleName,
+      readFileSync(input, "utf8"),
+      snapshot,
+      graph,
+      verified,
+      baseline,
+      guideFor(input)
+    )
   );
 }

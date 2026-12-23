@@ -37,8 +37,9 @@ const captions = {
 };
 const colors = { handled: "#198f78", wait: "#727acc", open: "#e8b354" };
 const tabs = {
+  ...(model.guide ? { walk: "业务流程" } : {}),
   matrix: "命令矩阵",
-  flow: "流程路径",
+  flow: "状态关系",
   actions: "动作与恢复",
   diff: "版本差异",
   source: "策略源码",
@@ -117,7 +118,7 @@ let focus =
   cells.find((c) => relevant(c) && c.status === "wait") ??
   cells.find(relevant) ??
   cells[0];
-let tab = "matrix",
+let tab = model.guide ? "walk" : "matrix",
   filter = "",
   query = "",
   scope = "inputs",
@@ -127,7 +128,7 @@ let tab = "matrix",
   hit = 0,
   onlyLosses = false;
 const total = available.length * inputs.length;
-$("title").textContent = model.name;
+$("title").textContent = model.guide?.title ?? model.name;
 document.title = model.name + " · 策略审查";
 $("meta").replaceChildren(
   markup`<span class="muted">${states.length} 个状态&ensp;/&ensp;${
@@ -573,12 +574,13 @@ function render() {
         }</button>`
     )
   );
-  ({ matrix, flow, actions, diff, source })[tab]();
+  ({ walk, matrix, flow, actions, diff, source })[tab]();
 }
 document.addEventListener("click", (event) => {
   const b = event.target.closest("button");
   if (!b) return;
   const d = b.dataset;
+  if (tab === "walk" && walkClick(d)) return;
   if (d.tab) tab = d.tab;
   else if (d.node) {
     tab = "flow";
@@ -640,4 +642,242 @@ document.addEventListener("click", (event) => {
   render();
   window.scrollTo(0, 0);
 });
+// A line represents one evaluated decision. An outcome can only be
+// changed by following a sibling edge of the preceding action.
+const guide = model.guide;
+let story = 0,
+  selected = 0,
+  steps = [],
+  edited = false;
+const label = (group, name) => guide[group][name] ?? name;
+const eventName = (e) => label("events", e);
+const stateName = (s) => label("states", s);
+const actionName = (a) => label("actions", a);
+const cellFor = (r) => all.get(pair(guide.nodes[r.at].state, r.event));
+const effectOf = (r) =>
+  r.recovery ? model.resume[cellFor(r).action] : cellFor(r).action;
+function consequence(r) {
+  const c = cellFor(r),
+    a = effectOf(r);
+  if (changed(c)) return "疑似遗漏 · 旧规则已移除";
+  if (c.status === "wait")
+    return (ext(c) ? "明确忽略" : "保持原状") + " · " + stateName(c.state);
+  if (c.status === "open") return "意图待确认 · 保持原状";
+  if (a === "None") return stateName(c.next);
+  return (
+    (r.recovery ? "恢复时" : "") +
+    actionName(a) +
+    (terminal.includes(c.next) ? " · " + stateName(c.next) : "")
+  );
+}
+function chooseStory(i) {
+  story = i;
+  edited = false;
+  steps = [];
+  selected = 0;
+  const { route, focus } = guide.questions[i];
+  if (!route) return;
+  let at = route.start;
+  for (const n of route.steps) {
+    const w = guide.nodes[at].ways[n];
+    steps.push({ at, event: w.event });
+    at = w.to;
+  }
+  if (!terminal.includes(guide.nodes[at].state)) {
+    // The lifecycle omits identity commands. Show their evaluated decision
+    // at the reachable boundary without introducing an extra TLC edge.
+    const target = all.get(pair(guide.nodes[at].state, focus));
+    const idle =
+      target && ext(target) && ["wait", "open"].includes(target.status);
+    steps.push({ at, event: idle ? focus : undefined });
+  }
+  const index = steps.findIndex((r) => r.event === focus);
+  selected = index < 0 ? Math.max(steps.length - 1, 0) : index;
+}
+function alternatives(i) {
+  const row = steps[i],
+    n = guide.nodes[row.at];
+  if (!n.pending) {
+    return inputs
+      .map((event) => ({ at: row.at, event }))
+      .sort((a, b) => weight(b) - weight(a));
+  }
+  const prev = steps[i - 1];
+  return guide.nodes[prev.at].ways
+    .filter((w) => w.event === prev.event && w.recovery === !!prev.recovery)
+    .map((w) => ({ at: w.to, event: guide.nodes[w.to].pending }));
+}
+function weight(r) {
+  const c = cellFor(r);
+  return changed(c) ? 3 : c.status === "wait" ? 2 : c.status === "open" ? 0 : 1;
+}
+function follow(row) {
+  edited = true;
+  steps = steps.slice(0, selected);
+  steps.push(row);
+  const c = cellFor(row);
+  if (ext(c) && (c.status === "open" || c.status === "wait")) return;
+  const next = guide.nodes[row.at].ways.find(
+    (w) => w.event === row.event && w.recovery === !!row.recovery
+  );
+  if (next && !terminal.includes(guide.nodes[next.to].state)) {
+    steps.push({ at: next.to });
+    selected++;
+  }
+}
+function walk() {
+  const q = guide.questions[story],
+    row = steps[selected];
+  const item = (title, i) =>
+    markup`<button data-story="${i}" aria-pressed="${
+      i === story
+    }"><span>${String(i + 1).padStart(2, "0")}</span>${title}</button>`;
+  const menu = guide.questions.map(({ title }, i) => item(title, i));
+  const panel = markup`<div class="panel topics"><b>选择要审查的问题</b><div id="questions">${menu}</div><select id="pick" aria-label="选择业务问题">${guide.questions.map(
+    ({ title }, i) => option(i, title, story)
+  )}</select></div>`;
+  const last = steps.at(-1);
+  const finish = !last
+    ? "未找到路径"
+    : !last.event
+    ? guide.nodes[last.at].pending
+      ? "等待选择"
+      : stateName(guide.nodes[last.at].state)
+    : ["open", "wait"].includes(cellFor(last).status) && ext(cellFor(last))
+    ? consequence(last)
+    : stateName(cellFor(last).next);
+  const rows = steps.map((r, i) => {
+    const c = r.event ? cellFor(r) : null;
+    return markup`<button class="decision" aria-pressed="${
+      i === selected
+    }" data-line="${i}">
+   <span class="number">${i + 1}</span>
+   <span>${
+     c ? eventName(c.event) : "选择下一步…"
+   }</span><span class="arrow">→</span>
+   <strong>${
+     c
+       ? consequence(r)
+       : guide.nodes[r.at].pending
+       ? "等待执行结果"
+       : stateName(guide.nodes[r.at].state)
+   }</strong></button>`;
+  });
+  const answer = markup`<div class="panel story"><div class="row split"><h2>${
+    q.title
+  }</h2><button class="btn" data-again>还原示例</button></div>
+ <div class="endnote">${
+   edited ? "当前分支" : "示例终点"
+ }&ensp;·&ensp;${finish}${
+    row
+      ? markup`<button class="link" style="float:right" data-line="${
+          steps.length - 1
+        }">共 ${steps.length} 步 · 查看结尾 ↓</button>`
+      : ""
+  }</div>
+ ${
+   row
+     ? markup`<div class="labels"><span>发生了什么</span><span>系统怎么做</span></div><div id="lines">${rows}</div>`
+     : markup`<p>现有策略找不到满足这些条件的路径。请检查策略变更和问题中的关键事件。</p>`
+ }</div>`;
+  $("app").replaceChildren(
+    markup`<div class="journey">${panel}${answer}${row ? fork(row) : ""}</div>`
+  );
+  $("pick").onchange = (e) => {
+    chooseStory(Number(e.target.value));
+    walk();
+  };
+  for (const id of ["questions", "lines"]) {
+    const box = $(id);
+    const active = box?.querySelector("[aria-pressed=true]");
+    if (active) box.scrollTop = active.offsetTop - box.clientHeight * 0.42;
+  }
+}
+function fork(row) {
+  const n = guide.nodes[row.at],
+    prev = steps[selected - 1];
+  const heading = n.pending
+    ? actionName(effectOf(prev)) + "后"
+    : stateName(n.state);
+  const choices = alternatives(selected);
+  const show = (r) => {
+    const c = cellFor(r);
+    const on = r.event === row.event;
+    const tone = changed(c)
+      ? "lost"
+      : c.status === "wait" && ext(c)
+      ? "wait"
+      : c.status === "open"
+      ? "open"
+      : "";
+    return markup`<button class="choice ${tone}" data-pick="${choices.indexOf(
+      r
+    )}" aria-pressed="${on}">${eventName(c.event)}<small>→ ${consequence(
+      on ? row : r
+    )}</small></button>`;
+  };
+  const open = choices.filter((r) => weight(r) === 0 && r.event !== row.event);
+  const effect = row.event && cellFor(row).action;
+  const resume = effect && model.resume[effect];
+  return markup`<div class="panel fork" id="fork"><div class="row split"><b>第 ${
+    selected + 1
+  } 步</b>${
+    row.event
+      ? markup`<button class="link" data-cell="${pair(
+          n.state,
+          row.event
+        )}">查看规则 ↗</button>`
+      : ""
+  }</div>
+ <h2>${heading}，${n.pending ? "可能有什么结果" : "可以做什么"}？</h2>
+ <p class="muted">选一个分支，查看接下来会发生什么。</p>
+ <div class="options">${choices.filter((r) => !open.includes(r)).map(show)}
+ ${
+   open.length
+     ? markup`<details><summary>另有 ${
+         open.length
+       } 个操作未写明意图</summary><p>这些操作默认保持原状，需要核实用户或系统能否触发。</p>${open.map(
+         show
+       )}</details>`
+     : ""
+ }
+ ${
+   effect && effect !== "None"
+     ? markup`<div class="recovery"><b>如果执行到一半中断</b><p>${
+         resume === "None"
+           ? "不能自动重试"
+           : resume === effect
+           ? "恢复时重新执行这一步。"
+           : "恢复时先" + actionName(resume) + "。"
+       }</p>
+ ${
+   resume !== effect &&
+   guide.nodes[row.at].ways.some((w) => w.event === row.event && w.recovery)
+     ? markup`<button class="btn" data-interrupt>查看中断后的路径 →</button>`
+     : ""
+ }</div>`
+     : ""
+ }
+ </div></div>`;
+}
+function walkClick(d) {
+  if ("story" in d || "again" in d) chooseStory(Number(d.story ?? story));
+  else if ("line" in d) selected = Number(d.line);
+  else if ("interrupt" in d) follow({ ...steps[selected], recovery: true });
+  else if ("pick" in d) {
+    const choice = alternatives(selected)[Number(d.pick)];
+    if (
+      choice.event === steps[selected].event &&
+      !steps[selected].recovery &&
+      selected + 1 < steps.length
+    )
+      selected++;
+    else follow(choice);
+  } else return false;
+  walk();
+  if (window.innerWidth <= 960) $("fork")?.scrollIntoView({ block: "nearest" });
+  return true;
+}
+
+if (guide) chooseStory(0);
 render();

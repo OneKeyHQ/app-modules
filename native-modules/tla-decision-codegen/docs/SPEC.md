@@ -78,6 +78,21 @@ Keep the runtime table and checkpoint identity independent of review evidence.
 - Reports are named `<Module>.html`. The CLI prints the path and counts.
   Check and verify never overwrite the generated decision artifacts.
 
+The Node subpath `@onekeyfe/tla-decision-codegen/policy` exports
+`generatePolicyReport(input, {outDir, baseline})`. It accepts a policy path
+and optional paths for the output directory and comparison file. It runs
+the same inspection as `tla-decisions inspect` and returns an absolute
+HTML path. The local `yarn inspect:policy` script builds and runs this CLI.
+All three require the pinned TLC jar and Java.
+
+A sibling `<Module>.review.json` optionally supplies plain-language names
+and review questions. Generate each example by searching TLC's full
+lifecycle nodes, retaining queued results and monitor facts. A question
+selects milestones and a destination. It cannot add transitions. Distinguish
+normal execution, interruptions, explicit waits and unmodelled inputs.
+Report a missing route visibly when a question no longer matches.
+Without the companion the matrix remains the entry view.
+
 ## Output limits
 
 Only export, build and generate overwrite their named policy outputs. Failed evaluation or validation

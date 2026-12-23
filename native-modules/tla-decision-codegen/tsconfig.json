@@ -6,6 +6,7 @@
     "module": "NodeNext",
     "types": ["node"],
     "strict": true,
+    "declaration": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noEmitOnError": true,

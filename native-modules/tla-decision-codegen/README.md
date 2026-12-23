@@ -24,6 +24,47 @@ curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4
 
 ## Review decisions offline
 
+From this generator directory, run the following command after setup.
+
+```sh
+yarn inspect:policy ../react-native-app-update/formal/UpdatePolicy.tla --out build/policy
+```
+
+Open `build/policy/UpdatePolicy.html`. Pick a question, select a step, then
+try a different outcome. The example suffix is discarded when you branch.
+Select the restore button to return to the generated example. The matrix,
+TLC witnesses, recovery mappings, diff and source are available in other tabs.
+
+Consumers can import the same Node API from their development scripts.
+It returns the absolute filename and requires the same pinned TLC jar.
+
+```js
+import { generatePolicyReport } from '@onekeyfe/tla-decision-codegen/policy';
+
+const file = generatePolicyReport('formal/Delivery.tla', { outDir: 'build/policy' });
+```
+
+A sibling `Delivery.review.json` is optional. Supply display names and questions
+to open on the guided view. A question selects events to visit in order and
+an end state. TLC supplies the intermediate steps. A missing route is shown
+in the report. Missing labels fall back to identifiers. The optional `focus`
+selects a decision or a final ignored command for inspection.
+
+```json
+{
+  "title": "资源包交付",
+  "states": { "Stopped": "本次交付已停止" },
+  "actions": { "PersistFallback": "保存切换决定" },
+  "events": { "BaseMissing": "缺少基础包", "WriteFailed": "保存失败" },
+  "questions": [
+    { "title": "保存失败后会怎样？", "via": ["BaseMissing", "WriteFailed"], "end": "Stopped", "focus": "WriteFailed" }
+  ]
+}
+```
+
+For the installed CLI, use these commands with a policy in your working directory.
+
+
 ```sh
 tla-decisions inspect Delivery.tla --out review
 tla-decisions verify Delivery.tla --out generated --report review --baseline old/Delivery.tla

@@ -13,7 +13,8 @@ import { parseArgs } from "node:util";
 import { evaluate, replayModel, flowModel } from "./export.js";
 import { render } from "./render.js";
 import { domainLimit, fromPolicy, readTable } from "./table.js";
-import { inspect, saveReport } from "./inspect.js";
+import { policyName, writeReview } from "./inspect.js";
+import { generatePolicyReport } from "./policy.js";
 import type { Evidence } from "./export.js";
 import { verify } from "./verify.js";
 
@@ -71,19 +72,11 @@ function main() {
     throw new Error("Invalid lowercase Kotlin package");
   }
   const suffix = mode === "build" ? "Decisions.json" : ".tla";
-  const moduleName = basename(input, suffix);
-  if (
-    !input.endsWith(suffix) ||
-    !/^[A-Z][A-Za-z0-9]{0,63}$/.test(moduleName) ||
-    [
-      "OneKeyDecisionExport",
-      "OneKeyReplay",
-      "OneKeyFlow",
-      "DecisionGraph",
-      "Runtime",
-    ].includes(moduleName)
-  )
-    throw new Error("Expected a PascalCase filename ending in " + suffix);
+  if (mode === "inspect") {
+    generatePolicyReport(input, { outDir: out, baseline: values.baseline });
+    return;
+  }
+  const moduleName = policyName(input, suffix);
   const name = moduleName + "Decisions";
   const tmp = mkdtempSync(join(tmpdir(), "tla-decisions-"));
   try {
@@ -99,34 +92,6 @@ function main() {
             tmp,
             report ? evidence : undefined
           );
-    function review(flow: ReturnType<typeof flowModel>) {
-      if (!report || !oracle) return;
-      let baseline;
-      if (values.baseline) {
-        const previous: Evidence = {};
-        const dir = join(tmp, "previous");
-        mkdirSync(dir);
-        baseline = {
-          policy: evaluate(resolve(values.baseline), moduleName, dir, previous),
-          evidence: previous,
-        };
-      }
-      saveReport(
-        report,
-        inspect(
-          moduleName,
-          readFileSync(input, "utf8"),
-          { policy: oracle, evidence },
-          flow,
-          mode === "verify",
-          baseline
-        )
-      );
-    }
-    if (mode === "inspect") {
-      review(flowModel(resolve(input), moduleName, tmp));
-      return;
-    }
     const generated = oracle && !checking ? fromPolicy(oracle) : undefined;
     const json =
       generated?.json ?? readFileSync(checking ? jsonFile : input, "utf8");
@@ -163,7 +128,17 @@ function main() {
         flow,
         limit
       );
-      review(flow);
+      if (report)
+        writeReview(
+          input,
+          moduleName,
+          tmp,
+          { policy: oracle, evidence },
+          flow,
+          true,
+          report,
+          values.baseline
+        );
     }
     console.log(
       mode +
