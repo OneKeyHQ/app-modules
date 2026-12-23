@@ -764,12 +764,12 @@ UI thread; [DESIGN.md](DESIGN.md) describes update and event ownership.
 Status: implemented in local source, unreleased. The wrapper, sequencer and
 view-level cases below fail without this change and pass with it: 404 package
 JS tests, 134 iOS pod XCTest cases on an iPhone 17 simulator (iOS 26.0), the
-Android JVM unit tests and `NativeListPatchDeliveryOrderTest` on an API 36 arm64
-emulator. Runtime: on the example app's Native List Benchmark page, "Reorder +
-patch" leaves the top row at its old subtitle when the batch is sent without
-`snapshotSequence` and presents the patched subtitle with it, on the same
-simulator and emulator (debug builds served by Metro). Physical devices and
-the consuming app remain unverified.
+Android JVM unit tests and both `NativeListPatchDeliveryOrderTest` cases on an
+API 36 arm64 emulator. Runtime: on the example app's Native List Benchmark
+page, "Reorder + patch" leaves the top row at its old subtitle when the batch
+is sent without `snapshotSequence` and presents the patched subtitle with it,
+on the same simulator and emulator (debug builds served by Metro). Physical
+devices and the consuming app remain unverified.
 
 A native host receives a complete snapshot in two ways: as the `snapshotJson`
 prop, which it applies when the renderer mounts the commit, and through the
@@ -796,10 +796,18 @@ The wrapper and the iOS and Android hosts order the two paths:
   or an imperative call handed to the host. A render that does not commit MUST
   NOT change it.
 - A host MUST hold a batch whose `snapshotSequence` is greater than every
-  sequence it has applied, including when it has applied none. Immediately
-  after it applies the snapshot with that sequence, in the same UI turn, it
-  MUST apply the batches held for it in arrival order through the ordinary
-  patch path, with the same validation.
+  sequence it has applied, including when it has applied none. When it applies
+  the snapshot with that sequence it MUST present the batches held for it, in
+  arrival order, in the same UI turn and with the patch path's validation. A
+  held batch that is not valid for that snapshot is discarded and changes
+  nothing.
+- Held batches MUST NOT cost the snapshot its own commit work: scroll
+  anchoring, a pending scroll, the start and settlement of a structural
+  transition, and visibility and end-reached events. Android merges the held
+  batches into the snapshot before its single adapter submission, because a
+  second submission supersedes the first and discards its commit callback. iOS
+  applies them through the patch path right after the snapshot; UIKit runs both
+  applies and both completions in order.
 - A held batch MUST be discarded when a snapshot with a greater sequence is
   applied first. That snapshot replaces the one the batch was planned against
   and, by the snapshot replacement semantics, already carries current values.
@@ -826,7 +834,9 @@ Conformance: the wrapper's delivery-order cases in
 `NativeListPatchSequencerTest.kt`; the view-level cases
 `testPatchThatArrivesAheadOfItsSnapshotIsAppliedAfterIt` in
 `ios/tests/NativeListLifecycleTests.swift` and in
-`native-tests/android/NativeListPatchDeliveryOrderTest.kt`. Runtime acceptance
+`native-tests/android/NativeListPatchDeliveryOrderTest.kt`, whose
+`testHeldPatchLeavesTheSnapshotItsCommitWork` covers the Market first-row
+anchor. Runtime acceptance
 MUST show, on iOS and Android with the installed package, that a reorder and a
 value change published in one JS task present the new values; the example
 app's "Reorder + patch" control publishes exactly that.

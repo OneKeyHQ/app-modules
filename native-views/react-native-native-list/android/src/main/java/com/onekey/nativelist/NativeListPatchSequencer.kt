@@ -7,8 +7,8 @@ package com.margelo.nitro.nativelist
  * batch as soon as it is posted, so a batch sent right after the commit that
  * replaced the prop arrives first. Applied then, it would land on the previous
  * snapshot and be overwritten by its own. A batch that names a snapshot this
- * host has not seen is held until that snapshot is in place. Every other batch
- * is applied on arrival.
+ * host has not seen is held and presented with that snapshot. Every other
+ * batch is applied on arrival.
  */
 internal class NativeListPatchSequencer {
   private var newestSnapshot: Long? = null
@@ -25,14 +25,14 @@ internal class NativeListPatchSequencer {
   }
 
   /**
-   * The held batches to apply, in arrival order, now that the snapshot is in
-   * place. A batch whose snapshot was replaced before it arrived is dropped.
+   * The held batches that belong to the snapshot being applied, in arrival
+   * order. A batch whose snapshot was replaced before it arrived is dropped.
    */
-  fun release(afterApplying: Long?): List<String> {
-    if (afterApplying == null) return emptyList()
-    newestSnapshot = maxOf(newestSnapshot ?: afterApplying, afterApplying)
-    val released = held.filter { it.first == afterApplying }.map { it.second }
-    held.removeAll { it.first <= afterApplying }
+  fun release(snapshot: Long?): List<String> {
+    if (snapshot == null) return emptyList()
+    newestSnapshot = maxOf(newestSnapshot ?: snapshot, snapshot)
+    val released = held.filter { it.first == snapshot }.map { it.second }
+    held.removeAll { it.first <= snapshot }
     return released
   }
 

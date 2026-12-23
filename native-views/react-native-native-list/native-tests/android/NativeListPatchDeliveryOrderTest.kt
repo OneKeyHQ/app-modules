@@ -2,8 +2,10 @@ package com.margelo.nitro.nativelist
 
 import android.app.Activity
 import android.content.Intent
+import android.os.SystemClock
 import android.test.InstrumentationTestCase
 import android.view.View
+import androidx.recyclerview.widget.RecyclerView
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.soloader.OpenSourceMergedSoMapping
 import com.facebook.react.uimanager.ThemedReactContext
@@ -55,6 +57,64 @@ class NativeListPatchDeliveryOrderTest : InstrumentationTestCase() {
       list.applyPatches(patch("alpha", "Later", plannedAgainst = 2))
       assertEquals("Later", title("alpha"))
     }
+  }
+
+  fun testHeldPatchLeavesTheSnapshotItsCommitWork() {
+    // A Market list at its top keeps a new first row at the top when the
+    // snapshot's adapter submission commits. A second submission for the held
+    // batch would discard that commit and leave the new first row above the
+    // viewport.
+    val keys = (0 until 30).map { "market-$it" }
+    onMain { list.applySnapshot(markets(keys, sequence = 1)) }
+    awaitTopRow("market-0")
+    onMain {
+      list.applyPatches(quote("market-5", "$9", plannedAgainst = 2))
+      list.applySnapshot(markets(listOf("market-5") + (keys - "market-5"), sequence = 2))
+    }
+    awaitTopRow("market-5")
+    onMain { assertEquals("$9", config().items.first().json.getString("price")) }
+  }
+
+  private fun markets(keys: List<String>, sequence: Long): String {
+    val rows = JSONArray()
+    keys.forEach { key ->
+      rows.put(JSONObject().put("key", key).put("type", "market").put("variant", "token")
+        .put("title", key).put("subtitle", "Market")
+        .put("leading", JSONObject().put("kind", "icon").put("name", "coin"))
+        .put("price", "$1").put("change", JSONObject().put("text", "+1%").put("tone", "positive")))
+    }
+    return JSONObject().put("schemaVersion", 1).put("generation", 1).put("sequence", sequence)
+      .put("layout", JSONObject().put("kind", "linear")).put("rows", rows).toString()
+  }
+
+  private fun quote(key: String, price: String, plannedAgainst: Long): String =
+    JSONArray().put(JSONObject().put("snapshotSequence", plannedAgainst).put("key", key)
+      .put("type", "market").put("changes", JSONObject().put("price", price))).toString()
+
+  /** The key of the topmost row that is at least partly inside the list. */
+  private fun topRowKey(): String? {
+    val field = NativeListView::class.java.getDeclaredField("recyclerView").apply { isAccessible = true }
+    val recycler = field.get(list) as RecyclerView
+    if (recycler.isLayoutRequested || recycler.hasPendingAdapterUpdates()) return null
+    var top: Pair<Int, String>? = null
+    for (index in 0 until recycler.childCount) {
+      val child = recycler.getChildAt(index)
+      val holder = recycler.getChildViewHolder(child) as? NativeListViewHolder ?: continue
+      val key = (holder.rowView.tag as? NativeListItem)?.key ?: continue
+      if (child.bottom <= recycler.paddingTop) continue
+      if (top == null || child.top < top.first) top = child.top to key
+    }
+    return top?.second
+  }
+
+  private fun awaitTopRow(key: String) {
+    var seen: String? = null
+    repeat(60) {
+      onMain { seen = topRowKey() }
+      if (seen == key) return
+      SystemClock.sleep(50)
+    }
+    fail("Expected $key as the top row but the list shows $seen")
   }
 
   private fun snapshot(keys: List<String>, sequence: Long): String {

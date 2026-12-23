@@ -2448,14 +2448,23 @@ class NativeListView(
   }
 
   fun applySnapshot(snapshotJson: String) {
-    val next = try {
+    var next = try {
       NativeListConfig.parse(snapshotJson)
     } catch (_: Exception) {
       return
     }
+    // Patches that arrived ahead of this snapshot were planned against it. They
+    // join its one adapter submission: a second submission would supersede the
+    // first and discard the snapshot's commit work.
+    val held = patchSequencer.release(next.sequence)
+    if (held.isNotEmpty()) {
+      val indexByKey = next.items.withIndex().associate { it.value.key to it.index }
+      held.forEach { patchesJson ->
+        val merged = mergePatches(next, indexByKey, JSONArray(patchesJson)) ?: return@forEach
+        next = next.copy(items = merged.items, selectedKeys = merged.selectedKeys)
+      }
+    }
     applySnapshot(next)
-    // Patches that arrived ahead of this snapshot were planned against it.
-    patchSequencer.release(next.sequence).forEach(::applyPatches)
   }
 
   private fun applySnapshot(next: NativeListConfig) {
@@ -2958,38 +2967,10 @@ class NativeListView(
     if (!patchSequencer.appliesNow(patchesJson, plannedAgainst)) return
     val current = config ?: return
     val indexByKey = acceptedKeyIndex ?: return
-    val pending = ArrayList<Pair<Int, JSONObject>>(patches.length())
-    val seen = HashSet<String>()
-    for (index in 0 until patches.length()) {
-      val patch = patches.optJSONObject(index) ?: return
-      val key = patch.optString("key")
-      val itemIndex = indexByKey[key] ?: return
-      val item = current.items.getOrNull(itemIndex) ?: return
-      if (item.key != key) return
-      if (!seen.add(key)) return
-      if (patch.optString("type") != item.type) return
-      val changes = patch.optJSONObject("changes") ?: return
-      pending.add(itemIndex to changes)
-    }
-    val nextItems = current.items.toMutableList()
-    val selected = LinkedHashSet(current.selectedKeys)
-    var marketQuoteOnly = pending.isNotEmpty()
-    try {
-      pending.forEach { (index, changes) ->
-        val previous = nextItems[index]
-        marketQuoteOnly = marketQuoteOnly &&
-          previous.rendererKey == NativeListRendererKey.MARKET &&
-          changes.keys().asSequence().all(MARKET_QUOTE_FIELDS::contains)
-        val merged = NativeListItem.parse(mergeRow(previous.json, changes))
-        marketQuoteOnly = marketQuoteOnly && hasSameMarketMetricStructure(previous, merged)
-        nextItems[index] = merged
-        if (changes.has("selected")) {
-          if (changes.optBoolean("selected")) selected.add(merged.key) else selected.remove(merged.key)
-        }
-      }
-    } catch (_: Exception) {
-      return
-    }
+    val merged = mergePatches(current, indexByKey, patches) ?: return
+    val nextItems = merged.items
+    val selected = merged.selectedKeys
+    val marketQuoteOnly = merged.marketQuoteOnly
     if (!marketQuoteOnly) invalidateActionAnchor("snapshot")
     reconcileContextMenu(nextItems)
     val next = current.copy(items = nextItems, selectedKeys = selected)
@@ -3015,6 +2996,53 @@ class NativeListView(
       }
     }
     bindFooter(next)
+  }
+
+  private class PatchedRows(
+    val items: List<NativeListItem>,
+    val selectedKeys: LinkedHashSet<String>,
+    val marketQuoteOnly: Boolean,
+  )
+
+  /** The rows of [current] with a patch batch merged in; null when any patch is not valid for them. */
+  private fun mergePatches(
+    current: NativeListConfig,
+    indexByKey: Map<String, Int>,
+    patches: JSONArray,
+  ): PatchedRows? {
+    val pending = ArrayList<Pair<Int, JSONObject>>(patches.length())
+    val seen = HashSet<String>()
+    for (index in 0 until patches.length()) {
+      val patch = patches.optJSONObject(index) ?: return null
+      val key = patch.optString("key")
+      val itemIndex = indexByKey[key] ?: return null
+      val item = current.items.getOrNull(itemIndex) ?: return null
+      if (item.key != key) return null
+      if (!seen.add(key)) return null
+      if (patch.optString("type") != item.type) return null
+      val changes = patch.optJSONObject("changes") ?: return null
+      pending.add(itemIndex to changes)
+    }
+    val nextItems = current.items.toMutableList()
+    val selected = LinkedHashSet(current.selectedKeys)
+    var marketQuoteOnly = pending.isNotEmpty()
+    try {
+      pending.forEach { (index, changes) ->
+        val previous = nextItems[index]
+        marketQuoteOnly = marketQuoteOnly &&
+          previous.rendererKey == NativeListRendererKey.MARKET &&
+          changes.keys().asSequence().all(MARKET_QUOTE_FIELDS::contains)
+        val merged = NativeListItem.parse(mergeRow(previous.json, changes))
+        marketQuoteOnly = marketQuoteOnly && hasSameMarketMetricStructure(previous, merged)
+        nextItems[index] = merged
+        if (changes.has("selected")) {
+          if (changes.optBoolean("selected")) selected.add(merged.key) else selected.remove(merged.key)
+        }
+      }
+    } catch (_: Exception) {
+      return null
+    }
+    return PatchedRows(nextItems, selected, marketQuoteOnly)
   }
 
   fun reconcileSelection(selectedKeysJson: String) {
