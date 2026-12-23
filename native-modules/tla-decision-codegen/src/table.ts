@@ -53,10 +53,11 @@ export function commands({
   return events.filter((e) => !results.has(e));
 }
 
+const activeLimit = 1024;
 export function validateSize(rows: Row[]) {
   assert(
-    rows.filter(([s, , n, a]) => s !== n || a !== "None").length <= domainLimit,
-    "Expected at most 512 active transitions"
+    rows.filter(([s, , n, a]) => s !== n || a !== "None").length <= activeLimit,
+    "Expected at most 1024 active transitions"
   );
 }
 

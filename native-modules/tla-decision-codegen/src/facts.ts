@@ -140,7 +140,7 @@ function union(values: Value[]) {
     .map((x) => JSON.stringify(x))
     .join(" | ");
 }
-export function renderRules(rules: Rules) {
+export function renderRules(rules: Rules, routes: string) {
   const methods = Object.entries(rules).map(([name, { axes, results }]) => {
     const fields = Object.entries(axes)
       .map(([k, a]) => k + ": " + union(a))
@@ -149,7 +149,10 @@ export function renderRules(rules: Rules) {
       results
     )},`;
   });
-  return `type FactValue = string | number | boolean;
+  return `type CommandRoutes = {
+  ${routes}
+};
+type FactValue = string | number | boolean;
 const ruleTables = ${JSON.stringify(rules)};
 function readFacts(table: { axes: Record<string, FactValue[]>; results: FactValue[] }, facts: Record<string, FactValue>): FactValue {
   const keys = Object.keys(table.axes);
@@ -168,19 +171,37 @@ export class Machine {
   static readonly rules = Object.freeze({
 ${methods.join("\n")}
   });
+  static route<C extends keyof CommandRoutes, S extends keyof CommandRoutes[NoInfer<C>] & string>(command: C, state: S): CommandRoutes[C][S] {
+    const s = (stateNames as readonly string[]).indexOf(state);
+    const e = (eventNames as readonly string[]).indexOf(command);
+    if (s < 0 || !commands.has(e)) throw new MachineError(MachineFailure.InvalidInput);
+    const label = actionFor(s, e);
+    if (label === null) throw new MachineError(MachineFailure.InvalidInput);
+    return label as unknown as CommandRoutes[C][S];
+  }
   static act<K extends string, T>(key: K, actions: Record<NoInfer<K>, () => T>): T {
     if (!actions || typeof key !== "string" || !Object.prototype.hasOwnProperty.call(actions,key) || typeof actions[key] !== "function")
       throw new MachineError(MachineFailure.InvalidInput);
     return actions[key]();
   }`;
 }
-export function verifyRules(dir: string, name: string, rules: Rules) {
+export function verifyRules(
+  dir: string,
+  name: string,
+  rules: Rules,
+  routes: string[][]
+) {
   const count = validateRules(rules);
+  writeFileSync(join(dir, "routes.json"), JSON.stringify(routes));
   writeFileSync(join(dir, "facts.json"), JSON.stringify(rules));
   writeFileSync(
     join(dir, "facts.cjs"),
     `const assert=require("node:assert/strict");
 const {Machine}=require("./${name}.js");
+for(const [state,command,effect] of require("./routes.json")){
+ if(effect==="None")assert.throws(()=>Machine.route(command,state),/InvalidInput/);
+ else assert.equal(Machine.route(command,state),effect);
+}
 for(const [key,{axes,results}] of Object.entries(require("./facts.json"))){
  const read=Machine.rules[key];
  let cases=[{}];
@@ -195,6 +216,6 @@ for(const [key,{axes,results}] of Object.entries(require("./facts.json"))){
   console.log(
     `TLC fact replay: ${count} combinations across ${
       Object.keys(rules).length
-    } rules`
+    } rules, ${routes.length} command routes`
   );
 }

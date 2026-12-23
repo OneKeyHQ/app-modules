@@ -123,7 +123,7 @@ from two producers. DownloadFull can only report DownloadFinished while
 CheckDownload can report BundleFound or BundleMissing. Using the state
 alone would admit results from the wrong action. See the
 [contract](docs/SPEC.md) for size limits and failure modes. Tables above 512 pairs omit
-identity rows. TLC still checks every pair, up to 8192 pairs and 512 active rows.
+identity rows. TLC still checks every pair, up to 8192 pairs and 1024 active rows. This bound is independent of the per-command step limit.
 
 **Upgrading the prototype** — regenerate JSON and all three targets
 together and update handlers. Outcomes participate in the policy ID.

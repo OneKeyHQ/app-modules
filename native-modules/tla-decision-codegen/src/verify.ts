@@ -159,7 +159,17 @@ export function verify(
 
   if (targets.includes("ts")) {
     compileTypeScript(dir, name + ".ts");
-    if (policy.rules) verifyRules(dir, name, policy.rules);
+    if (policy.rules) {
+      const external = new Set(commands(policy));
+      verifyRules(
+        dir,
+        name,
+        policy.rules,
+        policy.rows
+          .filter(([, e]) => external.has(e))
+          .map(([s, e, , a]) => [s, e, a])
+      );
+    }
     probe(
       "probe.cjs",
       handlers((a) => `    on${a}(step) { return action("${a}", step); },`)

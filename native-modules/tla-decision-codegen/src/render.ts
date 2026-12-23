@@ -61,7 +61,18 @@ export function render(
       .replaceAll("__POLICY__", name)
       .replaceAll("__ID__", policyId);
     if (rules && language === "ts")
-      return source.replace("export class Machine {", () => renderRules(rules));
+      return source.replace("export class Machine {", () => {
+        const routes = commands({ events, outcomes }).map((command) => {
+          const entries = states.flatMap((state) => {
+            const action = table[state][command]?.effect;
+            return !action || action === "None"
+              ? []
+              : [JSON.stringify(state) + ": " + JSON.stringify(action)];
+          });
+          return JSON.stringify(command) + ": { " + entries.join("; ") + " }";
+        });
+        return renderRules(rules, routes.join(";\n  "));
+      });
     return language === "ts" ? source : source.replace(/^(?=.)/gm, "    ");
   }
   const domains = { State: states, Event: events, Effect: effects };

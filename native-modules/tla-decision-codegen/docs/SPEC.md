@@ -195,7 +195,9 @@ an independently authored ValidDecision(state,event,result) predicate. Keep
 Print and PrintT out of the policy. Explicit policies include no-op effects when used.
 Identifiers are 1–64 ASCII letters, digits or underscores starting with a
 letter. Support at most 512 states, events and effects each, 8192 pairs and
-512 transitions other than the implicit identity with None.
+1024 transitions other than the implicit identity with None. This limit
+bounds the number of distinct branches independently of the 512-step
+default per command. Wide policies still use the existing step budget.
 
 Declare a total Resume(effect) mapping every effect to an ordinary action
 from Effects or the reserved None (blocked). None must map to None. A
@@ -585,3 +587,16 @@ errors. These helpers do not commit a transition or grant permission to
 repeat an effect. A consumer must validate the live snapshot when committing
 side effects. The graph continues to validate every action result. Verification
 of decision tables alone does not prove the host supplied accurate facts.
+
+### Typed external command projection
+
+For TypeScript policies with MachineRules, Machine.route(command, state)
+projects an external command at an observed lifecycle state to its named
+action. The generated types admit only pairs that produce an action, using
+the original TLA+ labels. The runtime rejects unknown names, result events,
+waits and transitions with no effect before dispatch. Verification checks
+every state and command pair against TLC, including denied pairs.
+This projection does not authorize a snapshot, read storage, perform the
+action, or advance a running transaction. A host may use the label with
+Machine.act after revalidating ownership. Existing command bindings, outcome
+checks and the durable recovery contract remain unchanged.

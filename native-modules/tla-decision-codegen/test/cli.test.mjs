@@ -15,9 +15,23 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseOutput, replayModel } from "../lib/export.js";
 import { verify } from "../lib/verify.js";
-import { fromPolicy, readTable } from "../lib/table.js";
+import { fromPolicy, readTable, validateSize } from "../lib/table.js";
 import { fingerprint, render, symbol } from "../lib/render.js";
 import { compileTypeScript, run, runSwift } from "../lib/runner.js";
+
+test("branch width is bounded independently of per-command depth", () => {
+  const rows = Array.from({ length: 1024 }, (_, i) => [
+    "S" + Math.floor(i / 32),
+    "E" + (i % 32),
+    "Done",
+    "None",
+  ]);
+  validateSize([...rows, ["Done", "E0", "Done", "None"]]);
+  assert.throws(
+    () => validateSize([...rows, ["S32", "E0", "Done", "None"]]),
+    /1024 active transitions/
+  );
+});
 
 function scratch(t, parent = tmpdir()) {
   const dir = mkdtempSync(join(parent, "tla cli test-"));
@@ -813,6 +827,16 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
   writeFileSync(
     join(dir, "facts.ts"),
     `import {Machine} from "./DeliveryDecisions";
+ const route: "PersistFallback" = Machine.route("BaseMissing", "Reconstruct");
+ if(route!=="PersistFallback")throw Error("wrong projection");
+ if(false){
+ // @ts-expect-error action results are not commands
+ Machine.route("Persisted","Saving");
+ // @ts-expect-error command not defined in this state
+ Machine.route("BaseMissing","Saving");
+ // @ts-expect-error no effect to project
+ Machine.route("SignatureRejected","Reconstruct");
+ }
  const choose=Machine.rules.Retry;
  const step=choose({failed:true,step:"file"});
  const selected=Machine.act(step,{file:()=>1,signature:()=>2,stop:()=>3});
@@ -829,7 +853,9 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
     "-e",
     `require("./facts.js");const {Machine}=require("./DeliveryDecisions.js"); const assert=require("node:assert/strict");
  assert.throws(()=>Machine.rules.Retry({failed:0,step:"file"}),/InvalidInput/);
- assert.throws(()=>Machine.act("missing",{}),/InvalidInput/);`,
+ assert.throws(()=>Machine.act("missing",{}),/InvalidInput/);
+ for(const pair of [["Persisted","Saving"],["BaseMissing","Saving"],["SignatureRejected","Reconstruct"],["unknown","Reconstruct"],["BaseMissing","toString"]])
+   assert.throws(()=>Machine.route(...pair),/InvalidInput/);`,
   ]);
   write(
     String.raw`MachineRules == [Retry |-> [f \in {[a |-> TRUE,b |-> TRUE],[a |-> FALSE,b |-> FALSE]} |-> "stop"]]`
