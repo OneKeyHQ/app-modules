@@ -1,32 +1,47 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Policy } from "./export.js";
-import { symbol } from "./render.js";
+import { serialize } from "./table.js";
+import { fingerprint, symbol } from "./render.js";
 import { run } from "./runner.js";
 
 // Probe names live only in the test harness. Compare both sides of every
 // transition so a reordered or missing enum member cannot hide a wrong lookup.
-export function verify(
-  dir: string,
-  name: string,
-  pkg: string,
-  { start, rows, effects, events }: Policy
-) {
+export function verify(dir: string, name: string, pkg: string, policy: Policy) {
+  const { start, rows, effects, events, resume } = policy;
+  const id = fingerprint(name, serialize(policy));
   const first = symbol(events[0]);
-  const expected = [
-    symbol(start),
-    ...rows.map((r) => r.map(symbol).join(":")),
-    ...effects.flatMap((a) => (a === "None" ? ["-"] : [a, first])),
-  ];
+  const expected = [symbol(start)];
+  const cases: string[] = [];
+  // Resume a queued input or its interrupted intent. The one-step budget
+  // exposes exactly the first commit, including its durable follow-up.
+  for (const [s, e, next, effect] of rows) {
+    for (const pending of effect === "None" ? [false] : [false, true]) {
+      cases.push([symbol(s), symbol(e), Number(pending)].join(" "));
+      if (!pending && effect !== "None")
+        expected.push(["intent", 2, symbol(s), symbol(e)].join(":"));
+      const action = pending ? resume[effect] : effect;
+      if (pending && action === "None") {
+        expected.push("blocked");
+        continue;
+      }
+      const step = pending ? 1 : 2;
+      if (action !== "None") expected.push(action + "@" + step);
+      expected.push(
+        [step, symbol(next), action === "None" ? "-" : first].join(":")
+      );
+    }
+  }
+  const input = cases.join("\n") + "\n";
   // Each new probe returns the first event once, then stops. Derive the
   // handler trace and final state directly from the independent TLC rows.
   for (const event of events) {
     const initial = rows.find(([s, e]) => s === start && e === event)!;
     let end = initial[2];
     if (initial[3] !== "None") {
-      expected.push(initial[3]);
+      expected.push(initial[3] + "@1");
       const follow = rows.find(([s, e]) => s === end && e === events[0])!;
-      if (follow[3] !== "None") expected.push(follow[3]);
+      if (follow[3] !== "None") expected.push(follow[3] + "@2");
       end = follow[2];
     }
     expected.push(symbol(end));
@@ -39,7 +54,7 @@ export function verify(
   function compare(platform: string, result: string) {
     const actual = result.trimEnd().split(/\r?\n/);
     if (actual.length !== expected.length)
-      throw new Error(platform + " output length mismatch");
+      throw new Error(platform + " mismatch in trace length");
     expected.forEach((value, i) => {
       if (actual[i] !== value)
         throw new Error(
@@ -62,28 +77,42 @@ export function verify(
   writeFileSync(
     join(dir, "probe.cjs"),
     `
-const { ${name}: policy, State, Event, Effect } = require('./${name}.js');
+const { Machine, State, Event } = require('./${name}.js');
 const values = domain => Object.values(domain).filter(x => typeof x === 'number');
 function makeActions() {
   let next = Event.${first};
   function take() { const event = next; next = null; return event; }
   return {
-${handlers((a) => `  async on${a}() { console.log('${a}'); return take(); },`)}
+${handlers(
+  (a) => `  async on${a}(step) { console.log('${a}@'+step); return take(); },`
+)}
   };
 }
 async function probe() {
-  console.log(State[policy.start]);
-  for (const s of values(State)) for (const e of values(Event)) {
-    const r = policy.decide(s,e);
-    console.log([State[s],Event[e],State[r.nextState],Effect[r.effect]].join(':'));
-  }
-  if (policy.decide(-1,0)!==null || policy.decide(0,-1)!==null) throw new Error('unknown input');
-  for (const a of values(Effect)) {
-    const event = await policy.execute(a,makeActions());
-    console.log(event === null ? '-' : Event[event]);
+  console.log(State[new Machine(makeActions()).state]);
+  for(const line of require("node:fs").readFileSync(0,"utf8").trim().split("\\n")) {
+    const [state,event,flag]=line.split(" ");
+    let saved={policy:"${id}",state,event,step:1,pending:flag==="1"};
+    const storage={
+      async load(){return saved;},
+      async compareAndSet(previous,next){
+        if(previous!==saved) throw new Error("stale intent");
+        saved=next;
+        if(next.pending) console.log(["intent",next.step,next.state,next.event].join(":"));
+        else console.log([next.step,next.state,next.event||"-"].join(":"));
+        return true;
+      }
+    };
+    const machine=new Machine(makeActions(),{storage,maxSteps:1});
+    try { await machine.resume(); }
+    catch(e) {
+      if(e.reason===Machine.Failure.RecoveryRequired) console.log("blocked");
+      else if(e.reason!==Machine.Failure.StepLimit) throw e;
+    }
+    if(State[machine.state]!==saved.state) throw new Error("stale state");
   }
   for (const e of values(Event)) {
-    const machine = new policy.Machine(makeActions(), 2);
+    const machine = new Machine(makeActions(), 2);
     const end = await machine.send(e);
     if (machine.state !== end) throw new Error('stale machine state');
     console.log(State[end]);
@@ -92,7 +121,7 @@ async function probe() {
 probe().catch(err => { console.error(err); process.exitCode = 1; });
 `
   );
-  compare("TypeScript", run(dir, process.execPath, ["probe.cjs"]));
+  compare("TypeScript", run(dir, process.execPath, ["probe.cjs"], input));
 
   writeFileSync(
     join(dir, "main.swift"),
@@ -103,19 +132,34 @@ actor Probe: Policy.Actions {
     private func take() -> Policy.Event? { defer { next = nil }; return next }
 ${handlers(
   (a) =>
-    `    func on${a}(_ step: Int) async throws -> Policy.Event? { print("${a}"); return take() }`
+    `    func on${a}(_ step: Int) async throws -> Policy.Event? { print("${a}@\\(step)"); return take() }`
 )}
 }
-print(Policy.start)
-for s in Policy.State.allCases {
-    for e in Policy.Event.allCases {
-        let r = Policy.decide(s, e)!
-        print(s, e, r.nextState, r.effect, separator: ":")
+actor Store: Policy.Storage {
+    typealias Record = Policy.Machine.Checkpoint
+    var saved: Record
+    init(_ parts: [String]) {
+        saved = Record(policy: "${id}", step: 1, state: parts[0], event: parts[1], pending: parts[2] == "1")
+    }
+    func load() -> Record? { saved }
+    func compareAndSet(_ previous: Record?, _ next: Record) -> Bool {
+        precondition(previous == saved)
+        saved = next
+        if next.pending { print("intent",next.step,next.state,next.event,separator: ":") }
+        else { print(next.step, next.state, next.event.isEmpty ? "-" : next.event, separator: ":") }
+        return true
     }
 }
-for a in Policy.Effect.allCases {
-    let event = try await Policy.execute(a, using: Probe())
-    print(event.map { String(describing: $0) } ?? "-")
+print(await Policy.Machine(actions: Probe()).state)
+while let line = readLine() {
+    let store = Store(line.split(separator: " ").map(String.init))
+    let machine = Policy.Machine(actions: Probe(), storage: store, maxSteps: 1)
+    do { _ = try await machine.resume() }
+    catch Policy.Machine.Failure.recoveryRequired { print("blocked") }
+    catch Policy.Machine.Failure.stepLimit {}
+    let state = await machine.state
+    let saved = await store.saved
+    precondition(state.rawValue == saved.state)
 }
 for e in Policy.Event.allCases {
     let machine = Policy.Machine(actions: Probe(), maxSteps: 2)
@@ -127,7 +171,7 @@ for e in Policy.Event.allCases {
 `
   );
   run(dir, "swiftc", [name + ".swift", "main.swift", "-o", "probe"]);
-  compare("Swift", run(dir, join(dir, "probe"), []));
+  compare("Swift", run(dir, join(dir, "probe"), [], input));
 
   writeFileSync(
     join(dir, "Probe.kt"),
@@ -137,16 +181,34 @@ private class Probe : Policy.Actions {
     private var next: Policy.Event? = Policy.Event.${first}
 ${handlers(
   (a) =>
-    `    override suspend fun on${a}(step: Int): Policy.Event? { println("${a}"); return next.also { next = null } }`
+    `    override suspend fun on${a}(step: Int): Policy.Event? { println("${a}@$step"); return next.also { next = null } }`
 )}
 }
-suspend fun main() {
-    println(Policy.start.name)
-    for (s in Policy.State.entries) for (e in Policy.Event.entries) {
-        val r = checkNotNull(Policy.decide(s,e))
-        println(listOf(s.name,e.name,r.nextState.name,r.effect.name).joinToString(":"))
+private class Store(parts: List<String>) : Policy.Storage {
+    var saved = Policy.Machine.Checkpoint("${id}",1,parts[0],parts[1],parts[2]=="1")
+    override suspend fun load() = saved
+    override suspend fun compareAndSet(previous: Policy.Machine.Checkpoint?, next: Policy.Machine.Checkpoint): Boolean {
+        check(previous == saved)
+        saved = next
+        if (next.pending) println(listOf("intent", next.step, next.state, next.event).joinToString(":"))
+        else println(listOf(next.step,next.state,next.event.ifEmpty { "-" }).joinToString(":"))
+        return true
     }
-    for (a in Policy.Effect.entries) println(Policy.execute(a, Probe())?.name ?: "-")
+}
+suspend fun main() {
+    println(Policy.Machine(Probe()).state.name)
+    while (true) {
+        val store = Store(readlnOrNull()?.split(" ") ?: break)
+        val machine = Policy.Machine(Probe(), maxSteps = 1, storage = store)
+        try { machine.resume() } catch (e: Policy.Machine.MachineError) {
+            when(e.reason) {
+                Policy.Machine.Failure.RecoveryRequired -> println("blocked")
+                Policy.Machine.Failure.StepLimit -> Unit
+                else -> throw e
+            }
+        }
+        check(machine.state.name == store.saved.state)
+    }
     for (e in Policy.Event.entries) {
         val machine = Policy.Machine(Probe(), maxSteps = 2)
         val end = machine.send(e)
@@ -163,5 +225,5 @@ suspend fun main() {
     "-d",
     "probe.jar",
   ]);
-  compare("Kotlin", run(dir, "java", ["-jar", "probe.jar"]));
+  compare("Kotlin", run(dir, "java", ["-jar", "probe.jar"], input));
 }

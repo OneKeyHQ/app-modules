@@ -36,8 +36,8 @@ test("domain must be complete, unique and safe to embed", () => {
     "state|A",
     "event|E",
     "event|B",
-    "effect|Go",
-    "effect|Stop",
+    "effect|Go|Go",
+    "effect|Stop|None",
   ];
   const parse = (...rows) =>
     parseOutput([...domain, ...rows].map((x) => JSON.stringify(x)).join("\n"));
@@ -55,7 +55,7 @@ test("export and build reproduce one-step generation without a runtime JSON depe
   const split = scratch(t);
   const options = ["--kotlin-package", "com.example.policy"];
   const run = (cmd) => invoke(cmd, dir, "examples/Delivery.tla", ...options);
-  assert.match(run("generate"), /25 decisions/);
+  assert.match(run("generate"), /40 decisions/);
   assert.match(run("check"), /check passed/);
   const input = join(split, "DeliveryDecisions.json");
   invoke("export", split);
@@ -92,6 +92,11 @@ test("rebuilding every target from a changed JSON decision still fails TLC verif
   invoke("export", dir);
   const path = join(dir, "DeliveryDecisions.json");
   const table = JSON.parse(readFileSync(path, "utf8"));
+  table.resume.DownloadFull = "DownloadFull";
+  writeFileSync(path, JSON.stringify(table, null, 2) + "\n");
+  invoke("build", dir, path);
+  assert.throws(() => invoke("verify", dir), /JSON decisions differ from TLC/);
+  table.resume.DownloadFull = "CheckDownload";
   table.table.Saving.Persisted.effect = "None";
   writeFileSync(path, JSON.stringify(table, null, 2) + "\n");
   invoke("build", dir, path);
@@ -109,7 +114,7 @@ test("the build contract rejects malformed and noncanonical data", () => {
     return JSON.stringify(data, null, 2) + "\n";
   };
   assert.throws(
-    () => readTable(mutate((d) => (d.schemaVersion = 2))),
+    () => readTable(mutate((d) => (d.schemaVersion = 1))),
     /schema version/
   );
   assert.throws(
@@ -128,13 +133,20 @@ test("the build contract rejects malformed and noncanonical data", () => {
     () => readTable(mutate((d) => (d.states[0] = 'invalid"'))),
     /identifier/
   );
+  for (const mutateResume of [
+    (d) => delete d.resume.DownloadFull,
+    (d) => (d.resume.None = "DownloadFull"),
+    (d) => (d.resume.Verify = "Unknown"),
+    (d) => (d.resume = null),
+  ])
+    assert.throws(() => readTable(mutate(mutateResume)), /resume mapping/);
   assert.throws(() => readTable(text + "\n"), /Noncanonical/);
   assert.throws(
     () =>
       readTable(
         text.replace(
-          '  "schemaVersion": 1,',
-          '  "schemaVersion": 1, "schemaVersion": 1,'
+          '  "schemaVersion": 2,',
+          '  "schemaVersion": 2, "schemaVersion": 2,'
         )
       ),
     /Noncanonical/
@@ -189,6 +201,10 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
   for (const [from, to] of [
     ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
     ["actions.onDownloadFull(step)", "actions.onVerify(step)"],
+    [
+      "[Effect.DownloadFull]: Effect.CheckDownload",
+      "[Effect.DownloadFull]: Effect.DownloadFull",
+    ],
   ]) {
     assert.ok(source.includes(from));
     writeFileSync(join(dir, name + ".ts"), source.replace(from, to));
@@ -210,11 +226,13 @@ test("all three compilers reject a missing external handler", (t) => {
   }
   writeFileSync(
     join(dir, "Missing.ts"),
-    'import type { Actions } from "./DeliveryDecisions"; const incomplete: Actions = { async onDownloadFull(){return null}, async onPersistFallback(){return null} };'
+    'import type { Actions } from "./DeliveryDecisions"; const incomplete: Actions = { async onCheckDownload(){return null}, async onCheckFallback(){return null}, async onDownloadFull(){return null}, async onPersistFallback(){return null} };'
   );
   writeFileSync(
     join(dir, "Missing.swift"),
     `struct Missing: DeliveryDecisions.Actions {
+      func onCheckFallback(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
+      func onCheckDownload(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
       func onDownloadFull(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
       func onPersistFallback(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
     }`
@@ -223,6 +241,8 @@ test("all three compilers reject a missing external handler", (t) => {
     join(dir, "Missing.kt"),
     `import generated.decisions.DeliveryDecisions
     class Missing : DeliveryDecisions.Actions {
+      override suspend fun onCheckFallback(step: Int): DeliveryDecisions.Event? = null
+      override suspend fun onCheckDownload(step: Int): DeliveryDecisions.Event? = null
       override suspend fun onDownloadFull(step: Int): DeliveryDecisions.Event? = null
       override suspend fun onPersistFallback(step: Int): DeliveryDecisions.Event? = null
     }`
@@ -267,6 +287,9 @@ test("invalid policy never replaces previous output", (t) => {
     /Invariant Valid is violated/
   );
   assert.equal(readFileSync(output, "utf8"), "previous");
+  writeFileSync(policy, original.replace('-> "CheckDownload"', '-> "Invalid"'));
+  assert.throws(() => invoke("generate", dir, policy), /Invalid resume action/);
+  assert.equal(readFileSync(output, "utf8"), "previous");
   assert.throws(
     () => invoke("generate", dir, policy, "--kotlin-package", "invalid.class"),
     /Invalid lowercase Kotlin package/
@@ -278,7 +301,7 @@ test("rejects a table over the size limit before writing any files", (t) => {
   const file = join(dir, "Delivery.tla");
   const events = Array.from({ length: 103 }, (_, i) => '"E' + i + '"');
   const policy = readFileSync("examples/Delivery.tla", "utf8").replace(
-    /^Events == .*$/m,
+    /^Events == \{[^}]*\}/m,
     "Events == {" + events.join(",") + "}"
   );
   writeFileSync(file, policy);
@@ -287,4 +310,23 @@ test("rejects a table over the size limit before writing any files", (t) => {
     /Expected 1 to 512 state\/event pairs/
   );
   assert.deepEqual(readdirSync(dir), ["Delivery.tla"]);
+});
+
+test("a blocked restart route is enforced through Machine on all targets", (t) => {
+  const dir = scratch(t);
+  const input = join(dir, "Blocked.tla");
+  writeFileSync(
+    input,
+    `------------------ MODULE Blocked ------------------
+Start == "Idle"
+States == {"Idle"}
+Events == {"Run"}
+Effects == {"Once"}
+Decide(s,e) == <<s,"Once">>
+ValidDecision(s,e,r) == r = <<s,"Once">>
+Resume(a) == "None"
+====================================================`
+  );
+  invoke("generate", dir, input);
+  assert.match(invoke("verify", dir, input), /verify passed/);
 });

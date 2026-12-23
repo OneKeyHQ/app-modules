@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const { Machine, State, Event, Effect } = createRequire(import.meta.url)(
+const { Machine, State, Event } = createRequire(import.meta.url)(
   resolve("DeliveryDecisions.js")
 );
 const phase = process.argv[2];
@@ -35,6 +35,12 @@ const machine = new Machine(
       once("receipt", step);
       return Event.Persisted;
     },
+    async onCheckFallback(step) {
+      assert.equal(read("journal").pending, true);
+      assert.equal(step, read("receipt"));
+      if (phase === "duringCheck") process.kill(process.pid, "SIGKILL");
+      return Event.Persisted;
+    },
     async onDownloadFull(step) {
       once("download", step);
       return null;
@@ -47,10 +53,4 @@ const machine = new Machine(
 );
 
 if (phase === "beforeCommit") await machine.send(Event.BaseMissing);
-else if (phase === "afterCommit")
-  await machine.resume(async (pending) => {
-    assert.equal(pending.effect, Effect.PersistFallback);
-    assert.equal(pending.step, read("receipt"));
-    return { completed: Event.Persisted };
-  });
 else assert.equal(await machine.resume(), State.Full);

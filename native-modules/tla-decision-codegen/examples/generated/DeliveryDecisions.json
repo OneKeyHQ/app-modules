@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "start": "Reconstruct",
   "states": [
     "Full",
@@ -11,16 +11,29 @@
   "events": [
     "BaseMissing",
     "Built",
+    "BundleFound",
+    "BundleMissing",
+    "DownloadFinished",
     "Persisted",
     "SignatureRejected",
     "WriteFailed"
   ],
   "effects": [
+    "CheckDownload",
+    "CheckFallback",
     "DownloadFull",
     "None",
     "PersistFallback",
     "Verify"
   ],
+  "resume": {
+    "CheckDownload": "CheckDownload",
+    "CheckFallback": "None",
+    "DownloadFull": "CheckDownload",
+    "None": "None",
+    "PersistFallback": "CheckFallback",
+    "Verify": "Verify"
+  },
   "table": {
     "Full": {
       "BaseMissing": {
@@ -30,6 +43,18 @@
       "Built": {
         "nextState": "Full",
         "effect": "None"
+      },
+      "BundleFound": {
+        "nextState": "Verifying",
+        "effect": "Verify"
+      },
+      "BundleMissing": {
+        "nextState": "Full",
+        "effect": "DownloadFull"
+      },
+      "DownloadFinished": {
+        "nextState": "Full",
+        "effect": "CheckDownload"
       },
       "Persisted": {
         "nextState": "Full",
@@ -53,6 +78,18 @@
         "nextState": "Verifying",
         "effect": "Verify"
       },
+      "BundleFound": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      },
+      "BundleMissing": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      },
+      "DownloadFinished": {
+        "nextState": "Reconstruct",
+        "effect": "None"
+      },
       "Persisted": {
         "nextState": "Reconstruct",
         "effect": "None"
@@ -72,6 +109,18 @@
         "effect": "None"
       },
       "Built": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "BundleFound": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "BundleMissing": {
+        "nextState": "Saving",
+        "effect": "None"
+      },
+      "DownloadFinished": {
         "nextState": "Saving",
         "effect": "None"
       },
@@ -97,6 +146,18 @@
         "nextState": "Stopped",
         "effect": "None"
       },
+      "BundleFound": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "BundleMissing": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "DownloadFinished": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
       "Persisted": {
         "nextState": "Stopped",
         "effect": "None"
@@ -116,6 +177,18 @@
         "effect": "None"
       },
       "Built": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "BundleFound": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "BundleMissing": {
+        "nextState": "Verifying",
+        "effect": "None"
+      },
+      "DownloadFinished": {
         "nextState": "Verifying",
         "effect": "None"
       },

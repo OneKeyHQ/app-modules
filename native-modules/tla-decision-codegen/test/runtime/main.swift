@@ -9,6 +9,14 @@ actor Actions: Policy.Actions {
 
     func interruptOnce(_ machine: Policy.Machine) { interrupt = machine }
 
+    private var checks = 0
+    func onCheckFallback(_ step: Int) async -> Policy.Event? {
+        precondition(step == 1 && steps == [1])
+        checks += 1
+        return checks == 1 ? nil : .Persisted
+    }
+    func onCheckDownload(_ step: Int) async -> Policy.Event? { preconditionFailure() }
+
     func onPersistFallback(_ step: Int) async throws -> Policy.Event? {
         steps.append(step)
         if let machine = interrupt {
@@ -16,7 +24,7 @@ actor Actions: Policy.Actions {
             do {
                 _ = try await machine.send(.Built)
                 preconditionFailure()
-            } catch Policy.MachineError.busy {}
+            } catch Policy.Machine.Failure.busy {}
             await machine.cancel()
         }
         return .Persisted
@@ -37,7 +45,7 @@ await actions.interruptOnce(machine)
 do {
     _ = try await machine.send(.BaseMissing)
     preconditionFailure()
-} catch Policy.MachineError.cancelled {}
+} catch Policy.Machine.Failure.cancelled {}
 let afterCancel = await machine.state
 let afterCancelDownloads = await actions.downloads
 precondition(afterCancel == .Reconstruct && afterCancelDownloads == 0)
@@ -54,7 +62,7 @@ let limited = Policy.Machine(actions: actions, maxSteps: 1)
 do {
     _ = try await limited.send(.BaseMissing)
     preconditionFailure()
-} catch Policy.MachineError.stepLimit {}
+} catch Policy.Machine.Failure.stepLimit {}
 let saved = await limited.state
 let beforeResume = await actions.downloads
 precondition(saved == .Saving && beforeResume == 1)
@@ -63,11 +71,11 @@ let finalCount = await actions.downloads
 precondition(resumed == .Full && finalCount == 2)
 
 actor Journal: Policy.Storage {
-    private var saved: Policy.Checkpoint?
+    private var saved: Policy.Machine.Checkpoint?
     private var writes = 0
 
-    func load() -> Policy.Checkpoint? { saved }
-    func compareAndSet(_ previous: Policy.Checkpoint?, _ next: Policy.Checkpoint) throws -> Bool {
+    func load() -> Policy.Machine.Checkpoint? { saved }
+    func compareAndSet(_ previous: Policy.Machine.Checkpoint?, _ next: Policy.Machine.Checkpoint) throws -> Bool {
         precondition(previous == saved)
         writes += 1
         if writes == 2 { return false }
@@ -86,24 +94,21 @@ let first = restart()
 do {
     _ = try await first.send(.BaseMissing)
     preconditionFailure()
-} catch Policy.MachineError.conflict {}
+} catch Policy.Machine.Failure.conflict {}
 let uncommitted = await first.state
 precondition(uncommitted == .Reconstruct)
 do {
     _ = try await restart().resume()
     preconditionFailure()
-} catch Policy.MachineError.recoveryRequired {}
+} catch Policy.Machine.Failure.recoveryRequired {}
 do {
-    _ = try await restart().resume { pending in
-        precondition(pending.step == 1 && pending.effect == .PersistFallback)
-        return .completed(.Persisted)
-    }
+    _ = try await restart().resume()
     preconditionFailure()
 } catch Failure.handler {}
 do {
     _ = try await restart().send(.Built)
     preconditionFailure()
-} catch Policy.MachineError.recoveryRequired {}
+} catch Policy.Machine.Failure.recoveryRequired {}
 let continued = try await restart().resume()
 let restored = try await restart().resume()
 let steps = await durableActions.steps

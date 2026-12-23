@@ -1,47 +1,57 @@
 import {
   type Actions,
-  DeliveryDecisions as Policy,
+  type Storage,
+  Machine,
   Event,
   State,
 } from "../generated/DeliveryDecisions";
 
-// Supply functions already bound to this transaction's storage and downloader.
-function register(
-  persist: () => Promise<boolean>,
-  download: () => Promise<void>,
-  verify: () => Promise<void>
-): Actions {
+// Demonstration only. A production adapter must commit durably and atomically.
+function memoryStorage(): Storage {
+  let saved: Awaited<ReturnType<Storage["load"]>> = null;
   return {
-    async onPersistFallback() {
-      return (await persist()) ? Event.Persisted : Event.WriteFailed;
+    async load() {
+      return saved;
     },
-    async onDownloadFull() {
-      await download();
-      return null;
-    },
-    async onVerify() {
-      await verify();
-      return null;
+    async compareAndSet(previous, next) {
+      if (previous !== saved) return false;
+      saved = next;
+      return true;
     },
   };
 }
 
 async function demo() {
   for (const saved of [true, false]) {
+    const storage = memoryStorage();
     let downloads = 0;
-    const actions = register(
-      async () => saved,
-      async () => {
-        downloads += 1;
+    const interrupted = new Error();
+    const actions: Actions = {
+      async onPersistFallback() {
+        return saved ? Event.Persisted : Event.WriteFailed;
       },
-      async () => {
-        throw new Error();
-      }
-    );
-    const machine = new Policy.Machine(actions);
-    const state = await machine.send(Event.BaseMissing);
+      async onCheckFallback() {
+        return saved ? Event.Persisted : Event.WriteFailed;
+      },
+      async onDownloadFull() {
+        downloads++;
+        throw interrupted; // Simulate a completed download with a lost acknowledgement.
+      },
+      async onCheckDownload() {
+        return downloads ? Event.BundleFound : Event.BundleMissing;
+      },
+      async onVerify() {
+        return null;
+      },
+    };
+    try {
+      await new Machine(actions, { storage }).send(Event.BaseMissing);
+    } catch (error) {
+      if (error !== interrupted) throw error;
+    }
+    const state = await new Machine(actions, { storage }).resume();
     if (
-      state !== (saved ? State.Full : State.Stopped) ||
+      state !== (saved ? State.Verifying : State.Stopped) ||
       downloads !== (saved ? 1 : 0)
     ) {
       throw new Error();

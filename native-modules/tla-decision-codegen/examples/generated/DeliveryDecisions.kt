@@ -3,37 +3,34 @@ package generated.decisions
 
 object DeliveryDecisions {
     enum class State { Full, Reconstruct, Saving, Stopped, Verifying }
-    enum class Event { BaseMissing, Built, Persisted, SignatureRejected, WriteFailed }
-    enum class Effect { DownloadFull, None, PersistFallback, Verify }
+    enum class Event { BaseMissing, Built, BundleFound, BundleMissing, DownloadFinished, Persisted, SignatureRejected, WriteFailed }
+    private enum class Effect { CheckDownload, CheckFallback, DownloadFull, None, PersistFallback, Verify }
 
     interface Actions {
+        suspend fun onCheckDownload(step: Int): Event?
+        suspend fun onCheckFallback(step: Int): Event?
         suspend fun onDownloadFull(step: Int): Event?
         suspend fun onPersistFallback(step: Int): Event?
         suspend fun onVerify(step: Int): Event?
     }
 
-    data class Decision(val nextState: State, val effect: Effect)
+    private val restart = mapOf(
+        Effect.CheckDownload to Effect.CheckDownload,
+        Effect.CheckFallback to Effect.None,
+        Effect.DownloadFull to Effect.CheckDownload,
+        Effect.None to Effect.None,
+        Effect.PersistFallback to Effect.CheckFallback,
+        Effect.Verify to Effect.Verify
+    )
 
-    enum class MachineFailure {
-        Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
-    }
-    class MachineError(val reason: MachineFailure) : IllegalStateException(reason.name)
+    private data class Decision(val nextState: State, val effect: Effect)
 
-    private const val policyId = "a7ac9d3a0fe989f101ed0eb3465de0eef0d76123235a2ff5a8894ee46ec4decb"
+    private const val policyId = "a969918bbabcbdbf3d1e9c6cb827a4670c61d4bbc3685a952bc9f7aca3b0826b"
     private const val noEvent = ""
 
-    data class Checkpoint(val policy: String, val step: Int, val state: String, val event: String, val pending: Boolean)
-
     interface Storage {
-        suspend fun load(): Checkpoint?
-        suspend fun compareAndSet(previous: Checkpoint?, next: Checkpoint): Boolean
-    }
-
-    data class Pending(val step: Int, val state: State, val event: Event, val effect: Effect)
-
-    sealed interface Recovery {
-        object Retry : Recovery
-        data class Completed(val event: Event?) : Recovery
+        suspend fun load(): Machine.Checkpoint?
+        suspend fun compareAndSet(previous: Machine.Checkpoint?, next: Machine.Checkpoint): Boolean
     }
 
     class Machine(
@@ -41,6 +38,13 @@ object DeliveryDecisions {
         private val maxSteps: Int = 512,
         private val storage: Storage? = null
     ) {
+        enum class Failure {
+            Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
+        }
+        class MachineError(val reason: Failure) : IllegalStateException(reason.name)
+
+        data class Checkpoint(val policy: String, val step: Int, val state: String, val event: String, val pending: Boolean)
+
         @Volatile
         var state: State = start
             private set
@@ -55,16 +59,16 @@ object DeliveryDecisions {
         }
 
         private fun checkActive() = synchronized(gate) {
-            if (cancelled) throw MachineError(MachineFailure.Cancelled)
+            if (cancelled) throw MachineError(Failure.Cancelled)
         }
 
-        suspend fun send(input: Event): State = run(input, null)
+        suspend fun send(input: Event): State = run(input)
 
-        suspend fun resume(reconcile: (suspend (Pending) -> Recovery)? = null): State = run(null, reconcile)
+        suspend fun resume(): State = run(null)
 
-        private suspend fun run(input: Event?, reconcile: (suspend (Pending) -> Recovery)?): State {
+        private suspend fun run(input: Event?): State {
             synchronized(gate) {
-                if (busy) throw MachineError(MachineFailure.Busy)
+                if (busy) throw MachineError(Failure.Busy)
                 busy = true
                 cancelled = false
             }
@@ -77,46 +81,43 @@ object DeliveryDecisions {
                     val queued = Event.entries.find { it.name == record.event }
                     if (record.policy != policyId || record.step < 1 ||
                         (queued == null && (record.event != noEvent || record.pending))
-                    ) throw MachineError(MachineFailure.InvalidCheckpoint)
+                    ) throw MachineError(Failure.InvalidCheckpoint)
                     state = State.entries.find { it.name == record.state }
-                        ?: throw MachineError(MachineFailure.InvalidCheckpoint)
+                        ?: throw MachineError(Failure.InvalidCheckpoint)
                     lastStep = record.step
-                    if (queued != null && input != null) throw MachineError(MachineFailure.RecoveryRequired)
+                    if (queued != null && input != null) throw MachineError(Failure.RecoveryRequired)
                     event = queued ?: input
                 } else if (storage != null && lastStep != 0) {
-                    throw MachineError(MachineFailure.InvalidCheckpoint)
+                    throw MachineError(Failure.InvalidCheckpoint)
                 }
 
                 var remaining = maxSteps
                 while (event != null) {
                     checkActive()
-                    if (remaining-- <= 0) throw MachineError(MachineFailure.StepLimit)
-                    val row = decide(state, event) ?: throw MachineError(MachineFailure.InvalidInput)
+                    if (remaining-- <= 0) throw MachineError(Failure.StepLimit)
+                    val row = decide(state, event) ?: throw MachineError(Failure.InvalidInput)
                     val hasAction = row.effect != Effect.None
                     val pending = saved?.pending == true
-                    if (!pending && lastStep == Int.MAX_VALUE) throw MachineError(MachineFailure.StepLimit)
+                    if (!pending && lastStep == Int.MAX_VALUE) throw MachineError(Failure.StepLimit)
                     val step = if (pending) lastStep else lastStep + 1
-                    var resolution: Recovery = Recovery.Retry
-                    if (pending) {
-                        if (!hasAction) throw MachineError(MachineFailure.InvalidCheckpoint)
-                        if (reconcile == null) throw MachineError(MachineFailure.RecoveryRequired)
-                        resolution = reconcile(Pending(step, state, event, row.effect))
-                        checkActive()
-                    } else if (storage != null && hasAction) {
+                    val effect = if (pending) {
+                        if (!hasAction) throw MachineError(Failure.InvalidCheckpoint)
+                        restart[row.effect]?.takeUnless { it == Effect.None }
+                            ?: throw MachineError(Failure.RecoveryRequired)
+                    } else row.effect
+                    if (!pending && storage != null && hasAction) {
                         val intent = Checkpoint(policyId, step, state.name, event.name, true)
-                        if (!storage.compareAndSet(saved, intent)) throw MachineError(MachineFailure.Conflict)
+                        if (!storage.compareAndSet(saved, intent)) throw MachineError(Failure.Conflict)
                         saved = intent
                         checkActive()
                     }
 
-                    val next = when (resolution) {
-                        Recovery.Retry -> execute(row.effect, actions, step)
-                        is Recovery.Completed -> resolution.event
-                    }
+                    val next = execute(effect, actions, step)
                     checkActive()
+                    if (effect != row.effect && next == null) throw MachineError(Failure.RecoveryRequired)
                     if (storage != null) {
                         val commit = Checkpoint(policyId, step, row.nextState.name, next?.name ?: noEvent, false)
-                        if (!storage.compareAndSet(saved, commit)) throw MachineError(MachineFailure.Conflict)
+                        if (!storage.compareAndSet(saved, commit)) throw MachineError(Failure.Conflict)
                         saved = commit
                     }
                     synchronized(gate) {
@@ -134,11 +135,14 @@ object DeliveryDecisions {
         }
     }
 
-    val start = State.Reconstruct
+    private val start = State.Reconstruct
     private val table = mapOf(
         State.Full to mapOf(
             Event.BaseMissing to Decision(State.Full, Effect.None),
             Event.Built to Decision(State.Full, Effect.None),
+            Event.BundleFound to Decision(State.Verifying, Effect.Verify),
+            Event.BundleMissing to Decision(State.Full, Effect.DownloadFull),
+            Event.DownloadFinished to Decision(State.Full, Effect.CheckDownload),
             Event.Persisted to Decision(State.Full, Effect.None),
             Event.SignatureRejected to Decision(State.Full, Effect.None),
             Event.WriteFailed to Decision(State.Full, Effect.None)
@@ -146,6 +150,9 @@ object DeliveryDecisions {
         State.Reconstruct to mapOf(
             Event.BaseMissing to Decision(State.Saving, Effect.PersistFallback),
             Event.Built to Decision(State.Verifying, Effect.Verify),
+            Event.BundleFound to Decision(State.Reconstruct, Effect.None),
+            Event.BundleMissing to Decision(State.Reconstruct, Effect.None),
+            Event.DownloadFinished to Decision(State.Reconstruct, Effect.None),
             Event.Persisted to Decision(State.Reconstruct, Effect.None),
             Event.SignatureRejected to Decision(State.Stopped, Effect.None),
             Event.WriteFailed to Decision(State.Reconstruct, Effect.None)
@@ -153,6 +160,9 @@ object DeliveryDecisions {
         State.Saving to mapOf(
             Event.BaseMissing to Decision(State.Saving, Effect.None),
             Event.Built to Decision(State.Saving, Effect.None),
+            Event.BundleFound to Decision(State.Saving, Effect.None),
+            Event.BundleMissing to Decision(State.Saving, Effect.None),
+            Event.DownloadFinished to Decision(State.Saving, Effect.None),
             Event.Persisted to Decision(State.Full, Effect.DownloadFull),
             Event.SignatureRejected to Decision(State.Saving, Effect.None),
             Event.WriteFailed to Decision(State.Stopped, Effect.None)
@@ -160,6 +170,9 @@ object DeliveryDecisions {
         State.Stopped to mapOf(
             Event.BaseMissing to Decision(State.Stopped, Effect.None),
             Event.Built to Decision(State.Stopped, Effect.None),
+            Event.BundleFound to Decision(State.Stopped, Effect.None),
+            Event.BundleMissing to Decision(State.Stopped, Effect.None),
+            Event.DownloadFinished to Decision(State.Stopped, Effect.None),
             Event.Persisted to Decision(State.Stopped, Effect.None),
             Event.SignatureRejected to Decision(State.Stopped, Effect.None),
             Event.WriteFailed to Decision(State.Stopped, Effect.None)
@@ -167,15 +180,20 @@ object DeliveryDecisions {
         State.Verifying to mapOf(
             Event.BaseMissing to Decision(State.Verifying, Effect.None),
             Event.Built to Decision(State.Verifying, Effect.None),
+            Event.BundleFound to Decision(State.Verifying, Effect.None),
+            Event.BundleMissing to Decision(State.Verifying, Effect.None),
+            Event.DownloadFinished to Decision(State.Verifying, Effect.None),
             Event.Persisted to Decision(State.Verifying, Effect.None),
             Event.SignatureRejected to Decision(State.Verifying, Effect.None),
             Event.WriteFailed to Decision(State.Verifying, Effect.None)
         )
     )
 
-    fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
+    private fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
 
-    suspend fun execute(effect: Effect, actions: Actions, step: Int = 0): Event? = when (effect) {
+    private suspend fun execute(effect: Effect, actions: Actions, step: Int): Event? = when (effect) {
+        Effect.CheckDownload -> actions.onCheckDownload(step)
+        Effect.CheckFallback -> actions.onCheckFallback(step)
         Effect.DownloadFull -> actions.onDownloadFull(step)
         Effect.None -> null
         Effect.PersistFallback -> actions.onPersistFallback(step)

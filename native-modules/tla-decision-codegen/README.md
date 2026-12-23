@@ -40,7 +40,7 @@ yarn tla-decisions export formal/Delivery.tla --out generated
 yarn tla-decisions build generated/DeliveryDecisions.json --out generated
 ```
 
-The JSON fixes the schema version, start state, three sorted domains and the
+The JSON fixes the schema version, start state, three sorted domains, restart entries and the
 complete state/event matrix. Each entry contains nextState and effect. Preserve
 the canonical bytes and exclude the generated directory from formatters.
 Keep the TLA+ policy and all four artifacts under version control.
@@ -49,140 +49,105 @@ Include the generated Swift and Kotlin files in their targets and import the
 TypeScript module. Kotlin uses generated.decisions by default. For a custom
 namespace pass the same --kotlin-package to generation and CI.
 
-## Register platform actions
+## Run a policy
 
-The generated enum cases identify decisions. The host supplies actual functions
-for one transaction through the generated Actions contract. Each platform binds
-its own storage, downloader and verifier. No global registration or cross-language
-callback is needed.
+**TLA+ makes business decisions. Actions perform external operations.
+The runtime owns execution.** The public application surface is Machine,
+Actions, Storage and the State and Event enums. The generated module
+keeps effect dispatch and lookup private.
 
 ```ts
-import { type Actions, DeliveryDecisions as Policy, Event } from './generated/DeliveryDecisions';
+import { Machine, Event, type Actions, type Storage } from './generated/DeliveryDecisions';
 
-const actions = {
-  async onPersistFallback() {
-    return (await store.saveFallback(target)) ? Event.Persisted : Event.WriteFailed;
+const actions: Actions = {
+  async onPersistFallback(step) {
+    return (await target.saveFallback(step)) ? Event.Persisted : Event.WriteFailed;
   },
-  async onDownloadFull() {
-    await downloader.start(target);
-    return null;
+  async onCheckFallback(step) {
+    return (await target.hasFallback(step)) ? Event.Persisted : Event.WriteFailed;
+  },
+  async onDownloadFull(step) {
+    await target.download(step);
+    return Event.DownloadFinished;
+  },
+  async onCheckDownload() {
+    return (await target.hasCompleteBundle()) ? Event.BundleFound : Event.BundleMissing;
   },
   async onVerify() {
-    await verifier.start(target);
+    await target.verify();
     return null;
   },
-} satisfies Actions;
-
-const machine = new Policy.Machine(actions);
-const state = await machine.send(Event.BaseMissing);
-```
-
-Create one machine per transaction. It starts at the policy's Start state.
-Each send awaits a handler, commits the resulting state and automatically
-processes the returned event. When a handler returns null or nil, or the
-effect is None, send returns the current state. The next send continues
-from that state. Do not call send recursively from an action.
-
-| Target | Register once | Send an event |
-| --- | --- | --- |
-| [TypeScript](examples/registration/demo.ts) | `const machine = new Policy.Machine(actions)` | `await machine.send(Event.BaseMissing)` |
-| [Swift](examples/registration/main.swift) | `let machine = Policy.Machine(actions: actions)` | `try await machine.send(.BaseMissing)` |
-| [Kotlin](examples/registration/Demo.kt) | `val machine = Policy.Machine(actions)` | `machine.send(Policy.Event.BaseMissing)` |
-
-Run `yarn workspace @onekeyfe/tla-decision-codegen demo` in app-modules.
-Each example calls send once per transaction. A simulated successful write
-returns Persisted and triggers exactly one download. WriteFailed stops with
-zero downloads. Full means the request was handed to the downloader. It does
-not mean the new version has been installed.
-
-## Runtime behavior
-
-The generator embeds the [runtime templates](runtime) in each module.
-Business code only binds actions and sends events. There is no separate
-event pump, npm runtime import or JSON asset to bundle.
-
-- Read the last committed state through `machine.state` (await it on Swift).
-  An overlapping or reentrant send fails with Busy. Return an event from
-  the handler to continue the current chain.
-- Expected outcomes such as WriteFailed should be events. An unexpected
-  exception propagates to the caller. Earlier completed steps are retained.
-- `machine.cancel()` (await on Swift) discards a pending handler's result.
-  The handler must still return or throw. Bound and cancel actual I/O in
-  your adapter. Reconcile writes before retrying.
-- Each send is limited to 512 steps by default. Pass maxSteps to the
-  constructor to adjust the limit. No extra handler runs after exhaustion.
-- State is in memory by default. With storage, call resume at startup.
-  Every action receives a step number. Use it for durable deduplication
-  only with a transaction-scoped storage adapter. Never persist ordinals.
-
-## Recover after process death
-
-Use one durable storage key per immutable transaction and target. Acquire
-exclusive ownership before recovery or dispatch, including across processes
-and JS heaps. Keep that ownership until the call settles. Bind the same
-transaction to the actions, receipts and storage adapter.
-
-| Target | Construct | Restore on startup |
-| --- | --- | --- |
-| TypeScript | `new Policy.Machine(actions, { storage })` | `await machine.resume(reconcile)` |
-| Swift | `Policy.Machine(actions: actions, storage: storage)` | `try await machine.resume(reconcile)` |
-| Kotlin | `Policy.Machine(actions, storage = storage)` | `machine.resume(reconcile)` |
-
-Implement the generated Storage contract with two operations. `load()`
-reads the last complete checkpoint. Return null or nil only for a new
-transaction. `compareAndSet(previous, next)` atomically replaces the entire
-record if it still equals previous, including the absent case. Return true
-only after durable commit. A conflict stops the machine. Propagate I/O and
-decode errors. A read followed by an unguarded write is unsafe with multiple
-owners. Use storage transactions and keep blocking I/O off the UI thread.
-
-The runtime saves intent before calling an action. After the action returns,
-it saves the next state and follow-up event in one commit. On restart,
-`resume()` reloads the checkpoint and runs any committed follow-up. It
-returns the current state when idle. Only send **new** inputs with `send`.
-A new send cannot overwrite unfinished work. Deduplicate external commands
-at ingress if a sender might redeliver an acknowledged command.
-
-A pending intent could mean the process died either side of the external
-write. The runtime raises RecoveryRequired unless a resolver is provided.
-Use the same transaction ID and step number as the handler to look up the
-business outcome. For example, let `saveOnce` atomically store the fallback
-and its result, or use the same idempotency key at a service that remembers
-the result.
-
-```ts
-import { type Reconcile, Recovery } from './generated/DeliveryDecisions';
-
-// onPersistFallback(step) calls saveOnce(transactionId, step, target).
-const reconcile: Reconcile = async ({ step, effect }) => {
-  const evidence = await receipts.inspect(transactionId, step, effect, target);
-  if (evidence.completed) return { completed: evidence.originalEvent };
-  if (evidence.safeToRetry) return Recovery.Retry;
-  throw new OutcomeUnknown();
 };
 
-const machine = new Policy.Machine(actions, { storage });
-await machine.resume(reconcile);
+const storage: Storage = journal.forTransaction(target.id);
+const machine = new Machine(actions, { storage });
+await machine.resume(); // At startup, before accepting new commands.
+// For a new input only
+await machine.send(Event.BaseMissing);
 ```
 
-| Evidence | TypeScript | Swift | Kotlin |
+Bind the functions to one transaction and immutable target. The example
+assumes negative observations are conclusive. Throw on unknown evidence,
+temporary read failure or an operation that may still be in flight.
+Never infer signature validity from file presence or the checkpoint.
+
+| Target | Construct with storage | Restore | New input |
 | --- | --- | --- | --- |
-| Completed | `{ completed: event }` | `.completed(event)` | `Policy.Recovery.Completed(event)` |
-| Proven absent or deduplicated | `Recovery.Retry` | `.retry` | `Policy.Recovery.Retry` |
-| Unknown | Throw | Throw | Throw |
+| [TypeScript](examples/registration/demo.ts) | `new Machine(actions, { storage })` | `await machine.resume()` | `await machine.send(Event.BaseMissing)` |
+| [Swift](examples/registration/main.swift) | `Policy.Machine(actions: actions, storage: storage)` | `try await machine.resume()` | `try await machine.send(.BaseMissing)` |
+| [Kotlin](examples/registration/Demo.kt) | `Policy.Machine(actions, storage = storage)` | `machine.resume()` | `machine.send(Policy.Event.BaseMissing)` |
 
-The original event may be null or nil. A separate receipt written **after**
-the effect has the same crash window. Missing evidence alone cannot justify
-a retry. Never treat a checkpoint as proof of bundle verification. Check
-the exact target and its actual durable facts. Preserve pending work on
-failure and retry reconciliation after the evidence becomes available.
-There is no exactly-once guarantee for an arbitrary external action.
+Run `yarn workspace @onekeyfe/tla-decision-codegen demo` in app-modules.
+The examples simulate a completed download with a lost acknowledgement.
+A new machine resumes, checks the bundle and enters Verifying with one
+download. A failed fallback write stops with zero downloads. These examples
+use in-memory storage and simulated I/O.
 
-Cancellation during a commit can leave that commit durable. Call resume
-before sending new work. Reusing a key with a different policy is rejected.
-Migrate old transactions deliberately or finish with their original policy.
-See the [Node crash fixture](test/runtime/crash.mjs) and fault injection on
-[Swift](test/runtime/main.swift) and [Kotlin](test/runtime/Runtime.kt).
+## One event loop for normal execution and restart
+
+Declare `Resume(effect)` in the same TLA+ policy as `Decide(state,event)`.
+This is a lookup for the first safe action after interruption. Every
+subsequent event goes through the ordinary Decide table.
+
+| Interrupted action | Resume selects | What happens |
+| --- | --- | --- |
+| PersistFallback | CheckFallback | Read the original step's receipt. Persisted or WriteFailed enters Saving. |
+| DownloadFull | CheckDownload | Check the exact target. Full + BundleFound leads to verification. Full + BundleMissing requests a new download. |
+| Verify | Verify | Repeat the same safe read with the original step number. |
+| Any action with no safe entry | None | Raise RecoveryRequired and retain the intent. |
+
+The runtime persists intent before invoking an action. After success it
+commits the next state and follow-up event together, then continues.
+A different restart action must return an event. Throwing or returning null
+from that check preserves the original pending record. The check itself
+must be safe to repeat. Only map an action to itself if replay is safe.
+Handlers receive the original step for checking receipts or deduplication.
+A normal null or nil result ends a chain. A completed chain restores its
+saved state without executing anything. A committed follow-up resumes
+automatically. A fresh send cannot overwrite unfinished durable work.
+
+- Without Storage, each machine starts at Start and keeps state in memory.
+  Read `machine.state` after resume. Swift uses an actor.
+- One send or resume per instance. Overlap and re-entry fail with Busy.
+  The default budget is 512 transitions per call. Exhaustion raises StepLimit.
+- Cancellation is cooperative. Bound I/O in the host. A commit in flight
+  may finish after cancellation. Resume before issuing new work.
+- Storage must provide durable `load()` and atomic
+  `compareAndSet(previous,next)`. Return absence only for a fresh key.
+  Reject damaged records and propagate I/O errors. Ensure exclusive
+  transaction ownership across processes and JS heaps. Deduplicate external
+  command delivery separately.
+- External effects need atomic receipts or idempotency. The runtime cannot
+  guarantee exactly-once I/O or schedule its own restart after process death.
+
+## Upgrading the preview
+
+JSON v2 includes the resume mapping in the policy fingerprint. Add Resume,
+regenerate all targets and move restart checks into ordinary Actions.
+Replace callback-based recovery with parameterless resume. Import Machine
+directly in TypeScript. Checkpoint and error types on Swift and Kotlin are
+nested under Machine. Old JSON and checkpoints are rejected. Finish or
+explicitly migrate old transactions before switching policies.
 
 ## Consumer CI
 
@@ -199,8 +164,9 @@ yarn tla-decisions verify formal/Delivery.tla --out generated
 Both commands evaluate every input with TLC, compare the decoded JSON to
 those results and reject byte drift in JSON and source. Verify compiles the
 checked files in isolation and compares the actual outputs with the original
-TLC vectors. It exercises the initial state, all pairs and each effect with
-a probe handler. It also sends every event from Start, allows the first handler
+TLC vectors. It restores each state/event pair through the public machine
+and checks pending dispatch, step identity, committed state and follow-up
+event against TLC. It also sends every event from Start, allows the first handler
 to produce a follow-up event and checks the action sequence and final state
 against TLC. Probes do not access real storage.
 A standalone JSON build cannot establish agreement with the TLA+ policy.

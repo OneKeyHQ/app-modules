@@ -18,7 +18,11 @@ ASSUME Assert(P!Start \in P!States, "Start must belong to States")
 ASSUME PrintT("start|" \o P!Start)
 ASSUME \A st \in P!States : PrintT("state|" \o st)
 ASSUME \A ev \in P!Events : PrintT("event|" \o ev)
-ASSUME \A a \in P!Effects : PrintT("effect|" \o a)
+ASSUME \A a \in P!Effects :
+  LET target == P!Resume(a) IN
+  /\ Assert(target \in P!Effects \cup {"None"} /\ (a = "None" => target = "None"),
+            "Invalid resume action")
+  /\ PrintT("effect|" \o a \o "|" \o target)
 Init == /\ s \in P!States /\ e \in P!Events
 Next == UNCHANGED <<s, e>>
 result == P!Decide(s,e)
@@ -33,6 +37,7 @@ export type Policy = {
   states: string[];
   events: string[];
   effects: string[];
+  resume: Record<string, string>;
   rows: Row[];
 };
 
@@ -40,6 +45,7 @@ export function parseOutput(text: string): Policy {
   const states = new Set<string>(),
     events = new Set<string>(),
     effects = new Set<string>();
+  const resume: Policy["resume"] = Object.create(null);
   const rows = new Map<string, Row>();
   let start = "";
   for (const line of text.trim().split(/\r?\n/)) {
@@ -54,8 +60,10 @@ export function parseOutput(text: string): Policy {
       rows.set(key, [s, e, next, effect]);
     } else if (fields.length === 1 && kind === "state") states.add(s);
     else if (fields.length === 1 && kind === "event") events.add(s);
-    else if (fields.length === 1 && kind === "effect") effects.add(s);
-    else if (fields.length === 1 && kind === "start" && !start) start = s;
+    else if (fields.length === 2 && kind === "effect" && !effects.has(s)) {
+      effects.add(s);
+      resume[s] = e;
+    } else if (fields.length === 1 && kind === "start" && !start) start = s;
     else
       throw new Error(
         "Unexpected TLC output. Keep Print/PrintT out of policy modules."
@@ -64,6 +72,9 @@ export function parseOutput(text: string): Policy {
   if (
     !states.has(start) ||
     !rows.size ||
+    [...effects].some(
+      (a) => resume[a] !== "None" && (a === "None" || !effects.has(resume[a]))
+    ) ||
     rows.size !== states.size * events.size ||
     Array.from(rows.values()).some(
       ([s, e, next, effect]) =>
@@ -82,6 +93,7 @@ export function parseOutput(text: string): Policy {
     states: sortedStates,
     events: sortedEvents,
     effects: [...effects].sort(),
+    resume: Object.fromEntries([...effects].sort().map((a) => [a, resume[a]])),
     rows: sortedStates.flatMap((s) =>
       sortedEvents.map((e) => rows.get(s + ":" + e)!)
     ),

@@ -3,18 +3,25 @@ import type { Policy, Row } from "./export.js";
 
 type Decision = { nextState: string; effect: string };
 export type Table = Omit<Policy, "rows"> & {
-  schemaVersion: 1;
+  schemaVersion: 2;
   table: Record<string, Record<string, Decision>>;
 };
 
-export function serialize({ start, states, events, effects, rows }: Policy) {
+export function serialize({
+  start,
+  states,
+  events,
+  effects,
+  resume,
+  rows,
+}: Policy) {
   const table: Table["table"] = Object.create(null);
   for (const s of states) table[s] = Object.create(null);
   for (const [s, e, nextState, effect] of rows)
     table[s][e] = { nextState, effect };
   return (
     JSON.stringify(
-      { schemaVersion: 1, start, states, events, effects, table },
+      { schemaVersion: 2, start, states, events, effects, resume, table },
       null,
       2
     ) + "\n"
@@ -40,11 +47,20 @@ function domain(items: unknown): asserts items is string[] {
 // Reconstruct the input/output vectors independently of the source templates.
 export function readTable(text: string, oracle?: Policy): Table {
   const data = JSON.parse(text);
-  assert(data?.schemaVersion === 1, "Unsupported decision schema version");
-  const { states, events, effects, start, table } = data;
+  assert(data?.schemaVersion === 2, "Unsupported decision schema version");
+  const { states, events, effects, resume, start, table } = data;
   domain(states);
   domain(events);
   domain(effects);
+  assert(
+    resume &&
+      Object.keys(resume).join(":") === effects.join(":") &&
+      effects.every(
+        (a: string) =>
+          resume[a] === "None" || (a !== "None" && effects.includes(resume[a]))
+      ),
+    "Invalid resume mapping"
+  );
   assert(
     states.length * events.length <= 512 && states.includes(start),
     "Invalid start or domain size"
@@ -59,7 +75,7 @@ export function readTable(text: string, oracle?: Policy): Table {
       );
       rows.push([s, e, r.nextState, r.effect]);
     }
-  const actual = { start, states, events, effects, rows };
+  const actual = { start, states, events, effects, resume, rows };
   if (oracle)
     assert.deepEqual(actual, oracle, "JSON decisions differ from TLC");
   // Reject duplicate keys, extra fields and noncanonical ordering or formatting.

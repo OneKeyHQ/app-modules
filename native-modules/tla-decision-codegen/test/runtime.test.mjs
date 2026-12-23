@@ -17,11 +17,17 @@ function scratch(t) {
 
 test("send owns state, rejects overlap and drops cancelled results", async (t) => {
   const dir = compile(t);
-  const { Machine, MachineError, MachineFailure, Event, State } = createRequire(
-    import.meta.url
-  )(join(dir, "DeliveryDecisions.js"));
+  const { Machine, Event, State } = createRequire(import.meta.url)(
+    join(dir, "DeliveryDecisions.js")
+  );
+  assert.deepEqual(
+    Object.keys(
+      createRequire(import.meta.url)(join(dir, "DeliveryDecisions.js"))
+    ).sort(),
+    ["Event", "Machine", "State"]
+  );
   const failed = (reason) => (err) =>
-    err instanceof MachineError && err.reason === reason;
+    err instanceof Machine.Error && err.reason === reason;
   let resume;
   const blocked = new Promise((done) => {
     resume = done;
@@ -43,15 +49,15 @@ test("send owns state, rejects overlap and drops cancelled results", async (t) =
   };
   const machine = new Machine(actions);
   const pending = machine.send(Event.BaseMissing);
-  await assert.rejects(machine.send(Event.Built), failed(MachineFailure.Busy));
+  await assert.rejects(machine.send(Event.Built), failed(Machine.Failure.Busy));
   machine.cancel();
-  await assert.rejects(machine.send(Event.Built), failed(MachineFailure.Busy));
+  await assert.rejects(machine.send(Event.Built), failed(Machine.Failure.Busy));
   resume();
-  await assert.rejects(pending, failed(MachineFailure.Cancelled));
+  await assert.rejects(pending, failed(Machine.Failure.Cancelled));
   assert.equal(machine.state, State.Reconstruct);
   assert.equal(downloads, 0);
   await assert.rejects(machine.send(Event.Built), (err) => err === failure);
-  await assert.rejects(machine.send(-1), failed(MachineFailure.InvalidInput));
+  await assert.rejects(machine.send(-1), failed(Machine.Failure.InvalidInput));
   assert.equal(await machine.send(Event.BaseMissing), State.Full);
   assert.equal(await machine.send(Event.BaseMissing), State.Full);
   assert.equal(downloads, 1);
@@ -59,7 +65,7 @@ test("send owns state, rejects overlap and drops cancelled results", async (t) =
   const limited = new Machine(actions, 1);
   await assert.rejects(
     limited.send(Event.BaseMissing),
-    failed(MachineFailure.StepLimit)
+    failed(Machine.Failure.StepLimit)
   );
   assert.equal(limited.state, State.Saving);
   assert.equal(downloads, 1);
@@ -115,11 +121,11 @@ test("process death before and after commit preserves receipts and follow-up eve
       timeout: 10000,
     });
   const read = (file) => JSON.parse(readFileSync(join(cwd, file), "utf8"));
-  for (const phase of ["beforeCommit", "afterCommit"]) {
+  for (const phase of ["beforeCommit", "duringCheck", "afterCommit"]) {
     const result = child(phase);
     assert.equal(result.signal, "SIGKILL", result.stderr);
     assert.equal(read("receipt"), 1);
-    assert.equal(read("journal").pending, phase === "beforeCommit");
+    assert.equal(read("journal").pending, phase !== "afterCommit");
     assert.equal(existsSync(join(cwd, "download")), false);
   }
   assert.equal(read("journal").event, "Persisted");
@@ -132,9 +138,9 @@ test("process death before and after commit preserves receipts and follow-up eve
 });
 
 test("recovery blocks blind replay, keeps step identity and rejects incompatible storage", async (t) => {
-  const { Machine, MachineFailure, Event, Recovery, State } = createRequire(
-    import.meta.url
-  )(join(compile(t), "DeliveryDecisions.js"));
+  const { Machine, Event, State } = createRequire(import.meta.url)(
+    join(compile(t), "DeliveryDecisions.js")
+  );
   let saved = null;
   let conflict = true;
   const storage = {
@@ -149,9 +155,17 @@ test("recovery blocks blind replay, keeps step identity and rejects incompatible
     },
   };
   const steps = [];
+  let checks = 0;
   const make = () =>
     new Machine(
       {
+        async onCheckFallback(step) {
+          assert.equal(step, 1);
+          checks++;
+          if (checks === 1) return null;
+          if (checks === 2) throw new Error("unknown");
+          return Event.WriteFailed;
+        },
         async onPersistFallback(step) {
           steps.push(step);
           if (steps.length === 1) throw new Error("before I/O");
@@ -168,7 +182,7 @@ test("recovery blocks blind replay, keeps step identity and rejects incompatible
     );
   const machine = make();
   await assert.rejects(machine.send(Event.BaseMissing), {
-    reason: MachineFailure.Conflict,
+    reason: Machine.Failure.Conflict,
   });
   assert.deepEqual(steps, []);
   conflict = false;
@@ -183,38 +197,38 @@ test("recovery blocks blind replay, keeps step identity and rejects incompatible
   ]) {
     saved = { ...pending, ...invalid };
     await assert.rejects(make().resume(), {
-      reason: MachineFailure.InvalidCheckpoint,
+      reason: Machine.Failure.InvalidCheckpoint,
     });
   }
   saved = pending;
   await assert.rejects(make().send(Event.Built), {
-    reason: MachineFailure.RecoveryRequired,
+    reason: Machine.Failure.RecoveryRequired,
   });
   await assert.rejects(make().resume(), {
-    reason: MachineFailure.RecoveryRequired,
+    reason: Machine.Failure.RecoveryRequired,
   });
-  await assert.rejects(
-    make().resume(async () => {
-      throw new Error("unknown");
-    }),
-    /unknown/
-  );
+  await assert.rejects(make().resume(), /unknown/);
+  assert.deepEqual(saved, pending);
   assert.deepEqual(steps, [1]);
-  assert.equal(await make().resume(async () => Recovery.Retry), State.Stopped);
   assert.equal(await make().resume(), State.Stopped);
-  assert.deepEqual(steps, [1, 1]);
+  assert.equal(await make().resume(), State.Stopped);
+  assert.deepEqual(steps, [1]);
+  assert.equal(checks, 3);
 });
 
 test("cancellation during durable writes preserves the actual commit boundary", async (t) => {
-  const { Machine, MachineFailure, Event, Recovery, State } = createRequire(
-    import.meta.url
-  )(join(compile(t), "DeliveryDecisions.js"));
+  const { Machine, Event, State } = createRequire(import.meta.url)(
+    join(compile(t), "DeliveryDecisions.js")
+  );
   let saved = null;
   let cancel = true;
   const steps = [];
   const machine = new Machine(
     {
-      async onPersistFallback(step) {
+      async onPersistFallback() {
+        assert.fail();
+      },
+      async onCheckFallback(step) {
         steps.push(step);
         return Event.Persisted;
       },
@@ -241,18 +255,66 @@ test("cancellation during durable writes preserves the actual commit boundary", 
     }
   );
   await assert.rejects(machine.send(Event.BaseMissing), {
-    reason: MachineFailure.Cancelled,
+    reason: Machine.Failure.Cancelled,
   });
   assert.equal(saved.pending, true);
   assert.deepEqual(steps, []);
-  await assert.rejects(
-    machine.resume(async () => Recovery.Retry),
-    { reason: MachineFailure.Cancelled }
-  );
+  await assert.rejects(machine.resume(), { reason: Machine.Failure.Cancelled });
   assert.equal(saved.pending, false);
   assert.equal(machine.state, State.Saving);
   assert.deepEqual(steps, [1]);
   cancel = false;
   assert.equal(await machine.resume(), State.Full);
   assert.deepEqual(steps, [1, 2]);
+});
+
+test("pending downloads use the policy check, retry only on confirmed absence and reuse normal verification", async (t) => {
+  const { Machine, Event, State } = createRequire(import.meta.url)(
+    join(compile(t), "DeliveryDecisions.js")
+  );
+  let saved = null;
+  const storage = {
+    async load() {
+      return saved;
+    },
+    async compareAndSet(previous, next) {
+      assert.deepEqual(previous, saved);
+      saved = next;
+      return true;
+    },
+  };
+  const calls = [];
+  const actions = {
+    async onPersistFallback() {
+      return Event.Persisted;
+    },
+    async onCheckFallback() {
+      assert.fail();
+    },
+    async onDownloadFull(step) {
+      calls.push(["download", step]);
+      if (step === 2) throw new Error("interrupted");
+      return Event.DownloadFinished;
+    },
+    async onCheckDownload(step) {
+      calls.push(["inspect", step]);
+      return step === 2 ? Event.BundleMissing : Event.BundleFound;
+    },
+    async onVerify(step) {
+      calls.push(["verify", step]);
+      return null;
+    },
+  };
+  const start = () => new Machine(actions, { storage });
+  await assert.rejects(start().send(Event.BaseMissing), /interrupted/);
+  assert.equal(saved.pending, true);
+  assert.equal(await start().resume(), State.Verifying);
+  assert.equal(await start().resume(), State.Verifying);
+  assert.deepEqual(calls, [
+    ["download", 2],
+    ["inspect", 2],
+    ["download", 3],
+    ["inspect", 4],
+    ["verify", 5],
+  ]);
 });

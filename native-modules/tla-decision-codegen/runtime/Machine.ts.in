@@ -1,8 +1,8 @@
-export enum MachineFailure {
+enum MachineFailure {
   Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
 }
 
-export class MachineError extends Error {
+class MachineError extends Error {
   constructor(readonly reason: MachineFailure) {
     super(MachineFailure[reason]);
   }
@@ -11,7 +11,7 @@ export class MachineError extends Error {
 const policyId = "__ID__";
 const noEvent = "";
 
-export type Checkpoint = Readonly<{
+type Checkpoint = Readonly<{
   policy: string; step: number; state: string; event: string; pending: boolean;
 }>;
 
@@ -19,12 +19,6 @@ export interface Storage {
   load(): Promise<Checkpoint | null>;
   compareAndSet(previous: Checkpoint | null, next: Checkpoint): Promise<boolean>;
 }
-
-export type Pending = Readonly<{ step: number; state: State; event: Event; effect: Effect }>;
-export class Recovery {
-  static readonly Retry = Symbol();
-}
-export type Reconcile = (pending: Pending) => Promise<typeof Recovery.Retry | { completed: Event | null }>;
 
 function decode(saved: Checkpoint) {
   const state = State[saved.state as keyof typeof State];
@@ -39,6 +33,8 @@ function decode(saved: Checkpoint) {
 }
 
 export class Machine {
+  static readonly Failure = MachineFailure;
+  static readonly Error = MachineError;
   #state: State = __POLICY__.start;
   #step = 0;
   #busy = false;
@@ -72,11 +68,11 @@ export class Machine {
     return this.#run(event);
   }
 
-  resume(reconcile?: Reconcile): Promise<State> {
-    return this.#run(null, reconcile);
+  resume(): Promise<State> {
+    return this.#run(null);
   }
 
-  async #run(input: Event | null, reconcile?: Reconcile): Promise<State> {
+  async #run(input: Event | null): Promise<State> {
     if (this.#busy) throw new MachineError(MachineFailure.Busy);
     this.#busy = true;
     this.#cancelled = false;
@@ -99,25 +95,23 @@ export class Machine {
         if (remaining <= 0) throw new MachineError(MachineFailure.StepLimit);
         const row = __POLICY__.decide(this.#state, event);
         if (!row) throw new MachineError(MachineFailure.InvalidInput);
-        const hasAction = __HAS_ACTION__;
+        const hasAction = row.effect !== Effect.None;
         const step = saved?.pending ? saved.step : this.#step + 1;
         if (step > 2147483647) throw new MachineError(MachineFailure.StepLimit);
-        let resolution: Awaited<ReturnType<Reconcile>> = Recovery.Retry;
+        let effect = row.effect;
         if (saved?.pending) {
           if (!hasAction) throw new MachineError(MachineFailure.InvalidCheckpoint);
-          if (!reconcile) throw new MachineError(MachineFailure.RecoveryRequired);
-          resolution = await reconcile({ step, state: this.#state, event, effect: row.effect });
-          this.#check();
+          effect = restart[row.effect];
+          if (effect === Effect.None) throw new MachineError(MachineFailure.RecoveryRequired);
         } else if (storage && hasAction) {
           const intent = { policy: policyId, step, state: State[this.#state], event: Event[event], pending: true };
           if (!(await storage.compareAndSet(saved, intent))) throw new MachineError(MachineFailure.Conflict);
           saved = intent;
           this.#check();
         }
-        const next = resolution === Recovery.Retry
-          ? await __POLICY__.execute(row.effect, this.#actions, step)
-          : resolution.completed;
+        const next = await __POLICY__.execute(effect, this.#actions, step);
         this.#check();
+        if (effect !== row.effect && next === null) throw new MachineError(MachineFailure.RecoveryRequired);
         if (next !== null && !__POLICY__.decide(row.nextState, next)) throw new MachineError(MachineFailure.InvalidInput);
         if (storage) {
           const commit = { policy: policyId, step, state: State[row.nextState], event: next === null ? noEvent : Event[next], pending: false };

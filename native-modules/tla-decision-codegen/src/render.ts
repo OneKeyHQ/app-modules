@@ -13,33 +13,32 @@ export function symbol(label: string) {
     : label;
 }
 
-export function render(
-  name: string,
-  pkg: string,
-  { start, states, events, effects, table }: Table,
-  canonical: string
-) {
-  const policyId = createHash("sha256")
-    .update("checkpoint-v1:")
+export function fingerprint(name: string, canonical: string) {
+  return createHash("sha256")
+    .update("checkpoint-v2:")
     .update(name)
     .update(canonical)
     .digest("hex");
+}
+
+export function render(
+  name: string,
+  pkg: string,
+  { start, states, events, effects: declared, resume, table }: Table,
+  canonical: string
+) {
+  const policyId = fingerprint(name, canonical);
+  const effects = declared.includes("None") ? declared : [...declared, "None"];
+  const restart = (print: (effect: string, target: string) => string) =>
+    effects
+      .map((a) => print(symbol(a), symbol(resume[a] ?? "None")))
+      .join(",\n");
   function runtime(language: "ts" | "swift" | "kt") {
     const file = new URL(`../runtime/Machine.${language}.in`, import.meta.url);
     const source = readFileSync(file, "utf8")
       .trim()
       .replaceAll("__POLICY__", name)
-      .replaceAll("__ID__", policyId)
-      .replaceAll(
-        "__HAS_ACTION__",
-        effects.includes("None")
-          ? language === "swift"
-            ? "row.effect != .None"
-            : language === "ts"
-            ? "row.effect !== Effect.None"
-            : "row.effect != Effect.None"
-          : "true"
-      );
+      .replaceAll("__ID__", policyId);
     return language === "ts" ? source : source.replace(/^(?=.)/gm, "    ");
   }
   const domains = { State: states, Event: events, Effect: effects };
@@ -96,7 +95,7 @@ export function render(
   }
 
   const ts = `${header}
-${enums((k, m) => `export enum ${k} { ${m} }`)}
+${enums((k, m) => `${k === "Effect" ? "" : "export "}enum ${k} { ${m} }`)}
 
 export interface Actions {
 ${handlers((a) => `  on${a}(step: number): Promise<Event | null>;`)}
@@ -110,14 +109,17 @@ ${entries("ts")}
 
 ${runtime("ts")}
 
-export const ${name} = {
-  Machine,
+const restart: Record<Effect, Effect> = {
+${restart((a, b) => `  [Effect.${a}]: Effect.${b}`)}
+};
+
+const ${name} = {
   start: State.${symbol(start)},
   decide(state: State, event: Event): Decision | null {
     if (!Number.isInteger(state) || !Number.isInteger(event)) return null;
     return table[state]?.[event] ?? null;
   },
-  async execute(effect: Effect, actions: Actions, step = 0): Promise<Event | null> {
+  async execute(effect: Effect, actions: Actions, step: number): Promise<Event | null> {
     switch (effect) {
 ${dispatch((e, call) => `      case Effect.${e}: return ${call || "null"};`)}
       default: throw new RangeError();
@@ -129,35 +131,42 @@ ${dispatch((e, call) => `      case Effect.${e}: return ${call || "null"};`)}
   const swift = `${header}
 public enum ${name} {
 ${enums(
-  (k, m) => `    public enum ${k}: String, CaseIterable, Sendable { case ${m} }`
+  (k, m) =>
+    `    ${
+      k === "Effect" ? "private" : "public"
+    } enum ${k}: String, CaseIterable, Sendable { case ${m} }`
 )}
 
     public protocol Actions: Sendable {
 ${handlers((a) => `        func on${a}(_ step: Int) async throws -> Event?`)}
     }
 
-    public struct Decision: Equatable, Sendable {
-        public let nextState: State
-        public let effect: Effect
+    private struct Decision: Sendable {
+        let nextState: State
+        let effect: Effect
 
-        fileprivate init(_ nextState: State, _ effect: Effect) {
+        init(_ nextState: State, _ effect: Effect) {
             self.nextState = nextState
             self.effect = effect
         }
     }
 
+    private static let restart: [Effect: Effect] = [
+${restart((a, b) => `        .${a}: .${b}`)}
+    ]
+
 ${runtime("swift")}
 
-    public static let start = State.${symbol(start)}
+    private static let start = State.${symbol(start)}
     private static let table: [State: [Event: Decision]] = [
 ${entries("swift")}
     ]
 
-    public static func decide(_ state: State, _ event: Event) -> Decision? {
+    private static func decide(_ state: State, _ event: Event) -> Decision? {
         table[state]?[event]
     }
 
-    public static func execute(_ effect: Effect, using actions: any Actions, step: Int = 0) async throws -> Event? {
+    private static func execute(_ effect: Effect, using actions: any Actions, step: Int) async throws -> Event? {
         switch effect {
 ${dispatch(
   (e, call) =>
@@ -172,24 +181,30 @@ ${dispatch(
 package ${pkg}
 
 object ${name} {
-${enums((k, m) => `    enum class ${k} { ${m} }`)}
+${enums(
+  (k, m) => `    ${k === "Effect" ? "private " : ""}enum class ${k} { ${m} }`
+)}
 
     interface Actions {
 ${handlers((a) => `        suspend fun on${a}(step: Int): Event?`)}
     }
 
-    data class Decision(val nextState: State, val effect: Effect)
+    private val restart = mapOf(
+${restart((a, b) => `        Effect.${a} to Effect.${b}`)}
+    )
+
+    private data class Decision(val nextState: State, val effect: Effect)
 
 ${runtime("kt")}
 
-    val start = State.${symbol(start)}
+    private val start = State.${symbol(start)}
     private val table = mapOf(
 ${entries("kt")}
     )
 
-    fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
+    private fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
 
-    suspend fun execute(effect: Effect, actions: Actions, step: Int = 0): Event? = when (effect) {
+    private suspend fun execute(effect: Effect, actions: Actions, step: Int): Event? = when (effect) {
 ${dispatch((e, call) => `        Effect.${e} -> ${call || "null"}`)}
     }
 }

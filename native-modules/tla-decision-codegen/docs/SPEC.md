@@ -1,8 +1,23 @@
 # TLA+ decision code generation contract
 
-Status: implemented and tested on Node, host Swift and Kotlin/JVM. This build-time CLI turns finite, deterministic decisions
+Status: v2 implemented and tested on Node, host Swift and Kotlin/JVM. This build-time CLI turns finite, deterministic decisions
 into versioned data, embedded lookup tables and a per-policy runtime. It implements no updater.
 Consumers own policy correctness and host behavior.
+
+## Design principles and public surface
+
+1. **All business decisions belong in TLA+.** Normal transitions, safe
+   restart entry points, retries, fallback and stop conditions are policy.
+2. **All external business operations belong in Actions.** A handler performs
+   I/O or observes facts and returns an Event. It never chooses a transition.
+3. **All execution mechanics belong in the runtime.** It alone dispatches
+   actions, advances state, persists intent and results, and resumes work.
+
+The application uses only Machine, Actions, Storage and the generated State
+and Event enums. Storage implements the runtime's checkpoint I/O. Checkpoint
+records and errors are supporting data, not additional business interfaces.
+Keep effect labels, tables, lookup and dispatch internal. No observer registry,
+recovery callback, user-managed event pump or second recovery state machine.
 
 ## Ownership and scaffold exception
 
@@ -45,8 +60,14 @@ Print and PrintT out of the policy. Include no-op effects explicitly.
 Identifiers are 1–64 ASCII letters, digits or underscores starting with a
 letter. Support up to 512 state/event pairs and 512 effect names.
 
-JSON v1 contains schemaVersion, start, sorted states, events, effects and
-table[state][event] = { nextState, effect }. Every pair appears exactly once,
+Declare a total Resume(effect) mapping every effect to an ordinary action
+from Effects or the reserved None (blocked). None must map to None. A
+different action is a repeatable fact check. Mapping to itself explicitly
+authorizes same-step replay of a read or an idempotent operation. Missing
+mappings fail generation. Never infer replay safety from an action name.
+
+JSON v2 contains schemaVersion, start, sorted states, events, effects,
+resume[effect] and table[state][event] = { nextState, effect }. Every pair appears exactly once,
 including unreachable pairs. Sorted keys, stable formatting, UTF-8 and LF
 make artifacts reproducible. Reject unknown versions, malformed or incomplete
 tables and out-of-domain results. A standalone build validates structure only.
@@ -54,13 +75,13 @@ CI must verify against TLA+ before accepting generated outputs.
 
 ## Platform behavior and limits
 
-JSON v1 keeps the original symbolic names. Generated modules expose State,
-Event and Effect enums. PascalCase labels are preserved. Prefix lowercase
+JSON v2 keeps the original symbolic names. Generated modules expose State
+and Event enums. Effect is private. PascalCase labels are preserved. Prefix lowercase
 initials and the Swift names Any, Self, Type and Protocol with an underscore.
 Input labels must start with a letter, keeping this mapping injective.
 Never persist enum numbers or ordinals across policy versions.
 
-Each module exposes a typed start state and a pure decide(state,event) lookup
+Each module owns a private start state and a pure decide(state,event) lookup
 returning a Decision with typed nextState and effect. A miss yields null or
 nil. The private table belongs to the runtime. No JSON, string-based dispatch
 or policy interpreter is needed at runtime.
@@ -68,8 +89,8 @@ or policy interpreter is needed at runtime.
 ## External actions
 
 The generated Actions interface (Swift protocol) requires one async method
-named on<Effect>(step) per declared effect except the reserved no-op None. Register once by passing a conforming value to Machine. The low-level
-execute function remains available for single steps. Missing methods
+named on<Effect>(step) per declared effect except the reserved no-op None.
+Register once by passing a conforming value to Machine. Missing methods
 are compile errors for typed clients. Methods capture dependencies in an
 instance or closure. Use one instance per transaction, with no global
 registry. Swift implementations must be Sendable. Kotlin uses suspend methods.
@@ -88,7 +109,7 @@ handler, commits the next state and feeds any returned Event into the next
 iteration. None invokes no handler. A null or nil result ends this send and
 returns the committed state. It does not imply installation success. Further
 sends continue from that state. The host neither advances state nor pumps
-events. JSON v1 declares the event domain, not per-effect result subsets.
+events. JSON v2 declares the event domain, not per-effect result subsets.
 
 - A busy instance rejects overlapping and reentrant sends with Busy. No queue,
   implicit retry or lock held while running user code. TypeScript owns the
@@ -111,7 +132,7 @@ events. JSON v1 declares the event domain, not per-effect result subsets.
 
 Implemented for Node, Swift and Kotlin/JVM. Bind Storage to one immutable
 transaction ID and target. Exactly one owner holds an exclusive lease across
-load, handlers, reconciliation and writes. This includes UI/background JS
+load, handlers, recovery and writes. This includes UI/background JS
 heaps and separate processes. The adapter owns locking and durable I/O.
 load returns absence only for a fresh transaction. compareAndSet atomically
 compares the entire prior Checkpoint (including absence) and durably replaces
@@ -126,31 +147,39 @@ Surface read, decode and write errors. No implicit reset or migration.
   Adapters must preserve every field and reject damage. Only trusted storage
   is supported. Never infer verification or activation rights from a journal.
 - Before dispatch persist the pending state, input and step. Pass that step
-  to the handler. None needs only the commit. Scope idempotency keys to transaction and step. Direct
-  execute defaults to 0 and bypasses persistence. After the handler succeeds,
+  to the handler. None needs only the commit. Scope idempotency keys to
+  transaction and step. After the handler succeeds,
   commit state and follow-up event together, then publish state. A failed
   write or conflict stops the chain. A commit already in flight can succeed
   despite cancellation. Reload before deciding what happened.
 - At startup call resume(). A completed chain returns its saved state.
-  A committed follow-up continues automatically. A pending action requires
-  an explicit reconciliation callback on resume, even if it may never have
-  started. Return completed with its original result to skip dispatch or
-  retry only when safe with the same step. Throw on uncertainty. Without
-  reconciliation report RecoveryRequired. New sends cannot replace pending
-  or queued work. A fresh send after completion is a new command. Callers
-  must deduplicate external inputs. Each resume has its own step budget.
+  A committed follow-up continues automatically. For a pending action,
+  resume() looks up Resume on its original effect and invokes the selected
+  ordinary handler with the original step. None raises RecoveryRequired.
+  A separate check must return an event. If evidence is unavailable, throw.
+  On error, null inspection, cancellation before commit or another crash,
+  preserve the original intent. A check must be safe to repeat. Its event
+  joins the same next state and Decide loop as the original action's result.
+  Model this state as awaiting the outcome. A check alone cannot establish
+  that the interrupted action succeeded. An explicit same-action replay
+  keeps the original nullable result contract.
+- New sends cannot replace pending or queued work. A fresh send after
+  completion is a new command. Callers deduplicate external inputs. Each
+  resume has its own step budget. The v2 policy fingerprint includes restart
+  mappings. Reject v1 tables and checkpoints. Finish or migrate existing
+  transactions with the old policy before upgrading.
 - No generic exactly-once guarantee for external I/O. Use an atomic business
   receipt or a target that deduplicates requests and retains their outcomes.
   A missing receipt alone need not prove absence. Cancellation, handler
-  errors and process exit may leave pending work. Reconciliation must be
-  safe to repeat. Production adapters, device crash tests, timeouts and
+  errors and process exit may leave pending work. Production adapters, device crash tests, timeouts and
   migration between policy versions belong to consumers.
 
 ## Conformance and acceptance
 
 A failed invocation exits nonzero. Check and verify never refresh outputs.
-Verify compares the start value, every pair and the selected handler on Node, host
-Swift and Kotlin/JVM. It also runs send from Start for every event, with
+Verify compares the start value, each normal transition and each reachable
+kind of pending dispatch through Machine on Node, host Swift and Kotlin/JVM.
+It also runs send from Start for every event, with
 one follow-up event from the first handler. It compares action order and
 final state with the TLC rows. Check the committed example before regenerating anything
 in CI. Failure cases include invalid policies, malformed data, artifact drift
@@ -167,9 +196,10 @@ concurrency and interruption recovery require consumer tests.
   compile and run independent probes. src/cli.ts owns outputs and cleanup.
 - examples/Delivery.tla and examples/generated are the checked-in reference.
   test/cli.test.mjs covers the split build, invalid data, drift controls and
-  missing handlers. examples/registration runs simulated success and write
-  failure through Machine.send on each target. test/runtime.test.mjs and
+  missing handlers. examples/registration runs a lost download acknowledgement
+  and a failed fallback write through send and resume on each target. test/runtime.test.mjs and
   test/runtime exercise cancellation, overlap, step limits and reuse.
-  Node child processes are killed before and after a checkpoint commit.
+  Node child processes are killed before and after a checkpoint commit and
+  while checking evidence on restart.
   Host Swift and Kotlin/JVM use injected commit failures and new instances.
   These tests cover neither device power loss nor production storage.
