@@ -821,6 +821,7 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
     { runScripts: "outside-only" }
   );
   t.after(() => window.close());
+  window.scrollTo = () => {};
   window.eval(
     window.document.querySelector('script[type="module"]').textContent
   );

@@ -80,7 +80,12 @@ window.createRuleView = ({
   const action = (a) => (a === "None" ? "无动作" : name(a, actionName(a)));
   const event = (e) => name(e, eventName(e));
   const end = (s) => (terminal.includes(s) ? "到达终态" : "等待外部命令");
+  const boundaryLabel = { reject: "拒绝命令", separate: "独立入口" };
   function returns(c, a) {
+    if (c.status === "reject")
+      return markup`<p>当前状态不允许此命令。不执行动作，状态保持不变。</p>`;
+    if (c.status === "separate")
+      return markup`<p>当前事务不接收此命令，也不会自动转发。独立入口 <button class="btn" data-rule="${c.entry}">${c.entry} ↗</button></p>`;
     if (a === "None")
       return markup`<p>无需调用 Action。提交状态后，${end(c.next)}。</p>`;
     const results = outcomes[a];
@@ -139,7 +144,13 @@ window.createRuleView = ({
         )}" aria-pressed="${c === r}">
       <small>${external(r) ? "命令" : "返回"}</small>${eventName(r.event)}
       ${
-        !r.reachable ? " · 未到达" : r.status === "wait" ? " · 明确等待" : ""
+        !r.reachable
+          ? " · 未到达"
+          : r.status === "wait"
+          ? " · 明确等待"
+          : boundaryLabel[r.status]
+          ? " · " + boundaryLabel[r.status]
+          : ""
       }</button>`
       );
     const open = list.filter((r) => r.status === "open");
@@ -180,7 +191,7 @@ window.createRuleView = ({
               ? "显式等待"
               : c.status === "open"
               ? "默认等待 · 意图待确认"
-              : "TLC 可达"
+              : boundaryLabel[c.status] ?? "TLC 可达"
           }</small></div>
           <div class="row"><button class="btn" data-mapstate="${
             c.state
@@ -218,7 +229,10 @@ window.createRuleView = ({
           <p><code>Decide("${c.state}", "${c.event}") = &lt;&lt;"${c.next}", "${
       c.action
     }"&gt;&gt;</code></p>
-          <h2>${c.action === "None" ? "直接流转" : "返回值与后续流转"}</h2>
+          <h2>${
+            boundaryLabel[c.status] ??
+            (c.action === "None" ? "直接流转" : "返回值与后续流转")
+          }</h2>
           ${returns(c, c.action)}
           ${recovery(c)}
         </div>

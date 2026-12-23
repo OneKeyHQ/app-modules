@@ -2,6 +2,12 @@
 LOCAL INSTANCE TLC
 CONSTANTS Rules, Recovery, NoResult
 
+\* Negative evidence for idle command boundaries. These sets never add edges.
+RejectCommands(states, inputs) ==
+  {<<s, e, "", "">> : s \in states, e \in inputs}
+SeparateCommand(states, input, seed, command) ==
+  {<<s, input, seed, command>> : s \in states}
+
 \* Each group lists result producers, or an empty set for external input.
 LOCAL Targets == UNION {{r.on[e] : e \in DOMAIN r.on} : r \in Rules}
 LOCAL Invoked == {t[2] : t \in Targets} \ {"None"}

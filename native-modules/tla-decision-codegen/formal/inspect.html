@@ -1225,7 +1225,7 @@
       /* Summary & Matrix & Other Audit Views */
       .summary {
         display: grid;
-        grid-template-columns: 1.5fr repeat(3, 1fr);
+        grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
         margin-bottom: 16px;
       }
       .summary > * {
@@ -1403,6 +1403,14 @@
       .handled {
         color: var(--accent-ink);
         background: var(--accent-soft);
+      }
+      .reject {
+        color: #b42336;
+        background: #fff1f2;
+      }
+      .separate {
+        color: #0369a1;
+        background: #f0f9ff;
       }
       .wait {
         color: var(--indigo);

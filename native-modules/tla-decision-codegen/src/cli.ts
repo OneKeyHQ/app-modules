@@ -13,7 +13,7 @@ import { parseArgs } from "node:util";
 import { evaluate, replayModel, flowModel } from "./export.js";
 import { render } from "./render.js";
 import { domainLimit, fromPolicy, readTable } from "./table.js";
-import { policyName, writeReview } from "./inspect.js";
+import { policyName, verifyBoundaries, writeReview } from "./inspect.js";
 import { generatePolicyReport } from "./policy.js";
 import type { Evidence } from "./export.js";
 import { parseTargets } from "./targets.js";
@@ -24,6 +24,7 @@ const usage = [
   "tla-decisions build <ModuleDecisions.json> --out <dir>",
   "tla-decisions inspect <Module.tla> [--out <dir>] [--baseline <old/Module.tla>]",
   "Optional for build, generate, check, verify: --targets ts,swift,kotlin (default all)",
+  "Optional for verify: --strict-commands",
   "Optional for verify: --report <dir> [--baseline <old/Module.tla>]",
   "Optional: --kotlin-package com.example.decisions",
 ].join("\n");
@@ -33,6 +34,7 @@ function main() {
     options: {
       out: { type: "string" },
       targets: { type: "string", multiple: true },
+      "strict-commands": { type: "boolean" },
       report: { type: "string" },
       baseline: { type: "string" },
       "kotlin-package": { type: "string", default: "generated.decisions" },
@@ -47,6 +49,7 @@ function main() {
   const out = values.out ?? (mode === "inspect" ? "." : undefined);
   const report = mode === "inspect" ? out : values.report;
   if (
+    (values["strict-commands"] && mode !== "verify") ||
     (values.targets && (mode === "export" || mode === "inspect")) ||
     (values.report !== undefined && (mode !== "verify" || !values.report)) ||
     (values.baseline !== undefined &&
@@ -95,7 +98,7 @@ function main() {
             resolve(input),
             moduleName,
             tmp,
-            report ? evidence : undefined
+            report || mode === "verify" ? evidence : undefined
           );
     const generated = oracle && !checking ? fromPolicy(oracle) : undefined;
     const json =
@@ -118,7 +121,15 @@ function main() {
       }
     }
     if (mode === "verify" && oracle) {
-      const flow = flowModel(resolve(input), moduleName, tmp);
+      if (values["strict-commands"] && !evidence.boundaries)
+        throw new Error("Missing CommandBoundaries for --strict-commands");
+      const flow = flowModel(
+        resolve(input),
+        moduleName,
+        tmp,
+        !!evidence.boundaries
+      );
+      if (evidence.boundaries) verifyBoundaries(flow, evidence.boundaries);
       // A chain longer than the active table plus its final no-op must
       // revisit a decision. Exercise short loops too.
       const active = oracle.rows.filter(

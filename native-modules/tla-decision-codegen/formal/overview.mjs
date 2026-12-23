@@ -719,6 +719,11 @@ window.createOverview = ({
     const lost = lostRules.get(selected);
     const ignores = explicitIgnores.get(selected);
     const open = openCommands.get(selected);
+    const classified = rows
+      .get(selected)
+      .filter(
+        (c) => !changed(c) && (c.status === "reject" || c.status === "separate")
+      );
     const kind = roleOf(selected);
 
     const decisionRow = (c) => {
@@ -732,6 +737,10 @@ window.createOverview = ({
         ? inputSet.has(c.event)
           ? "明确忽略 · 保持当前状态，不执行动作"
           : "原地等待 · 保持当前状态"
+        : c.status === "reject"
+        ? "拒绝命令 · 不执行动作"
+        : c.status === "separate"
+        ? "独立入口 · " + c.entry
         : isOpen
         ? "意图未声明 · 默认原地等待"
         : c.action === "None"
@@ -896,6 +905,15 @@ window.createOverview = ({
             ? markup`<div class="inspector-section"><div class="sec-title"><span>异常终止路径</span><span>${
                 stopTargets.length
               }</span></div>${stopTargets.map(renderGroup)}</div>`
+            : ""
+        }
+        ${
+          classified.length
+            ? markup`<div class="inspector-section"><details><summary>${
+                classified.length
+              } 个拒绝或由独立入口处理的命令</summary>${classified.map(
+                decisionRow
+              )}</details></div>`
             : ""
         }
         ${

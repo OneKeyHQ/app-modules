@@ -14,11 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-test("inspect distinguishes explicit waits, default waits and deleted rules", (t) => {
-  const cwd = mkdtempSync(join(tmpdir(), "review-"));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const file = "Branch.tla";
-  const policy = String.raw`-------------------------- MODULE Branch --------------------------
+const policy = String.raw`-------------------------- MODULE Branch --------------------------
 \* </script><script>alert(1)</script>
 \* @state Idle 等待输入 <示例>
 Start == "Idle"
@@ -33,6 +29,11 @@ NoResult == {"Ping"}
 INSTANCE DecisionGraph
 ValidDecision(s,e,r) == TRUE
 ==================================================================`;
+
+test("inspect distinguishes explicit waits, default waits and deleted rules", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "review-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const file = "Branch.tla";
   mkdirSync(join(cwd, "old"));
   writeFileSync(join(cwd, file), policy);
   writeFileSync(
@@ -388,4 +389,78 @@ test("layered layout avoids node overlaps, pass-throughs and collinear edge over
       }
     }
   }
+});
+
+test("verify closes reachable commands without introducing runtime transitions", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "closed-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const run = (mode, ...args) =>
+    execFileSync(
+      process.execPath,
+      [resolve("lib/cli.js"), mode, "Branch.tla", "--out", cwd, ...args],
+      { cwd, encoding: "utf8", stdio: "pipe" }
+    );
+  const write = (src) => writeFileSync(join(cwd, "Branch.tla"), src);
+  const closed = policy.replace(
+    "INSTANCE DecisionGraph",
+    String.raw`INSTANCE DecisionGraph
+CommandBoundaries ==
+    RejectCommands({Start},{"Ack"})
+    \cup RejectCommands({"Done"},{"Go","Ignore"})
+    \cup SeparateCommand({"Done"},"Open",Start,"Open")`
+  );
+  const target = ["--targets", "ts"];
+  write(policy);
+  run("generate", ...target);
+  assert.throws(
+    () => run("verify", ...target, "--strict-commands"),
+    /Missing CommandBoundaries/
+  );
+  // Adding review evidence must leave the already generated machine intact.
+  write(closed);
+  assert.match(
+    run("verify", ...target, "--strict-commands", "--report", cwd),
+    /3 rejected, 1 separate entries, 0 unclassified/
+  );
+  const html = readFileSync(join(cwd, "Branch.html"), "utf8");
+  const { window } = new JSDOM(html, { runScripts: "outside-only" });
+  t.after(() => window.close());
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  window.scrollTo = () => {};
+  const find = (selector) => window.document.querySelector(selector);
+  window.eval(find('script[type="module"]').textContent);
+  find('[data-tab="matrix"]').click();
+  assert.equal(find(".cell.reject").textContent.trim(), "×");
+  find(".cell.separate").click();
+  const entry = find('.callout [data-cell="Idle:Open"]');
+  assert.match(entry.textContent, /Idle:Open/);
+  entry.click();
+  assert.equal(find(".cell.selected").dataset.cell, "Idle:Open");
+  find(".cell.separate").click();
+  find('[data-rule="Done:Open"]').click();
+  find('.rule-page section [data-rule="Idle:Open"]').click();
+  assert.match(find(".rule-page section").textContent, /Ping/);
+
+  const incomplete = closed.replace('"Go","Ignore"', '"Go"');
+  write(incomplete);
+  assert.match(run("inspect"), /1 unconfirmed/);
+  assert.throws(
+    () => run("verify", ...target),
+    /Unclassified command.*Done.*Ignore/
+  );
+  write(closed.replace('"Go","Ignore"', '"Go","Ignore","Open"'));
+  assert.throws(() => run("verify", ...target), /Conflicting command boundary/);
+  write(closed.replace('"Go","Ignore"', '"Go","Ignore","Ack"'));
+  assert.throws(() => run("verify", ...target), /Already declared command/);
+  write(closed.replace('Start,"Open")', 'Start,"Ignore")'));
+  assert.throws(
+    () => run("verify", ...target),
+    /Invalid separate command entry/
+  );
+  write(closed.replace("Ack |->", 'Extra |-> <<Start,"None">>, Ack |->'));
+  run("generate", ...target);
+  assert.throws(
+    () => run("verify", ...target),
+    /Unclassified command.*Idle.*Extra/
+  );
 });

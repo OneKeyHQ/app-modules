@@ -150,6 +150,23 @@ Include the generated Swift and Kotlin files in their targets and import the
 TypeScript module. Kotlin uses generated.decisions by default. For a custom
 namespace pass the same --kotlin-package to generation and CI.
 
+### Close the command matrix
+
+Define `CommandBoundaries` after `INSTANCE DecisionGraph` in `Fetch.tla` to require complete
+coverage on every `verify`, even without a report. Pin this requirement with
+`verify ... --strict-commands` in CI so deleting the operator also fails.
+
+```tla
+CommandBoundaries ==
+  RejectCommands({"Ready"}, {"Begin"})
+  \cup SeparateCommand({"Failed"}, "Begin", Start, "Begin")
+```
+
+Group reviewed states and commands. The helpers describe an invalid input
+or point to a fresh entry with an action. They never dispatch it. TLC derives
+the other pairs from rules and checks reachable idle nonterminal states.
+Use `inspect` to review gaps, then verify the edited policy.
+
 ## Select the initial state
 
 Declare both the default and the complete set of safe entry points in TLA+.

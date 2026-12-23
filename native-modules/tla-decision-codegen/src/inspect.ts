@@ -20,8 +20,42 @@ type Change = {
 const key = ([s, e]: Row) => s + ":" + e;
 const active = ([s, , n, a]: Row) => s !== n || a !== "None";
 
+function commandScope({ seeds, edges, ends }: ReturnType<typeof graphParts>) {
+  const paths = routes(seeds, edges);
+  const terminal = new Set(ends.map((node) => node.split(":")[0]));
+  const available = new Set<string>();
+  for (const node of paths.keys()) {
+    const [s, queued] = node.split(":");
+    if (!queued && !terminal.has(s)) available.add(s);
+  }
+  return { paths, terminal, available };
+}
+
+export function verifyBoundaries(
+  graph: ReturnType<typeof flowModel>,
+  boundaries: NonNullable<Evidence["boundaries"]>
+) {
+  const { available } = commandScope(graphParts(graph));
+  for (const pair of boundaries.keys())
+    if (!available.has(pair.split(":")[0]))
+      throw new Error("Command boundary outside reachable scope: " + pair);
+  const rejected = [...boundaries.values()].filter(
+    (b) => b.status === "reject"
+  ).length;
+  console.log(
+    `TLC command coverage: ${rejected} rejected, ${
+      boundaries.size - rejected
+    } separate entries, 0 unclassified`
+  );
+}
+
 function behavior(row: Row | undefined, proof: Evidence) {
   if (!row) return "不在定义域";
+  const boundary = proof.boundaries?.get(key(row));
+  if (boundary)
+    return boundary.status === "reject"
+      ? "拒绝命令"
+      : "独立入口 " + boundary.entry;
   if (!active(row))
     return proof.declared?.has(key(row)) ? "显式等待" : "无显式依据";
   return row[2] + (row[3] === "None" ? "" : " · " + row[3]);
@@ -72,8 +106,16 @@ export function changes(previous: Snapshot, current: Snapshot) {
   for (const pair of new Set([...old.keys(), ...next.keys()])) {
     const a = old.get(pair),
       b = next.get(pair);
-    const was = a && (active(a) || previous.evidence.declared?.has(pair));
-    const now = b && (active(b) || current.evidence.declared?.has(pair));
+    const was =
+      a &&
+      (active(a) ||
+        previous.evidence.declared?.has(pair) ||
+        previous.evidence.boundaries?.has(pair));
+    const now =
+      b &&
+      (active(b) ||
+        current.evidence.declared?.has(pair) ||
+        current.evidence.boundaries?.has(pair));
     if (!was && !now) continue;
     const left = behavior(a, previous.evidence),
       right = behavior(b, current.evidence);
@@ -103,17 +145,13 @@ export function inspect(
 ) {
   const { policy, evidence } = snapshot;
   const parts = graphParts(graph);
-  const { seeds, ends, edges } = parts;
-  const paths = routes(seeds, edges);
-  const terminal = new Set(ends.map((n) => n.split(":")[0]));
-  const available = new Set<string>();
+  const { paths, terminal, available } = commandScope(parts);
   const examples = new Map<string, string[][]>();
   // Keep a single shortest history per observable state and queued input.
   // Retain the complete monitor node until the path has been reconstructed.
   for (const [node, path] of paths) {
     const [state, queued] = node.split(":", 2);
     const id = state + ":" + queued;
-    if (!queued && !terminal.has(state)) available.add(state);
     if (!examples.has(id))
       examples.set(
         id,
@@ -131,6 +169,7 @@ export function inspect(
     const [s, e] = r;
     const external = inputs.includes(e);
     const reachable = examples.has(s + ":" + (external ? "" : e));
+    const boundary = evidence.boundaries?.get(key(r));
     const status = active(r)
       ? "handled"
       : evidence.declared?.has(key(r))
@@ -138,9 +177,17 @@ export function inspect(
       : terminal.has(s)
       ? "terminal"
       : reachable
-      ? "open"
+      ? boundary?.status ?? "open"
       : "outside";
-    return { state: s, event: e, next: r[2], action: r[3], status, reachable };
+    return {
+      state: s,
+      event: e,
+      next: r[2],
+      action: r[3],
+      status,
+      reachable,
+      ...(boundary?.status === "separate" ? { entry: boundary.entry } : {}),
+    };
   });
   const scope = cells.filter(
     (c) => inputs.includes(c.event) && available.has(c.state)
@@ -165,7 +212,7 @@ export function inspect(
     resume: policy.resume,
     graph: {
       states: paths.size,
-      edges: edges.length,
+      edges: parts.edges.length,
       monitored: graph.monitored,
     },
     examples: Object.fromEntries(examples),
@@ -174,6 +221,12 @@ export function inspect(
     counts: {
       handled: scope.filter((c) => c.status === "handled").length,
       wait: scope.filter((c) => c.status === "wait").length,
+      ...(evidence.boundaries
+        ? {
+            reject: scope.filter((c) => c.status === "reject").length,
+            separate: scope.filter((c) => c.status === "separate").length,
+          }
+        : {}),
       open: scope.filter((c) => c.status === "open").length,
     },
     changes: baseline ? changes(baseline, snapshot) : null,
@@ -194,9 +247,13 @@ export function saveReport(dir: string, report: ReturnType<typeof inspect>) {
     .replace("__MODEL__", () => model);
   mkdirSync(dir, { recursive: true });
   writeFileSync(file, html);
-  const { handled, wait, open } = report.counts;
+  const { handled, wait, open, reject, separate } = report.counts;
   console.log(
-    `Review ${file} · ${handled} handled, ${wait} explicit ignores, ${open} unconfirmed commands`
+    `Review ${file} · ${handled} handled, ${wait} explicit ignores, ${
+      reject === undefined
+        ? ""
+        : reject + " rejected, " + separate + " separate entries, "
+    }${open} unconfirmed commands`
   );
   return resolve(file);
 }

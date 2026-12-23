@@ -173,7 +173,37 @@ export function tlcJar() {
   return resolve(jar);
 }
 
-export type Evidence = { declared?: Set<string> };
+export type Evidence = {
+  declared?: Set<string>;
+  boundaries?: Map<
+    string,
+    { status: "reject" } | { status: "separate"; entry: string }
+  >;
+};
+
+// Check the declarations before printing them. A separate entry must be
+// executable independently, never another rejection or an internal outcome.
+const boundaryExport = String.raw`
+ASSUME Assert(Cardinality(P!CommandBoundaries) <= Cardinality(P!States) * Cardinality(P!Commands),
+              "Too many command boundaries")
+ASSUME \A b \in P!CommandBoundaries :
+  LET source == b[1] input == b[2] seed == b[3] cmd == b[4] IN
+  /\ Assert(Len(b) = 4 /\ source \in P!States /\ input \in P!Commands, <<"Invalid command boundary", b>>)
+  /\ Assert(~(\E r \in P!Rules : r.at = source /\ input \in DOMAIN r.on), <<"Already declared command",source,input>>)
+  /\ Assert((seed = "" /\ cmd = "") \/
+            (seed \in P!InitialStates /\ cmd \in P!Commands /\ P!Decide(seed,cmd)[2] # "None"),
+            <<"Invalid separate command entry",b>>)
+  /\ PrintT("boundary|" \o source \o "|" \o input \o "|" \o seed \o "|" \o cmd)
+`;
+
+// The lifecycle contains nodes with an internal result pending. Only an
+// idle, nonterminal node can accept a new external command.
+const boundaryCoverage = String.raw`
+Classified == UNION {{<<r.at,e>> : e \in DOMAIN r.on} : r \in P!Rules}
+              \cup {<<b[1],b[2]>> : b \in P!CommandBoundaries}
+Covered == queued # "" \/ Terminal(state) \/
+           (\A e \in Commands : Assert(<<state,e>> \in Classified, <<"Unclassified command",state,e>>))
+`;
 
 export function evaluate(
   file: string,
@@ -203,6 +233,18 @@ ASSUME \A rule \in P!Rules : \A input \in DOMAIN rule.on :
   PrintT("declared|" \o rule.at \o "|" \o input)`
     );
   }
+  if (
+    evidence &&
+    /^[ \t]*CommandBoundaries\s*==/m.test(readFileSync(file, "utf8"))
+  ) {
+    if (!evidence.declared)
+      throw new Error("CommandBoundaries requires INSTANCE DecisionGraph");
+    evidence.boundaries = new Map();
+    model = model.replace(
+      "VARIABLES s, e, domains, result",
+      "VARIABLES s, e, domains, result\n" + boundaryExport
+    );
+  }
   if (/^[ \t]*MachineRules\s*==/m.test(readFileSync(file, "utf8")))
     model = model.replace(
       "VARIABLES s, e, domains, result",
@@ -217,7 +259,23 @@ ASSUME \A rule \in P!Rules : \A input \in DOMAIN rule.on :
     declared.add(s + ":" + e);
     return "";
   });
-  const policy = parseOutput(rows);
+  const policy = parseOutput(
+    rows.replace(
+      /^"boundary\|(\w+)\|(\w+)\|(\w*)\|(\w*)"\r?\n/gm,
+      (_, s, e, seed, command) => {
+        const pair = s + ":" + e;
+        if (!evidence.boundaries || evidence.boundaries.has(pair))
+          throw new Error("Conflicting command boundary " + pair);
+        evidence.boundaries.set(
+          pair,
+          seed
+            ? { status: "separate", entry: seed + ":" + command }
+            : { status: "reject" }
+        );
+        return "";
+      }
+    )
+  );
   for (const [s, e, n, a] of policy.rows) {
     if ((s !== n || a !== "None") && !declared.has(s + ":" + e))
       throw new Error("Missing TLC rule evidence");
@@ -286,7 +344,12 @@ export function replayModel(
 
 // InitialFacts opts a policy into history-sensitive checks. Resolve the
 // operators in TLC, never interpret expressions from the policy here.
-export function flowModel(file: string, moduleName: string, tmp: string) {
+export function flowModel(
+  file: string,
+  moduleName: string,
+  tmp: string,
+  strict = false
+) {
   const dir = join(tmp, "flow");
   mkdirSync(dir);
   copyFileSync(
@@ -310,11 +373,12 @@ Terminal(s) == FALSE`;
     "utf8"
   )
     .replace("INSTANCE InputPolicy", "INSTANCE " + moduleName)
-    .replace("__MONITOR__", monitor);
+    .replace("__MONITOR__", monitor + (strict ? boundaryCoverage : ""));
   writeFileSync(join(dir, "OneKeyFlow.tla"), model);
   writeFileSync(
     join(dir, "OneKeyFlow.cfg"),
     "SPECIFICATION Spec\nINVARIANT Safe\n" +
+      (strict ? "INVARIANT Covered\n" : "") +
       (monitored ? "PROPERTY Responsive\n" : "")
   );
   const lines = modelCheck(dir, file, "OneKeyFlow")

@@ -24,6 +24,8 @@ const losses = new Map(
 const symbols = {
   handled: "→",
   wait: "⊘",
+  reject: "×",
+  separate: "↗",
   open: "?",
   outside: "·",
   terminal: "■",
@@ -31,11 +33,19 @@ const symbols = {
 const captions = {
   handled: "已处理",
   wait: "明确忽略",
+  reject: "拒绝命令",
+  separate: "独立入口",
   open: "待确认",
   outside: "无可达输入",
   terminal: "已终止",
 };
-const colors = { handled: "#0f766e", wait: "#4f46e5", open: "#d97706" };
+const colors = {
+  handled: "#0f766e",
+  wait: "#4f46e5",
+  reject: "#b42336",
+  separate: "#0369a1",
+  open: "#d97706",
+};
 const tabs = {
   branches: "全流程图",
   overview: "拓扑图",
@@ -202,6 +212,11 @@ function detail() {
     explicit = wait && !ext(c);
   const label = explicit ? "显式等待" : captions[k];
   const explanation = {
+    reject: "CommandBoundaries 明确拒绝该命令，当前事务不执行动作。",
+    separate:
+      k === "separate"
+        ? markup`当前事务不接收该命令。独立发起时从 <button class="btn" data-cell="${c.entry}">${c.entry} ↗</button> 开始，不会自动转发。`
+        : "",
     open: model.hasRules
       ? "TLC 在 Rules 中找不到这对输入。默认保持原状态且不执行动作。请核对宿主是否会发出该输入，以及产品期望。"
       : "求值结果是原地等待。当前策略未暴露 DecisionGraph 规则，无法认定这是有意忽略。",
@@ -253,7 +268,7 @@ function detail() {
    e
  )}">规则与返回值 ↗</button><button class="btn" data-mapstate="${s}">在全图中定位 ↗</button><button class="btn" data-node="${s}">状态关系</button><button class="btn" data-source="${e}">源码 ${e}</button></div></section>
  ${
-   k === "open" || wait
+   k === "open" || wait || k === "reject" || k === "separate"
      ? markup`<section><h3>同一个输入在哪里生效？</h3><p class="muted">${
          related.length
        } 个可达状态会处理 ${e}</p><div class="stack">${related.map(
@@ -275,6 +290,8 @@ function matrix() {
   const explanations = {
     handled: "转移状态或调用动作",
     wait: "有显式原地等待规则",
+    reject: "当前阶段不允许",
+    separate: "由独立事务处理",
     open: "默认等待，需核对业务意图",
   };
   const summary = markup`<div class="summary"><div><div class="row"><strong>${total}</strong><b>可接收命令的组合</b></div><small>${
@@ -777,6 +794,8 @@ function consequence(r) {
   if (changed(c)) return "疑似遗漏 · 旧规则已移除";
   if (c.status === "wait")
     return (ext(c) ? "明确忽略" : "保持原状") + " · " + stateName(c.state);
+  if (c.status === "reject") return "拒绝命令 · 不执行动作";
+  if (c.status === "separate") return "独立入口 · " + c.entry;
   if (c.status === "open") return "意图待确认 · 保持原状";
   if (a === "None") return "状态 · " + stateName(c.next);
   return (
@@ -814,7 +833,7 @@ function follow(row) {
   steps = steps.slice(0, selected);
   steps.push(row);
   const c = cellFor(row);
-  if (ext(c) && (c.status === "open" || c.status === "wait")) return;
+  if (ext(c) && c.status !== "handled") return;
   const next = guide.nodes[row.at].ways.find(
     (w) => w.event === row.event && w.recovery === !!row.recovery
   );
@@ -926,8 +945,8 @@ function fork(row) {
       ? "lost"
       : c.status === "wait" && ext(c)
       ? "wait"
-      : c.status === "open"
-      ? "open"
+      : ["reject", "separate", "open"].includes(c.status)
+      ? c.status
       : "";
     return markup`<button class="choice ${tone}" data-pick="${choices.indexOf(
       r

@@ -550,6 +550,10 @@ retried by the caller. Missing managed ZIPs and extracted bundles are
 `PACKAGE_MISSING`; an existing file with an unreadable hash is a storage
 failure, while a calculated hash mismatch is an integrity failure.
 
+The Node normalizer reads a wrapped download cause only for attempt exhaustion
+(`maxAttempts`), deadline expiry (`deadline`) or a dead URL (`urlDead`).
+Transport fallback has no independent terminal reason.
+
 ## Performance and acceptance
 
 Downloads and hashing run off the UI thread. Native code remains responsible for

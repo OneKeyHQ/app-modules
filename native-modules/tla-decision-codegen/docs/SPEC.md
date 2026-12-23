@@ -81,7 +81,7 @@ Keep the runtime table and checkpoint identity independent of review evidence.
   `INSTANCE DecisionGraph`. A declared identity with None is an explicit
   wait. For a command this records intentional ignore. Same-state actions
   are handled. Predicate-only policies have no declaration evidence.
-- At reachable nonterminal command boundaries, flag every other identity
+- At reachable nonterminal command boundaries, flag every unclassified identity
   as undecided. Separate queued results, terminal states and inputs with
   no reachable context. Exclude these from the default command count.
   A missing matrix cell alone cannot prove a requirement.
@@ -140,6 +140,30 @@ commands are inspected at an idle boundary without inventing TLC edges.
 A removed decision may be reported with a baseline. A never-declared
 requirement cannot be inferred. Labels are presentation only. No companion
 file, manual scenarios or predefined question list is required.
+
+## Closed command boundaries
+
+A DecisionGraph policy may define a top-level `CommandBoundaries == ...`.
+This opts every verify invocation into exhaustive command classification,
+including verification without HTML. Pass `--strict-commands` to verify to
+require it even if the declaration is removed. Other policies retain open
+review cells by default. Inspect must still show missing classifications.
+
+TLC derives handled inputs and explicit waits from Rules. Supply only
+additional evidence for otherwise implicit identities. Union the sets from
+`RejectCommands(states, commands)` and
+`SeparateCommand(states, command, seed, entryCommand)`. Reject conflicting
+classifications, invalid names, overlap with any declared rule and targets
+without an action at an allowed initial state. A separate entry names where a
+fresh, authorized operation may start. Neither annotation forwards a command,
+modifies Decide or changes generated code, runtime behavior or checkpoint IDs.
+
+At each reachable nonterminal state with no queued outcome, verify must fail
+on an uncovered external command and name the pair. Exclude internal results,
+terminal states and states without an idle boundary. Reject stale annotations
+outside that scope in strict verification. HTML distinguishes explicit waits,
+rejections, separate entries (with their destination) and unconfirmed inputs.
+Changes to classification and entry targets must be reviewable with a baseline.
 
 ## Output limits
 
