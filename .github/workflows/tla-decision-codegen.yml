@@ -3,7 +3,7 @@ name: TLA decision codegen
 on:
   pull_request:
     paths:
-      - 'native-modules/react-native-app-update/**'
+      - 'native-modules/react-native-bundle-update/formal/**'
       - 'native-modules/tla-decision-codegen/**'
       - '.github/workflows/tla-decision-codegen.yml'
       - 'scripts/install-kotlin.mjs'
@@ -43,21 +43,22 @@ jobs:
           yarn workspace @onekeyfe/tla-decision-codegen lint
           yarn workspace @onekeyfe/tla-decision-codegen typecheck
           yarn workspace @onekeyfe/tla-decision-codegen test
-      - name: Verify the update policy and compare with the PR base when available
+      - name: Verify the SDK fallback policy and compare with the PR base when available
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          policy=native-modules/react-native-app-update/formal/UpdatePolicy.tla
+          policy=native-modules/react-native-bundle-update/formal/BundleFallback.tla
           baseline=()
           if [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA:$policy" 2>/dev/null; then
             mkdir -p "$RUNNER_TEMP/base"
-            git show "$BASE_SHA:$policy" > "$RUNNER_TEMP/base/UpdatePolicy.tla"
-            baseline=(--baseline "$RUNNER_TEMP/base/UpdatePolicy.tla")
+            git show "$BASE_SHA:$policy" > "$RUNNER_TEMP/base/BundleFallback.tla"
+            baseline=(--baseline "$RUNNER_TEMP/base/BundleFallback.tla")
           fi
-          yarn workspace @onekeyfe/react-native-app-update verify:policy --report "$RUNNER_TEMP/policy-review" "${baseline[@]}"
+          cli=native-modules/tla-decision-codegen/lib/cli.js
+          node "$cli" generate "$policy" --out "$RUNNER_TEMP/contract"
+          node "$cli" verify "$policy" --out "$RUNNER_TEMP/contract" --report "$RUNNER_TEMP/policy-review" "${baseline[@]}"
       - uses: actions/upload-artifact@v4
         with:
-          name: UpdatePolicy-review
-          path: ${{ runner.temp }}/policy-review/UpdatePolicy.html
+          name: BundleFallback-review
+          path: ${{ runner.temp }}/policy-review/BundleFallback.html
           if-no-files-found: error
-      - run: yarn workspace @onekeyfe/react-native-app-update test:policy:host

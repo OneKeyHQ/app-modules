@@ -250,6 +250,13 @@ const DeliveryDecisions = {
   },
 } as const;
 
+const actionNames = ["CheckDownload","CheckFallback","DownloadFull",null,"PersistFallback","Verify"] as const;
+export function actionFor(state: State, event: Event) {
+  const result = DeliveryDecisions.decide(state, event);
+  if (!result) throw new MachineError(MachineFailure.InvalidInput);
+  return actionNames[result.effect];
+}
+
 export function destination(state: State, event: Event): State {
   const result = DeliveryDecisions.decide(state, event);
   if (!result) throw new MachineError(MachineFailure.InvalidInput);

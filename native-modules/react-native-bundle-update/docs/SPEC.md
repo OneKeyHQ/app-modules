@@ -562,3 +562,19 @@ on iOS and Android, plus installed-directory preservation and uninstalled failur
 cleanup. Generated Nitro bindings, native compilation, bridge calls,
 and real-device install behavior are distinct checks; their results must be
 reported separately.
+
+## Fallback decision model
+
+[BundleFallback](../formal/BundleFallback.tla) models the host-local choice
+inside download and verification. Transport fallback can continue with a
+session marker. Reconstruction fallback must record the descriptor first.
+A retryable interruption preserves the diff and yields to the caller.
+Signature rejection, stale ownership, cancellation and failed mandatory
+persistence never authorize a full download. A downloaded full archive
+still needs verification. The host classifies the failure, rechecks identity
+and coordinates filesystem writes under its existing guard.
+
+This is a reference contract. CI generates temporary TypeScript, Swift and
+Kotlin machines, verifies TLC transitions and replays them. It does not
+replace or instrument the shipping downloaders. No bridge API or on-disk
+format changes. Product consent, retry scheduling and UI belong to the app.

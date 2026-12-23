@@ -116,8 +116,7 @@ android {
     main {
       java.srcDirs += [
         "generated/java",
-        "generated/jni",
-        "../src/policy/generated"
+        "generated/jni"
       ]
     }
   }

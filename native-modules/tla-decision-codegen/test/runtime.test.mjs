@@ -74,8 +74,15 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
     "Event",
     "Machine",
     "State",
+    "actionFor",
     "destination",
   ]);
+  assert.equal(
+    api.actionFor(State.Reconstruct, Event.BaseMissing),
+    "PersistFallback"
+  );
+  assert.equal(api.actionFor(State.Stopped, Event.Built), null);
+  assert.throws(() => api.actionFor(State.Full, 0.5), /InvalidInput/);
   assert.throws(() => api.destination(-1, Event.Built), /InvalidInput/);
   assert.throws(() => api.destination(State.Full, 0.5), /InvalidInput/);
   const failed = (reason) => (err) =>

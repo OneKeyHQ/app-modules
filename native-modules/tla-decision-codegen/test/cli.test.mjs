@@ -1,4 +1,5 @@
 import test from "node:test";
+import { JSDOM } from "jsdom";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -134,6 +135,89 @@ test("export and build reproduce one-step generation without a runtime JSON depe
   }
 });
 
+test("TS-only verification keeps the full TLC replay and names the verified target", (t) => {
+  const dir = scratch(t);
+  const report = scratch(t);
+  const run = (cmd, ...args) =>
+    invoke(cmd, dir, "examples/Delivery.tla", "--targets", "ts", ...args);
+  run("generate");
+  assert.deepEqual(readdirSync(dir).sort(), [
+    "DeliveryDecisions.json",
+    "DeliveryDecisions.ts",
+  ]);
+  for (const file of readdirSync(dir)) {
+    assert.deepEqual(
+      readFileSync(join(dir, file)),
+      readFileSync(join("examples/generated", file))
+    );
+  }
+  const other = join(dir, "DeliveryDecisions.swift");
+  writeFileSync(other, "untouched");
+  run("generate");
+  assert.equal(readFileSync(other, "utf8"), "untouched");
+  run("check");
+  const output = run("verify", "--report", report);
+  assert.match(output, /TLC lifecycle: .* [1-9]\d* replays per target/);
+  assert.match(output, /[1-9]\d* in-memory, [1-9]\d* durable/);
+  assert.match(output, /targets ts$/m);
+  const { window } = new JSDOM(
+    readFileSync(join(report, "Delivery.html"), "utf8"),
+    {
+      runScripts: "outside-only",
+    }
+  );
+  t.after(() => window.close());
+  const find = (selector) => window.document.querySelector(selector);
+  window.eval(find('script[type="module"]').textContent);
+  assert.deepEqual(JSON.parse(find("#model").textContent).verifiedTargets, [
+    "ts",
+  ]);
+  assert.match(find("#meta").textContent, /TypeScript 回放通过/);
+  assert.doesNotMatch(find("#meta").textContent, /Swift|Kotlin|三端/);
+  appendFileSync(join(dir, "DeliveryDecisions.ts"), "// stale");
+  assert.throws(() => run("check"), /Generated source drift/);
+});
+
+test("build emits just the requested native pair, independent of flag order", (t) => {
+  const dir = scratch(t);
+  const input = "examples/generated/DeliveryDecisions.json";
+  invoke("build", dir, input, "--targets", "kotlin,swift");
+  assert.deepEqual(readdirSync(dir).sort(), [
+    "DeliveryDecisions.kt",
+    "DeliveryDecisions.swift",
+  ]);
+  for (const file of readdirSync(dir)) {
+    assert.deepEqual(
+      readFileSync(join(dir, file)),
+      readFileSync(join("examples/generated", file))
+    );
+  }
+});
+
+test("invalid or irrelevant target flags fail before writing artifacts", (t) => {
+  const dir = scratch(t);
+  for (const flags of [
+    [""],
+    ["ts,"],
+    ["ts,ts"],
+    ["ts,java"],
+    ["ts", "--targets", "swift"],
+  ]) {
+    assert.throws(
+      () =>
+        invoke("generate", dir, "examples/Delivery.tla", "--targets", ...flags),
+      /--targets/
+    );
+  }
+  for (const mode of ["inspect", "export"]) {
+    assert.throws(
+      () => invoke(mode, dir, "examples/Delivery.tla", "--targets", "ts"),
+      /tla-decisions/
+    );
+  }
+  assert.deepEqual(readdirSync(dir), []);
+});
+
 test("rebuilding every target from a changed JSON decision still fails TLC verification", (t) => {
   const dir = scratch(t);
   invoke("export", dir);
@@ -243,7 +327,7 @@ test("targets share checkpoint constants and use no quoted decision labels", () 
       .replace(id[0], "")
       .replace('noEvent = ""', "")
       .replace('name.removePrefix("_")', "")
-      .replace(/^const (state|event)Names = .*;$/gm, "")
+      .replace(/^const (state|event|action)Names = .*;$/gm, "")
       .replace(
         /typeof ((options|saved) !== "object"|saved\.pending !== "boolean"|storage\?\.(load|compareAndSet) !== "function")/g,
         ""

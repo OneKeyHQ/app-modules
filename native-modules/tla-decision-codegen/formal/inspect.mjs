@@ -128,6 +128,7 @@ let tab = "overview",
   sourceQuery = "",
   hit = 0,
   onlyLosses = false;
+const targetNames = { ts: "TypeScript", swift: "Swift", kotlin: "Kotlin" };
 const total = available.length * inputs.length;
 $("title").textContent = model.name;
 document.title = model.name + " · 策略审查";
@@ -137,7 +138,11 @@ $("meta").replaceChildren(
   } 个命令&ensp;/&ensp;${
     model.events.length - inputs.length
   } 个动作结果</span><span class="tag">✓&ensp;${
-    model.verified ? "TLC 与三端回放通过" : "TLC 模型分析 · 未跑三端"
+    model.verified
+      ? "TLC 与 " +
+        model.verifiedTargets.map((target) => targetNames[target]).join("、") +
+        " 回放通过"
+      : "TLC 模型分析 · 未运行代码回放"
   }</span>`
 );
 $(
@@ -664,9 +669,7 @@ let story = 0,
   steps = [],
   edited = false;
 // A label from an unrelated domain must not reinterpret another policy.
-const labels = Object.entries(window.policyLabels).find(([prefix]) =>
-  model.name.startsWith(prefix)
-)?.[1];
+const labels = window.readPolicyLabels(model.source);
 let translated = !!labels;
 const label = (group, name) =>
   translated && Object.hasOwn(labels[group], name) ? labels[group][name] : name;

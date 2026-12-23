@@ -5,10 +5,5 @@
     "declaration": true,
     "declarationMap": true
   },
-  "exclude": [
-    "formal",
-    "**/__tests__/**/*",
-    "**/__fixtures__/**/*",
-    "**/__mocks__/**/*"
-  ]
+  "exclude": ["**/__tests__/**/*", "**/__fixtures__/**/*", "**/__mocks__/**/*"]
 }

@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, resolve, join } from "node:path";
+import type { Target } from "./targets.js";
 import type { Evidence, Policy, Row, flowModel } from "./export.js";
 import { graphParts, routes } from "./flow.js";
 import { evaluate } from "./export.js";
@@ -87,7 +88,7 @@ export function inspect(
   source: string,
   snapshot: Snapshot,
   graph: ReturnType<typeof flowModel>,
-  verified: boolean,
+  verifiedTargets: readonly Target[],
   baseline?: Snapshot
 ) {
   const { policy, evidence } = snapshot;
@@ -139,7 +140,8 @@ export function inspect(
     layout: layout(policy.states, policy.start, terminal, cells),
     guide: journeys(parts, paths, cells, inputs, available),
     source,
-    verified,
+    verified: verifiedTargets.length > 0,
+    verifiedTargets,
     states: policy.states,
     events: policy.events,
     inputs,
@@ -209,7 +211,7 @@ export function writeReview(
   tmp: string,
   snapshot: Snapshot,
   graph: ReturnType<typeof flowModel>,
-  verified: boolean,
+  verifiedTargets: readonly Target[],
   outDir: string,
   previous?: string
 ) {
@@ -232,7 +234,7 @@ export function writeReview(
       readFileSync(input, "utf8"),
       snapshot,
       graph,
-      verified,
+      verifiedTargets,
       baseline
     )
   );

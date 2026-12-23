@@ -22,7 +22,7 @@ export function generatePolicyReport(
       tmp,
       { policy, evidence },
       flow,
-      false,
+      [],
       outDir,
       baseline
     );

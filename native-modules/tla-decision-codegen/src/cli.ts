@@ -16,12 +16,14 @@ import { domainLimit, fromPolicy, readTable } from "./table.js";
 import { policyName, writeReview } from "./inspect.js";
 import { generatePolicyReport } from "./policy.js";
 import type { Evidence } from "./export.js";
+import { parseTargets } from "./targets.js";
 import { verify } from "./verify.js";
 
 const usage = [
   "tla-decisions export|generate|check|verify <Module.tla> --out <dir>",
   "tla-decisions build <ModuleDecisions.json> --out <dir>",
   "tla-decisions inspect <Module.tla> [--out <dir>] [--baseline <old/Module.tla>]",
+  "Optional for build, generate, check, verify: --targets ts,swift,kotlin (default all)",
   "Optional for verify: --report <dir> [--baseline <old/Module.tla>]",
   "Optional: --kotlin-package com.example.decisions",
 ].join("\n");
@@ -30,6 +32,7 @@ function main() {
     allowPositionals: true,
     options: {
       out: { type: "string" },
+      targets: { type: "string", multiple: true },
       report: { type: "string" },
       baseline: { type: "string" },
       "kotlin-package": { type: "string", default: "generated.decisions" },
@@ -44,6 +47,7 @@ function main() {
   const out = values.out ?? (mode === "inspect" ? "." : undefined);
   const report = mode === "inspect" ? out : values.report;
   if (
+    (values.targets && (mode === "export" || mode === "inspect")) ||
     (values.report !== undefined && (mode !== "verify" || !values.report)) ||
     (values.baseline !== undefined &&
       (!report ||
@@ -56,6 +60,7 @@ function main() {
     !out
   )
     throw new Error(usage);
+  const targets = parseTargets(values.targets);
   const pkg = values["kotlin-package"];
   if (
     /^(java|kotlin)(\.|$)/.test(pkg) ||
@@ -96,7 +101,8 @@ function main() {
     const json =
       generated?.json ?? readFileSync(checking ? jsonFile : input, "utf8");
     const data = generated?.data ?? readTable(json, oracle);
-    const files = mode === "export" ? {} : render(name, pkg, data, json);
+    const files =
+      mode === "export" ? {} : render(name, pkg, data, json, targets);
     if (!checking) {
       mkdirSync(out, { recursive: true });
       if (oracle) writeFileSync(jsonFile, json);
@@ -126,7 +132,8 @@ function main() {
         oracle,
         replayModel(resolve(input), moduleName, tmp, limit),
         flow,
-        limit
+        limit,
+        targets
       );
       if (report)
         writeReview(
@@ -135,7 +142,7 @@ function main() {
           tmp,
           { policy: oracle, evidence },
           flow,
-          true,
+          targets,
           report,
           values.baseline
         );
@@ -146,7 +153,8 @@ function main() {
         moduleName +
         ": " +
         data.states.length * data.events.length +
-        " decisions"
+        " decisions" +
+        (mode === "export" ? "" : " · targets " + targets.join(", "))
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });

@@ -35,15 +35,26 @@ Run `tla-decisions <command> <input> --out <directory>`. The optional
 Use a PascalCase policy filename (1–64 ASCII letters
 and digits). Reserve OneKeyDecisionExport, OneKeyReplay, OneKeyFlow, Runtime and DecisionGraph
 for the generator. A policy named Delivery.tla yields DeliveryDecisions.json,
-DeliveryDecisions.ts, DeliveryDecisions.swift and DeliveryDecisions.kt.
+DeliveryDecisions.ts, DeliveryDecisions.swift and DeliveryDecisions.kt by default.
+
+Build, generate, check and verify accept one optional `--targets` value,
+a comma-separated subset of `ts,swift,kotlin`. Reject empty, repeated and
+unknown targets, repeated flags, or use with export or inspect before
+writing files. Always use the same canonical JSON and checkpoint identity
+regardless of the subset or order. Leave unselected source files untouched
+and do not load their runtime templates, inspect them for drift, or require
+their compilers. The TypeScript target needs Node and tsc for replay.
+Every verification still requires the pinned TLC toolchain, the policy's
+Runtime fault schedules and lifecycle witnesses. Name the selected
+targets in verification output and the HTML report only after replay succeeds.
 
 | Command | Input | Contract |
 | --- | --- | --- |
 | export | TLA+ | Evaluate and write canonical JSON only |
-| build | Generated JSON | Validate the format and emit three sources without Java |
-| generate | TLA+ | Run both steps in memory and write all four outputs |
-| check | TLA+ | Re-evaluate, check JSON against TLC and compare all four files byte for byte |
-| verify | TLA+ | Also model this policy with Runtime.tla and replay TLC traces on all three compiled machines |
+| build | Generated JSON | Validate the format and emit selected sources without Java |
+| generate | TLA+ | Run both steps in memory and write JSON and selected sources |
+| check | TLA+ | Re-evaluate, check JSON against TLC and compare selected sources byte for byte |
+| verify | TLA+ | Also model this policy with Runtime.tla and replay TLC traces on each selected compiled machine |
 | inspect | TLA+ | Evaluate the domain and lifecycle, then write a standalone HTML review |
 
 Inspect defaults to the current directory. Its optional `--out` selects a
@@ -61,6 +72,9 @@ product completeness or host behavior. Inspection alone never claims
 compiled replay. The page makes no network requests and stores no input.
 Only static template fragments may be parsed as HTML. Insert model values,
 policy source and filter text using DOM nodes or fixed attributes.
+A standalone TLA+ comment of the form \* @state Name Label supplies a
+display label for this report. Support @event and @action the same way.
+Use identifiers when labels are absent. Never infer labels from a module name.
 Keep the runtime table and checkpoint identity independent of review evidence.
 
 - Use actual TLC rule membership for root policies with a standalone
@@ -351,7 +365,7 @@ trace conformance. It supplies no universal source-level refinement proof.
 
 A failed invocation exits nonzero. Check and verify never refresh outputs.
 Verify tests every state for initial admission against TLC and compares the start value, each normal transition and each reachable
-kind of pending dispatch for each declared result through Machine on Node, host Swift and Kotlin/JVM.
+kind of pending dispatch for each declared result through Machine on each selected target (Node, host Swift or Kotlin/JVM).
 It also instantiates the packaged Runtime with the actual policy, all
 initial states and commands, nondeterministic handler results, up to one
 interruption or cancellation, and bounded protocol windows. Use the number
@@ -364,7 +378,7 @@ Build witnesses automatically from the finite graph. Compare repeated sends
 on the same machine and durable restarts, including edges past the protocol
 window. An optional single-file lifecycle monitor checks history-dependent
 safety and progress. Reject violations in verify. Compare action
-order, step IDs, checkpoint writes, loads and final states on three platforms.
+order, step IDs, checkpoint writes, loads and final states on each selected platform.
 Replay uninterrupted schedules in memory too. Report exhausted budgets
 and blocked recovery separately. Neither is successful business completion.
 The model checks eventual return or explicit stop under weak fairness.
@@ -444,5 +458,9 @@ Monitor operators do not affect generated code or checkpoint identity.
 Expose destination(state, event) on each target for existing owners of
 durable state. It returns the same next state as the generated machine,
 with no dispatch, storage or authorization. Invalid numeric inputs in
-JavaScript fail with InvalidInput. Effect identities remain private.
-The application policy and its tests live in react-native-app-update.
+JavaScript fail with InvalidInput. TypeScript also exposes actionFor(state, event) as a read-only projection
+of the original action label, or null for a wait. It applies the same input
+validation as destination. The effect enum and dispatch stay private. The
+Node probe checks both projections against every TLC row. Neither projection
+is an external command API or evidence that an effect completed.
+Application policies and their tests belong to their consuming applications.

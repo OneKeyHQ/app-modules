@@ -15,7 +15,6 @@ Pod::Spec.new do |s|
 
   s.source_files = [
     "ios/**/*.{swift}",
-    "src/policy/generated/*.swift",
     "ios/**/*.{m,mm}",
     "cpp/**/*.{hpp,cpp}",
   ]

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { allTargets, type Target } from "./targets.js";
 import { commands, domainLimit, type Table } from "./table.js";
 
 const header =
@@ -34,7 +35,8 @@ export function render(
     outcomes,
     table,
   }: Table,
-  canonical: string
+  canonical: string,
+  targets: readonly Target[] = allTargets
 ) {
   const sparse = states.length * events.length > domainLimit;
   const inputs = commands({ events, outcomes })
@@ -140,8 +142,10 @@ export function render(
       .join(",\n");
   }
 
+  const files: Record<string, string> = {};
   const unused = actions.length ? "" : "_";
-  const ts = `${header}
+  if (targets.includes("ts"))
+    files[name + ".ts"] = `${header}
 ${enums((k, m) => `${k === "Effect" ? "" : "export "}enum ${k} { ${m} }`)}
 
 export interface Actions {
@@ -164,8 +168,8 @@ const initialStates = new Set<State>([${seeds}]);
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
 const row = (nextState: State, effect: Effect) => Object.freeze({ nextState, effect });
 const table: Record<State, ${
-    sparse ? "Partial<Record<Event, Decision>>" : "Record<Event, Decision>"
-  }> = {
+      sparse ? "Partial<Record<Event, Decision>>" : "Record<Event, Decision>"
+    }> = {
 ${entries("ts")}
 };
 
@@ -195,8 +199,8 @@ const ${name} = {
         ? "if (stateNames[state] === undefined || eventNames[event] === undefined) return null;\n    "
         : ""
     }return table[state]?.[event] ?? ${
-    sparse ? "row(state, Effect.None)" : "null"
-  };
+      sparse ? "row(state, Effect.None)" : "null"
+    };
   },
   async execute(effect: Effect, ${unused}actions: Actions, ${unused}step: number): Promise<Event | null> {
     switch (effect) {
@@ -206,6 +210,15 @@ ${dispatch((e, call) => `      case Effect.${e}: return ${call || "null"};`)}
   },
 } as const;
 
+const actionNames = ${JSON.stringify(
+      effects.map((a) => (a === "None" ? null : a))
+    )} as const;
+export function actionFor(state: State, event: Event) {
+  const result = ${name}.decide(state, event);
+  if (!result) throw new MachineError(MachineFailure.InvalidInput);
+  return actionNames[result.effect];
+}
+
 export function destination(state: State, event: Event): State {
   const result = ${name}.decide(state, event);
   if (!result) throw new MachineError(MachineFailure.InvalidInput);
@@ -213,7 +226,8 @@ export function destination(state: State, event: Event): State {
 }
 `;
 
-  const swift = `${header}
+  if (targets.includes("swift"))
+    files[name + ".swift"] = `${header}
 public enum ${name} {
 ${enums(
   (k, m) =>
@@ -306,7 +320,8 @@ ${dispatch(
 }
 `;
 
-  const kotlin = `${header}
+  if (targets.includes("kotlin"))
+    files[name + ".kt"] = `${header}
 package ${pkg}
 
 object ${name} {
@@ -370,9 +385,5 @@ ${dispatch(
     }
 }
 `;
-  return {
-    [name + ".ts"]: ts,
-    [name + ".swift"]: swift,
-    [name + ".kt"]: kotlin,
-  };
+  return files;
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { allTargets, type Target } from "./targets.js";
 import { witnesses } from "./flow.js";
 import type { Policy, flowModel } from "./export.js";
 import { commands, serialize } from "./table.js";
@@ -21,7 +22,8 @@ export function verify(
   policy: Policy,
   traces: string[],
   flow?: ReturnType<typeof flowModel>,
-  limit = 6
+  limit = 6,
+  targets: readonly Target[] = allTargets
 ) {
   const { start, rows, effects, outcomes, resume } = policy;
   const id = fingerprint(name, serialize(policy));
@@ -130,6 +132,7 @@ export function verify(
       .replaceAll("__PKG__", pkg)
       .replaceAll("__ID__", id)
       .replaceAll("__SEED__", symbol(start))
+      .replace("__EFFECTS__", () => JSON.stringify(rows.map((row) => row[3])))
       .replace("__METHODS__", methods);
     writeFileSync(join(dir, file), code);
   }
@@ -153,20 +156,23 @@ export function verify(
     });
   }
 
-  compileTypeScript(dir, name + ".ts");
-  probe(
-    "probe.cjs",
-    handlers((a) => `    on${a}(step) { return action("${a}", step); },`)
-  );
-  compare("TypeScript", (input) =>
-    run(dir, process.execPath, ["probe.cjs"], input)
-  );
-  probe(
-    "main.swift",
-    handlers(
-      (a, result) => `    func on${a}(_ step: Int) async throws${
-        result ? " -> P." + a + "Result" : ""
-      } {
+  if (targets.includes("ts")) {
+    compileTypeScript(dir, name + ".ts");
+    probe(
+      "probe.cjs",
+      handlers((a) => `    on${a}(step) { return action("${a}", step); },`)
+    );
+    compare("TypeScript", (input) =>
+      run(dir, process.execPath, ["probe.cjs"], input)
+    );
+  }
+  if (targets.includes("swift")) {
+    probe(
+      "main.swift",
+      handlers(
+        (a, result) => `    func on${a}(_ step: Int) async throws${
+          result ? " -> P." + a + "Result" : ""
+        } {
         let value = try await action("${a}", step)
         ${
           result
@@ -174,15 +180,17 @@ export function verify(
             : 'precondition(value == "-")'
         }
     }`
-    )
-  );
-  compare("Swift", compileSwift(dir, name + ".swift", "main.swift"));
-  probe(
-    "Probe.kt",
-    handlers(
-      (a, result) => `    override suspend fun on${a}(step: Int)${
-        result ? ": P." + a + "Result" : ""
-      } {
+      )
+    );
+    compare("Swift", compileSwift(dir, name + ".swift", "main.swift"));
+  }
+  if (targets.includes("kotlin")) {
+    probe(
+      "Probe.kt",
+      handlers(
+        (a, result) => `    override suspend fun on${a}(step: Int)${
+          result ? ": P." + a + "Result" : ""
+        } {
         val value = action("${a}", step)
         ${
           result
@@ -192,9 +200,10 @@ export function verify(
             : 'check(value == "-")'
         }
     }`
-    )
-  );
-  compare("Kotlin", compileKotlin(dir, name + ".kt", "Probe.kt"));
+      )
+    );
+    compare("Kotlin", compileKotlin(dir, name + ".kt", "Probe.kt"));
+  }
   if (paths)
     console.log(
       `TLC lifecycle: ${paths.states} states, ${paths.edges} edges, ${paths.scripts.length} replays per target, ${paths.cycles} edges without a finite suffix`

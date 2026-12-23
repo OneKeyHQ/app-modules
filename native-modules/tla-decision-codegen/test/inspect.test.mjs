@@ -20,6 +20,7 @@ test("inspect distinguishes explicit waits, default waits and deleted rules", (t
   const file = "Branch.tla";
   const policy = String.raw`-------------------------- MODULE Branch --------------------------
 \* </script><script>alert(1)</script>
+\* @state Idle 等待输入 <示例>
 Start == "Idle"
 InitialStates == {Start}
 Rules == {
@@ -79,6 +80,10 @@ ValidDecision(s,e,r) == TRUE
   assert.equal(report.guide.questions.length, 4);
   find('[data-vertex="Idle"]').click();
   assert.match(find("#atlasDetail").textContent, /明确忽略/);
+  assert.match(
+    find('.vertex[data-vertex="Idle"]').textContent,
+    /等待输入 <示例>/
+  );
   find('[data-tab="matrix"]').click();
   assert.equal(window.document.querySelectorAll("#matrix .cell").length, 8);
   find('[data-tab="flow"]').click();

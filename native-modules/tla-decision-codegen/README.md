@@ -27,10 +27,10 @@ curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4
 From this generator directory, run the following command after setup.
 
 ```sh
-yarn inspect:policy ../react-native-app-update/formal/UpdatePolicy.tla --out build/policy
+yarn inspect:policy examples/Delivery.tla --out build/policy
 ```
 
-Open `build/policy/UpdatePolicy.html` to explore the full state graph.
+Open `build/policy/Delivery.html` to explore the full state graph.
 Pan, zoom, select a state or expand the canvas. Parallel decisions share
 an arrow. A loop count includes same-state actions and explicit waits.
 Diamonds condense edges to common terminal states. Toggle these edges
@@ -50,7 +50,9 @@ The generator builds questions from reachable decisions, with one question
 per state and input pair. It attaches a shortest fault-free prefix when
 one exists and otherwise uses a recovery prefix. An explicitly ignored
 command is reviewed at an idle boundary. Default waits remain in the
-matrix. No extra file is read. Chinese labels for update policies are display text supplied by the viewer. Unknown identifiers remain visible as written. Consult
+matrix. No extra file is read. Add optional standalone TLA+ comments such as
+`\* @state Saving 保存回退决定`, `\* @action Verify 验证更新包` or
+`\* @event WriteFailed 写入失败` for human review. Labels only affect display. Unknown identifiers remain visible as written. Consult
 the source and host requirements to check business intent.
 
 For the installed CLI, use these commands with a policy in your working directory.
@@ -62,7 +64,7 @@ tla-decisions verify Delivery.tla --out generated --report review --baseline old
 ```
 
 Open `review/Delivery.html` locally. It embeds the policy source. Inspection
-runs TLC. The verified badge requires successful compiled replay on all three
+runs TLC. The verified badge requires successful compiled replay on the selected
 targets. Use the command matrix to review states that can pause for input.
 Select a cell to see an example path, sibling decisions and recovery actions.
 The full matrix also includes queued outcomes and unreachable combinations.
@@ -263,7 +265,7 @@ yarn tla-decisions verify formal/Delivery.tla --out generated
 
 Both commands compare committed JSON and sources with TLC. Only `verify`
 runs the packaged Runtime model with your own outcomes and replays its
-traces on Node, Swift and Kotlin/JVM. It covers all allowed seeds and
+traces on the selected targets (Node, Swift and Kotlin/JVM by default). It covers all allowed seeds and
 commands, normal execution, one interruption or cancellation, and restart.
 It selects the protocol budget from the number of active transitions.
 A second TLC model covers paths across commands and restart boundaries.
@@ -273,18 +275,26 @@ behaved as modeled. It gives no guarantee of eventual business success.
 For example, Delivery can keep downloading if a bundle is always missing.
 Test real action outcomes and storage in the app. See [verification scope](docs/SPEC.md#conformance-and-acceptance).
 
-## Production policy consumer
+## Choose the runtime owner
 
-The [update SDK](../react-native-app-update/formal/README.md) owns the
-cross-command policy and the generated source files. Its lifecycle monitor
-checks evidence across sends. From the repository root run
+A JS-owned workflow keeps one policy in the app. Use the same target list
+when generating and verifying. The TypeScript option requires tsc and Node,
+with no Swift or Kotlin toolchain.
 
 ```sh
-yarn workspace @onekeyfe/react-native-app-update test:policy
+tla-decisions generate UpdatePolicy.tla --targets ts --out generated
+tla-decisions verify UpdatePolicy.tla --targets ts --out generated --report review
 ```
 
+Omit --targets for all three languages or select a subset such as swift,kotlin.
+The JSON remains canonical. Unselected files are left alone. Remove obsolete
+artifacts explicitly when moving an existing policy to a different owner.
+The [bundle fallback model](../react-native-bundle-update/formal/BundleFallback.tla)
+shows a small host-local contract. It has no UI or product rollout decisions.
+
 Use `destination(state, event)` to inspect the resulting state without
-dispatch or storage. Only a host with live evidence can authorize an action.
+dispatch or storage. In TypeScript, `actionFor(state, event)` returns the declared
+action name or null for no action. Only a host with live evidence can authorize an action.
 
 ## Package development
 
