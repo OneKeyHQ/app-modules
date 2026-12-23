@@ -134,6 +134,17 @@ export const calculateSHA256 = (filePath: string) => {
   }
 };
 
+export const calculateBufferSHA256 = (data: Buffer): string =>
+  crypto.createHash('sha256').update(data).digest('hex');
+
+export function verifyBufferSha256(data: Buffer, expected: string): boolean {
+  const actual = Buffer.from(calculateBufferSHA256(data));
+  const digest = Buffer.from(expected.trim().toLowerCase());
+  return (
+    digest.length === actual.length && crypto.timingSafeEqual(actual, digest)
+  );
+}
+
 export const verifySha256 = (
   filePath: string,
   sha256: string,

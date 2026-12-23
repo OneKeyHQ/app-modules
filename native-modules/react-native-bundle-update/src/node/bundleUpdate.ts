@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { inflateRawSync } from 'node:zlib';
 import AdmZip from 'adm-zip';
 import semver from 'semver';
-import { ArchiveSizeError, hashArchive } from '@onekeyfe/react-native-range-downloader/node';
+import {
+  ArchiveSizeError,
+  hashArchive,
+} from '@onekeyfe/react-native-range-downloader/node';
 
 import {
   applyBsdiffZ1PatchToFile,
@@ -24,7 +26,8 @@ import {
 } from './errors.js';
 import { assertSafeBundleVersion, resolveBundlePath } from './paths.js';
 import {
-  calculateSHA256,
+  calculateBufferSHA256,
+  verifyBufferSha256,
   checkFileSha512,
   readSignedMetadataSha256,
   SignedMetadataError,
@@ -48,6 +51,9 @@ export const DIFF_DOWNLOAD_DIR_NAME = '.diff';
 export const DIFF_STAGING_DIR_NAME = '.diff-staging';
 export const PATCHES_DIR_NAME = '.patches';
 const MAX_SOURCE_PATH_HINTS = 16;
+const MAX_ASC_BYTES = 64 * 1024;
+// Match the 2 GiB streaming limit in range-downloader's hashArchive.
+const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
 
 // Keep the download boundary limited to the shared updater payload.
 function wrapDownloadError(error: unknown) {
@@ -123,22 +129,36 @@ function normalizeSha256Hex(hash: unknown): string {
   return isValidSha256Hex(hash) ? hash.trim().toLowerCase() : '';
 }
 
-function isSafeRelativeManifestPath(relPath: unknown): relPath is string {
-  if (typeof relPath !== 'string' || !relPath || relPath.startsWith('/')) {
+const RESERVED_WINDOWS_DEVICE_NAME_RE =
+  /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+function isSafePathSegment(seg: string): boolean {
+  if (!seg || seg === '.' || seg === '..') {
     return false;
   }
-  if (
-    relPath.includes('\\') ||
-    relPath.includes('\0') ||
-    path.isAbsolute(relPath)
-  ) {
+  // Reject Windows drive-relative paths (C:foo), NTFS ADS (file:stream),
+  // ASCII control chars, and trailing dots/spaces stripped by Windows APIs.
+  if (seg.includes(':') || /[. ]$/.test(seg) || /[\x00-\x1f]/.test(seg)) {
     return false;
   }
-  const segments = relPath.split('/');
-  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+  const baseName = seg.split('.')[0] ?? '';
+  if (RESERVED_WINDOWS_DEVICE_NAME_RE.test(baseName)) {
+    return false;
+  }
+  return true;
 }
 
-function isSafeSourceHintPath(relPath: unknown): relPath is string {
+function isSafeRelativeManifestPath(relPath: unknown): relPath is string {
+  if (!isSafeRelativePath(relPath)) return false;
+  const lower = relPath.toLowerCase();
+  return (
+    lower !== 'diff-manifest.json' &&
+    lower !== PATCHES_DIR_NAME &&
+    !lower.startsWith(PATCHES_DIR_NAME + '/')
+  );
+}
+
+function isSafeRelativePath(relPath: unknown): relPath is string {
   if (typeof relPath !== 'string' || !relPath || relPath.startsWith('/')) {
     return false;
   }
@@ -150,34 +170,37 @@ function isSafeSourceHintPath(relPath: unknown): relPath is string {
     return false;
   }
   const segments = relPath.split('/');
-  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+  return segments.every(isSafePathSegment);
 }
 
 function isSafePatchRelativePath(relPath: unknown): relPath is string {
-  if (
-    typeof relPath !== 'string' ||
-    !relPath.startsWith(`${PATCHES_DIR_NAME}/`)
-  ) {
-    return false;
-  }
-  if (
-    relPath.includes('\\') ||
-    relPath.includes('\0') ||
-    path.isAbsolute(relPath)
-  ) {
-    return false;
-  }
-  const segments = relPath.split('/');
   return (
-    segments.length >= 2 &&
-    segments[0] === PATCHES_DIR_NAME &&
-    segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..')
+    isSafeRelativePath(relPath) && relPath.startsWith(PATCHES_DIR_NAME + '/')
+  );
+}
+
+function getVirtualAsarArchivePrefix(filePath: string): string | null {
+  const normalized = filePath.replace(/\\/g, '/');
+  const idx = normalized.indexOf('.asar/');
+  if (idx === -1) return null;
+  return filePath.slice(0, idx + 5);
+}
+
+function isIgnorableAsarFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return (
+    code === 'ENOTDIR' ||
+    code === 'ENOENT' ||
+    code === 'EINVAL' ||
+    code === 'ENOSYS' ||
+    code === 'EOPNOTSUPP'
   );
 }
 
 function hasSymlinkOnPathWithinRoot(
   rootDir: string,
-  targetPath: string
+  targetPath: string,
+  builtIn = false
 ): boolean {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);
@@ -187,14 +210,30 @@ function hasSymlinkOnPathWithinRoot(
   ) {
     return true;
   }
+  // Only the host's built-in build directory may use Electron's virtual ASAR paths.
+  const asarArchive = builtIn
+    ? getVirtualAsarArchivePrefix(resolvedRoot)
+    : null;
+  if (asarArchive) {
+    try {
+      const asarStat = fs.lstatSync(asarArchive, { throwIfNoEntry: false });
+      if (!asarStat || asarStat.isSymbolicLink()) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
   try {
     if (
       fs.lstatSync(resolvedRoot, { throwIfNoEntry: false })?.isSymbolicLink()
     ) {
       return true;
     }
-  } catch {
-    // ignore virtual path lstat error (e.g. inside app.asar)
+  } catch (error) {
+    if (!asarArchive || !isIgnorableAsarFsError(error)) {
+      return true;
+    }
   }
   const rel = path.relative(resolvedRoot, resolvedTarget);
   if (!rel) {
@@ -212,8 +251,10 @@ function hasSymlinkOnPathWithinRoot(
       if (stat.isSymbolicLink()) {
         return true;
       }
-    } catch {
-      // ignore virtual path lstat error (e.g. inside app.asar)
+    } catch (error) {
+      if (!asarArchive || !isIgnorableAsarFsError(error)) {
+        return true;
+      }
     }
   }
   try {
@@ -227,8 +268,10 @@ function hasSymlinkOnPathWithinRoot(
         return true;
       }
     }
-  } catch {
-    // ignore realpath error on virtual asar paths
+  } catch (error) {
+    if (!asarArchive || !isIgnorableAsarFsError(error)) {
+      return true;
+    }
   }
   return false;
 }
@@ -292,39 +335,55 @@ function comparePathComponents(a: string, b: string): number {
   return i === a.length ? -1 : 1;
 }
 
+function rejectArchive(step: TUpdateErrorStep): never {
+  throw createUpdateError({ code: EUpdateErrorCode.securityRejected, step });
+}
+
+function collisionKey(name: string, insensitive: boolean) {
+  const normalized = name.normalize('NFC');
+  return insensitive ? normalized.toLowerCase().normalize('NFC') : normalized;
+}
+
+function assertDisjointPaths(
+  entries: Array<{ key: string; directory: boolean }>,
+  step: TUpdateErrorStep
+) {
+  entries.sort((a, b) => comparePathComponents(a.key, b.key));
+  for (let i = 1; i < entries.length; i += 1) {
+    const prev = entries[i - 1]!;
+    const { key } = entries[i]!;
+    if (
+      key === prev.key ||
+      (!prev.directory && key.startsWith(prev.key + '/'))
+    ) {
+      rejectArchive(step);
+    }
+  }
+}
+
 function validateDestinationPathsDisjoint(
   allPaths: string[],
   step: TUpdateErrorStep,
   caseInsensitive: boolean
 ) {
-  const normalized: string[] = [];
-  for (const relPath of allPaths) {
-    if (!isSafeRelativeManifestPath(relPath)) {
-      throw createUpdateError({
-        code: EUpdateErrorCode.securityRejected,
-        step,
-      });
-    }
-    const canonical = relPath.normalize('NFC');
-    normalized.push(
-      caseInsensitive ? canonical.toLowerCase().normalize('NFC') : canonical
-    );
-  }
-  normalized.sort(comparePathComponents);
-  for (let idx = 1; idx < normalized.length; idx += 1) {
-    const prev = normalized[idx - 1]!;
-    const curr = normalized[idx]!;
-    if (
-      curr === prev ||
-      (curr.length > prev.length &&
-        curr.startsWith(prev) &&
-        curr.charCodeAt(prev.length) === 47)
-    ) {
-      throw createUpdateError({
-        code: EUpdateErrorCode.securityRejected,
-        step,
-      });
-    }
+  assertDisjointPaths(
+    allPaths.map((name) => {
+      if (!isSafeRelativeManifestPath(name)) rejectArchive(step);
+      return { key: collisionKey(name, caseInsensitive), directory: false };
+    }),
+    step
+  );
+}
+
+function mkdirNoFollowSync(root: string, dir: string, step: TUpdateErrorStep) {
+  if (hasSymlinkOnPathWithinRoot(root, dir)) rejectArchive(step);
+  let current = root;
+  for (const part of path.relative(root, dir).split(path.sep)) {
+    if (!part) continue;
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) fs.mkdirSync(current, { mode: 0o700 });
+    else if (!stat.isDirectory()) rejectArchive(step);
   }
 }
 
@@ -748,23 +807,89 @@ export class BundleUpdateNode {
     );
   }
 
+  // Keep host-owned signatures outside the signed tree. The digest separates
+  // replacement releases until the new staging directory has been promoted.
+  private fullAscPath(
+    extractDir: string,
+    metadata: Buffer,
+    step: TUpdateErrorStep
+  ) {
+    const root = path.dirname(extractDir);
+    const file = path.join(
+      root,
+      '.asc',
+      path.basename(extractDir),
+      calculateBufferSHA256(metadata) + '.asc'
+    );
+    if (hasSymlinkOnPathWithinRoot(root, file)) rejectArchive(step);
+    return file;
+  }
+
+  private persistFullAsc(
+    extractDir: string,
+    metadata: Buffer,
+    signature: string
+  ) {
+    const step = 'verifyASC';
+    if (Buffer.byteLength(signature) > MAX_ASC_BYTES) rejectArchive(step);
+    const file = this.fullAscPath(extractDir, metadata, step);
+    const dir = path.dirname(file);
+    const temp = path.join(dir, crypto.randomUUID() + '.tmp');
+    let created = false;
+    try {
+      mkdirNoFollowSync(path.dirname(extractDir), dir, step);
+      const fd = fs.openSync(temp, 'wx', 0o600);
+      created = true;
+      try {
+        fs.writeFileSync(fd, signature, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(temp, file);
+    } catch (error) {
+      if (created) {
+        try {
+          fs.rmSync(temp, { force: true });
+        } catch {
+          // Preserve the publication failure.
+        }
+      }
+      if (
+        getUpdateError(error, step).code === EUpdateErrorCode.securityRejected
+      )
+        throw error;
+      throw createUpdateError({ code: EUpdateErrorCode.storageError, step });
+    }
+  }
+
+  private removeFullAsc(extractDir: string) {
+    const root = path.dirname(extractDir);
+    const dir = path.join(root, '.asc', path.basename(extractDir));
+    if (!hasSymlinkOnPathWithinRoot(root, dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   private async verifySignedMetadata(
     { appVersion, bundleVersion, signature }: IInstalledBundle,
-    step: TUpdateErrorStep
+    step: TUpdateErrorStep,
+    metadata?: Buffer
   ) {
     try {
       const metadataFilePath = this.getMetadataFilePath({
         appVersion,
         bundleVersion,
       });
-      this.assertExtractedMetadataPath(metadataFilePath, step);
       const hash = await this.readMetadataFileSha256(signature, {
         appVersion,
         bundleVersion,
       });
-      if (!verifySha256(metadataFilePath, hash, this.options.logger)) {
+      const bytes = metadata ?? this.readControlFile(metadataFilePath, step);
+      if (!verifyBufferSha256(bytes, hash)) {
         throw new SignedMetadataError('Invalid metadata hash');
       }
+      return bytes;
     } catch (error) {
       throw wrapSignedMetadataError(error, step);
     }
@@ -959,16 +1084,14 @@ export class BundleUpdateNode {
       this.getBundleDirName(),
       DIFF_STAGING_DIR_NAME
     );
-    if (
-      fs.lstatSync(stagingRoot, { throwIfNoEntry: false })?.isSymbolicLink()
-    ) {
+    if (hasSymlinkOnPathWithinRoot(path.dirname(stagingRoot), stagingRoot)) {
       throw createUpdateError({
         code: EUpdateErrorCode.securityRejected,
         step: 'verifyASC',
       });
     }
     if (!fs.existsSync(stagingRoot)) {
-      fs.mkdirSync(stagingRoot, { recursive: true });
+      fs.mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
     }
     const identityHash = crypto
       .createHash('sha256')
@@ -1376,7 +1499,7 @@ export class BundleUpdateNode {
     expected: string,
     step: 'verifyPackage' | 'verifyASC',
     signal: AbortSignal | undefined
-  ): Promise<void> {
+  ): Promise<number> {
     const verifyFullASC =
       step === 'verifyASC' && path.dirname(filePath) === this.getDownloadDir();
     let actual: Awaited<ReturnType<typeof hashArchive>>;
@@ -1389,10 +1512,10 @@ export class BundleUpdateNode {
         error instanceof ArchiveSizeError
           ? EUpdateErrorCode.securityRejected
           : verifyFullASC
-            ? errno === 'ENOENT'
-              ? EUpdateErrorCode.packageMissing
-              : EUpdateErrorCode.storageError
-            : EUpdateErrorCode.integrityFailed;
+          ? errno === 'ENOENT'
+            ? EUpdateErrorCode.packageMissing
+            : EUpdateErrorCode.storageError
+          : EUpdateErrorCode.integrityFailed;
       throw createUpdateError({ code, step });
     }
     throwIfCancelled(signal, step);
@@ -1404,6 +1527,7 @@ export class BundleUpdateNode {
     if (!actual.size || actual.digest !== expected) {
       throw createUpdateError({ code: EUpdateErrorCode.integrityFailed, step });
     }
+    return actual.size;
   }
 
   private resolvePersistedTrustAnchorSignature(
@@ -1495,10 +1619,8 @@ export class BundleUpdateNode {
           step,
         });
       }
-      this.assertExtractedMetadataPath(
-        path.join(extractDir, 'metadata.json'),
-        step
-      );
+      this.assertControlFilePath(path.join(extractDir, 'metadata.json'), step);
+      let verifiedBytes: Buffer | undefined;
       if (!this.isSkipGPGAllowed()) {
         const effectiveSignature = this.resolvePersistedTrustAnchorSignature(
           descriptor,
@@ -1510,13 +1632,13 @@ export class BundleUpdateNode {
             step,
           });
         }
-        await this.verifySignedMetadata(
+        verifiedBytes = await this.verifySignedMetadata(
           { appVersion, bundleVersion, signature: effectiveSignature },
           step
         );
       }
       throwIfCancelled(signal, step);
-      this.verifyExtractedFiles(extractDir, step);
+      this.verifyExtractedFiles(extractDir, step, verifiedBytes);
       return;
     }
 
@@ -1571,91 +1693,181 @@ export class BundleUpdateNode {
   }
 
   private validateAndGetZipEntries(
-    zip: AdmZip,
-    targetDir: string,
+    filePath: string,
+    verifiedSize: number,
+    expectedSha256: string,
+    stagingDir: string,
     step: TUpdateErrorStep
-  ): AdmZip.IZipEntry[] {
-    if (zip.getEntryCount() > MAX_BUNDLE_ENTRY_COUNT) {
-      throw createUpdateError({
-        code: EUpdateErrorCode.securityRejected,
-        step,
-      });
+  ) {
+    this.assertManagedArchive(filePath, step);
+    // AdmZip consumes the entire archive. Bind this exact snapshot to the
+    // release digest, including when the download path changed after hashing.
+    const bytes = this.readBoundedFile(
+      filePath,
+      step,
+      MAX_ARCHIVE_BYTES,
+      verifiedSize
+    );
+    if (!verifyBufferSha256(bytes, expectedSha256)) {
+      throw createUpdateError({ code: EUpdateErrorCode.integrityFailed, step });
     }
-    const entries = zip.getEntries();
-    if (entries.length > MAX_BUNDLE_ENTRY_COUNT) {
-      throw createUpdateError({
-        code: EUpdateErrorCode.securityRejected,
-        step,
-      });
+    let raw: AdmZip.IZipEntry[];
+    try {
+      const zip = new AdmZip(bytes);
+      if (zip.getEntryCount() > MAX_BUNDLE_ENTRY_COUNT) rejectArchive(step);
+      raw = zip.getEntries();
+    } catch (error) {
+      if (getUpdateError(error, step).code !== EUpdateErrorCode.unknown) {
+        throw error;
+      }
+      if (error instanceof Error && error.message.includes('Duplicate entry')) {
+        rejectArchive(step);
+      }
+      throw createUpdateError({ code: EUpdateErrorCode.integrityFailed, step });
     }
-    const resolvedTargetDir = path.resolve(targetDir);
-    let totalUncompressedBytes = 0;
-    // Validate all zip entries for path traversal and uncompressed size quotas before extraction
-    for (const entry of entries) {
-      const entryPath = path.resolve(resolvedTargetDir, entry.entryName);
+
+    fs.mkdirSync(stagingDir, { mode: 0o700 });
+    const insensitive = isCaseInsensitiveStagingDir(stagingDir);
+    // A case-sensitive volume can carry a distinct upper-case resource,
+    // but only the exact root metadata.json is a control file.
+    const hasMetadata = raw.some(
+      (entry) =>
+        !entry.isDirectory &&
+        entry.entryName.replace(/^\.\//, '') === 'metadata.json'
+    );
+    const entries = new Map<string, AdmZip.IZipEntry>();
+    const paths: Array<{ key: string; directory: boolean }> = [];
+    const ranges: Array<{ start: number; end: number }> = [];
+    let totalSize = 0;
+    for (const entry of raw) {
+      const name = entry.entryName.replace(/^\.\//, '').replace(/\/$/, '');
+      if (!isSafeRelativePath(name)) rejectArchive(step);
+      const root = name.split('/')[0]!;
+      const lower = root.toLowerCase();
       if (
-        !entryPath.startsWith(resolvedTargetDir + path.sep) &&
-        entryPath !== resolvedTargetDir
+        (lower === PATCHES_DIR_NAME &&
+          (root !== lower || (root === name && !entry.isDirectory))) ||
+        (lower === 'diff-manifest.json' &&
+          (name !== lower || entry.isDirectory)) ||
+        (lower === 'metadata.json' &&
+          (entry.isDirectory ||
+            root !== name ||
+            (root !== lower && (insensitive || !hasMetadata))))
       ) {
-        this.options.logger?.error(
-          'bundle-verifyASC',
-          `Path traversal detected in zip entry: ${entry.entryName}`
-        );
-        throw createUpdateError({
-          code: EUpdateErrorCode.securityRejected,
-          step,
-        });
+        rejectArchive(step);
       }
-      const entrySize = entry.header.size;
-      const compressedSize = entry.header.compressedSize;
+
+      const { header } = entry;
+      const type = (header.attr >>> 16) & 0o170000;
+      const { size, compressedSize, method, flags, offset } = header;
+      totalSize += size;
       if (
-        !Number.isFinite(entrySize) ||
-        entrySize < 0 ||
-        entrySize > MAX_BUNDLE_UNCOMPRESSED_BYTES
-      ) {
-        throw createUpdateError({
-          code: EUpdateErrorCode.securityRejected,
-          step,
-        });
-      }
-      if (
-        !Number.isFinite(compressedSize) ||
+        (type !== 0 && type !== (entry.isDirectory ? 0o040000 : 0o100000)) ||
+        (flags & 1) !== 0 ||
+        (method !== 0 && method !== 8) ||
+        !Number.isSafeInteger(size) ||
+        size < 0 ||
+        !Number.isSafeInteger(compressedSize) ||
         compressedSize < 0 ||
-        compressedSize > MAX_BUNDLE_UNCOMPRESSED_BYTES
+        compressedSize > MAX_BUNDLE_UNCOMPRESSED_BYTES ||
+        totalSize > MAX_BUNDLE_UNCOMPRESSED_BYTES ||
+        (entry.isDirectory && (size !== 0 || compressedSize !== 0)) ||
+        (method === 0 && size !== compressedSize)
       ) {
+        rejectArchive(step);
+      }
+
+      // adm-zip resolves the local data offset when reading the compressed extent.
+      try {
+        entry.getCompressedData();
+      } catch {
         throw createUpdateError({
-          code: EUpdateErrorCode.securityRejected,
+          code: EUpdateErrorCode.integrityFailed,
           step,
         });
       }
-      // adm-zip does not cap inflation when the advertised size is zero.
-      if (!entry.isDirectory && entrySize === 0) {
-        const compressed = entry.getCompressedData();
-        let validEmpty = entry.header.method === 0 && compressed.length === 0;
-        if (entry.header.method === 8) {
-          try {
-            validEmpty =
-              inflateRawSync(compressed, { maxOutputLength: 1 }).length === 0;
-          } catch {
-            validEmpty = false;
-          }
-        }
-        if (!validEmpty) {
-          throw createUpdateError({
-            code: EUpdateErrorCode.securityRejected,
-            step,
-          });
-        }
+      const start = header.realDataOffset;
+      if (
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        !Number.isSafeInteger(start) ||
+        start <= offset ||
+        start + compressedSize > verifiedSize
+      ) {
+        rejectArchive(step);
       }
-      totalUncompressedBytes += entrySize;
-      if (totalUncompressedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
-        throw createUpdateError({
-          code: EUpdateErrorCode.securityRejected,
-          step,
-        });
+      ranges.push({ start: offset, end: start + compressedSize });
+      paths.push({
+        key: collisionKey(name, insensitive),
+        directory: entry.isDirectory,
+      });
+      entries.set(name, entry);
+    }
+    ranges.sort((a, b) => a.start - b.start);
+    for (let i = 1; i < ranges.length; i += 1) {
+      if (ranges[i]!.start < ranges[i - 1]!.end) rejectArchive(step);
+    }
+    assertDisjointPaths(paths, step);
+    return entries;
+  }
+
+  private readZipEntry(entry: AdmZip.IZipEntry, step: TUpdateErrorStep) {
+    // adm-zip bounds DEFLATE by the declared size and checks the CRC.
+    // An empty compressed payload returns early without a CRC check.
+    let data: Buffer;
+    try {
+      data = entry.getData();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ERR_BUFFER_TOO_LARGE') {
+        rejectArchive(step);
+      }
+      throw createUpdateError({ code: EUpdateErrorCode.integrityFailed, step });
+    }
+    if (data.length > entry.header.size) rejectArchive(step);
+    if (
+      data.length !== entry.header.size ||
+      (!entry.header.compressedSize &&
+        (entry.header.method !== 0 || entry.header.crc !== 0))
+    ) {
+      throw createUpdateError({ code: EUpdateErrorCode.integrityFailed, step });
+    }
+    return data;
+  }
+
+  private extractValidatedZipEntries(
+    entries: Map<string, AdmZip.IZipEntry>,
+    stagingDir: string,
+    step: TUpdateErrorStep,
+    signal?: AbortSignal
+  ) {
+    for (const [name, entry] of entries) {
+      throwIfCancelled(signal, step);
+      const dest = path.resolve(stagingDir, name);
+      mkdirNoFollowSync(
+        stagingDir,
+        entry.isDirectory ? dest : path.dirname(dest),
+        step
+      );
+      if (entry.isDirectory) continue;
+      const data = this.readZipEntry(entry, step);
+      const flags =
+        fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        (fs.constants.O_NOFOLLOW ?? 0);
+      try {
+        const fd = fs.openSync(dest, flags, 0o600);
+        try {
+          fs.writeFileSync(fd, data);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'ELOOP' || code === 'EEXIST') rejectArchive(step);
+        throw error;
       }
     }
-    return entries;
   }
 
   private getDiffCandidateBuildDirs(
@@ -1739,7 +1951,7 @@ export class BundleUpdateNode {
       candidateRelPath: string,
       fromBuiltin: boolean
     ) => {
-      if (!isSafeSourceHintPath(candidateRelPath)) {
+      if (!isSafeRelativePath(candidateRelPath)) {
         return null;
       }
       const resolvedRoot = path.resolve(rootDir);
@@ -1747,7 +1959,13 @@ export class BundleUpdateNode {
       if (!candidatePath.startsWith(`${resolvedRoot}${path.sep}`)) {
         return null;
       }
-      if (hasSymlinkOnPathWithinRoot(resolvedRoot, candidatePath)) {
+      if (
+        hasSymlinkOnPathWithinRoot(
+          resolvedRoot,
+          candidatePath,
+          fromBuiltin && resolvedRoot === resolvedBuiltInDir
+        )
+      ) {
         return null;
       }
       const stat = fs.statSync(candidatePath, { throwIfNoEntry: false });
@@ -1827,7 +2045,7 @@ export class BundleUpdateNode {
       candidateRelPath: string,
       fromBuiltin: boolean
     ): { sourcePath: string; fromBuiltin: boolean } | null => {
-      if (!isSafeSourceHintPath(candidateRelPath)) {
+      if (!isSafeRelativePath(candidateRelPath)) {
         return null;
       }
       const resolvedRoot = path.resolve(rootDir);
@@ -1835,7 +2053,13 @@ export class BundleUpdateNode {
       if (!candidatePath.startsWith(`${resolvedRoot}${path.sep}`)) {
         return null;
       }
-      if (hasSymlinkOnPathWithinRoot(resolvedRoot, candidatePath)) {
+      if (
+        hasSymlinkOnPathWithinRoot(
+          resolvedRoot,
+          candidatePath,
+          fromBuiltin && resolvedRoot === resolvedBuiltInDir
+        )
+      ) {
         return null;
       }
       const stat = fs.statSync(candidatePath, { throwIfNoEntry: false });
@@ -1975,32 +2199,26 @@ export class BundleUpdateNode {
       });
     }
     const zipVerifyT0 = BundleDiffPerfTelemetry.nowNs();
-    let zip: AdmZip;
-    let entries: AdmZip.IZipEntry[];
+    let entries: Map<string, AdmZip.IZipEntry>;
     try {
-      await this.verifyArchiveSha256(
+      const size = await this.verifyArchiveSha256(
         diffZipPath,
         diffSha256,
         'verifyASC',
         signal
       );
-
-      zip = new AdmZip(diffZipPath);
-      entries = this.validateAndGetZipEntries(zip, stagingDir, 'verifyASC');
+      entries = this.validateAndGetZipEntries(
+        diffZipPath,
+        size,
+        diffSha256,
+        stagingDir,
+        'verifyASC'
+      );
     } finally {
       telemetry?.addZipVerify(zipVerifyT0);
     }
-    const diffManifestEntry = entries.find(
-      (e) =>
-        !e.isDirectory &&
-        e.entryName.replace(/\\/g, '/').replace(/^\.\//, '') ===
-          'diff-manifest.json'
-    );
-    const metadataEntry = entries.find(
-      (e) =>
-        !e.isDirectory &&
-        e.entryName.replace(/\\/g, '/').replace(/^\.\//, '') === 'metadata.json'
-    );
+    const diffManifestEntry = entries.get('diff-manifest.json');
+    const metadataEntry = entries.get('metadata.json');
     if (!diffManifestEntry || !metadataEntry) {
       throw createUpdateError({
         code: EUpdateErrorCode.packageMissing,
@@ -2019,9 +2237,7 @@ export class BundleUpdateNode {
 
     const unzipT0 = BundleDiffPerfTelemetry.nowNs();
     try {
-      fs.rmSync(stagingDir, { recursive: true, force: true });
-      fs.mkdirSync(stagingDir, { recursive: true });
-      zip.extractAllTo(stagingDir, true);
+      this.extractValidatedZipEntries(entries, stagingDir, 'verifyASC', signal);
     } finally {
       telemetry?.addUnzip(unzipT0);
     }
@@ -2030,41 +2246,12 @@ export class BundleUpdateNode {
     const manifestT0 = BundleDiffPerfTelemetry.nowNs();
     const diffManifestPath = path.join(stagingDir, 'diff-manifest.json');
     const metadataPath = path.join(stagingDir, 'metadata.json');
-    if (
-      !fs.existsSync(diffManifestPath) ||
-      fs.lstatSync(diffManifestPath).isSymbolicLink() ||
-      !fs.existsSync(metadataPath) ||
-      fs.lstatSync(metadataPath).isSymbolicLink()
-    ) {
-      telemetry?.addManifest(manifestT0);
-      throw createUpdateError({
-        code: EUpdateErrorCode.packageMissing,
-        step: 'verifyASC',
-      });
-    }
-    const diffManifestStat = fs.statSync(diffManifestPath);
-    const metadataStat = fs.statSync(metadataPath);
-    if (
-      diffManifestStat.size > MAX_CONTROL_JSON_BYTES ||
-      metadataStat.size > MAX_CONTROL_JSON_BYTES
-    ) {
-      telemetry?.addManifest(manifestT0);
-      throw createUpdateError({
-        code: EUpdateErrorCode.securityRejected,
-        step: 'verifyASC',
-      });
-    }
-    if (diffManifestStat.size <= 0 || metadataStat.size <= 0) {
-      telemetry?.addManifest(manifestT0);
-      throw createUpdateError({
-        code: EUpdateErrorCode.integrityFailed,
-        step: 'verifyASC',
-      });
-    }
+    const manifestBuf = this.readControlFile(diffManifestPath, 'verifyASC');
+    const metadataBuf = this.readControlFile(metadataPath, 'verifyASC');
     if (!allowSkipGPG) {
       if (
-        !verifySha256(diffManifestPath, signedDiffManifestSha256) ||
-        !verifySha256(metadataPath, signedMetadataSha256)
+        !verifyBufferSha256(manifestBuf, signedDiffManifestSha256) ||
+        !verifyBufferSha256(metadataBuf, signedMetadataSha256)
       ) {
         telemetry?.addManifest(manifestT0);
         const error = createUpdateError({
@@ -2077,9 +2264,9 @@ export class BundleUpdateNode {
     }
 
     const diffManifest = JSON.parse(
-      fs.readFileSync(diffManifestPath, 'utf8')
+      manifestBuf.toString('utf8')
     ) as Partial<IDiffManifest>;
-    const actualMetadataSha256 = calculateSHA256(metadataPath);
+    const actualMetadataSha256 = calculateBufferSHA256(metadataBuf);
     if (
       diffManifest?.schemaVersion !== 1 ||
       diffManifest.patchAlgorithm !== PATCH_ALGORITHM_BSDIFF_ZLIB_1 ||
@@ -2113,9 +2300,10 @@ export class BundleUpdateNode {
       });
     }
 
-    const targetMetadata = JSON.parse(
-      fs.readFileSync(metadataPath, 'utf8')
-    ) as Record<string, string>;
+    const targetMetadata = JSON.parse(metadataBuf.toString('utf8')) as Record<
+      string,
+      string
+    >;
     if (
       !targetMetadata ||
       typeof targetMetadata !== 'object' ||
@@ -2132,19 +2320,22 @@ export class BundleUpdateNode {
       telemetry?.addManifest(manifestT0);
       const finalT0 = BundleDiffPerfTelemetry.nowNs();
       try {
-        if (!allowSkipGPG) {
-          const metadataFilePath = path.join(extractDir, 'metadata.json');
-          this.assertExtractedMetadataPath(metadataFilePath, 'verifyASC');
-          if (!verifySha256(metadataFilePath, signedMetadataSha256)) {
-            const error = createUpdateError({
-              code: EUpdateErrorCode.integrityFailed,
-              step: 'verifyASC',
-            });
-            diffGpgErrors.add(error);
-            throw error;
-          }
+        const installed = this.readControlFile(
+          path.join(extractDir, 'metadata.json'),
+          'verifyASC'
+        );
+        if (
+          !allowSkipGPG &&
+          !verifyBufferSha256(installed, signedMetadataSha256)
+        ) {
+          const error = createUpdateError({
+            code: EUpdateErrorCode.integrityFailed,
+            step: 'verifyASC',
+          });
+          diffGpgErrors.add(error);
+          throw error;
         }
-        this.verifyExtractedFiles(extractDir, 'verifyASC');
+        this.verifyExtractedFiles(extractDir, 'verifyASC', installed);
       } finally {
         telemetry?.addFinalVerify(finalT0);
       }
@@ -2224,7 +2415,7 @@ export class BundleUpdateNode {
           });
         }
         for (const hint of hints) {
-          if (!isSafeSourceHintPath(hint)) {
+          if (!isSafeRelativePath(hint)) {
             throw createUpdateError({
               code: EUpdateErrorCode.securityRejected,
               step: 'verifyASC',
@@ -2320,7 +2511,7 @@ export class BundleUpdateNode {
           });
         }
         for (const hint of entry.baseSourcePaths) {
-          if (!isSafeSourceHintPath(hint)) {
+          if (!isSafeRelativePath(hint)) {
             throw createUpdateError({
               code: EUpdateErrorCode.securityRejected,
               step: 'verifyASC',
@@ -2393,7 +2584,7 @@ export class BundleUpdateNode {
     });
 
     const stagingBuildDir = path.resolve(stagingDir, 'build');
-    let totalReconstructedBytes = metadataStat.size;
+    let totalReconstructedBytes = metadataBuf.length;
     if (totalReconstructedBytes > MAX_BUNDLE_UNCOMPRESSED_BYTES) {
       throw createUpdateError({
         code: EUpdateErrorCode.securityRejected,
@@ -2482,7 +2673,7 @@ export class BundleUpdateNode {
             step: 'verifyASC',
           });
         }
-        fs.mkdirSync(path.dirname(destFilePath), { recursive: true });
+        mkdirNoFollowSync(stagingDir, path.dirname(destFilePath), 'verifyASC');
         if (hasSymlinkOnPathWithinRoot(stagingDir, destFilePath)) {
           throw createUpdateError({
             code: EUpdateErrorCode.securityRejected,
@@ -2571,7 +2762,7 @@ export class BundleUpdateNode {
           });
         }
         telemetry?.recordPatchBaseHit(baseMatch.fromBuiltin);
-        fs.mkdirSync(path.dirname(destFilePath), { recursive: true });
+        mkdirNoFollowSync(stagingDir, path.dirname(destFilePath), 'verifyASC');
         if (hasSymlinkOnPathWithinRoot(stagingDir, destFilePath)) {
           throw createUpdateError({
             code: EUpdateErrorCode.securityRejected,
@@ -2896,8 +3087,8 @@ export class BundleUpdateNode {
               code === EUpdateErrorCode.securityRejected
                 ? 'security_rejected'
                 : code === EUpdateErrorCode.cancelled
-                  ? 'cancelled'
-                  : 'integrity_failed';
+                ? 'cancelled'
+                : 'integrity_failed';
             const writer = this.inflightDownloads.get(downloadedFile);
             if (
               code !== EUpdateErrorCode.cancelled &&
@@ -2978,7 +3169,12 @@ export class BundleUpdateNode {
 
     throwIfCancelled(signal, step);
     this.assertManagedArchive(downloadedFile, step);
-    await this.verifyArchiveSha256(downloadedFile, sha256, step, signal);
+    const size = await this.verifyArchiveSha256(
+      downloadedFile,
+      sha256,
+      step,
+      signal
+    );
     let signedMetadataSha256: string | undefined;
     if (!allowSkipGPG) {
       try {
@@ -2993,21 +3189,28 @@ export class BundleUpdateNode {
     throwIfCancelled(signal, step);
 
     const { extractDir, exists } = resolveExtractionDirectory();
-    const verifyMetadata = (directory: string) => {
-      if (signedMetadataSha256) {
-        const metadataFilePath = path.join(directory, 'metadata.json');
-        this.assertExtractedMetadataPath(metadataFilePath, step);
-        if (!verifySha256(metadataFilePath, signedMetadataSha256)) {
-          throw createUpdateError({
-            code: EUpdateErrorCode.integrityFailed,
-            step,
-          });
-        }
+    const verifyMetadata = (data: Buffer) => {
+      if (
+        signedMetadataSha256 &&
+        !verifyBufferSha256(data, signedMetadataSha256)
+      ) {
+        throw createUpdateError({
+          code: EUpdateErrorCode.integrityFailed,
+          step,
+        });
+      }
+    };
+    const verifyTree = (dir: string) => {
+      const bytes = this.readControlFile(path.join(dir, 'metadata.json'), step);
+      verifyMetadata(bytes);
+      this.verifyExtractedFiles(dir, step, bytes);
+      throwIfCancelled(signal, step);
+      if (!allowSkipGPG && signature) {
+        this.persistFullAsc(extractDir, bytes, signature);
       }
     };
     if (isInstalled && exists) {
-      verifyMetadata(extractDir);
-      this.verifyExtractedFiles(extractDir, step);
+      verifyTree(extractDir);
       if (!allowSkipGPG && signature) {
         this.verifiedBundleSignatures.set(
           this.getBundleSignatureCacheKey(appVersion, bundleVersion),
@@ -3022,14 +3225,14 @@ export class BundleUpdateNode {
       bundleVersion
     );
     try {
-      const zip = new AdmZip(downloadedFile);
-      const entries = this.validateAndGetZipEntries(zip, stagingDir, step);
-      const metadataEntry = entries.find(
-        (entry) =>
-          !entry.isDirectory &&
-          entry.entryName.replace(/\\/g, '/').replace(/^\.\//, '') ===
-            'metadata.json'
+      const entries = this.validateAndGetZipEntries(
+        downloadedFile,
+        size,
+        sha256,
+        stagingDir,
+        step
       );
+      const metadataEntry = entries.get('metadata.json');
       if (!metadataEntry || metadataEntry.header.size <= 0) {
         throw createUpdateError({
           code: EUpdateErrorCode.packageMissing,
@@ -3043,12 +3246,10 @@ export class BundleUpdateNode {
         });
       }
       if (!allowSkipGPG) {
-        zip.extractEntryTo(metadataEntry, stagingDir, false, true);
-        verifyMetadata(stagingDir);
+        verifyMetadata(this.readZipEntry(metadataEntry, step));
       }
-      zip.extractAllTo(stagingDir, true);
-      verifyMetadata(stagingDir);
-      this.verifyExtractedFiles(stagingDir, step);
+      this.extractValidatedZipEntries(entries, stagingDir, step, signal);
+      verifyTree(stagingDir);
       throwIfCancelled(signal, step);
       this.promoteBundle(stagingDir, extractDir);
       if (!allowSkipGPG && signature) {
@@ -3085,9 +3286,10 @@ export class BundleUpdateNode {
     }
   }
 
-  private assertExtractedMetadataPath(
+  private assertControlFilePath(
     metadataPath: string,
-    step: TUpdateErrorStep
+    step: TUpdateErrorStep,
+    limit = MAX_CONTROL_JSON_BYTES
   ) {
     const extractDir = path.dirname(metadataPath);
     const stat = fs.lstatSync(metadataPath, { throwIfNoEntry: false });
@@ -3097,7 +3299,7 @@ export class BundleUpdateNode {
     if (
       fs.lstatSync(extractDir).isSymbolicLink() ||
       !stat.isFile() ||
-      stat.size > MAX_CONTROL_JSON_BYTES
+      stat.size > limit
     ) {
       throw createUpdateError({
         code: EUpdateErrorCode.securityRejected,
@@ -3109,10 +3311,70 @@ export class BundleUpdateNode {
     }
   }
 
-  private verifyExtractedFiles(extractDir: string, step: TUpdateErrorStep) {
-    const metadataPath = path.join(extractDir, 'metadata.json');
-    this.assertExtractedMetadataPath(metadataPath, step);
-    const metadata: unknown = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+  private readControlFile(
+    file: string,
+    step: TUpdateErrorStep,
+    limit = MAX_CONTROL_JSON_BYTES
+  ): Buffer {
+    this.assertControlFilePath(file, step, limit);
+    return this.readBoundedFile(file, step, limit);
+  }
+
+  private readBoundedFile(
+    file: string,
+    step: TUpdateErrorStep,
+    limit: number,
+    expectedSize?: number
+  ): Buffer {
+    const fd = fs.openSync(
+      file,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)
+    );
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > limit) {
+        rejectArchive(step);
+      }
+      // A changed size within the budget is corruption, eligible for full fallback.
+      if (expectedSize !== undefined && stat.size !== expectedSize) {
+        throw createUpdateError({
+          code: EUpdateErrorCode.integrityFailed,
+          step,
+        });
+      }
+      const bytes = Buffer.alloc(stat.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const read = fs.readSync(
+          fd,
+          bytes,
+          offset,
+          bytes.length - offset,
+          null
+        );
+        if (!read) break;
+        offset += read;
+      }
+      const finalSize = fs.fstatSync(fd).size;
+      if (finalSize > limit) rejectArchive(step);
+      if (!offset || offset !== bytes.length || finalSize !== offset) {
+        throw createUpdateError({
+          code: EUpdateErrorCode.integrityFailed,
+          step,
+        });
+      }
+      return bytes;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private verifyExtractedFiles(
+    extractDir: string,
+    step: TUpdateErrorStep,
+    bytes = this.readControlFile(path.join(extractDir, 'metadata.json'), step)
+  ) {
+    const metadata: unknown = JSON.parse(bytes.toString('utf8'));
     this.verifyAllExtractedFiles(extractDir, metadata, step);
   }
 
@@ -3285,8 +3547,8 @@ export class BundleUpdateNode {
       const separator = name.startsWith(`${runningAppVersion}-`)
         ? runningAppVersion.length
         : numericAppVersion
-          ? firstDash
-          : name.lastIndexOf('-');
+        ? firstDash
+        : name.lastIndexOf('-');
       const identity = readBundleIdentity(
         name.slice(0, separator),
         name.slice(separator + 1)
@@ -3379,14 +3641,15 @@ export class BundleUpdateNode {
           // Safety net: keep current appVersion AND the active install dir.
           const isActiveInstall = Boolean(
             activeAppV &&
-            activeBundleV &&
-            entry.name === `${activeAppV}-${activeBundleV}`
+              activeBundleV &&
+              entry.name === `${activeAppV}-${activeBundleV}`
           );
           if (isStale(entry.name) && !isActiveInstall) {
             const dirPath = path.join(bundleDir, entry.name);
             try {
               fs.rmSync(dirPath, { recursive: true, force: true });
               deletedDirCount += 1;
+              this.removeFullAsc(dirPath);
               this.options.logger?.info(
                 'bundle-prune',
                 `Deleted stale extract dir: ${entry.name}`
@@ -3541,7 +3804,7 @@ export class BundleUpdateNode {
         step: 'verifyPackage',
       });
     }
-    this.assertExtractedMetadataPath(metadataFilePath, 'verifyPackage');
+    this.assertControlFilePath(metadataFilePath, 'verifyPackage');
     const activeBundle = this.options.store.getUpdateBundleData();
     const fallbackBundles = this.options.store.getFallbackUpdateBundleData();
     let effectiveSignature =
@@ -3563,6 +3826,18 @@ export class BundleUpdateNode {
         )?.signature;
       }
     }
+    let metadata: Buffer | undefined;
+    if (!effectiveSignature && !this.isSkipGPGAllowed()) {
+      metadata = this.readControlFile(metadataFilePath, 'verifyPackage');
+      const file = this.fullAscPath(extractDir, metadata, 'verifyPackage');
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+        effectiveSignature = this.readControlFile(
+          file,
+          'verifyPackage',
+          MAX_ASC_BYTES
+        ).toString('utf8');
+      }
+    }
     if (!effectiveSignature) {
       const diffZipPath = resolveBundlePath(
         path.join(this.getDownloadDirPath(), DIFF_DOWNLOAD_DIR_NAME),
@@ -3577,6 +3852,7 @@ export class BundleUpdateNode {
         effectiveSignature = descriptor.signature;
       }
     }
+    let verifiedBytes: Buffer | undefined;
     if (!this.isSkipGPGAllowed()) {
       if (!effectiveSignature) {
         this.options.logger?.error(
@@ -3588,12 +3864,13 @@ export class BundleUpdateNode {
           step: 'verifyPackage',
         });
       }
-      await this.verifySignedMetadata(
+      verifiedBytes = await this.verifySignedMetadata(
         { appVersion, bundleVersion, signature: effectiveSignature },
-        'verifyPackage'
+        'verifyPackage',
+        metadata
       );
     }
-    this.verifyExtractedFiles(extractDir, 'verifyPackage');
+    this.verifyExtractedFiles(extractDir, 'verifyPackage', verifiedBytes);
   }
 
   async installBundle(params: IUpdateOperationParams) {
@@ -3676,8 +3953,9 @@ export class BundleUpdateNode {
         step: 'install',
       });
     }
+    let verifiedBytes: Buffer | undefined;
     if (!allowSkipGPG) {
-      await this.verifySignedMetadata(
+      verifiedBytes = await this.verifySignedMetadata(
         {
           appVersion,
           bundleVersion,
@@ -3686,7 +3964,7 @@ export class BundleUpdateNode {
         'install'
       );
     }
-    this.verifyExtractedFiles(extractDir, 'install');
+    this.verifyExtractedFiles(extractDir, 'install', verifiedBytes);
 
     const isValidStoredBundle = (entry: IInstalledBundle | undefined) => {
       if (readBundleIdentity(entry?.appVersion, entry?.bundleVersion))
@@ -3741,6 +4019,7 @@ export class BundleUpdateNode {
           recursive: true,
           force: true,
         });
+        this.removeFullAsc(evictedDir);
       } catch (error) {
         this.options.logger?.warn('Failed to remove evicted bundle:', error);
       }
@@ -3872,8 +4151,9 @@ export class BundleUpdateNode {
         step: 'install',
       });
     }
+    let verifiedBytes: Buffer | undefined;
     if (!allowSkipGPG) {
-      await this.verifySignedMetadata(
+      verifiedBytes = await this.verifySignedMetadata(
         {
           appVersion,
           bundleVersion,
@@ -3882,7 +4162,7 @@ export class BundleUpdateNode {
         'install'
       );
     }
-    this.verifyExtractedFiles(extractDir, 'install');
+    this.verifyExtractedFiles(extractDir, 'install', verifiedBytes);
 
     this.options.store.setUpdateBundleData(updateBundleData);
     this.options.store.setNativeVersion(this.options.appVersion());
