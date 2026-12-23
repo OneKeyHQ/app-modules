@@ -759,6 +759,93 @@ for its queued load event or playing the fade-in. Common container styling clear
 next bind, including properties it set on template children. UI mutation remains on the platform
 UI thread; [DESIGN.md](DESIGN.md) describes update and event ownership.
 
+### Patch delivery order (OK-70175)
+
+Status: implemented in local source, unreleased. The wrapper, sequencer and
+view-level cases below fail without this change and pass with it: 406 package
+JS tests, 134 iOS pod XCTest cases on an iPhone 17 simulator (iOS 26.0), the
+Android JVM unit tests and the three `NativeListPatchDeliveryOrderTest` cases on
+an API 36 arm64 emulator. Runtime: on the example app's Native List Benchmark
+page, "Reorder + patch" leaves the top row at its old subtitle when the batch
+is sent without `snapshotSequence` and presents the patched subtitle with it,
+on the same simulator and emulator (debug builds served by Metro). Physical
+devices and the consuming app remain unverified.
+
+A native host receives a complete snapshot in two ways: as the `snapshotJson`
+prop, which it applies when the renderer mounts the commit, and through the
+imperative `applySnapshot` method, which is dispatched to the UI thread at once.
+Row patches always take the imperative path. React Native hands a commit to the
+platform at the end of the JS task, and Android mounts it on a later UI frame,
+so a patch batch sent in the same JS task as the commit that replaced the prop
+reaches the host first. Applied on arrival it changes the previous snapshot and
+is then overwritten by the snapshot it was planned against. The wrapper has
+already recorded the batch as presented and does not send it again, so the row
+keeps its old values until a later complete snapshot or a new change to the
+same fields.
+
+The wrapper and the iOS and Android hosts order the two paths:
+
+- The wrapper MUST give every snapshot it hands to a native host a `sequence`:
+  a positive integer that increases across all lists of the JS runtime. This
+  covers the prop, the imperative method and the snapshot delivered when a host
+  binds. It travels as a top-level field of the snapshot JSON. The field is
+  reserved: a caller's own top-level `sequence` is dropped before
+  serialization, so the JSON carries exactly one.
+- The prop string MUST change only when the snapshot differs from the last
+  committed one, so an equal snapshot is not applied again over the host's
+  patches. A render that does not commit MUST NOT change the string the next
+  commit sends for an equal snapshot.
+- Each patch batch MUST name the snapshot it was planned against in
+  `snapshotSequence` on its first patch object: the last snapshot that a commit
+  or an imperative call handed to the host. A render that does not commit MUST
+  NOT change it.
+- A host MUST hold a batch whose `snapshotSequence` is greater than every
+  sequence it has applied, including when it has applied none. When it applies
+  the snapshot with that sequence it MUST present the batches held for it, in
+  arrival order, in the same UI turn and with the patch path's validation. A
+  held batch that is not valid for that snapshot is discarded and changes
+  nothing.
+- Held batches MUST NOT cost the snapshot its own commit work: scroll
+  anchoring, a pending scroll, the start and settlement of a structural
+  transition, and visibility and end-reached events. Android merges the held
+  batches into the snapshot before its single adapter submission, because a
+  second submission supersedes the first and discards its commit callback. iOS
+  applies them through the patch path right after the snapshot; UIKit runs both
+  applies and both completions in order.
+- A held batch MUST be discarded when a snapshot with a greater sequence is
+  applied first. That snapshot replaces the one the batch was planned against
+  and, by the snapshot replacement semantics, already carries current values.
+- A batch without `snapshotSequence`, or one that names a snapshot at or below
+  the newest applied sequence, MUST be applied on arrival as before. A snapshot
+  without `sequence` releases nothing.
+- A host holds at most 64 batches and discards the oldest beyond that. Disposal
+  clears the held batches and the applied sequence.
+
+Both fields are additive JSON. No public prop, method or Nitro ABI field
+changes. A host built before this contract reads only the fields it knows, so
+it ignores both and keeps the previous arrival-order behavior: the fix needs
+the native package, and a newer wrapper on an older binary neither gains nor
+loses behavior. A wrapper built before this contract sends neither field and a
+newer host applies its batches on arrival. Web applies snapshots and patches in
+call order in one runtime and does not use the fields.
+
+Not covered: an imperative snapshot followed by the mount of an older prop
+snapshot is still applied in arrival order.
+
+Conformance: the wrapper's delivery-order cases in
+`src/__tests__/NativeList.ref.test.tsx`; the sequencer cases in
+`ios/tests/NativeListPatchSequencerTests.swift` and
+`NativeListPatchSequencerTest.kt`; the view-level cases
+`testPatchThatArrivesAheadOfItsSnapshotIsAppliedAfterIt` in
+`ios/tests/NativeListLifecycleTests.swift` and in
+`native-tests/android/NativeListPatchDeliveryOrderTest.kt`, whose
+`testHeldPatchLeavesTheSnapshotItsCommitWork` covers the Market first-row
+anchor and `testHeldPatchLeavesAStructuralTransitionToStart` a pending
+structural transition. Runtime acceptance
+MUST show, on iOS and Android with the installed package, that a reorder and a
+value change published in one JS task present the new values; the example
+app's "Reorder + patch" control publishes exactly that.
+
 ### iOS cell requests during snapshot replacement
 
 Status: implemented, unreleased. On iOS 17.5 and 26.0, a focused UIKit fixture

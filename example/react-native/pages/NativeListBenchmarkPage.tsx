@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import {
   NativeList,
@@ -44,11 +44,24 @@ function makeSnapshot(
   };
 }
 
+function withPatches(
+  rows: readonly IdentityRow[],
+  patches: readonly RowPatch[],
+): IdentityRow[] {
+  const changes = new Map(patches.map(patch => [patch.key, patch.changes]));
+  return rows.map(row => {
+    const change = changes.get(row.key);
+    return change ? ({ ...row, ...change } as IdentityRow) : row;
+  });
+}
+
 export function NativeListBenchmarkPage() {
   const listRef = useRef<NativeListRef>(null);
-  const [snapshot, setSnapshot] = useState(() =>
-    makeSnapshot(buildRows(1_000), 1),
-  );
+  const [initialRows] = useState(() => buildRows(1_000));
+  const [snapshot, setSnapshot] = useState(() => makeSnapshot(initialRows, 1));
+  // The rows as the list presents them: the snapshot prop plus every patch
+  // sent since. A new snapshot is built from these so it keeps those patches.
+  const presentedRows = useRef<readonly IdentityRow[]>(initialRows);
   const [log, setLog] = useState<readonly string[]>(['Ready with 1,000 rows']);
   const firstVisibleStarted = useRef<number | undefined>(undefined);
   const fastScrollStarted = useRef<number | undefined>(undefined);
@@ -62,6 +75,7 @@ export function NativeListBenchmarkPage() {
     const rows = buildRows(count);
     const buildMs = now() - buildStarted;
     firstVisibleStarted.current = now();
+    presentedRows.current = rows;
     setSnapshot(current => makeSnapshot(rows, current.generation + 1));
     record(
       `Built ${count.toLocaleString()} plain rows in ${buildMs.toFixed(
@@ -85,12 +99,43 @@ export function NativeListBenchmarkPage() {
     }));
     const started = now();
     listRef.current?.applyPatches(patches);
+    presentedRows.current = withPatches(presentedRows.current, patches);
     requestAnimationFrame(() =>
       record(
         `500-row patch: one native command, next-frame dispatch ${(
           now() - started
         ).toFixed(1)}ms`,
       ),
+    );
+  };
+
+  // A row patch published in the commit that replaced the snapshot prop: the
+  // host receives the patch first and must still present it on the new order.
+  const patchAfterCommit = useRef<RowPatch[] | undefined>(undefined);
+  useLayoutEffect(() => {
+    const patches = patchAfterCommit.current;
+    if (!patches) return;
+    patchAfterCommit.current = undefined;
+    listRef.current?.applyPatches(patches);
+  }, [snapshot]);
+
+  const reorderThenPatch = () => {
+    const rows = [...presentedRows.current].reverse();
+    const first = rows[0];
+    if (!first) return;
+    const revision = (first.revision ?? 0) + 1;
+    const patches: RowPatch[] = [
+      {
+        type: 'identity',
+        key: first.key,
+        changes: { revision, subtitle: `Patched after reorder ${revision}` },
+      },
+    ];
+    patchAfterCommit.current = patches;
+    presentedRows.current = withPatches(rows, patches);
+    setSnapshot(current => ({ ...current, rows }));
+    record(
+      `Reordered; top row ${first.key} must read "Patched after reorder ${revision}"`,
     );
   };
 
@@ -121,6 +166,13 @@ export function NativeListBenchmarkPage() {
         </Pressable>
         <Pressable style={styles.button} onPress={batchPatch}>
           <Text style={styles.buttonText}>Patch 500</Text>
+        </Pressable>
+        <Pressable
+          style={styles.button}
+          testID="native-list-benchmark-reorder-patch"
+          onPress={reorderThenPatch}
+        >
+          <Text style={styles.buttonText}>Reorder + patch</Text>
         </Pressable>
         <Pressable style={styles.button} onPress={selectAll}>
           <Text style={styles.buttonText}>Select all</Text>

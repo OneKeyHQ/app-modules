@@ -332,6 +332,8 @@ internal data class NativeListItem(
 
 internal data class NativeListConfig(
   val generation: Int,
+  /** Set by the React wrapper for each snapshot it hands over; see [NativeListPatchSequencer]. */
+  val sequence: Long? = null,
   val structuralTransition: StructuralTransition?,
   val disclosure: Disclosure?,
   val layout: String,
@@ -417,6 +419,7 @@ internal data class NativeListConfig(
       val fixedFooter = root.optJSONObject("fixedFooter")?.let(NativeListItem::parse)
       return NativeListConfig(
         generation = root.getInt("generation"),
+        sequence = if (root.has("sequence")) root.optLong("sequence") else null,
         structuralTransition = structuralTransition,
         disclosure = disclosure,
         layout = layout.getString("kind"),

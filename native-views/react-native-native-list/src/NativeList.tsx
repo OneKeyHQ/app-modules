@@ -4,6 +4,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,6 +19,12 @@ import {
 } from './avatarPrefetch';
 import { Platform, View } from 'react-native';
 import { callback, getHostComponent } from 'react-native-nitro-modules';
+import {
+  nextSnapshotSequence,
+  serializeSnapshot,
+  stampPatchesJson,
+  stampSnapshotJson,
+} from './deliverySequence';
 import type {
   NativeListMethods,
   NativeListNativeProps,
@@ -439,7 +446,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
         }) ?? '',
       [scrollPositionThresholds]
     );
-    const snapshotJson = useMemo(() => JSON.stringify(snapshot), [snapshot]);
+    const snapshotJson = useMemo(() => serializeSnapshot(snapshot), [snapshot]);
     const previousSnapshotJsonRef = useRef(snapshotJson);
     const snapshotChanged = previousSnapshotJsonRef.current !== snapshotJson;
     if (snapshotChanged) {
@@ -450,6 +457,44 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       snapshotRef.current = snapshot;
       initializedSnapshot.current = true;
     }
+    // The prop the host receives. A snapshot equal to the committed one keeps
+    // the committed string, so the host does not apply it again over its
+    // patches. The committed delivery moves only at commit: a render that is
+    // abandoned must not make the committed snapshot look new.
+    const committedPropDeliveryRef = useRef<
+      { json: string; sequence: number; stamped: string } | undefined
+    >(undefined);
+    const candidatePropDelivery = useMemo(() => {
+      const sequence = nextSnapshotSequence();
+      return {
+        json: snapshotJson,
+        sequence,
+        stamped: stampSnapshotJson(snapshotJson, sequence),
+      };
+    }, [snapshotJson]);
+    const propDelivery =
+      committedPropDeliveryRef.current?.json === snapshotJson
+        ? committedPropDeliveryRef.current
+        : candidatePropDelivery;
+    // The snapshot patches are planned against: the last one a commit or an
+    // imperative call handed to the host.
+    const deliveredSequenceRef = useRef(0);
+    useLayoutEffect(() => {
+      committedPropDeliveryRef.current = propDelivery;
+      deliveredSequenceRef.current = propDelivery.sequence;
+    }, [propDelivery]);
+    const deliverSnapshot = (
+      native: NativeListMethods,
+      next: NativeListSnapshot
+    ) => {
+      const sequence = nextSnapshotSequence();
+      native.applySnapshot(
+        stampSnapshotJson(serializeSnapshot(next), sequence)
+      );
+      deliveredSequenceRef.current = sequence;
+    };
+    const deliverSnapshotRef = useRef(deliverSnapshot);
+    deliverSnapshotRef.current = deliverSnapshot;
     // OneKey patch: range events already cross the bridge only when row indices
     // change. Prefetch is optional work; scrolling and visible loads stay native.
     const avatarQueueRef = useRef<NativeAvatarPrefetchQueue | null>(null);
@@ -608,7 +653,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
         }
         pendingDisclosureSnapshotRef.current = undefined;
         const native = nativeRef.current;
-        if (native) native.applySnapshot(JSON.stringify(accepted));
+        if (native) deliverSnapshot(native, accepted);
         snapshotRef.current = accepted;
         needsNativeSnapshotRef.current = !native;
         if (native && avatarLifecycle.current !== 'unmounted') {
@@ -639,8 +684,9 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
           needsNativeSnapshotRef.current = true;
           return;
         }
+        const plannedAgainst = deliveredSequenceRef.current;
         const dispatch = () => {
-          native.applyPatches(accepted.json);
+          native.applyPatches(stampPatchesJson(accepted.json, plannedAgainst));
           snapshotRef.current = nextSnapshot;
         };
         if (avatarLifecycle.current === 'unmounted') {
@@ -746,7 +792,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
           ) {
             // The parent can publish values before Fabric delivers the host.
             const latest = snapshotRef.current;
-            ref.applySnapshot(JSON.stringify(latest));
+            deliverSnapshotRef.current(ref, latest);
             needsNativeSnapshotRef.current = false;
             avatarModelRef.current?.replaceSnapshot(latest.rows);
             updateAvatarPrefetchRef.current();
@@ -840,7 +886,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
             : clearedStructuralTransitionSettled
         }
         fontFamiliesJson={fontFamiliesJson}
-        snapshotJson={snapshotJson}
+        snapshotJson={propDelivery.stamped}
         containerSlotHeightsJson={containerSlotHeightsJson}
         sidecarLayoutJson={sidecarLayoutJson}
         topScrollEdgeEffect={

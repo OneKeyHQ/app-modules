@@ -111,6 +111,47 @@ final class NativeListLifecycleTests: XCTestCase {
     XCTAssertEqual(accepted.key, "token")
   }
 
+  func testPatchThatArrivesAheadOfItsSnapshotIsAppliedAfterIt() throws {
+    let view = NativeListView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+    defer { view.dispose() }
+    func snapshot(_ keys: [String], sequence: Int) throws -> String {
+      let rows: [[String: Any]] = keys.map { key in
+        ["key": key, "type": "action", "title": "Old", "actionKey": "open"]
+      }
+      let value: [String: Any] = ["schemaVersion": 1, "generation": 1, "sequence": sequence,
+        "layout": ["kind": "linear"], "rows": rows]
+      return String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+    }
+    func title(_ key: String) throws -> String {
+      let items = try XCTUnwrap(Mirror(reflecting: view).descendant("itemsByKey")
+        as? [String: NativeListItem])
+      return try XCTUnwrap(items[key]?.data["title"] as? String)
+    }
+    func order() throws -> [String] {
+      let optional = try XCTUnwrap(Mirror(reflecting: view).descendant("acceptedRowIndex"))
+      let value = try XCTUnwrap(Mirror(reflecting: optional).children.first?.value)
+      let byKey = try XCTUnwrap(Mirror(reflecting: value).descendant("byKey") as? [String: Int])
+      return byKey.sorted { $0.value < $1.value }.map(\.key)
+    }
+    func patch(_ key: String, title: String, plannedAgainst sequence: Int) throws {
+      let rows: [[String: Any]] = [["snapshotSequence": sequence, "key": key, "type": "action",
+        "changes": ["title": title]]]
+      view.applyPatchesJson(String(decoding: try JSONSerialization.data(withJSONObject: rows),
+        as: UTF8.self))
+    }
+
+    view.applySnapshotJson(try snapshot(["alpha", "beta"], sequence: 1))
+    // The renderer mounts the reordered snapshot after this imperative batch.
+    try patch("beta", title: "New", plannedAgainst: 2)
+    XCTAssertEqual(try title("beta"), "Old")
+    view.applySnapshotJson(try snapshot(["beta", "alpha"], sequence: 2))
+    XCTAssertEqual(try order(), ["beta", "alpha"])
+    XCTAssertEqual(try title("beta"), "New")
+    XCTAssertEqual(try title("alpha"), "Old")
+    try patch("alpha", title: "Later", plannedAgainst: 2)
+    XCTAssertEqual(try title("alpha"), "Later")
+  }
+
   func testAcceptedRowIndexReusesStableShapeAndRejectsLateInvalidPatch() throws {
     let view = NativeListView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
     func snapshot(_ keys: [String], generation: Int, title: String = "Old") throws -> String {

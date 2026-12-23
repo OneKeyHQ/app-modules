@@ -93,3 +93,20 @@ adb -s "$REORDER_TEST_SERIAL" shell am instrument -w -r \
 Require `OK (11 tests)`. The keyboard case checks that the chosen tap hits
 the expanded Copy target and would be rejected by the old root-relative
 bounds check before dispatching the pointer event.
+
+## Patch delivery order
+
+The same build command includes `NativeListPatchDeliveryOrderTest`. Run it with
+`-e class com.margelo.nitro.nativelist.NativeListPatchDeliveryOrderTest` and
+require `OK (3 tests)`. It drives a standalone production NativeListView through
+`applySnapshot` and `applyPatches` in the order a host receives them when a
+patch batch is published in the commit that replaced the snapshot prop: the
+batch first, then the snapshot it names. It checks that the batch is held,
+that the reordered snapshot presents it, and that a later batch for the same
+snapshot is applied on arrival. The second case lays out thirty Market rows at
+the top, replaces the first row together with a held quote patch, and checks
+that the new first row stays at the top: the held batch joins the snapshot's
+adapter submission, so the snapshot keeps its commit work. The third case
+removes a middle row with a structural transition together with a held patch
+and checks that the pending transition starts. No case runs the React wrapper
+or the renderer's mount scheduling.
