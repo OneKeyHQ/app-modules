@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -42,4 +43,21 @@ jobs:
           yarn workspace @onekeyfe/tla-decision-codegen lint
           yarn workspace @onekeyfe/tla-decision-codegen typecheck
           yarn workspace @onekeyfe/tla-decision-codegen test
-          yarn workspace @onekeyfe/react-native-app-update test:policy
+      - name: Verify the update policy and compare with the PR base when available
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          policy=native-modules/react-native-app-update/formal/UpdatePolicy.tla
+          baseline=()
+          if [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA:$policy" 2>/dev/null; then
+            mkdir -p "$RUNNER_TEMP/base"
+            git show "$BASE_SHA:$policy" > "$RUNNER_TEMP/base/UpdatePolicy.tla"
+            baseline=(--baseline "$RUNNER_TEMP/base/UpdatePolicy.tla")
+          fi
+          yarn workspace @onekeyfe/react-native-app-update verify:policy --report "$RUNNER_TEMP/policy-review" "${baseline[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UpdatePolicy-review
+          path: ${{ runner.temp }}/policy-review/UpdatePolicy.html
+          if-no-files-found: error
+      - run: yarn workspace @onekeyfe/react-native-app-update test:policy:host

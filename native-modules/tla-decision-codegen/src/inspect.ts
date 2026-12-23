@@ -1,0 +1,178 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Evidence, Policy, Row, flowModel } from "./export.js";
+import { graphParts, routes } from "./flow.js";
+import { commands } from "./table.js";
+
+type Snapshot = { policy: Policy; evidence: Evidence };
+type Change = {
+  kind: string;
+  state?: string;
+  event?: string;
+  label: string;
+  before: string;
+  after: string;
+};
+const key = ([s, e]: Row) => s + ":" + e;
+const active = ([s, , n, a]: Row) => s !== n || a !== "None";
+
+function behavior(row: Row | undefined, proof: Evidence) {
+  if (!row) return "不在定义域";
+  if (!active(row))
+    return proof.declared?.has(key(row)) ? "显式等待" : "无显式依据";
+  return row[2] + (row[3] === "None" ? "" : " · " + row[3]);
+}
+
+export function changes(previous: Snapshot, current: Snapshot) {
+  const before = previous.policy,
+    after = current.policy;
+  const result: Change[] = [];
+  function compare(label: string, a: string[], b: string[]) {
+    if (a.join() !== b.join())
+      result.push({
+        kind: "contract",
+        label,
+        before: a.join(", ") || "∅",
+        after: b.join(", ") || "∅",
+      });
+  }
+  compare("初始状态", [before.start], [after.start]);
+  compare("可用起点", before.initialStates, after.initialStates);
+  compare("状态域", before.states, after.states);
+  compare("外部命令", commands(before), commands(after));
+  compare("事件域", before.events, after.events);
+  for (const action of new Set([...before.effects, ...after.effects])) {
+    compare(
+      action + " · 恢复",
+      before.effects.includes(action) ? [before.resume[action]] : [],
+      after.effects.includes(action) ? [after.resume[action]] : []
+    );
+    compare(
+      action + " · 返回范围",
+      before.effects.includes(action) ? before.outcomes[action] : [],
+      after.effects.includes(action) ? after.outcomes[action] : []
+    );
+  }
+  const old = new Map(before.rows.map((r) => [key(r), r]));
+  const next = new Map(after.rows.map((r) => [key(r), r]));
+  for (const pair of new Set([...old.keys(), ...next.keys()])) {
+    const a = old.get(pair),
+      b = next.get(pair);
+    const was = a && (active(a) || previous.evidence.declared?.has(pair));
+    const now = b && (active(b) || current.evidence.declared?.has(pair));
+    if (!was && !now) continue;
+    const left = behavior(a, previous.evidence),
+      right = behavior(b, current.evidence);
+    if (left === right) continue;
+    const [state, event] = pair.split(":");
+    result.push({
+      kind: !now ? "lost" : !was ? "added" : "changed",
+      state,
+      event,
+      label: state + " × " + event,
+      before: left,
+      after: right,
+    });
+  }
+  return result.sort(
+    (a, b) => Number(b.kind === "lost") - Number(a.kind === "lost")
+  );
+}
+
+export function inspect(
+  name: string,
+  source: string,
+  snapshot: Snapshot,
+  graph: ReturnType<typeof flowModel>,
+  verified: boolean,
+  baseline?: Snapshot
+) {
+  const { policy, evidence } = snapshot;
+  const { seeds, ends, edges } = graphParts(graph);
+  const paths = routes(seeds, edges);
+  const terminal = new Set(ends.map((n) => n.split(":")[0]));
+  const available = new Set<string>();
+  const examples = new Map<string, string[][]>();
+  // Keep a single shortest history per observable state and queued input.
+  // Retain the complete monitor node until the path has been reconstructed.
+  for (const [node, path] of paths) {
+    const [state, queued] = node.split(":", 2);
+    const id = state + ":" + queued;
+    if (!queued && !terminal.has(state)) available.add(state);
+    if (!examples.has(id))
+      examples.set(
+        id,
+        path.map((e) => [
+          e.from.split(":")[0],
+          e.event,
+          e.normal,
+          e.action,
+          ...e.to.split(":", 2),
+        ])
+      );
+  }
+  const inputs = commands(policy);
+  const cells = policy.rows.map((r) => {
+    const [s, e] = r;
+    const external = inputs.includes(e);
+    const reachable = examples.has(s + ":" + (external ? "" : e));
+    const status = active(r)
+      ? "handled"
+      : evidence.declared?.has(key(r))
+      ? "wait"
+      : terminal.has(s)
+      ? "terminal"
+      : reachable
+      ? "open"
+      : "outside";
+    return { state: s, event: e, next: r[2], action: r[3], status, reachable };
+  });
+  const scope = cells.filter(
+    (c) => inputs.includes(c.event) && available.has(c.state)
+  );
+  return {
+    name,
+    source,
+    verified,
+    states: policy.states,
+    events: policy.events,
+    inputs,
+    initial: policy.initialStates,
+    start: policy.start,
+    available: [...available],
+    terminal: [...terminal],
+    effects: policy.effects.filter((a) => a !== "None"),
+    outcomes: policy.outcomes,
+    resume: policy.resume,
+    graph: {
+      states: paths.size,
+      edges: edges.length,
+      monitored: graph.monitored,
+    },
+    examples: Object.fromEntries(examples),
+    hasRules: !!evidence.declared,
+    cells,
+    counts: {
+      handled: scope.filter((c) => c.status === "handled").length,
+      wait: scope.filter((c) => c.status === "wait").length,
+      open: scope.filter((c) => c.status === "open").length,
+    },
+    changes: baseline ? changes(baseline, snapshot) : null,
+  };
+}
+
+export function saveReport(dir: string, report: ReturnType<typeof inspect>) {
+  const file = join(dir, report.name + ".html");
+  const asset = (path: string) =>
+    readFileSync(new URL("../formal/" + path, import.meta.url), "utf8");
+  const model = JSON.stringify(report).replace(/</g, "\\u003c");
+  const html = asset("inspect.html")
+    .replace("__BROWSER__", () => asset("inspect.mjs"))
+    .replace("__MODEL__", () => model);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, html);
+  const { handled, wait, open } = report.counts;
+  console.log(
+    `Review ${file} · ${handled} handled, ${wait} explicit ignores, ${open} unconfirmed commands`
+  );
+}

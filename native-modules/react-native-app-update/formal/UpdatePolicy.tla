@@ -41,9 +41,9 @@ Assessment == {
   Row("Preference", {"ReadPreference"}, [AutoOff |-> Wait("OptIn"), Enabled |-> Select]),
   Input("OptIn", [Accept |-> Select, AutoEnabled |-> Select, Cancel |-> Stop]),
   Input("Offer", [Accept |-> Select, Cancel |-> Stop]),
-  Input("Forced", [Accept |-> Select]),
+  Input("Forced", [Accept |-> Select, Cancel |-> Wait("Forced")]),
   Input("Store", [Accept |-> <<"Store","OpenStore">>, Cancel |-> Stop]),
-  Input("ForcedStore", [Accept |-> <<"ForcedStore","OpenStore">>])
+  Input("ForcedStore", [Accept |-> <<"ForcedStore","OpenStore">>, Cancel |-> Wait("ForcedStore")])
 } \cup {Row(s, {"OpenStore"}, [
             HandedOff |-> Wait(s), NotStarted |-> Wait(s), Rejected |-> Stop]) :
          s \in {"Store","ForcedStore"}}
@@ -126,7 +126,7 @@ Installation == {
   Row("Cold", {"QueueRollback","InspectRollback"}, [Stored |-> Wait("Cold"), Rejected |-> Stop]),
   Row("Builtin", {"QueueBuiltin","InspectBuiltin"}, [Stored |-> Wait("Cold"), Rejected |-> Stop]),
   Input("Pending", [Startup |-> StartupCheck, InstallNow |-> Gate]),
-  Input("Cold", [Startup |-> StartupCheck]),
+  Input("Cold", [Startup |-> StartupCheck, InstallNow |-> Wait("Cold")]),
   Row("StartupCheck", {"ReadStartup"}, [
     PreApplied |-> Inspect, BootFailed |-> Isolate, Aligned |-> Finish,
     PendingValid |-> Gate, LegacyReady |-> Gate, AlreadyTried |-> Wait("Deferred"),

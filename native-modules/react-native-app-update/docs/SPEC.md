@@ -98,3 +98,12 @@ Only the host responsible for an operation may perform its I/O.
 Verify with TLC, compiled Node/Swift/Kotlin replay and independent receipt
 tests. Test the built subpath without loading the native root. Host tests
 do not establish device installation or migration compatibility.
+
+## Policy review
+
+Keep the three prohibited commands explicit in the rules so reviewers can
+distinguish intentional ignores from implicit waits. Forced prompts ignore
+Cancel and cold rollback ignores InstallNow. Independent safety predicates
+must still reject a prohibited transition. Preserve generated JSON and
+checkpoint identity when adding this evidence. The CLI produces a separate
+offline review artifact outside the SDK distribution.

@@ -22,6 +22,26 @@ export TLA2TOOLS_JAR="$PWD/tla2tools.jar"
 curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$TLA2TOOLS_JAR"
 ```
 
+## Review decisions offline
+
+```sh
+tla-decisions inspect Delivery.tla --out review
+tla-decisions verify Delivery.tla --out generated --report review --baseline old/Delivery.tla
+```
+
+Open `review/Delivery.html` locally. It embeds the policy source. Inspection
+runs TLC. The verified badge requires successful compiled replay on all three
+targets. Use the command matrix to review states that can pause for input.
+Select a cell to see an example path, sibling decisions and recovery actions.
+The full matrix also includes queued outcomes and unreachable combinations.
+
+For `INSTANCE DecisionGraph`, declare an intentional ignore in the corresponding
+command record, e.g. `Cancel |-> <<"Forced","None">>` at `Forced`. This preserves
+the sparse runtime table. An undeclared wait needs review. A self-loop with
+an action is handled. With a same-named baseline, the diff highlights lost
+rules even when the event disappeared or an explicit wait became implicit.
+The report cannot infer requirements absent from both versions.
+
 ## Author and build
 
 The consumer writes one file. Here is a complete `Fetch.tla` policy.

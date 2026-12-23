@@ -14,6 +14,19 @@ derives action results from the producer groups and generates replay paths.
 standalone example. The SDK exposes the same pure `destination` operation on
 all three targets. A projection returns a state and cannot run an action.
 
+## Review command intent
+
+Run `yarn verify:policy --report /tmp/update-review` in this workspace.
+Open `/tmp/update-review/UpdatePolicy.html` or download the `UpdatePolicy-review`
+CI artifact. Pass `--baseline /path/to/old/UpdatePolicy.tla` to compare locally.
+CI compares with the PR base when it already has this policy.
+
+Start with the diff. A deleted rule may be deliberate, so check each loss
+against the host and product requirements. In the command matrix, `Forced`
+explicitly ignores `Cancel` through `Wait("Forced")`. An amber question mark
+means no rule records the intent. Review whether the host can issue that
+command there before adding a decision or an explicit wait.
+
 ## Transaction boundaries
 
 | Phase | Evidence and ownership |

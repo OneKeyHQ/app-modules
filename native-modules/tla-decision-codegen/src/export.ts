@@ -162,24 +162,59 @@ export function tlcJar() {
   return resolve(jar);
 }
 
-export function evaluate(file: string, moduleName: string, tmp: string) {
+export type Evidence = { declared?: Set<string> };
+
+export function evaluate(
+  file: string,
+  moduleName: string,
+  tmp: string,
+  evidence?: Evidence
+) {
   copyFileSync(
     new URL("../formal/DecisionGraph.tla", import.meta.url),
     join(tmp, "DecisionGraph.tla")
   );
   const base = join(tmp, "OneKeyDecisionExport");
-  writeFileSync(
-    base + ".tla",
-    wrapper.replace("INSTANCE InputPolicy", "INSTANCE " + moduleName)
-  );
+  // Capture membership before sparsification. Never infer intent from
+  // identifiers, constraints or comments in the source.
+  let model = wrapper.replace("INSTANCE InputPolicy", "INSTANCE " + moduleName);
+  if (
+    evidence &&
+    /^[ \t]*INSTANCE[ \t]+DecisionGraph[ \t]*(?:\\\*.*)?$/m.test(
+      readFileSync(file, "utf8")
+    )
+  ) {
+    evidence.declared = new Set();
+    model = model.replace(
+      "VARIABLES s, e",
+      String.raw`VARIABLES s, e
+ASSUME \A rule \in P!Rules : \A input \in DOMAIN rule.on :
+  PrintT("declared|" \o rule.at \o "|" \o input)`
+    );
+  }
+  writeFileSync(base + ".tla", model);
   writeFileSync(base + ".cfg", "INIT Init\nNEXT Next\nINVARIANTS Valid Emit\n");
-  return parseOutput(modelCheck(tmp, file, "OneKeyDecisionExport"));
+  const output = modelCheck(tmp, file, "OneKeyDecisionExport");
+  if (!evidence?.declared) return parseOutput(output);
+  const declared = evidence.declared;
+  const rows = output.replace(/^"declared\|(\w+)\|(\w+)"\r?\n/gm, (_, s, e) => {
+    declared.add(s + ":" + e);
+    return "";
+  });
+  const policy = parseOutput(rows);
+  for (const [s, e, n, a] of policy.rows) {
+    if ((s !== n || a !== "None") && !declared.has(s + ":" + e))
+      throw new Error("Missing TLC rule evidence");
+  }
+  return policy;
 }
 
 function modelCheck(tmp: string, file: string, model: string) {
   const output = join(tmp, "results.txt");
   run(tmp, "java", [
     "-Xmx512m",
+    // Concurrent TLC processes extract standard modules with identical names.
+    "-Djava.io.tmpdir=" + tmp,
     "-DTLA-Library=" + dirname(file),
     "-cp",
     tlcJar(),

@@ -44,8 +44,41 @@ DeliveryDecisions.ts, DeliveryDecisions.swift and DeliveryDecisions.kt.
 | generate | TLA+ | Run both steps in memory and write all four outputs |
 | check | TLA+ | Re-evaluate, check JSON against TLC and compare all four files byte for byte |
 | verify | TLA+ | Also model this policy with Runtime.tla and replay TLC traces on all three compiled machines |
+| inspect | TLA+ | Evaluate the domain and lifecycle, then write a standalone HTML review |
 
-Only the three writing commands overwrite their named outputs. Failed evaluation or validation
+Inspect defaults to the current directory. Its optional `--out` selects a
+directory. Verify accepts `--report <directory>` to emit the same report
+only after successful compiled replay. Neither report changes canonical
+outputs. Both report modes support `--baseline <previous.tla>` with the same
+module name, evaluated separately with its own local imports.
+
+## Review evidence
+
+The offline report contains the root policy source, evaluated decisions,
+handler outcomes, recovery mappings, and examples from the TLC lifecycle.
+Share only with readers authorized to see the source. A report cannot prove
+product completeness or host behavior. Inspection alone never claims
+compiled replay. The page makes no network requests and stores no input.
+Keep the runtime table and checkpoint identity independent of review evidence.
+
+- Use actual TLC rule membership for root policies with a standalone
+  `INSTANCE DecisionGraph`. A declared identity with None is an explicit
+  wait. For a command this records intentional ignore. Same-state actions
+  are handled. Predicate-only policies have no declaration evidence.
+- At reachable nonterminal command boundaries, flag every other identity
+  as undecided. Separate queued results, terminal states and inputs with
+  no reachable context. Exclude these from the default command count.
+  A missing matrix cell alone cannot prove a requirement.
+- Compare the union of old and new domains. Highlight disappearing
+  decisions and lost explicit waits even if the sparse JSON did not change.
+  Show changes to allowed starts, action results and recovery separately.
+  Source hits are navigation hints only. A path is one reachable example.
+- Reports are named `<Module>.html`. The CLI prints the path and counts.
+  Check and verify never overwrite the generated decision artifacts.
+
+## Output limits
+
+Only export, build and generate overwrite their named policy outputs. Failed evaluation or validation
 must leave existing output files untouched. Writes are not transactional across files.
 One writer per directory. Each invocation uses a private temporary directory
 with cleanup on exit, one TLC worker and a 120-second subprocess timeout and 4 MiB per captured output stream.

@@ -22,7 +22,7 @@ function index(edges: Edge[], key: "from" | "to") {
 
 // Breadth first in either direction. Keep one shortest route per vertex.
 // Recovery paths cannot mask a shorter fault-free path to a decision.
-function routes(seeds: string[], edges: Edge[], reverse = false) {
+export function routes(seeds: string[], edges: Edge[], reverse = false) {
   const adjacent = index(edges, reverse ? "to" : "from");
   const paths = new Map<string, Edge[]>();
   for (const seed of seeds) paths.set(seed, []);
@@ -80,9 +80,7 @@ function script(path: Edge[], memory: boolean) {
   };
 }
 
-// Cover every reachable edge with a prefix from a real seed and a suffix
-// to a terminal state. Without a monitor, a command boundary suffices.
-export function witnesses({ lines, monitored }: Graph) {
+export function graphParts({ lines }: Graph) {
   const seeds: string[] = [],
     ends: string[] = [],
     edges: Edge[] = [];
@@ -97,6 +95,14 @@ export function witnesses({ lines, monitored }: Graph) {
     }
   }
   assert(seeds.length, "Missing initial flow states");
+  return { seeds, ends, edges };
+}
+
+// Cover every reachable edge with a prefix from a real seed and a suffix
+// to a terminal state. Without a monitor, a command boundary suffices.
+export function witnesses(graph: Graph) {
+  const { monitored } = graph;
+  const { seeds, ends, edges } = graphParts(graph);
   const normal = edges.filter((e) => e.action === e.normal);
   const before = routes(seeds, edges),
     ordinary = routes(seeds, normal);
