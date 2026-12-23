@@ -7,7 +7,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
-import { domainLimit, identifier, validateOutcomes } from "./table.js";
+import {
+  domainLimit,
+  productLimit,
+  validateSize,
+  identifier,
+  validateOutcomes,
+} from "./table.js";
 import { run } from "./runner.js";
 
 const jarSha256 =
@@ -18,8 +24,9 @@ const wrapper = String.raw`-------------------- MODULE OneKeyDecisionExport ----
 EXTENDS TLC, Sequences, FiniteSets, Naturals
 P == INSTANCE InputPolicy
 VARIABLES s, e
-ASSUME Assert(Cardinality(P!States) * Cardinality(P!Events) \in 1..${domainLimit},
-              "Expected 1 to ${domainLimit} state/event pairs")
+ASSUME Assert(Cardinality(P!States) * Cardinality(P!Events) \in 1..${productLimit},
+              "Expected 1 to ${productLimit} state/event pairs")
+ASSUME Assert(Cardinality(P!States) <= ${domainLimit} /\ Cardinality(P!Events) <= ${domainLimit}, "Expected at most 512 states or events")
 ASSUME Assert(Cardinality(P!Effects) \in 1..${domainLimit}, "Expected 1 to ${domainLimit} effects")
 ASSUME Assert(P!Start \in P!InitialStates /\ P!InitialStates \subseteq P!States,
               "Expected Start in InitialStates and InitialStates within States")
@@ -98,7 +105,9 @@ export function parseOutput(text: string): Policy {
     !initialStates.has(start) ||
     [...initialStates].some((s) => !states.has(s)) ||
     !rows.size ||
-    rows.size > domainLimit ||
+    rows.size > productLimit ||
+    states.size > domainLimit ||
+    events.size > domainLimit ||
     effects.size > domainLimit ||
     [...effects].some(
       (a) => resume[a] !== "None" && (a === "None" || !effects.has(resume[a]))
@@ -122,6 +131,7 @@ export function parseOutput(text: string): Policy {
       .sort(([a], [b]) => (a < b ? -1 : 1))
       .map(([a, values]) => [a, values.sort()])
   );
+  validateSize([...rows.values()]);
   validateOutcomes(results, sortedEffects, sortedEvents, resume);
   return {
     start,
@@ -180,13 +190,21 @@ function modelCheck(tmp: string, file: string, model: string) {
     output,
     model,
   ]);
-  if (model === "OneKeyReplay" && statSync(output).size > 4 * 1024 * 1024)
+  if (
+    model !== "OneKeyDecisionExport" &&
+    statSync(output).size > 4 * 1024 * 1024
+  )
     throw new Error("TLC traces exceed 4 MiB. Reduce branching in the model.");
   return readFileSync(output, "utf8");
 }
 
 // Run the protocol against the consumer policy, independently of rendered JSON.
-export function replayModel(file: string, moduleName: string, tmp: string) {
+export function replayModel(
+  file: string,
+  moduleName: string,
+  tmp: string,
+  limit = 6
+) {
   const dir = join(tmp, "model");
   mkdirSync(dir);
   for (const name of ["Runtime", "DecisionGraph"])
@@ -200,15 +218,57 @@ export function replayModel(file: string, moduleName: string, tmp: string) {
   );
   writeFileSync(
     join(dir, "OneKeyReplay.tla"),
-    model.replace("INSTANCE InputPolicy", "INSTANCE " + moduleName)
+    model
+      .replace("INSTANCE InputPolicy", "INSTANCE " + moduleName)
+      .replace("__LIMIT__", String(limit))
   );
   writeFileSync(
     join(dir, "OneKeyReplay.cfg"),
-    "SPECIFICATION Spec\nINVARIANTS Safe Emit\nPROPERTY Returns\n"
+    "SPECIFICATION Spec\nINVARIANTS Safe Emit\nVIEW Protocol\nPROPERTY Returns\n"
   );
   return modelCheck(dir, file, "OneKeyReplay")
     .trim()
     .split(/\r?\n/)
     .map((line): string => JSON.parse(line))
     .sort();
+}
+
+// InitialFacts opts a policy into history-sensitive checks. Resolve the
+// operators in TLC, never interpret expressions from the policy here.
+export function flowModel(file: string, moduleName: string, tmp: string) {
+  const dir = join(tmp, "flow");
+  mkdirSync(dir);
+  copyFileSync(
+    new URL("../formal/DecisionGraph.tla", import.meta.url),
+    join(dir, "DecisionGraph.tla")
+  );
+  const monitored = /^\s*(?:InitialFacts|AdvanceFacts)\b/m.test(
+    readFileSync(file, "utf8")
+  );
+  const monitor = monitored
+    ? `Initial == P!InitialFacts
+Possible(f,a,o) == P!Possible(f,a,o)
+Observe(f,s,e,a,o) == P!AdvanceFacts(f,s,e,a,o)
+Terminal(s) == P!Terminal(s)`
+    : `Initial == FALSE
+Possible(f,a,o) == TRUE
+Observe(f,s,e,a,o) == f
+Terminal(s) == FALSE`;
+  const model = readFileSync(
+    new URL("../formal/OneKeyFlow.tla", import.meta.url),
+    "utf8"
+  )
+    .replace("INSTANCE InputPolicy", "INSTANCE " + moduleName)
+    .replace("__MONITOR__", monitor);
+  writeFileSync(join(dir, "OneKeyFlow.tla"), model);
+  writeFileSync(
+    join(dir, "OneKeyFlow.cfg"),
+    "SPECIFICATION Spec\nINVARIANT Safe\n" +
+      (monitored ? "PROPERTY Responsive\n" : "")
+  );
+  const lines = modelCheck(dir, file, "OneKeyFlow")
+    .trim()
+    .split(/\r?\n/)
+    .map((line): string => JSON.parse(line));
+  return { monitored, lines: [...new Set(lines)].sort() };
 }

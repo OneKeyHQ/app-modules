@@ -4,7 +4,7 @@ actor Probe: P.Storage, P.Actions {
     typealias Record = P.Machine.Checkpoint
     let mode, seed, input: String
     let schedule: [Character]
-    var results: [String]
+    var results, commands: [String]
     var saved: Record?
     var machine: P.Machine?
     var log: String
@@ -13,7 +13,8 @@ actor Probe: P.Storage, P.Actions {
     init(_ parts: [String]) {
         mode = parts[0]
         seed = parts[1]
-        input = parts[2]
+        commands = parts[2].split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        input = commands[0]
         schedule = Array(parts[3])
         results = Array(parts.dropFirst(4))
         log = seed + ":" + input
@@ -57,18 +58,26 @@ __METHODS__
     func replay() async throws -> String {
         defer { machine = nil }
         let restored = mode == "P" || mode == "Q"
+        let memory = mode == "M" || mode == "N"
+        var restart = restored
         for n in 0...schedule.count {
-            let restart = restored || n > 0
-            let m = try P.Machine(actions: self, storage: mode == "M" ? nil : self,
-                initialState: restart ? .__SEED__ : P.State(rawValue: seed)!, maxSteps: restored ? 1 : 6)
-            machine = m
+            if !memory || machine == nil {
+                machine = try P.Machine(actions: self, storage: memory ? nil : self,
+                    initialState: restart || n > 0 ? .__SEED__ : P.State(rawValue: seed)!,
+                    maxSteps: restored ? 1 : (mode == "N" || mode == "F" ? 512 : __LIMIT__))
+            }
+            let m = machine!
             do {
-                let end = try await (restart ? m.resume() : m.send(P.Event(rawValue: input)!))
+                let end = try await (restart ? m.resume() : m.send(P.Event(rawValue: commands[0])!))
                 let state = await m.state
                 precondition(state == end)
-                return log + "/D:" + end.rawValue
-            } catch Cut.interrupted { log += "!" }
-              catch P.Machine.Failure.cancelled { log += "~" }
+                log += "/D:" + end.rawValue
+                commands.removeFirst()
+                if commands.isEmpty { return log }
+                restart = false
+            } catch Cut.interrupted { log += "!"; restart = true }
+              catch P.Machine.Failure.cancelled { log += "~"; restart = true }
+              catch P.Machine.Failure.invalidInput { return log + "/Invalid:" + (await m.state).rawValue }
               catch P.Machine.Failure.stepLimit { return log + "/StepLimit:" + (await m.state).rawValue }
               catch P.Machine.Failure.recoveryRequired { return log + "/Blocked:" + (await m.state).rawValue }
         }

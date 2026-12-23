@@ -120,10 +120,10 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
   assert.equal(downloads, 1);
   await assert.rejects(
     limited.send(Event.Persisted),
-    failed(Machine.Failure.StepLimit)
+    failed(Machine.Failure.InvalidInput)
   );
-  assert.equal(limited.state, State.Full);
-  assert.equal(downloads, 2);
+  assert.equal(limited.state, State.Saving);
+  assert.equal(downloads, 1);
 });
 
 // Inject cancellation immediately after publishing the terminal state, before
@@ -274,7 +274,7 @@ test("durable boundaries preserve committed progress, step identity and invalid 
     assert.equal(blocked.state, State.Saving);
   }
   saved = { ...complete, step: 2147483647 };
-  await assert.rejects(machine.send(Event.BundleMissing), {
+  await assert.rejects(machine.send(Event.Built), {
     reason: StepLimit,
   });
   assert.deepEqual(steps, []);

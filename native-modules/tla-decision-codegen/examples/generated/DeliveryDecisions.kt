@@ -19,6 +19,7 @@ object DeliveryDecisions {
         suspend fun onVerify(step: Int)
     }
 
+    private val commands = setOf(Event.BaseMissing, Event.Built, Event.SignatureRejected)
     private val initialStates = setOf(State.Reconstruct, State.Verifying)
     private val restart = mapOf(
         Effect.CheckDownload to Effect.CheckDownload,
@@ -83,6 +84,7 @@ object DeliveryDecisions {
         private suspend fun run(input: Event?): State {
             synchronized(gate) {
                 if (busy) throw MachineError(Failure.Busy)
+                if (input != null && input !in commands) throw MachineError(Failure.InvalidInput)
                 busy = true
                 cancelled = false
             }

@@ -10,9 +10,9 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { evaluate, replayModel } from "./export.js";
+import { evaluate, replayModel, flowModel } from "./export.js";
 import { render } from "./render.js";
-import { fromPolicy, readTable } from "./table.js";
+import { domainLimit, fromPolicy, readTable } from "./table.js";
 import { verify } from "./verify.js";
 
 const usage = [
@@ -63,6 +63,7 @@ function main() {
     [
       "OneKeyDecisionExport",
       "OneKeyReplay",
+      "OneKeyFlow",
       "DecisionGraph",
       "Runtime",
     ].includes(moduleName)
@@ -94,14 +95,24 @@ function main() {
         if (mode === "verify") writeFileSync(join(tmp, filename), actual);
       }
     }
-    if (mode === "verify" && oracle)
+    if (mode === "verify" && oracle) {
+      const flow = flowModel(resolve(input), moduleName, tmp);
+      // A chain longer than the active table plus its final no-op must
+      // revisit a decision. Exercise short loops too.
+      const active = oracle.rows.filter(
+        ([s, , next, a]) => s !== next || a !== "None"
+      ).length;
+      const limit = Math.min(domainLimit, Math.max(6, active + 1));
       verify(
         tmp,
         name,
         pkg,
         oracle,
-        replayModel(resolve(input), moduleName, tmp)
+        replayModel(resolve(input), moduleName, tmp, limit),
+        flow,
+        limit
       );
+    }
     console.log(
       mode +
         " passed for " +

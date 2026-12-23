@@ -1,0 +1,702 @@
+{
+  "start": "Assess",
+  "initialStates": [
+    "Assess"
+  ],
+  "states": [
+    "Artifact",
+    "Assess",
+    "Backoff",
+    "Build",
+    "Builtin",
+    "Completed",
+    "Confirm",
+    "Delta",
+    "DeltaSignature",
+    "Fallback",
+    "Forced",
+    "Full",
+    "FullSignature",
+    "Gate",
+    "Missing",
+    "Mode",
+    "Offer",
+    "Package",
+    "Pending",
+    "Prepare",
+    "Queue",
+    "Ready",
+    "SignatureFile",
+    "Stopped",
+    "Store"
+  ],
+  "events": [
+    "Accept",
+    "Active",
+    "Allowed",
+    "AutoOff",
+    "Available",
+    "BaseMissing",
+    "Built",
+    "BundleNewer",
+    "BundleOlder",
+    "Busy",
+    "Cancel",
+    "Check",
+    "Delta",
+    "Downloaded",
+    "EmptyCustom",
+    "Exhausted",
+    "Fetched",
+    "Force",
+    "FullOnly",
+    "HandedOff",
+    "IncompatiblePatch",
+    "InstallNow",
+    "Invalid",
+    "Manual",
+    "ManualDesktop",
+    "Missing",
+    "NoChange",
+    "NotDue",
+    "OlderCustom",
+    "OtherTarget",
+    "PackageValid",
+    "Persisted",
+    "Prepared",
+    "Rejected",
+    "RetryDue",
+    "Rollback",
+    "RolledBack",
+    "Seamless",
+    "ShellNewer",
+    "SignatureValid",
+    "Silent",
+    "Startup",
+    "Store",
+    "Stored",
+    "StoredSeamless",
+    "Superseded",
+    "Transient",
+    "Unavailable",
+    "Withdraw",
+    "WriteFailed"
+  ],
+  "effects": [
+    "Apply",
+    "AssessTarget",
+    "CheckGate",
+    "CheckPackage",
+    "DownloadDelta",
+    "DownloadFull",
+    "FetchSignature",
+    "Finalize",
+    "InspectActivation",
+    "InspectBuiltin",
+    "InspectDelta",
+    "InspectFallback",
+    "InspectFull",
+    "InspectQueue",
+    "None",
+    "OpenStore",
+    "PersistFallback",
+    "PrepareTarget",
+    "Quarantine",
+    "QueueBuiltin",
+    "QueueTarget",
+    "ReadArtifact",
+    "ReadBudget",
+    "ReadMode",
+    "ReadReadyMode",
+    "ReadRollback",
+    "Reconstruct",
+    "VerifyDelta",
+    "VerifyFull"
+  ],
+  "resume": {
+    "Apply": "InspectActivation",
+    "AssessTarget": "AssessTarget",
+    "CheckGate": "CheckGate",
+    "CheckPackage": "CheckPackage",
+    "DownloadDelta": "InspectDelta",
+    "DownloadFull": "InspectFull",
+    "FetchSignature": "FetchSignature",
+    "Finalize": "Finalize",
+    "InspectActivation": "InspectActivation",
+    "InspectBuiltin": "None",
+    "InspectDelta": "None",
+    "InspectFallback": "None",
+    "InspectFull": "None",
+    "InspectQueue": "None",
+    "None": "None",
+    "OpenStore": "InspectActivation",
+    "PersistFallback": "InspectFallback",
+    "PrepareTarget": "PrepareTarget",
+    "Quarantine": "Quarantine",
+    "QueueBuiltin": "InspectBuiltin",
+    "QueueTarget": "InspectQueue",
+    "ReadArtifact": "ReadArtifact",
+    "ReadBudget": "ReadBudget",
+    "ReadMode": "ReadMode",
+    "ReadReadyMode": "ReadReadyMode",
+    "ReadRollback": "ReadRollback",
+    "Reconstruct": "Reconstruct",
+    "VerifyDelta": "VerifyDelta",
+    "VerifyFull": "VerifyFull"
+  },
+  "outcomes": {
+    "Apply": [
+      "HandedOff",
+      "Rejected"
+    ],
+    "AssessTarget": [
+      "BundleNewer",
+      "BundleOlder",
+      "EmptyCustom",
+      "Invalid",
+      "NoChange",
+      "ShellNewer"
+    ],
+    "CheckGate": [
+      "Allowed",
+      "Busy",
+      "Missing",
+      "Rejected"
+    ],
+    "CheckPackage": [
+      "PackageValid",
+      "Rejected",
+      "Transient"
+    ],
+    "DownloadDelta": [
+      "Downloaded",
+      "Rejected",
+      "Transient",
+      "Unavailable"
+    ],
+    "DownloadFull": [
+      "Downloaded",
+      "Missing",
+      "Rejected",
+      "Transient"
+    ],
+    "FetchSignature": [
+      "Fetched",
+      "Rejected",
+      "Transient"
+    ],
+    "Finalize": [],
+    "InspectActivation": [
+      "Active",
+      "HandedOff",
+      "RolledBack",
+      "Superseded"
+    ],
+    "InspectBuiltin": [
+      "Rejected",
+      "Stored"
+    ],
+    "InspectDelta": [
+      "Downloaded",
+      "Rejected",
+      "Transient",
+      "Unavailable"
+    ],
+    "InspectFallback": [
+      "Persisted",
+      "WriteFailed"
+    ],
+    "InspectFull": [
+      "Downloaded",
+      "Missing",
+      "Rejected",
+      "Transient"
+    ],
+    "InspectQueue": [
+      "Rejected",
+      "Stored",
+      "StoredSeamless"
+    ],
+    "None": [],
+    "OpenStore": [
+      "HandedOff",
+      "Rejected"
+    ],
+    "PersistFallback": [
+      "Persisted",
+      "WriteFailed"
+    ],
+    "PrepareTarget": [
+      "Prepared",
+      "Rejected",
+      "Transient"
+    ],
+    "Quarantine": [],
+    "QueueBuiltin": [
+      "Rejected",
+      "Stored"
+    ],
+    "QueueTarget": [
+      "Rejected",
+      "Stored",
+      "StoredSeamless"
+    ],
+    "ReadArtifact": [
+      "BaseMissing",
+      "Delta",
+      "FullOnly",
+      "Rejected"
+    ],
+    "ReadBudget": [
+      "Available",
+      "Exhausted",
+      "NotDue",
+      "Rejected"
+    ],
+    "ReadMode": [
+      "AutoOff",
+      "Force",
+      "Manual",
+      "ManualDesktop",
+      "Seamless",
+      "Silent",
+      "Store"
+    ],
+    "ReadReadyMode": [
+      "AutoOff",
+      "Force",
+      "Manual",
+      "ManualDesktop",
+      "Rollback",
+      "Seamless",
+      "Silent"
+    ],
+    "ReadRollback": [
+      "OlderCustom",
+      "OtherTarget"
+    ],
+    "Reconstruct": [
+      "BaseMissing",
+      "Built",
+      "IncompatiblePatch",
+      "Rejected",
+      "Transient"
+    ],
+    "VerifyDelta": [
+      "Rejected",
+      "SignatureValid",
+      "Transient"
+    ],
+    "VerifyFull": [
+      "Rejected",
+      "SignatureValid",
+      "Transient"
+    ]
+  },
+  "table": {
+    "Artifact": {
+      "BaseMissing": {
+        "nextState": "Fallback",
+        "effect": "PersistFallback"
+      },
+      "Delta": {
+        "nextState": "Delta",
+        "effect": "DownloadDelta"
+      },
+      "FullOnly": {
+        "nextState": "Full",
+        "effect": "DownloadFull"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Assess": {
+      "BundleNewer": {
+        "nextState": "Mode",
+        "effect": "ReadMode"
+      },
+      "BundleOlder": {
+        "nextState": "Artifact",
+        "effect": "ReadArtifact"
+      },
+      "Check": {
+        "nextState": "Assess",
+        "effect": "AssessTarget"
+      },
+      "EmptyCustom": {
+        "nextState": "Builtin",
+        "effect": "QueueBuiltin"
+      },
+      "Invalid": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "NoChange": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "ShellNewer": {
+        "nextState": "Mode",
+        "effect": "ReadMode"
+      },
+      "Withdraw": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Backoff": {
+      "Available": {
+        "nextState": "Artifact",
+        "effect": "ReadArtifact"
+      },
+      "Exhausted": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "RetryDue": {
+        "nextState": "Backoff",
+        "effect": "ReadBudget"
+      },
+      "Withdraw": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Build": {
+      "BaseMissing": {
+        "nextState": "Fallback",
+        "effect": "PersistFallback"
+      },
+      "Built": {
+        "nextState": "Package",
+        "effect": "CheckPackage"
+      },
+      "IncompatiblePatch": {
+        "nextState": "Fallback",
+        "effect": "PersistFallback"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Transient": {
+        "nextState": "Backoff",
+        "effect": "None"
+      }
+    },
+    "Builtin": {
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Stored": {
+        "nextState": "Pending",
+        "effect": "None"
+      }
+    },
+    "Completed": {},
+    "Confirm": {
+      "Active": {
+        "nextState": "Completed",
+        "effect": "Finalize"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "RolledBack": {
+        "nextState": "Stopped",
+        "effect": "Quarantine"
+      },
+      "Startup": {
+        "nextState": "Confirm",
+        "effect": "InspectActivation"
+      },
+      "Superseded": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Delta": {
+      "Downloaded": {
+        "nextState": "DeltaSignature",
+        "effect": "VerifyDelta"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Transient": {
+        "nextState": "Backoff",
+        "effect": "None"
+      },
+      "Unavailable": {
+        "nextState": "Fallback",
+        "effect": "PersistFallback"
+      }
+    },
+    "DeltaSignature": {
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "SignatureValid": {
+        "nextState": "Build",
+        "effect": "Reconstruct"
+      },
+      "Transient": {
+        "nextState": "Backoff",
+        "effect": "None"
+      }
+    },
+    "Fallback": {
+      "Persisted": {
+        "nextState": "Full",
+        "effect": "DownloadFull"
+      },
+      "WriteFailed": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Forced": {
+      "Accept": {
+        "nextState": "Artifact",
+        "effect": "ReadArtifact"
+      },
+      "Withdraw": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Full": {
+      "Downloaded": {
+        "nextState": "SignatureFile",
+        "effect": "FetchSignature"
+      },
+      "Missing": {
+        "nextState": "Missing",
+        "effect": "ReadRollback"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Transient": {
+        "nextState": "Backoff",
+        "effect": "None"
+      }
+    },
+    "FullSignature": {
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "SignatureValid": {
+        "nextState": "Package",
+        "effect": "CheckPackage"
+      },
+      "Transient": {
+        "nextState": "Backoff",
+        "effect": "None"
+      }
+    },
+    "Gate": {
+      "Allowed": {
+        "nextState": "Confirm",
+        "effect": "Apply"
+      },
+      "InstallNow": {
+        "nextState": "Gate",
+        "effect": "CheckGate"
+      },
+      "Missing": {
+        "nextState": "Missing",
+        "effect": "ReadRollback"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Startup": {
+        "nextState": "Gate",
+        "effect": "CheckGate"
+      },
+      "Withdraw": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Missing": {
+      "OlderCustom": {
+        "nextState": "Builtin",
+        "effect": "QueueBuiltin"
+      },
+      "OtherTarget": {
+        "nextState": "Backoff",
+        "effect": "None"
+      }
+    },
+    "Mode": {
+      "AutoOff": {
+        "nextState": "Offer",
+        "effect": "None"
+      },
+      "Force": {
+        "nextState": "Forced",
+        "effect": "None"
+      },
+      "Manual": {
+        "nextState": "Offer",
+        "effect": "None"
+      },
+      "ManualDesktop": {
+        "nextState": "Offer",
+        "effect": "None"
+      },
+      "Seamless": {
+        "nextState": "Artifact",
+        "effect": "ReadArtifact"
+      },
+      "Silent": {
+        "nextState": "Artifact",
+        "effect": "ReadArtifact"
+      },
+      "Store": {
+        "nextState": "Store",
+        "effect": "None"
+      }
+    },
+    "Offer": {
+      "Accept": {
+        "nextState": "Artifact",
+        "effect": "ReadArtifact"
+      },
+      "Cancel": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Withdraw": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Package": {
+      "PackageValid": {
+        "nextState": "Prepare",
+        "effect": "PrepareTarget"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Transient": {
+        "nextState": "Backoff",
+        "effect": "None"
+      }
+    },
+    "Pending": {
+      "InstallNow": {
+        "nextState": "Gate",
+        "effect": "CheckGate"
+      },
+      "Startup": {
+        "nextState": "Gate",
+        "effect": "CheckGate"
+      },
+      "Withdraw": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "Prepare": {
+      "Prepared": {
+        "nextState": "Ready",
+        "effect": "ReadReadyMode"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Transient": {
+        "nextState": "Backoff",
+        "effect": "None"
+      }
+    },
+    "Queue": {
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Stored": {
+        "nextState": "Pending",
+        "effect": "None"
+      },
+      "StoredSeamless": {
+        "nextState": "Gate",
+        "effect": "CheckGate"
+      }
+    },
+    "Ready": {
+      "InstallNow": {
+        "nextState": "Gate",
+        "effect": "CheckGate"
+      },
+      "ManualDesktop": {
+        "nextState": "Queue",
+        "effect": "QueueTarget"
+      },
+      "Rollback": {
+        "nextState": "Queue",
+        "effect": "QueueTarget"
+      },
+      "Seamless": {
+        "nextState": "Queue",
+        "effect": "QueueTarget"
+      },
+      "Silent": {
+        "nextState": "Queue",
+        "effect": "QueueTarget"
+      },
+      "Withdraw": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    },
+    "SignatureFile": {
+      "Fetched": {
+        "nextState": "FullSignature",
+        "effect": "VerifyFull"
+      },
+      "Rejected": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Transient": {
+        "nextState": "Backoff",
+        "effect": "None"
+      }
+    },
+    "Stopped": {},
+    "Store": {
+      "Accept": {
+        "nextState": "Confirm",
+        "effect": "OpenStore"
+      },
+      "Cancel": {
+        "nextState": "Stopped",
+        "effect": "None"
+      },
+      "Withdraw": {
+        "nextState": "Stopped",
+        "effect": "None"
+      }
+    }
+  }
+}

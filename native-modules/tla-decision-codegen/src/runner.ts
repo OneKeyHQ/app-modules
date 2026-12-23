@@ -11,11 +11,14 @@ export function run(cwd: string, program: string, args: string[], input = "") {
   });
   if (proc.error) throw proc.error;
   if (proc.status !== 0) {
-    throw new Error(
-      program +
-        " failed: " +
-        [proc.stdout, proc.stderr].join("\n").trim().slice(-3000)
-    );
+    const output = [proc.stdout, proc.stderr].join("\n").trim();
+    // TLC puts the violated assertion before the counterexample.
+    const firstError = output.indexOf("Error:");
+    const detail =
+      firstError < 0
+        ? output.slice(-3000)
+        : output.slice(firstError, firstError + 6000);
+    throw new Error(program + " failed: " + detail);
   }
   return proc.stdout;
 }
@@ -41,22 +44,29 @@ export function compileTypeScript(dir: string, source: string) {
   ]);
 }
 
+export function compileSwift(dir: string, source: string, main: string) {
+  run(dir, "swiftc", [source, main, "-o", "probe"]);
+  return (input: string) => run(dir, resolve(dir, "probe"), [], input);
+}
+
+export function compileKotlin(dir: string, source: string, main: string) {
+  run(dir, "kotlinc", [source, main, "-include-runtime", "-d", "probe.jar"]);
+  return (input: string) => run(dir, "java", ["-jar", "probe.jar"], input);
+}
+
 export function runSwift(
   dir: string,
   source: string,
   main: string,
   input = ""
 ) {
-  run(dir, "swiftc", [source, main, "-o", "probe"]);
-  return run(dir, resolve(dir, "probe"), [], input);
+  return compileSwift(dir, source, main)(input);
 }
-
 export function runKotlin(
   dir: string,
   source: string,
   main: string,
   input = ""
 ) {
-  run(dir, "kotlinc", [source, main, "-include-runtime", "-d", "probe.jar"]);
-  return run(dir, "java", ["-jar", "probe.jar"], input);
+  return compileKotlin(dir, source, main)(input);
 }

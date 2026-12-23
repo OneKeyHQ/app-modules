@@ -5,7 +5,8 @@ private class Cut : Exception()
 private class Probe(parts: List<String>) : P.Storage, P.Actions {
     val mode = parts[0]
     val seed = parts[1]
-    val input = parts[2]
+    val commands = parts[2].split(",").toMutableList()
+    val input = commands.first()
     val schedule = parts[3]
     val results = parts.drop(4).iterator()
     val restored = mode == "P" || mode == "Q"
@@ -13,7 +14,7 @@ private class Probe(parts: List<String>) : P.Storage, P.Actions {
     var saved = if (restored) Checkpoint("__ID__", 1, seed, input, mode == "P") else null
     lateinit var machine: P.Machine
     var pos = 0
-    val event get() = P.Event.entries.first { it.name.removePrefix("_") == input }
+    val event get() = P.Event.entries.first { it.name.removePrefix("_") == commands.first() }
     val state get() = machine.state.name.removePrefix("_")
 
     fun record(value: String) {
@@ -46,18 +47,25 @@ private class Probe(parts: List<String>) : P.Storage, P.Actions {
     }
 __METHODS__
     suspend fun replay(): String {
+        val memory = mode == "M" || mode == "N"
+        var restart = restored
         for (n in 0..schedule.length) {
-            val restart = restored || n > 0
-            machine = P.Machine(this, maxSteps = if (restored) 1 else 6, storage = if (mode == "M") null else this,
-                initialState = if (restart) P.State.__SEED__ else P.State.entries.first { it.name.removePrefix("_") == seed })
+            if (!memory || n == 0) machine = P.Machine(this,
+                maxSteps = if (restored) 1 else if (mode == "N" || mode == "F") 512 else __LIMIT__,
+                storage = if (memory) null else this,
+                initialState = if (restart || n > 0) P.State.__SEED__ else P.State.entries.first { it.name.removePrefix("_") == seed })
             try {
                 val end = if (restart) machine.resume() else machine.send(event)
                 check(machine.state == end)
-                return "$log/D:$state"
-            } catch (_: Cut) { log += "!" }
+                log += "/D:$state"
+                commands.removeAt(0)
+                if (commands.isEmpty()) return log
+                restart = false
+            } catch (_: Cut) { log += "!"; restart = true }
               catch (e: P.Machine.MachineError) {
                 when(e.reason) {
-                    P.Machine.Failure.Cancelled -> log += "~"
+                    P.Machine.Failure.Cancelled -> { log += "~"; restart = true }
+                    P.Machine.Failure.InvalidInput -> return "$log/Invalid:$state"
                     P.Machine.Failure.StepLimit -> return "$log/StepLimit:$state"
                     P.Machine.Failure.RecoveryRequired -> return "$log/Blocked:$state"
                     else -> throw e

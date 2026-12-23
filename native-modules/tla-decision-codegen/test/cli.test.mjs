@@ -475,7 +475,7 @@ test("rejects a table over the size limit before writing any files", (t) => {
   const dir = scratch(t);
   const file = join(dir, "Delivery.tla");
   const events = Array.from(
-    { length: 103 },
+    { length: 513 },
     (_, i) => "E" + i + ' |-> <<"Stopped","None">>'
   );
   const policy = readFileSync("examples/Delivery.tla", "utf8").replace(
@@ -485,7 +485,7 @@ test("rejects a table over the size limit before writing any files", (t) => {
   writeFileSync(file, policy);
   assert.throws(
     () => invoke("generate", dir, file),
-    /Expected 1 to 512 state\/event pairs/
+    /Expected at most 512 states or events/
   );
   assert.deepEqual(readdirSync(dir), ["Delivery.tla"]);
 });
@@ -611,6 +611,7 @@ test("graph rejects unknown producers, conflicting edges and missing results", (
       '"Saving", from |-> {"DownloadFull"}',
       /Wrong producer state/,
     ],
+    ["BaseMissing |->", "BundleFound |->", /Mixed command/],
     ["BundleFound |->", "DownloadFinished |->", /Conflicting transitions/],
     [
       'PersistFallback |-> "CheckFallback"',
@@ -669,7 +670,7 @@ test("the README policy needs only one file for TLC and three-target replay", (t
   const report = run("verify");
   assert.match(
     report,
-    /4 in-memory, 22 durable \(0 StepLimit, 6 RecoveryRequired\)/
+    /2 in-memory, 12 durable \(0 StepLimit, 2 RecoveryRequired\)/
   );
   assert.match(report, /12 decisions/);
   assert.deepEqual(readdirSync(dir).sort(), [

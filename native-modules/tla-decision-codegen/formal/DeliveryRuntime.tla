@@ -11,7 +11,7 @@ Outcome(a, writes) == {
     [] a = "CheckDownload" -> IF writes["DownloadFull"] = 1 THEN "BundleFound" ELSE "BundleMissing"
     [] a = "Verify" -> "" }
 
-R == INSTANCE Runtime WITH Entries <- InitialStates, Inputs <- Events,
+R == INSTANCE Runtime WITH Entries <- InitialStates, Inputs <- Commands,
      Writes <- {"PersistFallback", "DownloadFull"}, Result <- Outcome,
      MaxFaults <- 2, MaxSteps <- 6
 

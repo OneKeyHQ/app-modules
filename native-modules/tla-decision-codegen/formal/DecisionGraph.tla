@@ -11,6 +11,7 @@ LOCAL Results(a) == UNION {DOMAIN r.on : r \in Sources(a)}
 
 States == {r.at : r \in Rules} \cup {t[1] : t \in Targets}
 Events == UNION {DOMAIN r.on : r \in Rules}
+Commands == UNION {DOMAIN r.on : r \in {g \in Rules : g.from = {}}}
 Resume(a) == IF a \in DOMAIN Recovery THEN Recovery[a] ELSE "None"
 
 \* Recovery checks may be the only place a producer runs. Their results
@@ -26,6 +27,7 @@ LOCAL WellFormed ==
   /\ Assert(NoResult \subseteq Invoked /\ NoResult \cap Producers = {},
             "Invalid or ambiguous no-result action")
   /\ Assert(Invoked \subseteq Producers \cup NoResult, "Action missing result declaration")
+  /\ Assert(Commands \cap UNION {Results(a) : a \in Producers} = {}, "Mixed command/result event")
   /\ \A a \in Producers :
        /\ Assert(a # "None" /\ Results(a) # {}, <<"Invalid result producer", a>>)
        /\ Assert({r.at : r \in Sources(a)} = Destinations(a), <<"Wrong producer state", a>>)

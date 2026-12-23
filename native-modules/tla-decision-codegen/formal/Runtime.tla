@@ -12,7 +12,7 @@ Init ==
     m = [pc |-> "Send", seed |-> s, input |-> e,
          disk |-> [state |-> s, event |-> e, step |-> 0, pending |-> FALSE],
          action |-> "", result |-> "", outcomes |-> "", calls |-> [a \in Effects |-> 0],
-         owed |-> e, used |-> 0, faults |-> 0, canCut |-> FALSE,
+         owed |-> e, used |-> 0, faults |-> 0, faultKind |-> "", canCut |-> FALSE,
          trace |-> s \o ":" \o e]
 
 d == m.disk
@@ -64,7 +64,7 @@ Commit ==
 \* loses the acknowledgement. Cancel returns an explicit cancellation error.
 Interrupt(tag) ==
   /\ m.canCut /\ m.faults < MaxFaults
-  /\ m' = [m EXCEPT !.pc = "Interrupted", !.faults = @ + 1, !.canCut = FALSE,
+  /\ m' = [m EXCEPT !.pc = "Interrupted", !.faults = @ + 1, !.faultKind = tag, !.canCut = FALSE,
                    !.result = "", !.action = "", !.trace = @ \o tag]
 
 Wake ==

@@ -66,9 +66,9 @@ suspend fun main() {
     val limited = Policy.Machine(actions, maxSteps = 1)
     expectFailure(Policy.Machine.Failure.StepLimit) { limited.send(Policy.Event.BaseMissing) }
     check(limited.state == Policy.State.Saving && actions.downloads == 1)
-    expectFailure(Policy.Machine.Failure.StepLimit) { limited.send(Policy.Event.Persisted) }
-    check(limited.state == Policy.State.Full)
-    check(actions.downloads == 2)
+    expectFailure(Policy.Machine.Failure.InvalidInput) { limited.send(Policy.Event.Persisted) }
+    check(limited.state == Policy.State.Saving)
+    check(actions.downloads == 1)
     durable()
     boundaries()
     val terminal = Policy.Machine(Actions())
@@ -144,7 +144,7 @@ private suspend fun boundaries() {
         check(blocked.state == Policy.State.Saving)
     }
     journal.saved = complete
-    expectFailure(Policy.Machine.Failure.StepLimit) { machine.send(Policy.Event.BundleMissing) }
+    expectFailure(Policy.Machine.Failure.StepLimit) { machine.send(Policy.Event.Built) }
     val conflict = Journal(conflictAt = 1)
     expectFailure(Policy.Machine.Failure.Conflict) {
         Policy.Machine(actions, storage = conflict).send(Policy.Event.BaseMissing)

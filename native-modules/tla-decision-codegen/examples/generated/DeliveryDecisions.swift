@@ -58,6 +58,7 @@ public enum DeliveryDecisions {
         }
     }
 
+    private static let commands: Set<Event> = [Event.BaseMissing, Event.Built, Event.SignatureRejected]
     private static let initialStates: Set<State> = [State.Reconstruct, State.Verifying]
     private static let restart: [Effect: Effect] = [
         .CheckDownload: .CheckDownload,
@@ -134,6 +135,7 @@ public enum DeliveryDecisions {
 
         private func run(_ input: Event?) async throws -> State {
             guard !busy else { throw Failure.busy }
+            if let input, !commands.contains(input) { throw Failure.invalidInput }
             busy = true
             cancelled = false
             defer { busy = false }

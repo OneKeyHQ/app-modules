@@ -46,6 +46,9 @@ Each group says where an event is handled (`at`), which actions can
 produce it (`from`) and what to do next (`on`). Each destination is a pair
 of next state and action. Use `None` for no action, `from |-> {}` for an
 external input and `NoResult` for actions that finish without a follow-up.
+Only commands can be sent externally. Use different names for commands
+and handler results. Each runtime rejects injected results before I/O.
+The TypeScript `Command` union also checks this at compile time.
 An empty `Recovery` blocks automatic replay of interrupted actions.
 Write `ValidDecision` independently of the rules. TLC checks it for every
 state and event, including ignored events that leave state unchanged.
@@ -63,7 +66,8 @@ only this file to `formal/Delivery.tla`. Its Full state accepts results
 from two producers. DownloadFull can only report DownloadFinished while
 CheckDownload can report BundleFound or BundleMissing. Using the state
 alone would admit results from the wrong action. See the
-[contract](docs/SPEC.md) for the 512-pair limit and failure modes.
+[contract](docs/SPEC.md) for size limits and failure modes. Tables above 512 pairs omit
+identity rows. TLC still checks every pair, up to 8192 pairs and 512 active rows.
 
 **Upgrading the prototype** — regenerate JSON and all three targets
 together and update handlers. Outcomes participate in the policy ID.
@@ -208,12 +212,32 @@ yarn tla-decisions verify formal/Delivery.tla --out generated
 Both commands compare committed JSON and sources with TLC. Only `verify`
 runs the packaged Runtime model with your own outcomes and replays its
 traces on Node, Swift and Kotlin/JVM. It covers all allowed seeds and
-inputs, normal execution, one interruption or cancellation, and restart.
-The probe uses six steps per call. Read the StepLimit and RecoveryRequired
+commands, normal execution, one interruption or cancellation, and restart.
+It selects the protocol budget from the number of active transitions.
+A second TLC model covers paths across commands and restart boundaries.
+Read the StepLimit and RecoveryRequired
 counts separately. Matching a limit or blocked recovery means the machine
 behaved as modeled. It gives no guarantee of eventual business success.
 For example, Delivery can keep downloading if a bundle is always missing.
 Test real action outcomes and storage in the app. See [verification scope](docs/SPEC.md#conformance-and-acceptance).
+
+## Full update example
+
+[UpdatePolicy.tla](examples/update/UpdatePolicy.tla) uses the same generator
+as Delivery. One policy covers channel selection, download, delta fallback,
+verification, installation and startup confirmation. Run from this package
+after building the CLI and setting TLA2TOOLS_JAR.
+
+```sh
+node lib/cli.js verify examples/update/UpdatePolicy.tla --out examples/update/generated
+```
+
+The optional [lifecycle monitor](docs/SPEC.md#lifecycle-monitor) in that
+file tracks evidence across commands. TLC checks safety and whether each
+internal chain eventually returns control. The verifier finds routes to
+each reachable terminal class and replays them automatically. See the
+[flow and host assumptions](examples/update/README.md) and the
+[simulated receipt adapter](examples/update/actions/demo.ts).
 
 ## Package development
 

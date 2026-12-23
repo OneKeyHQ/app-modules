@@ -11,7 +11,7 @@ class MachineError extends Error {
 const policyId = "__ID__";
 const noEvent = "";
 
-type Checkpoint = Readonly<{
+export type Checkpoint = Readonly<{
   policy: string; step: number; state: string; event: string; pending: boolean;
 }>;
 
@@ -70,7 +70,7 @@ export class Machine {
     if (this.#cancelled) throw new MachineError(MachineFailure.Cancelled);
   }
 
-  send(event: Event): Promise<State> {
+  send(event: Command): Promise<State> {
     if (!Number.isInteger(event)) return Promise.reject(new MachineError(MachineFailure.InvalidInput));
     return this.#run(event);
   }
@@ -81,6 +81,7 @@ export class Machine {
 
   async #run(input: Event | null): Promise<State> {
     if (this.#busy) throw new MachineError(MachineFailure.Busy);
+    if (input !== null && !commands.has(input)) throw new MachineError(MachineFailure.InvalidInput);
     this.#busy = true;
     this.#cancelled = false;
     try {

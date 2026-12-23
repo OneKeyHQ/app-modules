@@ -14,6 +14,8 @@ export interface Actions {
 // Indexed in declaration order, independently of source identifier escaping.
 const stateNames = ["Full","Reconstruct","Saving","Stopped","Verifying"] as const;
 const eventNames = ["BaseMissing","Built","BundleFound","BundleMissing","DownloadFinished","Persisted","SignatureRejected","WriteFailed"] as const;
+export type Command = Event.BaseMissing | Event.Built | Event.SignatureRejected;
+const commands = new Set<Event>([Event.BaseMissing, Event.Built, Event.SignatureRejected]);
 const initialStates = new Set<State>([State.Reconstruct, State.Verifying]);
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
 const row = (nextState: State, effect: Effect) => Object.freeze({ nextState, effect });
@@ -83,7 +85,7 @@ class MachineError extends Error {
 const policyId = "40152e37ebab2faf8dc41391e613f2b4416097af3030c4e39ab02f4336cad2ac";
 const noEvent = "";
 
-type Checkpoint = Readonly<{
+export type Checkpoint = Readonly<{
   policy: string; step: number; state: string; event: string; pending: boolean;
 }>;
 
@@ -142,7 +144,7 @@ export class Machine {
     if (this.#cancelled) throw new MachineError(MachineFailure.Cancelled);
   }
 
-  send(event: Event): Promise<State> {
+  send(event: Command): Promise<State> {
     if (!Number.isInteger(event)) return Promise.reject(new MachineError(MachineFailure.InvalidInput));
     return this.#run(event);
   }
@@ -153,6 +155,7 @@ export class Machine {
 
   async #run(input: Event | null): Promise<State> {
     if (this.#busy) throw new MachineError(MachineFailure.Busy);
+    if (input !== null && !commands.has(input)) throw new MachineError(MachineFailure.InvalidInput);
     this.#busy = true;
     this.#cancelled = false;
     try {

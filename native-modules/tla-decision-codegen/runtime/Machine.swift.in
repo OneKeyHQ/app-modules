@@ -64,6 +64,7 @@ public actor Machine {
 
     private func run(_ input: Event?) async throws -> State {
         guard !busy else { throw Failure.busy }
+        if let input, !commands.contains(input) { throw Failure.invalidInput }
         busy = true
         cancelled = false
         defer { busy = false }

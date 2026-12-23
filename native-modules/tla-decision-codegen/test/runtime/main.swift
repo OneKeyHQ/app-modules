@@ -73,10 +73,10 @@ try await expectFailure(.stepLimit) { try await limited.send(.BaseMissing) }
 let saved = await limited.state
 let beforeResume = await actions.downloads
 precondition(saved == .Saving && beforeResume == 1)
-try await expectFailure(.stepLimit) { try await limited.send(.Persisted) }
+try await expectFailure(.invalidInput) { try await limited.send(.Persisted) }
 let resumed = await limited.state
 let finalCount = await actions.downloads
-precondition(resumed == .Full && finalCount == 2)
+precondition(resumed == .Saving && finalCount == 1)
 
 actor Journal: Policy.Storage {
     private(set) var saved: Policy.Machine.Checkpoint?
@@ -171,7 +171,7 @@ func boundaries() async throws {
         precondition(restored == .Saving)
     }
     await journal.seed(complete)
-    try await expectFailure(.stepLimit) { try await machine.send(.BundleMissing) }
+    try await expectFailure(.stepLimit) { try await machine.send(.Built) }
     let conflict = Journal(conflictAt: 1)
     try await expectFailure(.conflict) { try await Policy.Machine(actions: actions, storage: conflict).send(.BaseMissing) }
     let untouched = await (actions.steps, conflict.saved)

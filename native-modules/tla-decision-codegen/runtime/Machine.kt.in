@@ -50,6 +50,7 @@ class Machine(
     private suspend fun run(input: Event?): State {
         synchronized(gate) {
             if (busy) throw MachineError(Failure.Busy)
+            if (input != null && input !in commands) throw MachineError(Failure.InvalidInput)
             busy = true
             cancelled = false
         }

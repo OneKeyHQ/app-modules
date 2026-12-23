@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Policy } from "./export.js";
-import { serialize } from "./table.js";
+import { witnesses } from "./flow.js";
+import type { Policy, flowModel } from "./export.js";
+import { commands, serialize } from "./table.js";
 import { fingerprint, symbol } from "./render.js";
-import { compileTypeScript, run, runKotlin, runSwift } from "./runner.js";
+import {
+  compileTypeScript,
+  run,
+  compileKotlin,
+  compileSwift,
+} from "./runner.js";
 
 // Only supply input, environmental results and fault timing to the probes.
 // The machine must choose the actual dispatch, step and checkpoint contents.
@@ -13,7 +19,9 @@ export function verify(
   name: string,
   pkg: string,
   policy: Policy,
-  traces: string[]
+  traces: string[],
+  flow?: ReturnType<typeof flowModel>,
+  limit = 6
 ) {
   const { start, rows, effects, outcomes, resume } = policy;
   const id = fingerprint(name, serialize(policy));
@@ -24,6 +32,13 @@ export function verify(
     ),
   ];
   const cases: string[] = [];
+  const header = expected.length;
+  const external = commands(policy);
+  for (const event of policy.events)
+    if (!external.includes(event)) {
+      cases.push("I " + start + " " + event + " ...");
+      expected.push(start + ":" + event + "/Invalid:" + start);
+    }
   // Exercise even unreachable table rows. One step exposes the queued event
   // before it can be consumed. An interrupted intent reuses its original step.
   for (const [s, e, next, effect] of rows) {
@@ -76,11 +91,29 @@ export function verify(
   assert.deepEqual(
     origins,
     new Set(
-      policy.initialStates.flatMap((s) => policy.events.map((e) => s + ":" + e))
+      policy.initialStates.flatMap((s) => external.map((e) => s + ":" + e))
     ),
     "Incomplete TLC trace origins"
   );
-  const input = cases.join("\n") + "\n";
+  const paths = flow && witnesses(flow);
+  if (paths)
+    for (const { input, trace } of paths.scripts) {
+      cases.push(input);
+      expected.push(trace);
+    }
+  // Keep each compiler invocation single. Bound the output of each run.
+  let offset = 0;
+  const batches: string[] = [];
+  let size = 0;
+  for (const [i, row] of expected.slice(header).entries()) {
+    if (size + row.length > 3 * 1024 * 1024) {
+      batches.push(cases.slice(offset, i).join("\n") + "\n");
+      offset = i;
+      size = 0;
+    }
+    size += row.length + 1;
+  }
+  batches.push(cases.slice(offset).join("\n") + "\n");
   const handlers = (print: (a: string, result: boolean) => string) =>
     effects
       .filter((a) => a !== "None")
@@ -91,6 +124,7 @@ export function verify(
       new URL("../formal/" + file + ".in", import.meta.url),
       "utf8"
     )
+      .replaceAll("__LIMIT__", String(limit))
       .replaceAll("__POLICY__", name)
       .replaceAll("__PKG__", pkg)
       .replaceAll("__ID__", id)
@@ -98,8 +132,16 @@ export function verify(
       .replace("__METHODS__", methods);
     writeFileSync(join(dir, file), code);
   }
-  function compare(platform: string, result: string) {
-    const actual = result.trimEnd().split(/\r?\n/);
+  function compare(platform: string, execute: (input: string) => string) {
+    const actual = batches.flatMap((input, i) => {
+      const rows = execute(input).trimEnd().split(/\r?\n/);
+      assert.deepEqual(
+        rows.slice(0, header),
+        expected.slice(0, header),
+        platform + " mismatch in initial states"
+      );
+      return rows.slice(i ? header : 0);
+    });
     if (actual.length !== expected.length)
       throw new Error(platform + " mismatch in trace length");
     expected.forEach((value, i) => {
@@ -115,7 +157,9 @@ export function verify(
     "probe.cjs",
     handlers((a) => `    on${a}(step) { return action("${a}", step); },`)
   );
-  compare("TypeScript", run(dir, process.execPath, ["probe.cjs"], input));
+  compare("TypeScript", (input) =>
+    run(dir, process.execPath, ["probe.cjs"], input)
+  );
   probe(
     "main.swift",
     handlers(
@@ -131,7 +175,7 @@ export function verify(
     }`
     )
   );
-  compare("Swift", runSwift(dir, name + ".swift", "main.swift", input));
+  compare("Swift", compileSwift(dir, name + ".swift", "main.swift"));
   probe(
     "Probe.kt",
     handlers(
@@ -149,7 +193,11 @@ export function verify(
     }`
     )
   );
-  compare("Kotlin", runKotlin(dir, name + ".kt", "Probe.kt", input));
+  compare("Kotlin", compileKotlin(dir, name + ".kt", "Probe.kt"));
+  if (paths)
+    console.log(
+      `TLC lifecycle: ${paths.states} states, ${paths.edges} edges, ${paths.scripts.length} replays per target, ${paths.cycles} edges without a finite suffix`
+    );
   console.log(
     `TLC replay per target: ${memory} in-memory, ${traces.length} durable (${limited} StepLimit, ${blocked} RecoveryRequired)`
   );

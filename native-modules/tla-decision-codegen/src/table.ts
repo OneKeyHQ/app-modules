@@ -18,8 +18,11 @@ export function fromPolicy({
 }: Policy) {
   const table: Table["table"] = Object.create(null);
   for (const s of states) table[s] = Object.create(null);
-  for (const [s, e, nextState, effect] of rows)
+  for (const [s, e, nextState, effect] of rows) {
+    if (rows.length > domainLimit && s === nextState && effect === "None")
+      continue;
     table[s][e] = { nextState, effect };
+  }
   const data = {
     start,
     initialStates,
@@ -38,6 +41,22 @@ export function serialize(policy: Policy) {
 }
 
 export const domainLimit = 512;
+export const productLimit = 8192;
+export function commands({
+  events,
+  outcomes,
+}: Pick<Policy, "events" | "outcomes">) {
+  const results = new Set(Object.values(outcomes).flat());
+  return events.filter((e) => !results.has(e));
+}
+
+export function validateSize(rows: Row[]) {
+  assert(
+    rows.filter(([s, , n, a]) => s !== n || a !== "None").length <= domainLimit,
+    "Expected at most 512 active transitions"
+  );
+}
+
 export const identifier = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 function domain(items: unknown): asserts items is string[] {
@@ -77,6 +96,10 @@ export function validateOutcomes(
       );
     }
   }
+  assert(
+    commands({ events, outcomes }).length,
+    "Expected at least one external command"
+  );
   for (const action of effects) {
     const target = resume[action];
     if (target !== "None" && target !== action)
@@ -120,20 +143,25 @@ export function readTable(text: string, oracle?: Policy): Table {
     "Invalid resume mapping"
   );
   assert(
-    states.length * events.length <= domainLimit && states.includes(start),
+    states.length * events.length <= productLimit && states.includes(start),
     "Invalid start or domain size"
   );
   validateOutcomes(outcomes, effects, events, resume);
   const rows: Row[] = [];
   for (const s of states)
     for (const e of events) {
-      const r = table?.[s]?.[e];
+      const r =
+        (Object.hasOwn(table?.[s] ?? {}, e) ? table[s][e] : undefined) ??
+        (states.length * events.length > domainLimit && effects.includes("None")
+          ? { nextState: s, effect: "None" }
+          : undefined);
       assert(
         states.includes(r?.nextState) && effects.includes(r?.effect),
         `Missing or invalid decision at ${s}:${e}`
       );
       rows.push([s, e, r.nextState, r.effect]);
     }
+  validateSize(rows);
   const actual = {
     start,
     initialStates,
