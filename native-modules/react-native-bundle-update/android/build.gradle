@@ -148,6 +148,7 @@ dependencies {
   implementation project(":onekeyfe_react-native-range-downloader")
 
   implementation "com.squareup.okhttp3:okhttp:4.12.0"
+  implementation "com.google.code.gson:gson:2.13.2"
 
   // MMKV for reading DevSettings (compileOnly: provided by the host app via react-native-mmkv)
   compileOnly "io.github.zhongwuzw:mmkv:2.2.4"

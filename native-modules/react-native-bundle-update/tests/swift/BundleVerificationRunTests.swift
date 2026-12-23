@@ -34,6 +34,18 @@ final class BundleVerificationRunTests: XCTestCase {
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: root.path), [secondRun])
     }
 
+    func testTimedOutCleanupCanRejoinOutstandingWork() async {
+        let download = BundleRunCompletion()
+        let verification = BundleRunCompletion()
+        verification.finish()
+        let runs = [verification, download]
+        let timedOut = await BundleRunCompletion.waitForAll(runs, timeout: 0)
+        XCTAssertFalse(timedOut)
+        download.finish()
+        let retried = await BundleRunCompletion.waitForAll(runs, timeout: 0)
+        XCTAssertTrue(retried)
+    }
+
     func testCancelledVerificationCannotPublish() async {
         let run = BundleVerificationRun()
         run.cancel()
@@ -42,10 +54,10 @@ final class BundleVerificationRunTests: XCTestCase {
             XCTAssertTrue($0 is CancellationError)
         }
 
-        let prematureCompletion = await run.waitForCompletion(timeout: 0)
+        let prematureCompletion = await run.completion.waitForCompletion(timeout: 0)
         XCTAssertFalse(prematureCompletion)
-        run.finish()
-        let finished = await run.waitForCompletion(timeout: 0)
+        run.completion.finish()
+        let finished = await run.completion.waitForCompletion(timeout: 0)
         XCTAssertTrue(finished)
     }
 
@@ -56,7 +68,7 @@ final class BundleVerificationRunTests: XCTestCase {
         run.cancel()
         XCTAssertTrue(published)
         XCTAssertFalse(run.wasCancelledByClear)
-        run.finish()
+        run.completion.finish()
     }
 
     func testFallbackActivationRemovesTargetBeforeEviction() {

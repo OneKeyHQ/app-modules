@@ -1,9 +1,9 @@
 import NitroModules
 import ReactNativeNativeLogger
+import Darwin
 import Foundation
 import ReactNativeBundleCrypto
 import ReactNativeRangeDownloader
-import SSZipArchive
 import MMKV
 import UIKit
 
@@ -126,7 +126,38 @@ public class BundleUpdateStore: NSObject {
         return content
     }
 
+    private static let pendingSignatureLimit: UInt64 = 64 * 1024
+
+    private static func pendingSignaturePath(_ version: String) throws -> String {
+        let fm = FileManager.default
+        let root = bundleDir()
+        guard try fm.attributesOfItem(atPath: root)[.type] as? FileAttributeType == .typeDirectory,
+              try fm.attributesOfItem(atPath: ascDir())[.type] as? FileAttributeType == .typeDirectory else {
+            throw BundleUpdateError(.security, .verifyASC)
+        }
+        return (ascDir() as NSString).appendingPathComponent("\(version)-pending.asc")
+    }
+
+    static func savePendingSignature(_ version: String, signature: String) throws {
+        guard !signature.isEmpty, signature.utf8.count <= pendingSignatureLimit else {
+            throw BundleUpdateError(.integrity, .verifyASC)
+        }
+        let path = try pendingSignaturePath(version)
+        do {
+            try BundleCryptoCore.atomicWriteFile(filePath: path, contentUtf8: signature)
+        } catch {
+            throw BundleUpdateError(.storage, .verifyASC)
+        }
+    }
+
+    static func pendingSignature(_ version: String) -> String? {
+        guard let path = try? pendingSignaturePath(version),
+              let read = try? readBoundedRegularFileWithSha256(atPath: path, maxBytes: pendingSignatureLimit) else { return nil }
+        return String(data: read.data, encoding: .utf8)
+    }
+
     public static func deleteSignatureFile(_ version: String) {
+        if let pending = try? pendingSignaturePath(version) { try? FileManager.default.removeItem(atPath: pending) }
         let path = signatureFilePath(version)
         try? FileManager.default.removeItem(atPath: path)
     }
@@ -291,34 +322,56 @@ public class BundleUpdateStore: NSObject {
         metadata: [String: Any],
     ) -> Bool {
         let fm = FileManager.default
+        guard let bundleAttrs = try? fm.attributesOfItem(atPath: bundleDirPath),
+              bundleAttrs[.type] as? FileAttributeType == .typeDirectory else {
+            OneKeyLog.error("BundleUpdate", "[web-embed-verify] bundle root is missing or not a directory")
+            return false
+        }
+        let resolvedBundleDir = (bundleDirPath as NSString).resolvingSymlinksInPath
+        let resolvedBundlePrefix = resolvedBundleDir == "/" ? "/" : resolvedBundleDir + "/"
+
         let webEmbedDir = (bundleDirPath as NSString).appendingPathComponent("web-embed")
         let allEntries = fileMetadataEntries(from: metadata)
         let webEmbedEntries = allEntries.filter { $0.key.hasPrefix("web-embed/") }
 
-        var dirExists: ObjCBool = false
-        let dirPresent = fm.fileExists(atPath: webEmbedDir, isDirectory: &dirExists) && dirExists.boolValue
-        if !dirPresent {
+        let dirAttrs: [FileAttributeKey: Any]
+        do {
+            dirAttrs = try fm.attributesOfItem(atPath: webEmbedDir)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             // No web-embed in this bundle is fine, as long as metadata agrees.
             if !webEmbedEntries.isEmpty {
                 OneKeyLog.error("BundleUpdate", "[web-embed-verify] metadata lists web-embed entries but directory is missing")
                 return false
             }
             return true
-        }
-
-        let bundleDirWithSlash = bundleDirPath.hasSuffix("/") ? bundleDirPath : bundleDirPath + "/"
-        guard let enumerator = fm.enumerator(atPath: webEmbedDir) else {
-            OneKeyLog.error("BundleUpdate", "[web-embed-verify] failed to enumerate web-embed directory")
+        } catch {
+            OneKeyLog.error("BundleUpdate", "[web-embed-verify] failed to stat web-embed directory: \(error)")
             return false
         }
-        while let entry = enumerator.nextObject() as? String {
-            let fullPath = (webEmbedDir as NSString).appendingPathComponent(entry)
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue { continue }
-            if entry.hasSuffix(".DS_Store") { continue }
 
-            let relativePath = fullPath.replacingOccurrences(of: bundleDirWithSlash, with: "")
-            guard let expected = webEmbedEntries[relativePath], !expected.isEmpty else {
+        let dirType = dirAttrs[.type] as? FileAttributeType
+        if dirType == .typeSymbolicLink {
+            OneKeyLog.error("BundleUpdate", "[web-embed-verify] symlink detected at web-embed directory")
+            return false
+        }
+        guard dirType == .typeDirectory else {
+            OneKeyLog.error("BundleUpdate", "[web-embed-verify] web-embed path is not a directory")
+            return false
+        }
+
+        let resolvedWebEmbedDir = (webEmbedDir as NSString).resolvingSymlinksInPath
+        guard resolvedWebEmbedDir.hasPrefix(resolvedBundlePrefix) else {
+            OneKeyLog.error("BundleUpdate", "[web-embed-verify] web-embed escapes bundle root")
+            return false
+        }
+        var remaining = webEmbedEntries
+        let complete = BundleCryptoCore.walkExtractedDirectory(webEmbedDir) { entry, fullPath, attrs in
+            if attrs[.type] as? FileAttributeType == .typeDirectory { return true }
+            let relativePath = "web-embed/" + entry
+            if remaining[relativePath] == nil && (entry as NSString).lastPathComponent == ".DS_Store" {
+                return true
+            }
+            guard let expected = remaining[relativePath], !expected.isEmpty else {
                 OneKeyLog.error("BundleUpdate", "[web-embed-verify] file on disk not in metadata: \(relativePath)")
                 return false
             }
@@ -330,14 +383,14 @@ public class BundleUpdateStore: NSObject {
                 OneKeyLog.error("BundleUpdate", "[web-embed-verify] sha256 mismatch for \(relativePath)")
                 return false
             }
+            remaining.removeValue(forKey: relativePath)
+            return true
         }
+        guard complete else { return false }
 
-        for key in webEmbedEntries.keys {
-            let expectedFilePath = bundleDirWithSlash + key
-            if !fm.fileExists(atPath: expectedFilePath) {
-                OneKeyLog.error("BundleUpdate", "[web-embed-verify] file listed in metadata but missing on disk: \(key)")
-                return false
-            }
+        if let missing = remaining.keys.first {
+            OneKeyLog.error("BundleUpdate", "[web-embed-verify] file listed in metadata but missing on disk: \(missing)")
+            return false
         }
         return true
     }
@@ -545,14 +598,27 @@ public class BundleUpdateStore: NSObject {
             #else
             let skipGPG = false
             #endif
-            if !skipGPG && !validateMetadataFileSha256(folderName, signature: signature, expectedAppVersion: appVersion, expectedBundleVersion: bundleVersion) {
-                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: GPG signature verification failed for \(folderName)")
-                failPendingTask(mmkv: mmkv, taskDict: taskDict, reason: "ERR_VERIFY_FAILED:Bundle signature verification failed")
+            guard let metaRead = try? readBoundedRegularFileWithSha256(atPath: metadataFilePath) else {
+                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: failed to read bounded metadata.json for \(folderName)")
+                failPendingTask(mmkv: mmkv, taskDict: taskDict, reason: "ERR_VERIFY_FAILED:Failed to read metadata.json")
                 return
             }
+            if !skipGPG {
+                guard let expectedMetaSha = readMetadataFileSha256(
+                    signature,
+                    expectedAppVersion: appVersion,
+                    expectedBundleVersion: bundleVersion,
+                    expectedAppType: "ios"
+                ), !expectedMetaSha.isEmpty,
+                      BundleCryptoCore.secureEqualHex(metaRead.sha256.lowercased(), expectedMetaSha.lowercased()) else {
+                    OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: GPG signature verification failed for \(folderName)")
+                    failPendingTask(mmkv: mmkv, taskDict: taskDict, reason: "ERR_VERIFY_FAILED:Bundle signature verification failed")
+                    return
+                }
+            }
 
-            guard let metadata = getMetadataFileContent(folderName) else {
-                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: failed to read metadata.json for \(folderName)")
+            guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any] else {
+                OneKeyLog.error("BundleUpdate", "processPreLaunchPendingTask: failed to parse metadata.json for \(folderName)")
                 failPendingTask(mmkv: mmkv, taskDict: taskDict, reason: "ERR_VERIFY_FAILED:Failed to read metadata.json")
                 return
             }
@@ -592,6 +658,74 @@ public class BundleUpdateStore: NSObject {
         }
     }
 
+    enum BoundedReadError: Error {
+        case missing
+        case securityRejected
+        case unreadable
+    }
+
+    /// Reads a regular, non-symlink file into memory via `O_NOFOLLOW` + `fstat`,
+    /// enforcing `maxBytes`, and computes its SHA-256 directly from the returned
+    /// in-memory `Data` to eliminate hash-then-read TOCTOU.
+    @nonobjc
+    static func readBoundedRegularFileWithSha256(
+        atPath path: String,
+        maxBytes: UInt64 = BundleDiffReconstruction.maxControlJsonBytes
+    ) throws -> (data: Data, sha256: String) {
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        if fd < 0 {
+            let err = errno
+            if err == ENOENT {
+                throw BoundedReadError.missing
+            }
+            if err == ELOOP {
+                throw BoundedReadError.securityRejected
+            }
+            throw BoundedReadError.unreadable
+        }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw BoundedReadError.unreadable
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 0 else {
+            throw BoundedReadError.securityRejected
+        }
+        let declaredSize = UInt64(st.st_size)
+        guard declaredSize <= maxBytes else {
+            throw BoundedReadError.securityRejected
+        }
+
+        var data = Data()
+        if declaredSize > 0 && declaredSize <= UInt64(Int.max) {
+            data.reserveCapacity(Int(declaredSize))
+        }
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var totalRead: UInt64 = 0
+        while true {
+            let n: Int = buffer.withUnsafeMutableBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, rawBuf.count)
+            }
+            if n > 0 {
+                let (nextTotal, overflow) = totalRead.addingReportingOverflow(UInt64(n))
+                if overflow || nextTotal > maxBytes {
+                    throw BoundedReadError.securityRejected
+                }
+                totalRead = nextTotal
+                data.append(contentsOf: buffer[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw BoundedReadError.unreadable
+            }
+        }
+        return (data, BundleCryptoCore.sha256OfData(data))
+    }
+
     public static func getMetadataFilePath(_ currentBundleVersion: String) -> String? {
         let path = (bundleDir() as NSString)
             .appendingPathComponent(currentBundleVersion)
@@ -602,8 +736,8 @@ public class BundleUpdateStore: NSObject {
 
     public static func getMetadataFileContent(_ currentBundleVersion: String) -> [String: Any]? {
         guard let path = getMetadataFilePath(currentBundleVersion),
-              let data = FileManager.default.contents(atPath: path),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+              let readResult = try? readBoundedRegularFileWithSha256(atPath: path),
+              let json = try? JSONSerialization.jsonObject(with: readResult.data) as? [String: Any] else { return nil }
         return json
     }
 
@@ -923,13 +1057,26 @@ public class BundleUpdateStore: NSObject {
         let skipGPG = false
         #endif
         guard let currentBundleVersion = bundleVersion(inFolder: currentBundleVer, appVersion: currentAppVersion) else { return nil }
-        if !skipGPG && !validateMetadataFileSha256(currentBundleVer, signature: signature, expectedAppVersion: currentAppVersion, expectedBundleVersion: currentBundleVersion) {
-            OneKeyLog.warn("BundleUpdate", "getJsBundlePath: validateMetadataFileSha256 failed, signatureLength=\(signature.count)")
+        let metadataFilePath = (folderName as NSString).appendingPathComponent("metadata.json")
+        guard let metaRead = try? readBoundedRegularFileWithSha256(atPath: metadataFilePath) else {
+            OneKeyLog.warn("BundleUpdate", "getJsBundlePath: failed to read bounded metadata.json")
             return nil
         }
+        if !skipGPG {
+            guard let expectedMetaSha = readMetadataFileSha256(
+                signature,
+                expectedAppVersion: currentAppVersion,
+                expectedBundleVersion: currentBundleVersion,
+                expectedAppType: "ios"
+            ), !expectedMetaSha.isEmpty,
+                  BundleCryptoCore.secureEqualHex(metaRead.sha256.lowercased(), expectedMetaSha.lowercased()) else {
+                OneKeyLog.warn("BundleUpdate", "getJsBundlePath: validateMetadataFileSha256 failed, signatureLength=\(signature.count)")
+                return nil
+            }
+        }
 
-        guard let metadata = getMetadataFileContent(currentBundleVer) else {
-            OneKeyLog.warn("BundleUpdate", "getJsBundlePath: getMetadataFileContent returned nil")
+        guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any] else {
+            OneKeyLog.warn("BundleUpdate", "getJsBundlePath: failed to parse metadata.json")
             return nil
         }
 
@@ -1093,8 +1240,6 @@ private class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private let lock = NSLock()
     private var cancelledByClear = false
     private var rejectedInsecureRedirect = false
-    private var runCompleted = true
-    private var completionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
     var wasCancelledByClear: Bool {
         lock.lock()
@@ -1124,36 +1269,6 @@ private class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         continuation = cont
         lock.unlock()
         return true
-    }
-
-    func finishRun() {
-        lock.lock()
-        runCompleted = true
-        let waiters = Array(completionWaiters.values)
-        completionWaiters.removeAll()
-        lock.unlock()
-        waiters.forEach { $0.resume(returning: true) }
-    }
-
-    func waitForRunCompletion(timeout: TimeInterval) async -> Bool {
-        await withCheckedContinuation { continuation in
-            let id = UUID()
-            lock.lock()
-            if runCompleted {
-                lock.unlock()
-                continuation.resume(returning: true)
-                return
-            }
-            completionWaiters[id] = continuation
-            lock.unlock()
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                let waiter = self.completionWaiters.removeValue(forKey: id)
-                self.lock.unlock()
-                waiter?.resume(returning: false)
-            }
-        }
     }
 
     // MARK: - URLSessionDownloadDelegate
@@ -1257,23 +1372,7 @@ private class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    /// Reset state for reuse
-    func reset() {
-        lock.lock()
-        continuation = nil
-        cancelledByClear = false
-        rejectedInsecureRedirect = false
-        runCompleted = false
-        lock.unlock()
-        tempFileURL = nil
-        exceededMaxBytes = false
-        onProgress = nil
-        prevProgress = -1
-        lastResumeData = nil
-    }
-
-    /// Reset per-attempt download state while preserving `cancelledByClear` and `runCompleted`
-    /// so a fallback download within the same run cannot clear an active cancellation signal.
+    /// Preserve cancellation across fallback attempts within a single run.
     func resetForAttempt() {
         lock.lock()
         continuation = nil
@@ -1403,6 +1502,8 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         let owner: ObjectIdentifier
         let targetKey: String
         let delegate = DownloadDelegate()
+        let completion = BundleRunCompletion()
+        var rangeCancellation: Task<Void, Never>?
         let session: URLSession
         var filePath: String?
         var rangeTaskId: String?
@@ -1415,7 +1516,6 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             let config = URLSessionConfiguration.default
             config.tlsMinimumSupportedProtocolVersion = .TLSv12
             session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-            delegate.reset()
         }
     }
 
@@ -1494,7 +1594,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             if process.activeVerifications[key] === run {
                 process.activeVerifications.removeValue(forKey: key)
             }
-            run.finish()
+            run.completion.finish()
         }
     }
 
@@ -1528,10 +1628,20 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
     private func releaseDownloadSlot(_ run: DownloadRun) {
         run.session.finishTasksAndInvalidate()
         process.queue.sync {
-            if process.activeDownload === run {
-                process.activeDownload = nil
+            // A range cancellation can still be removing segments after the download returns.
+            // Keep the slot until both are finished, even if cleanup has already timed out.
+            if let cancellation = run.rangeCancellation {
+                Task { [process] in
+                    await cancellation.value
+                    process.queue.sync {
+                        if process.activeDownload === run { process.activeDownload = nil }
+                        run.completion.finish()
+                    }
+                }
+            } else {
+                if process.activeDownload === run { process.activeDownload = nil }
+                run.completion.finish()
             }
-            run.delegate.finishRun()
         }
     }
 
@@ -2231,71 +2341,73 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
     }
 
     private func extractZipWithSafetyChecks(zipPath: String, to destination: String, step: BundleUpdateStep) throws {
-        let maxZipFileSize: UInt64 = 512 * 1024 * 1024 // 512 MB
-        let maxUncompressedSize: UInt64 = 512 * 1024 * 1024
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: zipPath),
-           let fileSize = attrs[.size] as? UInt64 {
-            OneKeyLog.info("BundleUpdate", "\(step.rawValue): zip file size=\(fileSize) bytes")
-            if fileSize > maxZipFileSize {
-                OneKeyLog.error("BundleUpdate", "\(step.rawValue): zip file too large (\(fileSize) > \(maxZipFileSize))")
-                throw BundleUpdateError(.security, step)
+        let fm = FileManager.default
+        let maxZipFileSize = UInt64(DownloadDelegate.maxDownloadBytes)
+        let maxUncompressedSize: UInt64 = BundleDiffReconstruction.maxBundleUncompressedBytes
+        let maxZipEntries = BundleDiffReconstruction.maxBundleEntries
+
+        guard let attrs = try? fm.attributesOfItem(atPath: zipPath),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let fileSize = attrs[.size] as? UInt64 else {
+            OneKeyLog.error("BundleUpdate", "\(step.rawValue): zip file missing or non-regular: \(zipPath)")
+            throw BundleUpdateError(.security, step)
+        }
+        OneKeyLog.info("BundleUpdate", "\(step.rawValue): zip file size=\(fileSize) bytes")
+        if fileSize > maxZipFileSize {
+            OneKeyLog.error("BundleUpdate", "\(step.rawValue): zip file too large (\(fileSize) > \(maxZipFileSize))")
+            throw BundleUpdateError(.security, step)
+        }
+
+        if (try? fm.attributesOfItem(atPath: destination)) != nil {
+            try? fm.removeItem(atPath: destination)
+        }
+        let destinationParent = (destination as NSString).deletingLastPathComponent
+        if !destinationParent.isEmpty && !fm.fileExists(atPath: destinationParent) {
+            do {
+                try fm.createDirectory(atPath: destinationParent, withIntermediateDirectories: true)
+            } catch {
+                throw BundleUpdateError(.storage, step)
             }
         }
 
-        var payloadError: NSError?
-        let payloadSize = SSZipArchive.payloadSizeForArchive(atPath: zipPath, error: &payloadError)
-        if payloadSize.uint64Value > maxUncompressedSize {
-            OneKeyLog.error("BundleUpdate", "\(step.rawValue): zip payload size exceeds limit (payloadSize=\(payloadSize), max=\(maxUncompressedSize))")
+        OneKeyLog.info("BundleUpdate", "\(step.rawValue): extracting zip via bounded streaming extractor to \(destination)...")
+        let extraction = BundleDiffZipExtractor.extract(
+            archivePath: zipPath,
+            destination: destination,
+            maxBytes: maxUncompressedSize,
+            maxEntries: UInt(maxZipEntries)
+        )
+        switch extraction {
+        case .success:
+            OneKeyLog.info("BundleUpdate", "\(step.rawValue): extraction completed")
+        case .securityRejected:
+            OneKeyLog.error("BundleUpdate", "\(step.rawValue): zip extraction rejected by security limits")
+            try? fm.removeItem(atPath: destination)
             throw BundleUpdateError(.security, step)
-        }
-        if payloadError != nil || payloadSize.uint64Value == 0 {
-            OneKeyLog.error("BundleUpdate", "\(step.rawValue): zip payload size invalid or empty (payloadSize=\(payloadSize), error=\(String(describing: payloadError)))")
+        case .storageError:
+            OneKeyLog.error("BundleUpdate", "\(step.rawValue): zip extraction failed with storage error")
+            try? fm.removeItem(atPath: destination)
+            throw BundleUpdateError(.storage, step)
+        default:
+            OneKeyLog.error("BundleUpdate", "\(step.rawValue): zip extraction failed (invalid archive: \(extraction.rawValue))")
+            try? fm.removeItem(atPath: destination)
             throw BundleUpdateError(.integrity, step)
         }
 
-        if FileManager.default.fileExists(atPath: destination) {
-            try? FileManager.default.removeItem(atPath: destination)
+        var entryCount = 0
+        var totalUncompressedBytes: UInt64 = 0
+        let complete = BundleCryptoCore.walkExtractedDirectory(destination) { _, _, attrs in
+            entryCount += 1
+            guard entryCount <= maxZipEntries else { return false }
+            if attrs[.type] as? FileAttributeType == .typeDirectory { return true }
+            guard let size = attrs[.size] as? UInt64,
+                  size <= maxUncompressedSize - totalUncompressedBytes else { return false }
+            totalUncompressedBytes += size
+            return true
         }
-
-        OneKeyLog.info("BundleUpdate", "\(step.rawValue): extracting zip to \(destination)...")
-        do {
-            try SSZipArchive.unzipFile(atPath: zipPath, toDestination: destination, overwrite: true, password: nil)
-            OneKeyLog.info("BundleUpdate", "\(step.rawValue): extraction completed")
-        } catch {
-            let nsErr = error as NSError
-            OneKeyLog.error("BundleUpdate", "\(step.rawValue): unzip failed: domain=\(nsErr.domain) code=\(nsErr.code) desc=\(nsErr.localizedDescription)")
-            try? FileManager.default.removeItem(atPath: destination)
-            throw BundleUpdateError(.storage, step)
-        }
-
-        if !BundleCryptoCore.validateExtractedPathSafety(destination) {
-            OneKeyLog.error("BundleUpdate", "\(step.rawValue): path traversal or symlink attack detected")
-            try? FileManager.default.removeItem(atPath: destination)
+        guard complete else {
+            try? fm.removeItem(atPath: destination)
             throw BundleUpdateError(.security, step)
-        }
-
-        let maxZipEntries = 4096
-        if let enumerator = FileManager.default.enumerator(atPath: destination) {
-            var entryCount = 0
-            var totalUncompressedBytes: UInt64 = 0
-            while let relPath = enumerator.nextObject() as? String {
-                entryCount += 1
-                if entryCount > maxZipEntries {
-                    OneKeyLog.error("BundleUpdate", "\(step.rawValue): extracted entry count exceeds maximum allowed (\(maxZipEntries))")
-                    try? FileManager.default.removeItem(atPath: destination)
-                    throw BundleUpdateError(.security, step)
-                }
-                let fullPath = (destination as NSString).appendingPathComponent(relPath)
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: fullPath),
-                   let fileSize = attrs[.size] as? UInt64 {
-                    totalUncompressedBytes += fileSize
-                    if totalUncompressedBytes > maxUncompressedSize {
-                        OneKeyLog.error("BundleUpdate", "\(step.rawValue): extracted size exceeds maximum allowed (\(maxUncompressedSize))")
-                        try? FileManager.default.removeItem(atPath: destination)
-                        throw BundleUpdateError(.security, step)
-                    }
-                }
-            }
         }
     }
 
@@ -2355,21 +2467,25 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         }
 
         let metadataPath = (bundlePath as NSString).appendingPathComponent("metadata.json")
-        guard fm.fileExists(atPath: metadataPath) else {
+        let metaRead: (data: Data, sha256: String)
+        do {
+            metaRead = try BundleUpdateStore.readBoundedRegularFileWithSha256(atPath: metadataPath)
+        } catch BundleUpdateStore.BoundedReadError.missing {
+            throw BundleUpdateError(isInstalled ? .integrity : .missing, .verifyASC)
+        } catch BundleUpdateStore.BoundedReadError.securityRejected {
+            throw BundleUpdateError(.security, .verifyASC)
+        } catch {
             throw BundleUpdateError(isInstalled ? .integrity : .missing, .verifyASC)
         }
         if let expectedMetadataSha {
-            guard let actualMetadataSha = BundleUpdateStore.calculateSHA256(metadataPath),
-                  BundleCryptoCore.secureEqualHex(actualMetadataSha, expectedMetadataSha) else {
+            guard BundleCryptoCore.secureEqualHex(metaRead.sha256.lowercased(), expectedMetadataSha.lowercased()) else {
                 throw BundleUpdateError(.integrity, .verifyASC)
             }
         }
-        guard let data = fm.contents(atPath: metadataPath),
-              let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any] else {
             throw BundleUpdateError(isInstalled ? .integrity : .missing, .verifyASC)
         }
-        guard BundleCryptoCore.validateExtractedPathSafety(bundlePath),
-              BundleUpdateStore.validateAllFilesInDir(bundlePath, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion) else {
+        guard BundleUpdateStore.validateAllFilesInDir(bundlePath, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion) else {
             throw BundleUpdateError(.integrity, .verifyASC)
         }
         guard BundleUpdateStore.validateBundlePairCompatibility(bundleDirPath: bundlePath, metadata: metadata) else {
@@ -2379,9 +2495,11 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         let folderName = "\(appVersion)-\(bundleVersion)"
         try publishASC(verificationContext, appVersion: appVersion, bundleVersion: bundleVersion, promote: !isInstalled) {
             if !isInstalled {
+                if !skipGPG { try BundleUpdateStore.savePendingSignature(folderName, signature: signature) }
                 try BundleCryptoCore.safeRename(fromPath: stagingDir, toPath: destination)
             }
-            process.verifiedDiffRecords.removeValue(forKey: .init(appVersion: appVersion, bundleVersion: bundleVersion))
+            let release = BundleDiffReconstruction.ReleaseIdentity(appVersion: appVersion, bundleVersion: bundleVersion)
+            process.verifiedDiffRecords.removeValue(forKey: release)
             if (diffMetaPath as NSString).resolvingSymlinksInPath
                 .hasPrefix((BundleUpdateStore.downloadBundleDir() as NSString).resolvingSymlinksInPath + "/") {
                 try? fm.removeItem(atPath: diffMetaPath)
@@ -2435,6 +2553,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         sourceHints: [String],
         expectedHash: String,
         expectedSize: Int? = nil,
+        maxBytes: UInt64 = BundleDiffReconstruction.maxBundleUncompressedBytes,
         telemetry: BundleDiffPerfTelemetry? = nil
     ) -> String? {
         guard let resourcePath = Bundle.main.resourcePath else { return nil }
@@ -2445,23 +2564,30 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             telemetry?.addDigest(since: t0)
             return res
         }
-        var candidateRelativePaths = sourceHints
-        for candidate in BundleDiffReconstruction.builtinCandidateRelativePaths(for: relativePath) {
-            if !candidateRelativePaths.contains(candidate) {
-                candidateRelativePaths.append(candidate)
+        let regularFileSize: (String) -> UInt64? = { path in
+            guard let attrs = try? fm.attributesOfItem(atPath: path),
+                  attrs[.type] as? FileAttributeType == .typeRegular else {
+                return nil
             }
+            return (attrs[.size] as? UInt64)
+                ?? (attrs[.size] as? Int64).flatMap({ $0 >= 0 ? UInt64($0) : nil })
+                ?? (attrs[.size] as? NSNumber).flatMap({ $0.int64Value >= 0 ? UInt64($0.int64Value) : nil })
         }
+
+        let candidateRelativePaths = BundleDiffReconstruction.builtinLookupPaths(
+            for: relativePath, hints: sourceHints
+        )
         for candidateRel in candidateRelativePaths {
             guard let sourcePath = BundleDiffReconstruction.confinedExistingFilePath(
                 baseDir: resourcePath,
                 relativePath: candidateRel
             ) else { continue }
-            if let expectedSize {
-                guard let attrs = try? fm.attributesOfItem(atPath: sourcePath),
-                      let actualSize = attrs[.size] as? UInt64,
-                      actualSize == UInt64(expectedSize) else {
-                    continue
-                }
+            guard let actualSize = regularFileSize(sourcePath),
+                  actualSize <= maxBytes else {
+                continue
+            }
+            if let expectedSize, actualSize != UInt64(expectedSize) {
+                continue
             }
             guard let actualHash = hashFile(sourcePath),
                   BundleCryptoCore.secureEqualHex(actualHash, expectedHash) else {
@@ -2471,18 +2597,19 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         }
         // Fallback for Xcode folder reference `web-embed` resolved via Bundle.main.path(forResource:ofType:)
         if relativePath.hasPrefix("web-embed/"),
+           BundleDiffReconstruction.isAllowedBuiltinSourcePath(relativePath),
            let webEmbedBaseDir = Bundle.main.path(forResource: "web-embed", ofType: nil) {
             let subPath = String(relativePath.dropFirst("web-embed/".count))
             if let sourcePath = BundleDiffReconstruction.confinedExistingFilePath(
                 baseDir: webEmbedBaseDir,
                 relativePath: subPath
             ) {
-                if let expectedSize {
-                    guard let attrs = try? fm.attributesOfItem(atPath: sourcePath),
-                          let actualSize = attrs[.size] as? UInt64,
-                          actualSize == UInt64(expectedSize) else {
-                        return nil
-                    }
+                guard let actualSize = regularFileSize(sourcePath),
+                      actualSize <= maxBytes else {
+                    return nil
+                }
+                if let expectedSize, actualSize != UInt64(expectedSize) {
+                    return nil
                 }
                 if let actualHash = hashFile(sourcePath),
                    BundleCryptoCore.secureEqualHex(actualHash, expectedHash) {
@@ -2507,6 +2634,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             relativePath: relativePath,
             sourceHints: sourceHints,
             expectedHash: expectedHash,
+            maxBytes: maxBytes,
             telemetry: telemetry
         ) else { return nil }
         let fm = FileManager()
@@ -2632,6 +2760,9 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                         throw BundleUpdateError(.storage, .verifyASC)
                     }
                     if promote {
+                        if !skipGPG {
+                            try BundleUpdateStore.savePendingSignature("\(appVersion)-\(bundleVersion)", signature: signature)
+                        }
                         do {
                             try BundleCryptoCore.safeRename(fromPath: stagingDir, toPath: destination)
                         } catch {
@@ -2650,19 +2781,23 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
 
             if isInstalled {
                 let finalT0 = BundleDiffPerfTelemetry.nowNs()
-                if !skipGPG && !BundleUpdateStore.validateMetadataFileSha256(folderName, signature: signature, expectedAppVersion: appVersion, expectedBundleVersion: bundleVersion) {
+                let installedMetaPath = (destination as NSString).appendingPathComponent("metadata.json")
+                guard let installedMetaRead = try? BundleUpdateStore.readBoundedRegularFileWithSha256(atPath: installedMetaPath) else {
                     throw BundleUpdateError(.integrity, .verifyASC)
                 }
-                let installedMetaPath = (destination as NSString).appendingPathComponent("metadata.json")
-                guard let installedMetaSha = BundleUpdateStore.calculateSHA256(installedMetaPath),
-                      let metadata = BundleUpdateStore.getMetadataFileContent(folderName),
-                      BundleCryptoCore.validateExtractedPathSafety(destination),
+                if !skipGPG {
+                    guard let expectedMetadataSha256,
+                          BundleCryptoCore.secureEqualHex(installedMetaRead.sha256.lowercased(), expectedMetadataSha256.lowercased()) else {
+                        throw BundleUpdateError(.integrity, .verifyASC)
+                    }
+                }
+                guard let metadata = try? JSONSerialization.jsonObject(with: installedMetaRead.data) as? [String: Any],
                       BundleUpdateStore.validateAllFilesInDir(destination, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion),
                       BundleUpdateStore.validateBundlePairCompatibility(bundleDirPath: destination, metadata: metadata) else {
                     throw BundleUpdateError(.integrity, .verifyASC)
                 }
                 telemetry.addFinalVerify(since: finalT0)
-                try publishVerifiedDiff(metadataSha: installedMetaSha, promote: false)
+                try publishVerifiedDiff(metadataSha: installedMetaRead.sha256, promote: false)
                 perfOutcome = "already_installed"
                 perfErrorCode = "none"
                 return
@@ -2704,56 +2839,54 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 throw BundleUpdateError(.cancelled, .verifyASC)
             }
 
-            // c, d & e. Verify & parse diff-manifest.json and metadata.json
+            // c, d & e. Verify & parse diff-manifest.json and metadata.json from bounded in-memory Data
             let manifestT0 = BundleDiffPerfTelemetry.nowNs()
             let diffManifestPath = (stagingDir as NSString).appendingPathComponent("diff-manifest.json")
-            var isManifestDir: ObjCBool = false
-            guard fm.fileExists(atPath: diffManifestPath, isDirectory: &isManifestDir),
-                  !isManifestDir.boolValue,
-                  let manifestAttrs = try? fm.attributesOfItem(atPath: diffManifestPath),
-                  let manifestSize = manifestAttrs[.size] as? UInt64 else {
-                throw BundleDiffReconstructionError.fallbackRequired("diff-manifest.json missing")
-            }
-            guard manifestSize <= BundleDiffReconstruction.maxControlJsonBytes else {
-                throw BundleDiffReconstructionError.securityRejected("diff-manifest.json exceeds size cap (\(manifestSize))")
-            }
-            if !skipGPG, let expectedDiffManifestSha256 {
-                let d0 = BundleDiffPerfTelemetry.nowNs()
-                let actualManifestSha = BundleUpdateStore.calculateSHA256(diffManifestPath)
+            let d0 = BundleDiffPerfTelemetry.nowNs()
+            let diffManifestRead: (data: Data, sha256: String)
+            do {
+                diffManifestRead = try BundleUpdateStore.readBoundedRegularFileWithSha256(
+                    atPath: diffManifestPath,
+                    maxBytes: BundleDiffReconstruction.maxControlJsonBytes
+                )
+            } catch BundleUpdateStore.BoundedReadError.securityRejected {
                 telemetry.addDigest(since: d0)
-                guard let actualManifestSha,
-                      BundleCryptoCore.secureEqualHex(actualManifestSha.lowercased(), expectedDiffManifestSha256) else {
+                throw BundleDiffReconstructionError.securityRejected("diff-manifest.json exceeds size cap or is unsafe")
+            } catch {
+                telemetry.addDigest(since: d0)
+                throw BundleDiffReconstructionError.fallbackRequired("diff-manifest.json missing or unreadable")
+            }
+            telemetry.addDigest(since: d0)
+            if !skipGPG, let expectedDiffManifestSha256 {
+                guard BundleCryptoCore.secureEqualHex(diffManifestRead.sha256, expectedDiffManifestSha256) else {
                     throw BundleDiffReconstructionError.integrityFailed("diff-manifest.json sha256 mismatch")
                 }
             }
-            guard let diffManifestData = fm.contents(atPath: diffManifestPath) else {
-                throw BundleDiffReconstructionError.fallbackRequired("diff-manifest.json unreadable")
-            }
 
             let manifest = try BundleDiffReconstruction.parseAndValidateManifest(
-                jsonData: diffManifestData,
+                jsonData: diffManifestRead.data,
                 expectedAppType: "ios",
                 expectedAppVersion: appVersion,
                 expectedBundleVersion: bundleVersion
             )
 
             let stagedMetadataPath = (stagingDir as NSString).appendingPathComponent("metadata.json")
-            var isMetaDir: ObjCBool = false
-            guard fm.fileExists(atPath: stagedMetadataPath, isDirectory: &isMetaDir),
-                  !isMetaDir.boolValue,
-                  let metaAttrs = try? fm.attributesOfItem(atPath: stagedMetadataPath),
-                  let metaSize = metaAttrs[.size] as? UInt64 else {
-                throw BundleDiffReconstructionError.fallbackRequired("staged metadata.json missing")
-            }
-            guard metaSize <= BundleDiffReconstruction.maxControlJsonBytes else {
-                throw BundleDiffReconstructionError.securityRejected("staged metadata.json exceeds size cap (\(metaSize))")
-            }
             let d1 = BundleDiffPerfTelemetry.nowNs()
-            let actualMetadataShaOpt = BundleUpdateStore.calculateSHA256(stagedMetadataPath)?.lowercased()
-            telemetry.addDigest(since: d1)
-            guard let actualMetadataSha = actualMetadataShaOpt else {
-                throw BundleDiffReconstructionError.fallbackRequired("failed to hash staged metadata.json")
+            let stagedMetaRead: (data: Data, sha256: String)
+            do {
+                stagedMetaRead = try BundleUpdateStore.readBoundedRegularFileWithSha256(
+                    atPath: stagedMetadataPath,
+                    maxBytes: BundleDiffReconstruction.maxControlJsonBytes
+                )
+            } catch BundleUpdateStore.BoundedReadError.securityRejected {
+                telemetry.addDigest(since: d1)
+                throw BundleDiffReconstructionError.securityRejected("staged metadata.json exceeds size cap or is unsafe")
+            } catch {
+                telemetry.addDigest(since: d1)
+                throw BundleDiffReconstructionError.fallbackRequired("staged metadata.json missing or unreadable")
             }
+            telemetry.addDigest(since: d1)
+            let actualMetadataSha = stagedMetaRead.sha256
             if !skipGPG, let expectedMetadataSha256 {
                 guard BundleCryptoCore.secureEqualHex(actualMetadataSha, expectedMetadataSha256) else {
                     throw BundleDiffReconstructionError.integrityFailed("metadata.json gpg sha256 mismatch")
@@ -2762,8 +2895,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             guard BundleCryptoCore.secureEqualHex(actualMetadataSha, manifest.targetMetadataSha256) else {
                 throw BundleDiffReconstructionError.integrityFailed("metadata.json targetMetadataSha256 mismatch")
             }
-            guard let metadataData = fm.contents(atPath: stagedMetadataPath),
-                  let targetMetadata = try? JSONSerialization.jsonObject(with: metadataData) as? [String: Any] else {
+            guard let targetMetadata = try? JSONSerialization.jsonObject(with: stagedMetaRead.data) as? [String: Any] else {
                 throw BundleDiffReconstructionError.fallbackRequired("staged metadata.json invalid JSON")
             }
 
@@ -3214,6 +3346,14 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 guard targetMetadataSize <= BundleDiffReconstruction.maxControlJsonBytes else {
                     throw BundleUpdateError(.security, .verifyPackage)
                 }
+                let metaRead: (data: Data, sha256: String)
+                do {
+                    metaRead = try BundleUpdateStore.readBoundedRegularFileWithSha256(atPath: metadataPath)
+                } catch BundleUpdateStore.BoundedReadError.securityRejected {
+                    throw BundleUpdateError(.security, .verifyPackage)
+                } catch {
+                    throw BundleUpdateError(.integrity, .verifyPackage)
+                }
                 let verifiedRecord = self.recordedVerifiedDiff(appVersion: appVersion, bundleVersion: bundleVersion)
                 if !skipGPG {
                     guard let expectedMetaSha = BundleDiffReconstruction.resolveTrustedMetadataSha256ForPackageVerify(
@@ -3236,8 +3376,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                         OneKeyLog.error("BundleUpdate", "verifyBundle: missing or invalid trust anchor for reconstructed bundle \(folderName)")
                         throw BundleUpdateError(.integrity, .verifyPackage)
                     }
-                    guard let actualMetaSha = BundleUpdateStore.calculateSHA256(metadataPath),
-                          BundleCryptoCore.secureEqualHex(actualMetaSha.lowercased(), expectedMetaSha) else {
+                    guard BundleCryptoCore.secureEqualHex(metaRead.sha256, expectedMetaSha) else {
                         throw BundleUpdateError(.integrity, .verifyPackage)
                     }
                 } else if BundleDiffReconstruction.resolveExpectedDiffSha256ForPackageVerify(
@@ -3247,8 +3386,7 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 ) == nil {
                     throw BundleUpdateError(.integrity, .verifyPackage)
                 }
-                guard let metadata = BundleUpdateStore.getMetadataFileContent(folderName),
-                      BundleCryptoCore.validateExtractedPathSafety(bundleDirPath),
+                guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any],
                       BundleUpdateStore.validateAllFilesInDir(bundleDirPath, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion) else {
                     throw BundleUpdateError(.integrity, .verifyPackage)
                 }
@@ -3298,6 +3436,12 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 throw BundleUpdateError(.invalidArgument, .install)
             }
 
+            let runningAppVersion = BundleUpdateStore.getCurrentNativeVersion()
+            guard !runningAppVersion.isEmpty, appVersion == runningAppVersion else {
+                OneKeyLog.error("BundleUpdate", "installBundle: appVersion (\(appVersion)) != runningAppVersion (\(runningAppVersion))")
+                throw BundleUpdateError(.incompatible, .install)
+            }
+
             // GPG verification skipped only when both DevSettings and skip-GPG toggle are enabled
             #if ALLOW_SKIP_GPG_VERIFICATION
             let skipGPG = BundleUpdateStore.isDevSettingsEnabled() && BundleUpdateStore.isSkipGPGEnabled()
@@ -3335,16 +3479,36 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 throw BundleUpdateError(.missing, .install)
             }
 
+            let metaRead: (data: Data, sha256: String)
+            do {
+                metaRead = try BundleUpdateStore.readBoundedRegularFileWithSha256(atPath: metadataJsonPath)
+            } catch BundleUpdateStore.BoundedReadError.missing {
+                OneKeyLog.error("BundleUpdate", "installBundle: metadata.json missing for \(folderName)")
+                throw BundleUpdateError(.missing, .install)
+            } catch BundleUpdateStore.BoundedReadError.securityRejected {
+                OneKeyLog.error("BundleUpdate", "installBundle: metadata.json exceeds size cap or is unsafe for \(folderName)")
+                throw BundleUpdateError(.security, .install)
+            } catch {
+                OneKeyLog.error("BundleUpdate", "installBundle: failed to read metadata.json for \(folderName)")
+                throw BundleUpdateError(.missing, .install)
+            }
+
             if !skipGPG {
                 guard !signature.isEmpty,
-                      BundleUpdateStore.validateMetadataFileSha256(folderName, signature: signature, expectedAppVersion: appVersion, expectedBundleVersion: bundleVersion) else {
+                      let expectedMetaSha = BundleUpdateStore.readMetadataFileSha256(
+                        signature,
+                        expectedAppVersion: appVersion,
+                        expectedBundleVersion: bundleVersion,
+                        expectedAppType: "ios"
+                      ), !expectedMetaSha.isEmpty,
+                      BundleCryptoCore.secureEqualHex(metaRead.sha256.lowercased(), expectedMetaSha.lowercased()) else {
                     OneKeyLog.error("BundleUpdate", "installBundle: GPG signature verification failed for \(folderName)")
                     throw BundleUpdateError(.integrity, .install)
                 }
             }
 
-            guard let metadata = BundleUpdateStore.getMetadataFileContent(folderName) else {
-                OneKeyLog.error("BundleUpdate", "installBundle: failed to read metadata.json content for \(folderName)")
+            guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any] else {
+                OneKeyLog.error("BundleUpdate", "installBundle: failed to parse metadata.json content for \(folderName)")
                 throw BundleUpdateError(.missing, .install)
             }
             if !BundleUpdateStore.validateAllFilesInDir(bundleDirPath, metadata: metadata, appVersion: appVersion, bundleVersion: bundleVersion) {
@@ -3413,28 +3577,29 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
         includeDownloads: Bool = true,
         onCleared: () -> Void = {}
     ) async throws {
-        let (activeRun, activePath, activeTaskId, activeVerifications) = try process.queue.sync {
+        let (activeRun, completions) = try process.queue.sync {
             if process.clearingDownloads { throw BundleUpdateError(.invalidArgument, .cleanup) }
             process.clearingDownloads = true
             let run = process.activeDownload
-            if run?.published == false { run?.delegate.markCancelledByClear() }
-            let verifications = Array(process.activeVerifications.values)
-            verifications.forEach { $0.cancel() }
-            return (run, run?.filePath, run?.rangeTaskId, verifications)
+            var completions = process.activeVerifications.values.map { verification in
+                verification.cancel()
+                return verification.completion
+            }
+            if let run {
+                if !run.published { run.delegate.markCancelledByClear() }
+                if let path = run.filePath, let id = run.rangeTaskId, run.rangeCancellation == nil {
+                    run.rangeCancellation = Task {
+                        await RangeDownloader.shared.cancel(channel: .bundle, taskId: id, filePath: path)
+                    }
+                }
+                completions.append(run.completion)
+            }
+            return (run, completions)
         }
         defer { process.queue.sync { process.clearingDownloads = false } }
-
         activeRun?.session.invalidateAndCancel()
-        if let activePath, let activeTaskId {
-            await RangeDownloader.shared.cancel(channel: .bundle, taskId: activeTaskId, filePath: activePath)
-        }
-        if let activeRun, !(await activeRun.delegate.waitForRunCompletion(timeout: 65)) {
-            throw BundleUpdateError(.unknown, .cleanup)
-        }
-        for verification in activeVerifications {
-            if !(await verification.waitForCompletion(timeout: 65)) {
-                throw BundleUpdateError(.unknown, .cleanup)
-            }
+        guard await BundleRunCompletion.waitForAll(completions, timeout: 65) else {
+            throw BundleUpdateError(.timeout, .cleanup)
         }
         process.queue.sync {
             process.diffFallbackVersions.removeAll()
@@ -3566,9 +3731,8 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             // 3. onekey-bundle/asc/*-signature.asc orphan signatures
             let ascDir = BundleUpdateStore.ascDir()
             if let contents = try? fm.contentsOfDirectory(atPath: ascDir) {
-                let suffix = "-signature.asc"
                 for name in contents {
-                    guard name.hasSuffix(suffix) else { continue }
+                    guard let suffix = ["-signature.asc", "-pending.asc"].first(where: { name.hasSuffix($0) }) else { continue }
                     let stem = String(name.dropLast(suffix.count))
                     if shouldKeep(stem: stem) { continue }
                     let fullPath = (ascDir as NSString).appendingPathComponent(name)
@@ -3648,6 +3812,12 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 throw BundleUpdateError(.invalidArgument, .install)
             }
 
+            let runningAppVersion = BundleUpdateStore.getCurrentNativeVersion()
+            guard !runningAppVersion.isEmpty, params.appVersion == runningAppVersion else {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: appVersion (\(params.appVersion)) != runningAppVersion (\(runningAppVersion))")
+                throw BundleUpdateError(.incompatible, .install)
+            }
+
             let bundleVersion = "\(params.appVersion)-\(params.bundleVersion)"
             OneKeyLog.info("BundleUpdate", "setCurrentUpdateBundleData: switching to \(bundleVersion)")
 
@@ -3672,6 +3842,21 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 throw BundleUpdateError(.missing, .install)
             }
 
+            let metadataJsonPath = (bundleDirPath as NSString).appendingPathComponent("metadata.json")
+            let metaRead: (data: Data, sha256: String)
+            do {
+                metaRead = try BundleUpdateStore.readBoundedRegularFileWithSha256(atPath: metadataJsonPath)
+            } catch BundleUpdateStore.BoundedReadError.missing {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: metadata.json not found")
+                throw BundleUpdateError(.missing, .install)
+            } catch BundleUpdateStore.BoundedReadError.securityRejected {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: metadata.json exceeds size cap or is unsafe")
+                throw BundleUpdateError(.security, .install)
+            } catch {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: failed to read metadata.json")
+                throw BundleUpdateError(.missing, .install)
+            }
+
             // Verify GPG signature is valid (skipped when both DevSettings and skip-GPG toggle are enabled)
             #if ALLOW_SKIP_GPG_VERIFICATION
             let skipGPGSwitch = BundleUpdateStore.isDevSettingsEnabled() && BundleUpdateStore.isSkipGPGEnabled()
@@ -3681,7 +3866,13 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
             OneKeyLog.info("BundleUpdate", "setCurrentUpdateBundleData: GPG check: skipGPG=\(skipGPGSwitch)")
             if !skipGPGSwitch {
                 guard !params.signature.isEmpty,
-                      BundleUpdateStore.validateMetadataFileSha256(bundleVersion, signature: params.signature, expectedAppVersion: params.appVersion, expectedBundleVersion: params.bundleVersion) else {
+                      let expectedMetaSha = BundleUpdateStore.readMetadataFileSha256(
+                        params.signature,
+                        expectedAppVersion: params.appVersion,
+                        expectedBundleVersion: params.bundleVersion,
+                        expectedAppType: "ios"
+                      ), !expectedMetaSha.isEmpty,
+                      BundleCryptoCore.secureEqualHex(metaRead.sha256.lowercased(), expectedMetaSha.lowercased()) else {
                     OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: GPG signature verification failed")
                     throw BundleUpdateError(.integrity, .install)
                 }
@@ -3690,8 +3881,8 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 OneKeyLog.warn("BundleUpdate", "setCurrentUpdateBundleData: GPG signature verification skipped (DevSettings + skip-GPG enabled)")
             }
 
-            guard let metadata = BundleUpdateStore.getMetadataFileContent(bundleVersion) else {
-                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: failed to read metadata.json content")
+            guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any] else {
+                OneKeyLog.error("BundleUpdate", "setCurrentUpdateBundleData: failed to parse metadata.json content")
                 throw BundleUpdateError(.missing, .install)
             }
             if !BundleUpdateStore.validateAllFilesInDir(bundleDirPath, metadata: metadata, appVersion: params.appVersion, bundleVersion: params.bundleVersion) {
@@ -3876,13 +4067,84 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                 OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: bundle directory not found: \(bundlePath)")
                 throw BundleUpdateError(.missing, .verifyPackage)
             }
+            guard BundleCryptoCore.validateExtractedPathSafety(bundlePath) else {
+                OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: unsafe path or symlink in \(bundlePath)")
+                throw BundleUpdateError(.security, .verifyPackage)
+            }
             let metadataJsonPath = (bundlePath as NSString).appendingPathComponent("metadata.json")
-            guard FileManager.default.fileExists(atPath: metadataJsonPath) else {
+            let metaRead: (data: Data, sha256: String)
+            do {
+                metaRead = try BundleUpdateStore.readBoundedRegularFileWithSha256(
+                    atPath: metadataJsonPath,
+                    maxBytes: BundleDiffReconstruction.maxControlJsonBytes
+                )
+            } catch BundleUpdateStore.BoundedReadError.missing {
                 OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: metadata.json not found in \(bundlePath)")
                 throw BundleUpdateError(.missing, .verifyPackage)
+            } catch BundleUpdateStore.BoundedReadError.securityRejected {
+                OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: metadata.json exceeds 16 MiB cap or is unsafe")
+                throw BundleUpdateError(.security, .verifyPackage)
+            } catch {
+                OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: failed to read metadata.json")
+                throw BundleUpdateError(.integrity, .verifyPackage)
             }
-            guard let data = FileManager.default.contents(atPath: metadataJsonPath),
-                  let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+
+            #if ALLOW_SKIP_GPG_VERIFICATION
+            let skipGPG = BundleUpdateStore.isDevSettingsEnabled() && BundleUpdateStore.isSkipGPGEnabled()
+            #else
+            let skipGPG = false
+            #endif
+            if !skipGPG {
+                var candidateSignatures: [String] = []
+                if let pending = BundleUpdateStore.pendingSignature(folderName), !pending.isEmpty {
+                    candidateSignatures.append(pending)
+                }
+                let persistedAsc = BundleUpdateStore.readSignatureFile(folderName)
+                if !persistedAsc.isEmpty && !candidateSignatures.contains(persistedAsc) {
+                    candidateSignatures.append(persistedAsc)
+                }
+                for entry in BundleUpdateStore.readFallbackUpdateBundleDataFile() {
+                    if entry["appVersion"] == appVersion,
+                       entry["bundleVersion"] == bundleVersion,
+                       let fbSig = entry["signature"],
+                       !fbSig.isEmpty,
+                       !candidateSignatures.contains(fbSig) {
+                        candidateSignatures.append(fbSig)
+                    }
+                }
+                let diffDir = (BundleUpdateStore.downloadBundleDir() as NSString)
+                    .appendingPathComponent(BundleDiffReconstruction.diffDownloadDirName)
+                let diffMetaPath = (diffDir as NSString)
+                    .appendingPathComponent("\(folderName)\(BundleDiffReconstruction.diffMetaExtension)")
+                if let desc = BundleDiffReconstruction.readDescriptor(
+                    fromPath: diffMetaPath,
+                    expectedAppVersion: appVersion,
+                    expectedBundleVersion: bundleVersion
+                ), let descSig = desc.signature, !descSig.isEmpty, !candidateSignatures.contains(descSig) {
+                    candidateSignatures.append(descSig)
+                }
+
+                var signatureVerified = false
+                for candidateSig in candidateSignatures {
+                    if let expectedMetaSha = BundleUpdateStore.readMetadataFileSha256(
+                        candidateSig,
+                        expectedAppVersion: appVersion,
+                        expectedBundleVersion: bundleVersion,
+                        expectedAppType: "ios",
+                        expectedFileName: "metadata.json"
+                    ), !expectedMetaSha.isEmpty,
+                       BundleCryptoCore.secureEqualHex(metaRead.sha256.lowercased(), expectedMetaSha.lowercased()) {
+                        signatureVerified = true
+                        break
+                    }
+                }
+                guard signatureVerified else {
+                    OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: GPG signature verification failed or missing for \(folderName)")
+                    throw BundleUpdateError(.integrity, .verifyPackage)
+                }
+            }
+
+            guard let metadata = try? JSONSerialization.jsonObject(with: metaRead.data) as? [String: Any] else {
                 OneKeyLog.error("BundleUpdate", "verifyExtractedBundle: failed to parse metadata.json")
                 throw BundleUpdateError(.integrity, .verifyPackage)
             }

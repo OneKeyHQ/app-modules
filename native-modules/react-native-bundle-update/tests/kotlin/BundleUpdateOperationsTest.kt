@@ -32,6 +32,7 @@ fun main() {
         }
         expect(cancelled.await(2, TimeUnit.SECONDS), "cleanup cancels verification from another module instance")
         expect(refusal { admission.start("release-B") } == BundleUpdateOperations.Refusal.CANCELLED, "cannot admit work during cleanup")
+        admission.pruneIfIdle("release-B") { error("cannot prune during cleanup") }
         expect(!cleanup.isDone, "cleanup must wait for the verification body to exit")
         var promoted = false
         expect(
@@ -50,6 +51,11 @@ fun main() {
         admission.finish(timedOut)
 
         val success = admission.start("release-A") { error("already published operation must not be cancelled") }
+        var pruned = false
+        admission.pruneIfIdle(success.key) { pruned = true }
+        expect(!pruned, "prune rechecks the active writer after listing")
+        admission.pruneIfIdle("release-B") { pruned = true }
+        expect(pruned, "prune can unlink an idle release")
         admission.publish(success) { promoted = true }
         expect(promoted, "an active operation can publish")
         expect(!admission.cleanup(0, TimeUnit.NANOSECONDS) { error("deleted before the run stopped") }, "cleanup also waits for a published operation to exit")

@@ -1677,4 +1677,236 @@ final class BundleDiffReconstructionTests: XCTestCase {
             }
         }
     }
+
+    func testDanglingSymlinkRejectedInConfinedDestinationAndRemovePatches() throws {
+        try withTempDir { tempDir in
+            let fm = FileManager.default
+            let staging = tempDir.appendingPathComponent("staging", isDirectory: true)
+            let assets = staging.appendingPathComponent("assets", isDirectory: true)
+            try fm.createDirectory(at: assets, withIntermediateDirectories: true)
+
+            let nonexistentTarget = tempDir.appendingPathComponent("does-not-exist-outside.txt")
+            let danglingLeaf = assets.appendingPathComponent("dangling.js")
+            try fm.createSymbolicLink(atPath: danglingLeaf.path, withDestinationPath: nonexistentTarget.path)
+            XCTAssertFalse(fm.fileExists(atPath: danglingLeaf.path), "precondition: fileExists returns false for dangling symlinks")
+            XCTAssertNil(
+                BundleDiffReconstruction.confinedDestinationFilePath(baseDir: staging.path, relativePath: "assets/dangling.js"),
+                "confinedDestinationFilePath must reject dangling leaf symlinks"
+            )
+
+            let danglingDir = staging.appendingPathComponent("dangling-dir")
+            try fm.createSymbolicLink(atPath: danglingDir.path, withDestinationPath: tempDir.appendingPathComponent("missing-dir").path)
+            XCTAssertNil(
+                BundleDiffReconstruction.confinedDestinationFilePath(baseDir: staging.path, relativePath: "dangling-dir/leaf.js"),
+                "confinedDestinationFilePath must reject dangling intermediate directory symlinks"
+            )
+
+            let danglingPatches = staging.appendingPathComponent(BundleDiffReconstruction.patchesDirName)
+            try fm.createSymbolicLink(atPath: danglingPatches.path, withDestinationPath: tempDir.appendingPathComponent("missing-patches").path)
+            XCTAssertThrowsError(try BundleDiffReconstruction.removePatchesDirectory(in: staging.path)) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for dangling .patches symlink, got \(error)")
+                    return
+                }
+            }
+        }
+    }
+
+    func testBsPatchApplyToFileRejectsSymlinksWithONoFollow() throws {
+        try withTempDir { tempDir in
+            let fm = FileManager.default
+            let oldData = Data("base-bundle-bytes-0123456789".utf8)
+            let targetData = Data("patched-bundle-bytes-abcdef!".utf8)
+            let diffBytes = zip(oldData, targetData).map { $1 &- $0 }
+            let patchData = buildPatch(
+                ctrlTriples: [(Int64(targetData.count), 0, 0)],
+                diffBytes: diffBytes,
+                extraBytes: [],
+                newSize: UInt64(targetData.count)
+            )
+
+            let oldFile = tempDir.appendingPathComponent("old.bin")
+            let patchFile = tempDir.appendingPathComponent("file.bsdiff")
+            let destFile = tempDir.appendingPathComponent("out.bin")
+            try oldData.write(to: oldFile)
+            try patchData.write(to: patchFile)
+
+            let written = try BundleBsPatch.applyToFile(
+                oldFilePath: oldFile.path,
+                patchFilePath: patchFile.path,
+                destinationPath: destFile.path,
+                expectedNewSize: targetData.count
+            )
+            XCTAssertEqual(written, targetData.count)
+            XCTAssertEqual(try Data(contentsOf: destFile), targetData)
+
+            // 1. Symlinked oldFilePath
+            let oldLink = tempDir.appendingPathComponent("old-link.bin")
+            try fm.createSymbolicLink(atPath: oldLink.path, withDestinationPath: oldFile.path)
+            XCTAssertThrowsError(try BundleBsPatch.applyToFile(
+                oldFilePath: oldLink.path,
+                patchFilePath: patchFile.path,
+                destinationPath: tempDir.appendingPathComponent("out1.bin").path,
+                expectedNewSize: targetData.count
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for symlinked oldFilePath, got \(error)")
+                    return
+                }
+            }
+
+            // 2. Symlinked patchFilePath
+            let patchLink = tempDir.appendingPathComponent("patch-link.bsdiff")
+            try fm.createSymbolicLink(atPath: patchLink.path, withDestinationPath: patchFile.path)
+            XCTAssertThrowsError(try BundleBsPatch.applyToFile(
+                oldFilePath: oldFile.path,
+                patchFilePath: patchLink.path,
+                destinationPath: tempDir.appendingPathComponent("out2.bin").path,
+                expectedNewSize: targetData.count
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for symlinked patchFilePath, got \(error)")
+                    return
+                }
+            }
+
+            // 3. Symlinked destinationPath (existing target)
+            let outsideSecret = tempDir.appendingPathComponent("outside-secret.bin")
+            try Data("untouched".utf8).write(to: outsideSecret)
+            let destLink = tempDir.appendingPathComponent("dest-link.bin")
+            try fm.createSymbolicLink(atPath: destLink.path, withDestinationPath: outsideSecret.path)
+            XCTAssertThrowsError(try BundleBsPatch.applyToFile(
+                oldFilePath: oldFile.path,
+                patchFilePath: patchFile.path,
+                destinationPath: destLink.path,
+                expectedNewSize: targetData.count
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for symlinked destinationPath, got \(error)")
+                    return
+                }
+            }
+            XCTAssertEqual(try Data(contentsOf: outsideSecret), Data("untouched".utf8))
+
+            // 4. Dangling symlink at destinationPath
+            let missingOutside = tempDir.appendingPathComponent("missing-outside.bin")
+            let danglingDestLink = tempDir.appendingPathComponent("dangling-dest-link.bin")
+            try fm.createSymbolicLink(atPath: danglingDestLink.path, withDestinationPath: missingOutside.path)
+            XCTAssertThrowsError(try BundleBsPatch.applyToFile(
+                oldFilePath: oldFile.path,
+                patchFilePath: patchFile.path,
+                destinationPath: danglingDestLink.path,
+                expectedNewSize: targetData.count
+            )) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for dangling symlink destinationPath, got \(error)")
+                    return
+                }
+            }
+            XCTAssertFalse(fm.fileExists(atPath: missingOutside.path))
+        }
+    }
+
+    func testDerivedAssetsDoNotExpandHintPermissions() {
+        for (logical, physical) in [("assets/node_modules/icon.png", "node_modules/icon.png"),
+                                    ("assets/assets/packages/icon.png", "packages/icon.png")] {
+            let paths = BundleDiffReconstruction.builtinLookupPaths(
+                for: logical, hints: ["packages/other.png", "node_modules/other.png"])
+            XCTAssertTrue(paths.contains(physical))
+            XCTAssertFalse(paths.contains(where: { $0.hasSuffix("other.png") }))
+        }
+    }
+
+    func testCaseInsensitiveControlNamesVersionDotsAndBuiltinSourceAllowlist() throws {
+        // Case-insensitive reserved control files must be rejected, while nested assets/metadata.json stays allowed.
+        for rejected in [
+            "metadata.json",
+            "Metadata.json",
+            "METADATA.JSON",
+            "metadata.json/sub",
+            "Metadata.json/sub",
+            "diff-manifest.json",
+            "Diff-Manifest.json",
+            "DIFF-MANIFEST.JSON/nested",
+            ".patches",
+            ".Patches",
+            ".PATCHES/1.bsdiff",
+        ] {
+            XCTAssertFalse(
+                BundleDiffReconstruction.isSafeRelativeBundlePath(rejected),
+                "isSafeRelativeBundlePath must reject \(rejected)"
+            )
+        }
+        XCTAssertTrue(BundleDiffReconstruction.isSafeRelativeBundlePath("assets/metadata.json"))
+        XCTAssertTrue(BundleDiffReconstruction.isSafeRelativeBundlePath("main.jsbundle.hbc"))
+
+        let dummyHash = String(repeating: "a", count: 64)
+        for badPath in ["Metadata.json", "Diff-Manifest.json", ".Patches/p.bsdiff", "metadata.json/evil"] {
+            let manifest = BundleDiffManifest(
+                schemaVersion: 1,
+                patchAlgorithm: BundleDiffReconstruction.expectedPatchAlgorithm,
+                appType: "ios",
+                appVersion: "6.9.0",
+                baseAppVersion: "6.9.0",
+                baseMetadataSha256: dummyHash,
+                targetBundleVersion: "20260402",
+                targetMetadataSha256: dummyHash,
+                hashAlgorithm: "sha256",
+                changedFiles: [badPath: dummyHash],
+                reusedFiles: [:],
+                reuseSources: [:],
+                patchedFiles: [:],
+                deletedFiles: []
+            )
+            XCTAssertThrowsError(
+                try BundleDiffReconstruction.validateDestinationPathsDisjoint(manifest: manifest, caseInsensitive: true)
+            ) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected for \(badPath), got \(error)")
+                    return
+                }
+            }
+            XCTAssertThrowsError(
+                try BundleDiffReconstruction.validateDestinationPathsDisjoint(manifest: manifest, caseInsensitive: false)
+            ) { error in
+                guard case .securityRejected = error as? BundleDiffReconstructionError else {
+                    XCTFail("Expected securityRejected (case-sensitive) for \(badPath), got \(error)")
+                    return
+                }
+            }
+        }
+
+        XCTAssertTrue(BundleDiffReconstruction.isSafeVersionComponent("1..2"))
+        for badVersion in ["..", ".1", "1.", ""] {
+            XCTAssertFalse(BundleDiffReconstruction.isSafeVersionComponent(badVersion), "must reject \(badVersion)")
+        }
+        for goodVersion in ["6.9.0", "20260402", "6.9.0-rc_1"] {
+            XCTAssertTrue(BundleDiffReconstruction.isSafeVersionComponent(goodVersion), "must accept \(goodVersion)")
+        }
+
+        // Built-in source allowlist restricts Bundle.main resource lookups
+        for allowed in [
+            "assets/icon.png",
+            "web-embed/index.html",
+            "segments/1.hbc",
+            "segments-background/2.hbc",
+            "main.jsbundle",
+            "main.jsbundle.hbc",
+            "common.bundle",
+            "background.bundle",
+            "module-id-map.json",
+        ] {
+            XCTAssertTrue(BundleDiffReconstruction.isAllowedBuiltinSourcePath(allowed), "must allow \(allowed)")
+        }
+        for disallowed in [
+            "Info.plist",
+            "OneKeyWallet",
+            "embedded.mobileprovision",
+            "Frameworks/React.framework/React",
+            "../assets/icon.png",
+            "assets/../Info.plist",
+        ] {
+            XCTAssertFalse(BundleDiffReconstruction.isAllowedBuiltinSourcePath(disallowed), "must reject \(disallowed)")
+        }
+    }
 }

@@ -50,11 +50,16 @@ enum BundleBsPatch {
         let fd: Int32
 
         func readChunk(offset: Int, into buffer: UnsafeMutablePointer<UInt8>, maxLength: Int) throws -> Int {
-            let n = pread(fd, buffer, maxLength, off_t(offset))
-            if n < 0 {
+            while true {
+                let n = pread(fd, buffer, maxLength, off_t(offset))
+                if n >= 0 {
+                    return n
+                }
+                if errno == EINTR {
+                    continue
+                }
                 throw BundleDiffReconstructionError.fallbackRequired("failed reading patch slice from file")
             }
-            return n
         }
     }
 
@@ -268,41 +273,70 @@ enum BundleBsPatch {
         maxOutputBytes: Int = maxPatchOutputBytes,
         expectedNewSize: Int? = nil
     ) throws -> Int {
-        let fm = FileManager.default
-        guard let oldAttrs = try? fm.attributesOfItem(atPath: oldFilePath),
-              let oldSizeU64 = oldAttrs[.size] as? UInt64 else {
-            throw BundleDiffReconstructionError.fallbackRequired("unable to stat base file")
+        let oldFd = open(oldFilePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        if oldFd < 0 {
+            if errno == ELOOP {
+                throw BundleDiffReconstructionError.securityRejected("symlink rejected for base file")
+            }
+            throw BundleDiffReconstructionError.fallbackRequired("unable to open base file")
         }
+        defer { close(oldFd) }
+
+        var oldStat = stat()
+        guard fstat(oldFd, &oldStat) == 0 else {
+            throw BundleDiffReconstructionError.fallbackRequired("unable to fstat base file")
+        }
+        guard (oldStat.st_mode & S_IFMT) == S_IFREG, oldStat.st_size >= 0 else {
+            throw BundleDiffReconstructionError.securityRejected("base file is not a regular file")
+        }
+        let oldSizeU64 = UInt64(oldStat.st_size)
         guard oldSizeU64 <= UInt64(maxInputBytes) else {
             throw BundleDiffReconstructionError.securityRejected(
                 "patch input size (\(oldSizeU64)) exceeds limit (\(maxInputBytes))"
             )
         }
-        guard let patchAttrs = try? fm.attributesOfItem(atPath: patchFilePath),
-              let patchSizeU64 = patchAttrs[.size] as? UInt64 else {
-            throw BundleDiffReconstructionError.fallbackRequired("unable to stat patch file")
+
+        let patchFd = open(patchFilePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        if patchFd < 0 {
+            if errno == ELOOP {
+                throw BundleDiffReconstructionError.securityRejected("symlink rejected for patch file")
+            }
+            throw BundleDiffReconstructionError.fallbackRequired("unable to open patch file")
         }
+        defer { close(patchFd) }
+
+        var patchStat = stat()
+        guard fstat(patchFd, &patchStat) == 0 else {
+            throw BundleDiffReconstructionError.fallbackRequired("unable to fstat patch file")
+        }
+        guard (patchStat.st_mode & S_IFMT) == S_IFREG, patchStat.st_size >= 0 else {
+            throw BundleDiffReconstructionError.securityRejected("patch file is not a regular file")
+        }
+        let patchSizeU64 = UInt64(patchStat.st_size)
         guard patchSizeU64 <= UInt64(maxPatchBytes) else {
             throw BundleDiffReconstructionError.securityRejected(
                 "patch file size (\(patchSizeU64)) exceeds limit (\(maxPatchBytes))"
             )
         }
 
-        let oldFd = open(oldFilePath, O_RDONLY | O_CLOEXEC)
-        guard oldFd >= 0 else {
-            throw BundleDiffReconstructionError.fallbackRequired("unable to open base file")
-        }
-        defer { close(oldFd) }
-
-        let patchFd = open(patchFilePath, O_RDONLY | O_CLOEXEC)
-        guard patchFd >= 0 else {
-            throw BundleDiffReconstructionError.fallbackRequired("unable to open patch file")
-        }
-        defer { close(patchFd) }
-
         let headerLen = BundleBsPatch.headerBytes
         var headerBuf = [UInt8](repeating: 0, count: headerLen)
-        let headerRead = pread(patchFd, &headerBuf, headerLen, 0)
+        var headerRead = 0
+        try headerBuf.withUnsafeMutableBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            while headerRead < headerLen {
+                let n = pread(patchFd, base.advanced(by: headerRead), headerLen - headerRead, off_t(headerRead))
+                if n > 0 {
+                    headerRead += n
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw BundleDiffReconstructionError.fallbackRequired("failed reading patch header")
+                }
+            }
+        }
         guard headerRead == headerLen else {
             throw BundleDiffReconstructionError.fallbackRequired("patch shorter than 32-byte header")
         }
@@ -314,16 +348,24 @@ enum BundleBsPatch {
             expectedNewSize: expectedNewSize
         )
 
-        let destFd = open(destinationPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
-        guard destFd >= 0 else {
+        let destFd = open(destinationPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        if destFd < 0 {
+            if errno == ELOOP {
+                throw BundleDiffReconstructionError.securityRejected("symlink rejected for destination file")
+            }
             throw BundleDiffReconstructionError.fallbackRequired("unable to open destination file for patch")
         }
         var succeeded = false
         defer {
             close(destFd)
             if !succeeded {
-                try? fm.removeItem(atPath: destinationPath)
+                _ = unlink(destinationPath)
             }
+        }
+
+        var destStat = stat()
+        guard fstat(destFd, &destStat) == 0, (destStat.st_mode & S_IFMT) == S_IFREG else {
+            throw BundleDiffReconstructionError.securityRejected("destination file is not a regular file")
         }
 
         let source = FileDescriptorSliceSource(fd: patchFd)
@@ -335,20 +377,26 @@ enum BundleBsPatch {
                 var totalRead = 0
                 while totalRead < count {
                     let n = pread(oldFd, dest.advanced(by: totalRead), count - totalRead, off_t(offset + totalRead))
-                    if n <= 0 {
+                    if n > 0 {
+                        totalRead += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
                         throw BundleDiffReconstructionError.fallbackRequired("unexpected EOF reading base file")
                     }
-                    totalRead += n
                 }
             },
             writeOut: { _, src, count in
                 var totalWritten = 0
                 while totalWritten < count {
                     let n = write(destFd, src.advanced(by: totalWritten), count - totalWritten)
-                    if n <= 0 {
+                    if n > 0 {
+                        totalWritten += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
                         throw BundleDiffReconstructionError.fallbackRequired("failed writing patched output file")
                     }
-                    totalWritten += n
                 }
             }
         )

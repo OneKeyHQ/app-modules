@@ -1,7 +1,25 @@
 import Foundation
-import ReactNativeBundleUpdate
+@testable import ReactNativeBundleUpdate
 import SSZipArchive
 import XCTest
+
+final class BundleSignatureRecoveryTests: XCTestCase {
+    func testPendingSignatureSurvivesDiskReadWithoutChangingInstalledSignature() throws {
+        let version = "1.0-\(UUID().uuidString)"
+        defer { BundleUpdateStore.deleteSignatureFile(version) }
+        BundleUpdateStore.writeSignatureFile(version, signature: "installed")
+        try BundleUpdateStore.savePendingSignature(version, signature: "pending")
+        XCTAssertEqual(BundleUpdateStore.pendingSignature(version), "pending")
+        XCTAssertEqual(BundleUpdateStore.readSignatureFile(version), "installed")
+        XCTAssertThrowsError(try BundleUpdateStore.savePendingSignature(version, signature: String(repeating: "x", count: 65537)))
+        XCTAssertEqual(BundleUpdateStore.pendingSignature(version), "pending")
+        let path = (BundleUpdateStore.ascDir() as NSString).appendingPathComponent("\(version)-pending.asc")
+        try "changed".write(toFile: path, atomically: true, encoding: .utf8)
+        XCTAssertEqual(BundleUpdateStore.pendingSignature(version), "changed")
+        BundleUpdateStore.deleteSignatureFile(version)
+        XCTAssertNil(BundleUpdateStore.pendingSignature(version))
+    }
+}
 
 final class BundleDiffZipExtractorTests: XCTestCase {
     private func withArchive(
@@ -20,6 +38,17 @@ final class BundleDiffZipExtractorTests: XCTestCase {
         }
         XCTAssertTrue(writer.close())
         try run(archive, root.appendingPathComponent("staging"))
+    }
+
+    func testAcceptsDeflatedDirectoryAndRegularFile() throws {
+        try withArchive(entries: [("assets/", Data()), ("assets/chunk", Data([1]))]) { archive, staging in
+            let bytes = try Data(contentsOf: archive)
+            XCTAssertEqual(bytes[8], 8, "fixture must use DEFLATE")
+            XCTAssertEqual(BundleDiffZipExtractor.extract(
+                archivePath: archive.path, destination: staging.path, maxBytes: 1, maxEntries: 2
+            ), .success)
+            XCTAssertEqual(try Data(contentsOf: staging.appendingPathComponent("assets/chunk")), Data([1]))
+        }
     }
 
     func testExtractsNestedFilesAtExactLimits() throws {
@@ -163,6 +192,25 @@ final class BundleDiffZipExtractorTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(
                 atPath: staging.deletingLastPathComponent().appendingPathComponent("escaped").path
             ))
+        }
+    }
+
+    func testRejectsNonRootDirectoryPayloadAndCaseCollidingDirectories() throws {
+        try withArchive(entries: [("assets/", Data([1])), ("chunk", Data([2]))]) { archive, staging in
+            XCTAssertEqual(BundleDiffZipExtractor.extract(
+                archivePath: archive.path, destination: staging.path, maxBytes: 16, maxEntries: 4
+            ), .securityRejected)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        }
+        try withArchive(entries: [("Assets/one.js", Data([1])), ("assets/two.js", Data([2]))]) { archive, staging in
+            let url = staging.deletingLastPathComponent()
+            let caseSensitive = (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? false
+            if !caseSensitive {
+                XCTAssertEqual(BundleDiffZipExtractor.extract(
+                    archivePath: archive.path, destination: staging.path, maxBytes: 16, maxEntries: 4
+                ), .invalidArchive)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+            }
         }
     }
 }

@@ -8,8 +8,12 @@ import java.io.IOException
 import java.lang.ref.SoftReference
 import java.security.MessageDigest
 import org.bouncycastle.bcpg.HashAlgorithmTags
+import org.bouncycastle.bcpg.PublicKeyAlgorithmTags
+import org.bouncycastle.bcpg.SignatureSubpacketTags
+import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.openpgp.PGPPublicKey
+import org.bouncycastle.openpgp.PGPPublicKeyRing
 import org.bouncycastle.openpgp.PGPPublicKeyRingCollection
 import org.bouncycastle.openpgp.PGPSignature
 import org.bouncycastle.openpgp.PGPSignatureList
@@ -149,9 +153,9 @@ object BundleCryptoCore {
     val keys = json.keys()
     while (keys.hasNext()) {
       val key = keys.next()
-      val value = json.optString(key, "")
-      if (value.isNotEmpty()) {
-        result[key] = value
+      val raw = json.opt(key)
+      if (raw is String && raw.isNotEmpty()) {
+        result[key] = raw
       }
     }
     return result
@@ -213,10 +217,135 @@ object BundleCryptoCore {
     return sawValidHashLine
   }
 
+  private fun isSigningCapableAlgorithm(algorithm: Int): Boolean {
+    return algorithm != PublicKeyAlgorithmTags.RSA_ENCRYPT &&
+      algorithm != PublicKeyAlgorithmTags.ELGAMAL_ENCRYPT &&
+      algorithm != PublicKeyAlgorithmTags.ECDH
+  }
+
+  private fun isKeyExpiredAt(key: PGPPublicKey, timeMs: Long): Boolean {
+    val validSeconds = key.validSeconds
+    if (validSeconds <= 0L) return false
+    val creationMs = key.creationTime?.time ?: return true
+    val expiresMs = try {
+      Math.addExact(creationMs, Math.multiplyExact(validSeconds, 1000L))
+    } catch (_: ArithmeticException) {
+      return false
+    }
+    return timeMs > expiresMs
+  }
+
+  private fun isSignatureExpiredAt(sig: PGPSignature, timeMs: Long): Boolean {
+    val expirationSeconds = sig.hashedSubPackets?.signatureExpirationTime ?: 0L
+    if (expirationSeconds <= 0L) return false
+    val creationMs = sig.creationTime?.time ?: return true
+    val expiresMs = try {
+      Math.addExact(creationMs, Math.multiplyExact(expirationSeconds, 1000L))
+    } catch (_: ArithmeticException) {
+      return false
+    }
+    return timeMs > expiresMs
+  }
+
+  private fun isKeyRevoked(key: PGPPublicKey, masterKey: PGPPublicKey): Boolean {
+    if (key.hasRevocation()) return true
+    val revType = if (key.isMasterKey) PGPSignature.KEY_REVOCATION else PGPSignature.SUBKEY_REVOCATION
+    val sigs = key.getSignaturesOfType(revType)
+    while (sigs.hasNext()) {
+      val sig = sigs.next() ?: continue
+      if (sig.keyID == masterKey.keyID) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private fun keyCanSign(keyRing: PGPPublicKeyRing, publicKey: PGPPublicKey, nowMs: Long): Boolean {
+    if (!isSigningCapableAlgorithm(publicKey.algorithm)) return false
+    val masterKey = keyRing.publicKey ?: return false
+    if (publicKey.isMasterKey) {
+      var latestCert: PGPSignature? = null
+      val sigs = publicKey.signatures
+      while (sigs.hasNext()) {
+        val sig = sigs.next() ?: continue
+        if (sig.keyID != masterKey.keyID) continue
+        val type = sig.signatureType
+        if (type != PGPSignature.DEFAULT_CERTIFICATION &&
+            type != PGPSignature.NO_CERTIFICATION &&
+            type != PGPSignature.CASUAL_CERTIFICATION &&
+            type != PGPSignature.POSITIVE_CERTIFICATION &&
+            type != PGPSignature.DIRECT_KEY) {
+          continue
+        }
+        val created = sig.creationTime?.time ?: continue
+        val prevCreated = latestCert?.creationTime?.time ?: Long.MIN_VALUE
+        if (created >= prevCreated) {
+          latestCert = sig
+        }
+      }
+      val cert = latestCert ?: return true
+      val hashed = cert.hashedSubPackets ?: return true
+      if (!hashed.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS)) {
+        return true
+      }
+      return (hashed.keyFlags and KeyFlags.SIGN_DATA) != 0
+    } else {
+      // Subkeys must have a valid, non-expired SUBKEY_BINDING signature from the master key
+      // explicitly granting KeyFlags.SIGN_DATA.
+      var latestBinding: PGPSignature? = null
+      val bindingSigs = publicKey.getSignaturesOfType(PGPSignature.SUBKEY_BINDING)
+      while (bindingSigs.hasNext()) {
+        val sig = bindingSigs.next() ?: continue
+        if (sig.keyID != masterKey.keyID) continue
+        val created = sig.creationTime?.time ?: continue
+        val prevCreated = latestBinding?.creationTime?.time ?: Long.MIN_VALUE
+        if (created >= prevCreated) {
+          latestBinding = sig
+        }
+      }
+      val binding = latestBinding ?: return false
+      if (isSignatureExpiredAt(binding, nowMs)) return false
+      val verifiedBinding = try {
+        binding.init(JcaPGPContentVerifierBuilderProvider().setProvider(bcProvider), masterKey)
+        binding.verifyCertification(masterKey, publicKey)
+      } catch (_: Exception) {
+        false
+      }
+      if (!verifiedBinding) return false
+      val hashed = binding.hashedSubPackets ?: return false
+      if (!hashed.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS)) return false
+      return (hashed.keyFlags and KeyFlags.SIGN_DATA) != 0
+    }
+  }
+
+  private fun validateSigningKeyAndSignature(
+    keyRing: PGPPublicKeyRing,
+    publicKey: PGPPublicKey,
+    sig: PGPSignature,
+    nowMs: Long,
+  ): String? {
+    val masterKey = keyRing.publicKey ?: return "PUBKEY_NOT_FOUND"
+    if (isKeyRevoked(masterKey, masterKey) || isKeyRevoked(publicKey, masterKey)) {
+      return "KEY_REVOKED"
+    }
+    val sigTimeMs = sig.creationTime?.time ?: return "SIGNATURE_INVALID"
+    if (isKeyExpiredAt(masterKey, nowMs) || isKeyExpiredAt(publicKey, nowMs) ||
+        isKeyExpiredAt(masterKey, sigTimeMs) || isKeyExpiredAt(publicKey, sigTimeMs)) {
+      return "KEY_EXPIRED"
+    }
+    if (isSignatureExpiredAt(sig, nowMs)) {
+      return "SIGNATURE_EXPIRED"
+    }
+    if (!keyCanSign(keyRing, publicKey, nowMs)) {
+      return "KEY_CANNOT_SIGN"
+    }
+    return null
+  }
+
   private fun verifyCleartextSignature(
     sig: PGPSignature,
     publicKey: PGPPublicKey,
-    cleartextBody: String,
+    canonicalCleartext: String,
   ): Boolean {
     if (sig.signatureType != PGPSignature.CANONICAL_TEXT_DOCUMENT) return false
     if (sig.hashAlgorithm != HashAlgorithmTags.SHA256 &&
@@ -224,12 +353,64 @@ object BundleCryptoCore {
         sig.hashAlgorithm != HashAlgorithmTags.SHA512) return false
 
     sig.init(JcaPGPContentVerifierBuilderProvider().setProvider(bcProvider), publicKey)
-
-    // Canonicalize the cleartext per RFC 4880 Section 7.1 (dash-unescape +
-    // per-line trailing-whitespace strip), matching iOS Gopenpgp.
-    val dataToVerify = canonicalizeCleartext(cleartextBody).toByteArray(Charsets.UTF_8)
+    val dataToVerify = canonicalCleartext.toByteArray(Charsets.UTF_8)
     sig.update(dataToVerify)
     return sig.verify()
+  }
+
+  private data class VerifiedCleartextPayload(
+    val canonicalCleartext: String?,
+    val failureReason: String?,
+  )
+
+  private fun verifyAndExtractCanonicalCleartext(
+    signedMessage: String,
+    publicKeyArmored: String,
+    nowMs: Long,
+  ): VerifiedCleartextPayload {
+    if (!signedMessage.contains("-----BEGIN PGP SIGNED MESSAGE-----")) {
+      return VerifiedCleartextPayload(null, "NOT_PGP_SIGNED_MESSAGE")
+    }
+
+    val pubKeyStream = PGPUtil.getDecoderStream(publicKeyArmored.byteInputStream())
+    val pgpPubKeyRingCollection = PGPPublicKeyRingCollection(pubKeyStream, JcaKeyFingerprintCalculator())
+
+    val lines = signedMessage.lines()
+    val framed = frameCleartext(lines)
+      ?: return VerifiedCleartextPayload(null, "INVALID_FORMAT")
+    val canonicalCleartext = canonicalizeCleartext(framed.body)
+
+    val sigInputStream = PGPUtil.getDecoderStream(framed.signatureBlock.byteInputStream())
+    val sigFactory = JcaPGPObjectFactory(sigInputStream)
+    val signatureList = sigFactory.nextObject()
+    if (signatureList !is PGPSignatureList || signatureList.isEmpty) {
+      return VerifiedCleartextPayload(null, "NO_SIGNATURE")
+    }
+    if (sigFactory.nextObject() != null) {
+      return VerifiedCleartextPayload(null, "INVALID_FORMAT")
+    }
+
+    val pgpSignature = signatureList[0]
+    val keyId = pgpSignature.keyID
+    val keyRing = pgpPubKeyRingCollection.getPublicKeyRing(keyId)
+    val publicKey = keyRing?.getPublicKey(keyId)
+    if (keyRing == null || publicKey == null) {
+      OneKeyLog.error("BundleCrypto", "Public key not found for keyId: ${java.lang.Long.toHexString(keyId)}")
+      return VerifiedCleartextPayload(null, "PUBKEY_NOT_FOUND")
+    }
+
+    val policyError = validateSigningKeyAndSignature(keyRing, publicKey, pgpSignature, nowMs)
+    if (policyError != null) {
+      OneKeyLog.error("BundleCrypto", "PGP key/signature policy rejected: $policyError")
+      return VerifiedCleartextPayload(null, policyError)
+    }
+
+    if (!verifyCleartextSignature(pgpSignature, publicKey, canonicalCleartext)) {
+      OneKeyLog.error("BundleCrypto", "GPG signature verification failed")
+      return VerifiedCleartextPayload(null, "SIGNATURE_INVALID")
+    }
+
+    return VerifiedCleartextPayload(canonicalCleartext, null)
   }
 
   @JvmOverloads
@@ -255,55 +436,21 @@ object BundleCryptoCore {
     expectedAppType: String? = null,
     expectedFileName: String = "metadata.json",
     publicKeyArmored: String,
+    nowMs: Long = System.currentTimeMillis(),
   ): VerifyResult {
     if (!signedMessage.contains("-----BEGIN PGP SIGNED MESSAGE-----")) {
       return VerifyResult(false, null, "NOT_PGP_SIGNED_MESSAGE")
     }
 
     return try {
-      // Parse the public key
-      val pubKeyStream = PGPUtil.getDecoderStream(publicKeyArmored.byteInputStream())
-      val pgpPubKeyRingCollection = PGPPublicKeyRingCollection(pubKeyStream, JcaKeyFingerprintCalculator())
-
-      // Extract cleartext and signature from the PGP signed message manually
-      // (BouncyCastle's cleartext handling requires manual parsing).
-      val lines = signedMessage.lines()
-      val framed = frameCleartext(lines)
-        ?: run {
-          OneKeyLog.error("BundleCrypto", "Invalid PGP cleartext signed message format")
-          return VerifyResult(false, null, "INVALID_FORMAT")
-        }
-      val cleartextBody = framed.body
-      val sigBlock = framed.signatureBlock
-
-      // Decode the signature.
-      val sigInputStream = PGPUtil.getDecoderStream(sigBlock.byteInputStream())
-      val sigFactory = JcaPGPObjectFactory(sigInputStream)
-      val signatureList = sigFactory.nextObject()
-
-      if (signatureList !is PGPSignatureList || signatureList.isEmpty) {
-        OneKeyLog.error("BundleCrypto", "No PGP signature found in message")
-        return VerifyResult(false, null, "NO_SIGNATURE")
+      val verified = verifyAndExtractCanonicalCleartext(signedMessage, publicKeyArmored, nowMs)
+      val canonicalCleartext = verified.canonicalCleartext
+      if (canonicalCleartext == null) {
+        return VerifyResult(false, null, verified.failureReason ?: "SIGNATURE_INVALID")
       }
 
-      val pgpSignature = signatureList[0]
-      val keyId = pgpSignature.keyID
-
-      // Find the public key.
-      val publicKey = pgpPubKeyRingCollection.getPublicKey(keyId)
-      if (publicKey == null) {
-        OneKeyLog.error("BundleCrypto", "Public key not found for keyId: ${java.lang.Long.toHexString(keyId)}")
-        return VerifyResult(false, null, "PUBKEY_NOT_FOUND")
-      }
-
-      // Verify the signature (enforcing CANONICAL_TEXT_DOCUMENT and SHA256/384/512).
-      if (!verifyCleartextSignature(pgpSignature, publicKey, cleartextBody)) {
-        OneKeyLog.error("BundleCrypto", "GPG signature verification failed")
-        return VerifyResult(false, null, "SIGNATURE_INVALID")
-      }
-
-      // Signature verified, parse the cleartext JSON.
-      val fields = parseMetadataJsonFields(cleartextBody.trim())
+      // Signature verified, parse the verified canonicalized/dash-unescaped cleartext JSON.
+      val fields = parseMetadataJsonFields(canonicalCleartext.trim())
       val sha256 = fields["sha256"].orEmpty()
       if (sha256.isEmpty()) {
         OneKeyLog.error("BundleCrypto", "No sha256 field in signed cleartext JSON")
@@ -358,35 +505,17 @@ object BundleCryptoCore {
     }
 
     return try {
-      val lines = ascContent.lines()
-      val framed = frameCleartext(lines)
-        ?: return VerifyResult(false, null, "INVALID_FORMAT")
-      val cleartextBody = framed.body
-      val sigBlock = framed.signatureBlock
-
-      // Verify GPG signature.
-      val sigInputStream = PGPUtil.getDecoderStream(sigBlock.byteInputStream())
-      val sigFactory = JcaPGPObjectFactory(sigInputStream)
-      val signatureList = sigFactory.nextObject()
-      if (signatureList !is PGPSignatureList || signatureList.isEmpty) {
-        return VerifyResult(false, null, "NO_SIGNATURE")
+      val verified = verifyAndExtractCanonicalCleartext(ascContent, GPG_PUBLIC_KEY, System.currentTimeMillis())
+      val canonicalCleartext = verified.canonicalCleartext
+      if (canonicalCleartext == null) {
+        return VerifyResult(false, null, verified.failureReason ?: "SIGNATURE_INVALID")
       }
 
-      val pgpSignature = signatureList[0]
-      val pubKeyStream = PGPUtil.getDecoderStream(GPG_PUBLIC_KEY.byteInputStream())
-      val pgpPubKeyRingCollection = PGPPublicKeyRingCollection(pubKeyStream, JcaKeyFingerprintCalculator())
-      val publicKey = pgpPubKeyRingCollection.getPublicKey(pgpSignature.keyID)
-        ?: return VerifyResult(false, null, "PUBKEY_NOT_FOUND")
-
-      if (!verifyCleartextSignature(pgpSignature, publicKey, cleartextBody)) {
-        return VerifyResult(false, null, "SIGNATURE_INVALID")
-      }
-
-      // Extract SHA256 from verified cleartext.
-      val sha256 = extractDetachedAscSha256(cleartextBody, expectedFileName)
+      // Extract SHA256 from verified canonicalized cleartext.
+      val sha256 = extractDetachedAscSha256(canonicalCleartext, expectedFileName)
         ?: return VerifyResult(false, null, "FILENAME_MISMATCH")
       if (!isHex64(sha256)) {
-        if (hasValidSha256LineWithoutMatchingFile(cleartextBody, expectedFileName)) {
+        if (hasValidSha256LineWithoutMatchingFile(canonicalCleartext, expectedFileName)) {
           return VerifyResult(false, null, "FILENAME_MISMATCH")
         }
         return VerifyResult(false, null, "SHA256_TOKEN_INVALID")
@@ -408,15 +537,28 @@ object BundleCryptoCore {
 
   // Frame a PGP CLEARTEXT SIGNED MESSAGE per RFC 4880 §7: a header section
   // (one-or-more "Key: value" lines such as Hash:) terminated by the FIRST blank
-  // line, then the cleartext body, then the ASCII-armored signature block. This
-  // is robust to zero, one, or multiple armor headers rather than assuming a
-  // single "Hash:" line. Returns null if the message is not well-formed.
+  // line, then the cleartext body, then the ASCII-armored signature block.
+  // Rejects leading/trailing non-blank garbage outside the armor and duplicate
+  // armor delimiters. Returns null if the message is not well-formed.
   private fun frameCleartext(lines: List<String>): FramedCleartext? {
     val msgStartIdx = lines.indexOfFirst { it == "-----BEGIN PGP SIGNED MESSAGE-----" }
     val sigStartIdx = lines.indexOfFirst { it == "-----BEGIN PGP SIGNATURE-----" }
     val sigEndIdx = lines.indexOfFirst { it == "-----END PGP SIGNATURE-----" }
     if (msgStartIdx < 0 || sigStartIdx < 0 || sigEndIdx < 0) return null
-    if (sigStartIdx <= msgStartIdx || sigEndIdx < sigStartIdx) return null
+    if (sigStartIdx <= msgStartIdx || sigEndIdx <= sigStartIdx) return null
+
+    // Reject any non-blank garbage before the armor header or after the armor footer.
+    for (i in 0 until msgStartIdx) {
+      if (lines[i].isNotBlank()) return null
+    }
+    for (i in (sigEndIdx + 1) until lines.size) {
+      if (lines[i].isNotBlank()) return null
+    }
+
+    // Reject duplicate armor boundary lines anywhere in the message.
+    if (lines.lastIndexOf("-----BEGIN PGP SIGNED MESSAGE-----") != msgStartIdx) return null
+    if (lines.lastIndexOf("-----BEGIN PGP SIGNATURE-----") != sigStartIdx) return null
+    if (lines.lastIndexOf("-----END PGP SIGNATURE-----") != sigEndIdx) return null
 
     // Header lines run from just after the BEGIN line until the first blank line;
     // the body starts immediately after that blank line. If there is no blank
@@ -451,6 +593,11 @@ object BundleCryptoCore {
   // MARK: - sha256 (java MessageDigest streaming) — ported from calculateSHA256.
   // failureReason taxonomy preserved verbatim (FILE_NOT_FOUND / FILE_DISAPPEARED
   // / FILE_TRUNCATED / PERMISSION_DENIED / OOM / IO_<class> / UNEXPECTED_<class>).
+
+  fun sha256OfBytes(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    return bytesToHex(digest.digest(bytes))
+  }
 
   fun sha256OfFile(filePath: String): Sha256ResultData {
     return calculateSHA256(filePath)
@@ -603,8 +750,15 @@ object BundleCryptoCore {
   ): Boolean {
     val destDir = File(destination)
     return try {
-      if (fileSystem.isSymbolicLink(destDir)) return false
-      if (!destDir.exists()) return true
+      val destStat = fileSystem.lstat(destDir) ?: return false
+      if (destStat.type == BundleFileType.SYMLINK) {
+        OneKeyLog.error("BundleCrypto", "Symlink detected at extracted bundle root: $destination")
+        return false
+      }
+      if (destStat.type != BundleFileType.DIRECTORY) {
+        OneKeyLog.error("BundleCrypto", "Extracted bundle root is not a directory: $destination")
+        return false
+      }
       val rootPrefix = destDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
       validatePathSafetyRecursive(destDir, rootPrefix, fileSystem)
     } catch (_: IOException) {
@@ -613,11 +767,15 @@ object BundleCryptoCore {
   }
 
   private fun validatePathSafetyRecursive(dir: File, rootPrefix: String, fileSystem: BundleFileSystem): Boolean {
-    val files = dir.listFiles() ?: return true
+    val files = dir.listFiles() ?: return false
     for (file in files) {
       val type = fileSystem.lstat(file)?.type ?: return false
       if (type == BundleFileType.SYMLINK) {
         OneKeyLog.error("BundleCrypto", "Symlink detected in extracted bundle: ${file.name}")
+        return false
+      }
+      if (type != BundleFileType.REGULAR && type != BundleFileType.DIRECTORY) {
+        OneKeyLog.error("BundleCrypto", "Unsupported entry type in extracted bundle: ${file.name}")
         return false
       }
       if (!file.canonicalPath.startsWith(rootPrefix)) {
@@ -663,7 +821,11 @@ object BundleCryptoCore {
     val to = File(toPath)
     to.parentFile?.mkdirs()
     // A replacement directory may already contain an uninstalled bundle.
-    if (to.exists() && !to.deleteRecursively()) {
+    // Remove without following symlinks (including dangling symlinks).
+    val existing = try { fileSystem.lstat(to) } catch (e: IOException) {
+      throw IOException("safeRename: failed to stat existing target: $toPath", e)
+    }
+    if (existing != null && !fileSystem.deleteWithoutFollowingLinks(to)) {
       throw IOException("safeRename: failed to remove existing target: $toPath")
     }
     fileSystem.rename(from, to)

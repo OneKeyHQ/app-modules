@@ -720,18 +720,59 @@ enum BundleDiffReconstruction {
         return true
     }
 
+    static let reservedControlNames: [String] = [
+        "metadata.json",
+        "diff-manifest.json",
+        patchesDirName,
+    ]
+
+    static let allowedBuiltinSourceExactNames: Set<String> = [
+        "main.jsbundle",
+        "main.jsbundle.hbc",
+        "common.bundle",
+        "background.bundle",
+        "module-id-map.json",
+    ]
+
+    static let allowedBuiltinSourcePrefixes: [String] = [
+        "assets/",
+        "web-embed/",
+        "segments/",
+        "segments-background/",
+    ]
+
+    static func builtinLookupPaths(for relativePath: String, hints: [String]) -> [String] {
+        var result = hints.filter(isAllowedBuiltinSourcePath)
+        for path in builtinCandidateRelativePaths(for: relativePath) {
+            let derivedAsset = relativePath.hasPrefix("assets/") &&
+                (path.hasPrefix("packages/") || path.hasPrefix("node_modules/"))
+            if (derivedAsset || isAllowedBuiltinSourcePath(path)) && !result.contains(path) {
+                result.append(path)
+            }
+        }
+        return result
+    }
+
+    static func isAllowedBuiltinSourcePath(_ relPath: String) -> Bool {
+        guard isSafeSourceHintPath(relPath) else { return false }
+        if allowedBuiltinSourceExactNames.contains(relPath) {
+            return true
+        }
+        return allowedBuiltinSourcePrefixes.contains { relPath.hasPrefix($0) }
+    }
+
     static func isSafeRelativeBundlePath(_ relPath: String) -> Bool {
         if relPath.isEmpty || relPath.hasPrefix("/") || relPath.contains("\\") || relPath.contains("\0") {
             return false
         }
-        if relPath == "metadata.json" ||
-           relPath == "diff-manifest.json" ||
-           relPath == patchesDirName ||
-           relPath.hasPrefix("\(patchesDirName)/") {
-            return false
-        }
         let components = relPath.split(separator: "/", omittingEmptySubsequences: false)
         if components.isEmpty { return false }
+        let firstLower = components[0].lowercased()
+        if firstLower == "metadata.json" ||
+           firstLower == "diff-manifest.json" ||
+           firstLower == patchesDirName {
+            return false
+        }
         for component in components {
             if component.isEmpty || component == "." || component == ".." {
                 return false
@@ -1069,16 +1110,19 @@ enum BundleDiffReconstruction {
         let components = relativePath.split(separator: "/")
         for (idx, component) in components.enumerated() {
             current = (current as NSString).appendingPathComponent(String(component))
-            if fm.fileExists(atPath: current),
-               let attrs = try? fm.attributesOfItem(atPath: current),
-               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
-                return nil
-            }
-            if idx < components.count - 1 {
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: current, isDirectory: &isDir), !isDir.boolValue {
+            do {
+                let attrs = try fm.attributesOfItem(atPath: current)
+                let fileType = attrs[.type] as? FileAttributeType
+                if fileType == .typeSymbolicLink {
                     return nil
                 }
+                if idx < components.count - 1, fileType != .typeDirectory {
+                    return nil
+                }
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                // Path component does not exist yet.
+            } catch {
+                return nil
             }
         }
         let fullPath = (baseDir as NSString).appendingPathComponent(relativePath)
@@ -1183,7 +1227,14 @@ enum BundleDiffReconstruction {
             Array(manifest.reusedFiles.keys) +
             Array(manifest.patchedFiles.keys)
         var normalized = [String]()
-        normalized.reserveCapacity(allPaths.count)
+        normalized.reserveCapacity(allPaths.count + reservedControlNames.count)
+        for control in reservedControlNames {
+            let canonical = control.precomposedStringWithCanonicalMapping
+            let key = caseInsensitive
+                ? canonical.lowercased().precomposedStringWithCanonicalMapping
+                : canonical
+            normalized.append(key)
+        }
         for relPath in allPaths {
             guard isSafeRelativeBundlePath(relPath) else {
                 throw BundleDiffReconstructionError.securityRejected("unsafe destination path in manifest: \(relPath)")
@@ -1423,8 +1474,15 @@ enum BundleDiffReconstruction {
             guard let destPath = confinedDestinationFilePath(baseDir: stagingDir, relativePath: relPath) else {
                 throw BundleDiffReconstructionError.securityRejected("unsafe destination path for reused file: \(relPath)")
             }
-            if fm.fileExists(atPath: destPath) {
-                try? fm.removeItem(atPath: destPath)
+            if let existingAttrs = try? fm.attributesOfItem(atPath: destPath) {
+                if existingAttrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                    throw BundleDiffReconstructionError.securityRejected("symlink detected at destination path: \(relPath)")
+                }
+                if existingAttrs[.type] as? FileAttributeType == .typeRegular {
+                    _ = unlink(destPath)
+                } else {
+                    try? fm.removeItem(atPath: destPath)
+                }
             }
             let destParent = (destPath as NSString).deletingLastPathComponent
             if createdParents.insert(destParent).inserted {
@@ -1746,8 +1804,15 @@ enum BundleDiffReconstruction {
             }
             telemetry?.recordPatchBaseHit(fromBuiltin: baseFromBuiltin)
 
-            if fm.fileExists(atPath: destPath) {
-                try? fm.removeItem(atPath: destPath)
+            if let existingAttrs = try? fm.attributesOfItem(atPath: destPath) {
+                if existingAttrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                    throw BundleDiffReconstructionError.securityRejected("symlink detected at destination path: \(relPath)")
+                }
+                if existingAttrs[.type] as? FileAttributeType == .typeRegular {
+                    _ = unlink(destPath)
+                } else {
+                    try? fm.removeItem(atPath: destPath)
+                }
             }
             let destParent = (destPath as NSString).deletingLastPathComponent
             do {
@@ -1785,9 +1850,15 @@ enum BundleDiffReconstruction {
     static func removePatchesDirectory(in stagingDir: String) throws {
         let fm = FileManager.default
         let patchesPath = (stagingDir as NSString).appendingPathComponent(patchesDirName)
-        guard fm.fileExists(atPath: patchesPath) else { return }
-        if let attrs = try? fm.attributesOfItem(atPath: patchesPath),
-           attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+        let attrs: [FileAttributeKey: Any]
+        do {
+            attrs = try fm.attributesOfItem(atPath: patchesPath)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return
+        } catch {
+            throw BundleDiffReconstructionError.securityRejected("failed to inspect .patches directory")
+        }
+        if attrs[.type] as? FileAttributeType == .typeSymbolicLink {
             throw BundleDiffReconstructionError.securityRejected("symlink detected at .patches directory")
         }
         try? fm.removeItem(atPath: patchesPath)

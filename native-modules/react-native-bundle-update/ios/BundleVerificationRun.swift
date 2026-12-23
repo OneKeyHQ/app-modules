@@ -24,8 +24,7 @@ final class BundleVerificationRun: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var published = false
-    private var finished = false
-    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    let completion = BundleRunCompletion()
 
     var wasCancelledByClear: Bool {
         lock.lock()
@@ -47,6 +46,21 @@ final class BundleVerificationRun: @unchecked Sendable {
         guard !cancelled else { throw CancellationError() }
         try body()
         published = true
+    }
+}
+
+final class BundleRunCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
+    static func waitForAll(_ runs: [BundleRunCompletion], timeout: TimeInterval) async -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        for run in runs {
+            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            if !(await run.waitForCompletion(timeout: remaining)) { return false }
+        }
+        return true
     }
 
     func finish() {

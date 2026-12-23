@@ -4073,7 +4073,28 @@ export class BundleUpdateNode {
         for (const operation of operations) {
           operation.controller.abort();
         }
-        await Promise.allSettled(operations.map(({ run }) => run));
+        if (operations.length) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.allSettled(operations.map(({ run }) => run)),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(
+                  () =>
+                    reject(
+                      createUpdateError({
+                        code: EUpdateErrorCode.timeout,
+                        step: 'cleanup',
+                      })
+                    ),
+                  65_000
+                );
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
         if (downloads) {
           fs.rmSync(this.getDownloadDir(), { recursive: true, force: true });
         }
