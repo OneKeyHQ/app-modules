@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Policy } from "./export.js";
 import { serialize } from "./table.js";
 import { fingerprint, symbol } from "./render.js";
-import { run } from "./runner.js";
+import { compileTypeScript, run, runKotlin, runSwift } from "./runner.js";
 
 // Probe names live only in the test harness. Compare both sides of every
 // transition so a reordered or missing enum member cannot hide a wrong lookup.
@@ -68,20 +68,7 @@ export function verify(dir: string, name: string, pkg: string, policy: Policy) {
     });
   }
 
-  run(dir, "tsc", [
-    "--strict",
-    "--noUnusedParameters",
-    "--exactOptionalPropertyTypes",
-    "--noUncheckedIndexedAccess",
-    "--skipLibCheck",
-    "--target",
-    "ES2022",
-    "--module",
-    "commonjs",
-    "--typeRoots",
-    "./empty-types",
-    name + ".ts",
-  ]);
+  compileTypeScript(dir, name + ".ts");
   writeFileSync(
     join(dir, "probe.cjs"),
     `
@@ -195,8 +182,7 @@ for e in Policy.Event.allCases {
 }
 `
   );
-  run(dir, "swiftc", [name + ".swift", "main.swift", "-o", "probe"]);
-  compare("Swift", run(dir, join(dir, "probe"), [], input));
+  compare("Swift", runSwift(dir, name + ".swift", "main.swift", input));
 
   writeFileSync(
     join(dir, "Probe.kt"),
@@ -252,12 +238,5 @@ suspend fun main() {
 }
 `
   );
-  run(dir, "kotlinc", [
-    name + ".kt",
-    "Probe.kt",
-    "-include-runtime",
-    "-d",
-    "probe.jar",
-  ]);
-  compare("Kotlin", run(dir, "java", ["-jar", "probe.jar"], input));
+  compare("Kotlin", runKotlin(dir, name + ".kt", "Probe.kt", input));
 }

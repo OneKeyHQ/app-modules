@@ -12,7 +12,7 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { evaluate } from "./export.js";
 import { render } from "./render.js";
-import { serialize, readTable } from "./table.js";
+import { fromPolicy, readTable } from "./table.js";
 import { verify } from "./verify.js";
 
 const usage = [
@@ -70,12 +70,10 @@ function main() {
     const jsonFile = join(values.out, name + ".json");
     const oracle =
       mode === "build" ? undefined : evaluate(resolve(input), moduleName, tmp);
-    const json = !oracle
-      ? readFileSync(input, "utf8")
-      : checking
-      ? readFileSync(jsonFile, "utf8")
-      : serialize(oracle);
-    const data = readTable(json, oracle);
+    const generated = oracle && !checking ? fromPolicy(oracle) : undefined;
+    const json =
+      generated?.json ?? readFileSync(checking ? jsonFile : input, "utf8");
+    const data = generated?.data ?? readTable(json, oracle);
     const files = mode === "export" ? {} : render(name, pkg, data, json);
     if (!checking) {
       mkdirSync(values.out, { recursive: true });

@@ -14,9 +14,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseOutput } from "../lib/export.js";
 import { verify } from "../lib/verify.js";
-import { readTable } from "../lib/table.js";
+import { fromPolicy, readTable } from "../lib/table.js";
 import { fingerprint, render, symbol } from "../lib/render.js";
-import { run } from "../lib/runner.js";
+import { compileTypeScript, run, runSwift } from "../lib/runner.js";
 
 function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), "tla cli test-"));
@@ -50,6 +50,16 @@ test("domain must be complete, unique and safe to embed", () => {
   assert.throws(() => parse(a, b, b), /Duplicate/);
   assert.throws(() => parse(a, "row|A|B|Missing|Stop"), /invalid decision/);
   assert.throws(() => parse(a, "row|A|B|A|Bad-name"), /identifier/);
+});
+
+test("direct export rejects oversized TLC output before rendering", () => {
+  const lines = ["start|A", "initial|A", "state|A", "event|E", "row|A|E|A|F0"];
+  const parse = () =>
+    parseOutput(lines.map((line) => JSON.stringify(line)).join("\n"));
+  for (let i = 0; i < 512; i++) lines.push("effect|F" + i + "|None");
+  assert.equal(parse().effects.length, 512);
+  lines.push("effect|Extra|None");
+  assert.throws(parse, /invalid decision domain/);
 });
 
 test("export and build reproduce one-step generation without a runtime JSON dependency", (t) => {
@@ -218,17 +228,22 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
     "utf8"
   );
   const data = readTable(json);
+  const { table, ...domains } = data;
   const policy = {
-    ...data,
-    rows: data.states.flatMap((s) =>
-      data.events.map((e) => {
-        const r = data.table[s][e];
+    ...domains,
+    rows: domains.states.flatMap((s) =>
+      domains.events.map((e) => {
+        const r = table[s][e];
         return [s, e, r.nextState, r.effect];
       })
     ),
   };
   const name = "DeliveryDecisions";
-  const source = render(name, "example", data, json)[name + ".ts"];
+  const direct = fromPolicy(policy);
+  assert.equal(direct.json, json);
+  const sources = render(name, "example", data, json);
+  assert.deepEqual(render(name, "example", direct.data, direct.json), sources);
+  const source = sources[name + ".ts"];
   for (const [from, to] of [
     ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
     ["actions.onDownloadFull(step)", "actions.onVerify(step)"],
@@ -279,18 +294,7 @@ test("all three compilers reject a missing external handler", (t) => {
       override suspend fun onPersistFallback(step: Int): DeliveryDecisions.Event? = null
     }`
   );
-  assert.throws(
-    () =>
-      run(dir, "tsc", [
-        "--strict",
-        "--target",
-        "ES2022",
-        "--skipLibCheck",
-        "--noEmit",
-        "Missing.ts",
-      ]),
-    /onVerify/
-  );
+  assert.throws(() => compileTypeScript(dir, "Missing.ts"), /onVerify/);
   assert.throws(
     () => run(dir, "swiftc", ["-typecheck", base + ".swift", "Missing.swift"]),
     /onVerify/
@@ -393,8 +397,7 @@ for (s, e, valid) in [("Known", "Keep", true), ("Known", "Keep", false), ("Kno
 }
 `
   );
-  run(dir, "swiftc", ["NoopDecisions.swift", "main.swift", "-o", "probe"]);
-  run(dir, join(dir, "probe"), []);
+  runSwift(dir, "NoopDecisions.swift", "main.swift");
 });
 
 test("invalid policy never replaces previous output", (t) => {

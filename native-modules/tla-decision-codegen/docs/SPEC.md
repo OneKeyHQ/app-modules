@@ -76,7 +76,9 @@ resume[effect] and table[state][event] = { nextState, effect }. Every pair appea
 including unreachable pairs. Sorted keys, stable formatting, UTF-8 and LF
 make artifacts reproducible. Normalize template line endings before embedding.
 Reject extra fields, malformed or incomplete tables and out-of-domain results. A standalone build validates structure only.
-CI must verify against TLA+ before accepting generated outputs.
+Generate and export construct the table directly from the validated TLC rows.
+Build, check and verify independently decode incoming JSON and require a
+canonical byte match. Check and verify also compare decoded rows with TLC.
 
 ## Platform behavior and limits
 
@@ -231,8 +233,8 @@ intent, action, atomic commit of state and event, cancellation, interruption
 and resume. DeliveryRuntime.tla instantiates the model with the checked Delivery policy,
 every allowed seed and input, at most two interruptions and six steps per
 call. The fixture assumes enough budget to finish each call. The model
-has no StepLimit exit. RejectBusy records the expected rejection and
-the three replay programs test actual re-entry. TLC does not prove
+has no StepLimit exit. Each action trace records the expected Busy result.
+The three replay programs attempt an actual nested send. TLC does not prove
 mutual exclusion. These checks do not cover arbitrary consumer policies.
 Check allowed entry, intent before dispatch, no duplicate
 business writes, retained follow-ups, evidence before progress and eventual
@@ -245,6 +247,12 @@ The verify:runtime CI gate must extract complete traces from TLC, replay the fau
 three checked-in generated machines, and compare observed action, step,
 checkpoint, restart and terminal behavior. Require nonempty coverage of
 normal execution, interruption, cancellation and repeated interruption.
+For each reachable intent, action and commit with fault budget remaining,
+cover continuation, interruption and cancellation at that point.
+Give each replay only the seed, command and fault schedule. Compare loads
+(L), intents (I), handler calls (A), commits (C) and completion (D).
+A lost acknowledgement (!) throws at the cut. Cancellation (~) calls cancel().
+Each restart uses a new machine and the same simulated durable facts.
 Include negative controls for model and implementation drift. This is bounded
 trace conformance. It supplies no universal source-level refinement proof.
 

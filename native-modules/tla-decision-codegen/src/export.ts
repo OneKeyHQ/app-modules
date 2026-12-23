@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
+import { domainLimit, identifier } from "./table.js";
 import { run } from "./runner.js";
 
 const jarSha256 =
@@ -11,9 +12,9 @@ const wrapper = String.raw`-------------------- MODULE OneKeyDecisionExport ----
 EXTENDS TLC, Sequences, FiniteSets, Naturals
 P == INSTANCE InputPolicy
 VARIABLES s, e
-ASSUME Assert(Cardinality(P!States) * Cardinality(P!Events) \in 1..512,
-              "Expected 1 to 512 state/event pairs")
-ASSUME Assert(Cardinality(P!Effects) \in 1..512, "Expected 1 to 512 effects")
+ASSUME Assert(Cardinality(P!States) * Cardinality(P!Events) \in 1..${domainLimit},
+              "Expected 1 to ${domainLimit} state/event pairs")
+ASSUME Assert(Cardinality(P!Effects) \in 1..${domainLimit}, "Expected 1 to ${domainLimit} effects")
 ASSUME Assert(P!Start \in P!InitialStates /\ P!InitialStates \subseteq P!States,
               "Expected Start in InitialStates and InitialStates within States")
 ASSUME \A st \in P!InitialStates : PrintT("initial|" \o st)
@@ -55,7 +56,7 @@ export function parseOutput(text: string): Policy {
   for (const line of text.trim().split(/\r?\n/)) {
     const [kind, ...fields] = JSON.parse(line).split("|") as string[];
     const [s, e, next, effect] = fields;
-    if (!fields.every((x) => /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(x))) {
+    if (!fields.every((x) => identifier.test(x))) {
       throw new Error("Expected an ASCII identifier (1-64 characters)");
     }
     if (kind === "row" && fields.length === 4) {
@@ -78,6 +79,8 @@ export function parseOutput(text: string): Policy {
     !initialStates.has(start) ||
     [...initialStates].some((s) => !states.has(s)) ||
     !rows.size ||
+    rows.size > domainLimit ||
+    effects.size > domainLimit ||
     [...effects].some(
       (a) => resume[a] !== "None" && (a === "None" || !effects.has(resume[a]))
     ) ||

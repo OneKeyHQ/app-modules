@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   mkdtempSync,
   rmSync,
   readFileSync,
@@ -11,7 +12,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { run } from "../lib/runner.js";
+import { compileTypeScript, runKotlin, runSwift } from "../lib/runner.js";
 import { fingerprint } from "../lib/render.js";
 
 const policy = resolve("examples/generated/DeliveryDecisions");
@@ -55,23 +56,21 @@ const records =
     .join("\n") +
   "\n";
 
-function scratch(t) {
+function scratch(t = test) {
   const dir = mkdtempSync(join(tmpdir(), "machine-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-test("send owns state, rejects overlap and drops cancelled results", async (t) => {
-  const dir = compile(t);
-  const { Machine, Event, State } = createRequire(import.meta.url)(
-    join(dir, "DeliveryDecisions.js")
-  );
-  assert.deepEqual(
-    Object.keys(
-      createRequire(import.meta.url)(join(dir, "DeliveryDecisions.js"))
-    ).sort(),
-    ["Event", "Machine", "State"]
-  );
+// Share only the compiled module. Each transaction and journal stays local.
+const out = scratch();
+compileTypeScript(out, policy + ".ts");
+const compiled = join(out, "DeliveryDecisions.js");
+const api = createRequire(import.meta.url)(compiled);
+const { Machine, Event, State } = api;
+
+test("send owns state, rejects overlap and drops cancelled results", async () => {
+  assert.deepEqual(Object.keys(api).sort(), ["Event", "Machine", "State"]);
   const failed = (reason) => (err) =>
     err instanceof Machine.Error && err.reason === reason;
   let resume;
@@ -133,49 +132,31 @@ function cancelAfterCommit(dir, ext, trigger) {
 
 test("Swift actor handles re-entry, cancellation, action failure and step limit", (t) => {
   const dir = scratch(t);
-  run(dir, "swiftc", [
+  runSwift(
+    dir,
     cancelAfterCommit(
       dir,
       ".swift",
       "if state == .Stopped { withUnsafeCurrentTask { $0?.cancel() } }"
     ),
     resolve("test/runtime/main.swift"),
-    "-o",
-    "probe",
-  ]);
-  run(dir, join(dir, "probe"), [], records);
+    records
+  );
 });
 
 test("Kotlin machine handles re-entry, cancellation, action failure and step limit", (t) => {
   const dir = scratch(t);
-  run(dir, "kotlinc", [
+  runKotlin(
+    dir,
     cancelAfterCommit(dir, ".kt", "if (state == State.Stopped) cancel()"),
     resolve("test/runtime/Runtime.kt"),
-    "-include-runtime",
-    "-d",
-    "probe.jar",
-  ]);
-  run(dir, "java", ["-jar", "probe.jar"], records);
+    records
+  );
 });
 
-function compile(t) {
-  const dir = scratch(t);
-  run(dir, "tsc", [
-    "--strict",
-    "--target",
-    "ES2022",
-    "--module",
-    "commonjs",
-    "--skipLibCheck",
-    "--outDir",
-    dir,
-    policy + ".ts",
-  ]);
-  return dir;
-}
-
 test("process death before and after commit preserves receipts and follow-up events", (t) => {
-  const cwd = compile(t);
+  const cwd = scratch(t);
+  copyFileSync(compiled, join(cwd, "DeliveryDecisions.js"));
   const child = (phase) =>
     spawnSync(process.execPath, [resolve("test/runtime/crash.mjs"), phase], {
       cwd,
@@ -199,10 +180,7 @@ test("process death before and after commit preserves receipts and follow-up eve
   }
 });
 
-test("durable boundaries preserve committed progress, step identity and invalid record isolation", async (t) => {
-  const { Machine, Event, State } = createRequire(import.meta.url)(
-    join(compile(t), "DeliveryDecisions.js")
-  );
+test("durable boundaries preserve committed progress, step identity and invalid record isolation", async () => {
   const {
     InvalidCheckpoint,
     StepLimit,
@@ -306,10 +284,7 @@ test("durable boundaries preserve committed progress, step identity and invalid 
   await assert.rejects(second.resume(), { reason: InvalidCheckpoint });
 });
 
-test("recovery blocks blind replay, keeps step identity and rejects incompatible storage", async (t) => {
-  const { Machine, Event, State } = createRequire(import.meta.url)(
-    join(compile(t), "DeliveryDecisions.js")
-  );
+test("recovery blocks blind replay, keeps step identity and rejects incompatible storage", async () => {
   let saved = null;
   let conflict = true;
   const storage = {
@@ -372,10 +347,7 @@ test("recovery blocks blind replay, keeps step identity and rejects incompatible
   assert.equal(checks, 3);
 });
 
-test("cancellation during durable writes preserves the actual commit boundary", async (t) => {
-  const { Machine, Event, State } = createRequire(import.meta.url)(
-    join(compile(t), "DeliveryDecisions.js")
-  );
+test("cancellation during durable writes preserves the actual commit boundary", async () => {
   let saved = null;
   let cancel = true;
   const steps = [];
@@ -424,10 +396,7 @@ test("cancellation during durable writes preserves the actual commit boundary", 
   assert.deepEqual(steps, [1, 2]);
 });
 
-test("pending downloads use the policy check, retry only on confirmed absence and reuse normal verification", async (t) => {
-  const { Machine, Event, State } = createRequire(import.meta.url)(
-    join(compile(t), "DeliveryDecisions.js")
-  );
+test("pending downloads use the policy check, retry only on confirmed absence and reuse normal verification", async () => {
   let saved = null;
   const storage = {
     async load() {
@@ -475,10 +444,7 @@ test("pending downloads use the policy check, retry only on confirmed absence an
   ]);
 });
 
-test("invalid storage cannot silently select memory execution", async (t) => {
-  const { Machine, State, Event } = createRequire(import.meta.url)(
-    join(compile(t), "DeliveryDecisions.js")
-  );
+test("invalid storage cannot silently select memory execution", async () => {
   let calls = 0;
   const actions = {
     async onPersistFallback() {
@@ -511,10 +477,7 @@ test("invalid storage cannot silently select memory execution", async (t) => {
   assert.equal(calls, 2);
 });
 
-test("construction validates options before I/O and initialState cannot replace stored progress", async (t) => {
-  const { Machine, State, Event } = createRequire(import.meta.url)(
-    join(compile(t), "DeliveryDecisions.js")
-  );
+test("construction validates options before I/O and initialState cannot replace stored progress", async () => {
   let saved = null;
   let loads = 0;
   const storage = {

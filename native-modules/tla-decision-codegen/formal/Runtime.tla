@@ -31,21 +31,17 @@ Load ==
 Intent ==
   /\ m.pc = "Plan" /\ m.used < MaxSteps /\ ~d.pending /\ row[2] # "None"
   /\ m' = [m EXCEPT !.disk.pending = TRUE, !.disk.step = step,
-                   !.pc = "Busy", !.action = row[2], !.canCut = TRUE,
+                   !.pc = "Invoke", !.action = row[2], !.canCut = TRUE,
                    !.trace = Log("I", step, d.state, d.event)]
 
 Recover ==
   /\ m.pc = "Plan" /\ m.used < MaxSteps /\ d.pending
   /\ LET a == Resume(row[2]) IN
-     m' = [m EXCEPT !.pc = IF a = "None" THEN "Blocked" ELSE "Busy",
+     m' = [m EXCEPT !.pc = IF a = "None" THEN "Blocked" ELSE "Invoke",
                     !.action = a, !.canCut = FALSE]
 
-\* The harness attempts a second send during each handler. Busy rejects
-\* it without touching the checkpoint. Reads can be repeated after a cut.
-RejectBusy ==
-  /\ m.pc = "Busy"
-  /\ m' = [m EXCEPT !.pc = "Invoke", !.canCut = FALSE]
-
+\* The probe attempts a nested send during each action. Busy is the expected
+\* observation. An intent can still be interrupted before invocation.
 Execute ==
   /\ m.pc = "Invoke"
   /\ LET a == m.action IN
@@ -77,13 +73,13 @@ Finish ==
   /\ m.pc = "Return"
   /\ m' = [m EXCEPT !.pc = "Done", !.canCut = FALSE, !.trace = @ \o "/D:" \o d.state]
 
-Advance == Load \/ Intent \/ Recover \/ RejectBusy \/ Execute \/ Commit \/ Wake \/ Finish
+Advance == Load \/ Intent \/ Recover \/ Execute \/ Commit \/ Wake \/ Finish
 Next == Advance \/ Interrupt("!") \/ Interrupt("~")
         \/ (m.pc \in {"Done", "Blocked", "Interrupted"} /\ UNCHANGED m)
 Spec == Init /\ [][Next]_m /\ WF_m(Advance)
 
 AllowedEntry == m.seed \in Entries /\ (d.step = 0 => d.state = m.seed)
-IntentBeforeAction == m.pc \in {"Busy", "Invoke", "Result"} => d.pending /\ d.step > 0
+IntentBeforeAction == m.pc \in {"Invoke", "Result"} => d.pending /\ d.step > 0
 AtMostOnce == \A a \in Writes : m.calls[a] <= 1
 EventRetained == d.event = m.owed
 NoEarlyReturn == m.pc = "Done" => ~d.pending /\ d.event = ""

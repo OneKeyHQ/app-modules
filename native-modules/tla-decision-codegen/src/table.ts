@@ -6,7 +6,7 @@ export type Table = Omit<Policy, "rows"> & {
   table: Record<string, Record<string, Decision>>;
 };
 
-export function serialize({
+export function fromPolicy({
   start,
   initialStates,
   states,
@@ -19,33 +19,27 @@ export function serialize({
   for (const s of states) table[s] = Object.create(null);
   for (const [s, e, nextState, effect] of rows)
     table[s][e] = { nextState, effect };
-  return (
-    JSON.stringify(
-      {
-        start,
-        initialStates,
-        states,
-        events,
-        effects,
-        resume,
-        table,
-      },
-      null,
-      2
-    ) + "\n"
-  );
+  const data = { start, initialStates, states, events, effects, resume, table };
+  return { data, json: JSON.stringify(data, null, 2) + "\n" };
 }
+
+export function serialize(policy: Policy) {
+  return fromPolicy(policy).json;
+}
+
+export const domainLimit = 512;
+export const identifier = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 function domain(items: unknown): asserts items is string[] {
   assert(
-    Array.isArray(items) && items.length && items.length <= 512,
+    Array.isArray(items) && items.length && items.length <= domainLimit,
     "Invalid domain size"
   );
   assert(
     items.every(
       (x, i) =>
         typeof x === "string" &&
-        /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(x) &&
+        identifier.test(x) &&
         (i === 0 || items[i - 1] < x)
     ),
     "Expected sorted, unique ASCII identifiers"
@@ -79,7 +73,7 @@ export function readTable(text: string, oracle?: Policy): Table {
     "Invalid resume mapping"
   );
   assert(
-    states.length * events.length <= 512 && states.includes(start),
+    states.length * events.length <= domainLimit && states.includes(start),
     "Invalid start or domain size"
   );
   const rows: Row[] = [];

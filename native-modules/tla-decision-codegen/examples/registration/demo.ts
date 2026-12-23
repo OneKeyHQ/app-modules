@@ -7,55 +7,36 @@ import {
 } from "../generated/DeliveryDecisions";
 
 // Demonstration only. A production adapter must commit durably and atomically.
-function memoryStorage(): Storage {
-  let saved: Awaited<ReturnType<Storage["load"]>> = null;
-  return {
-    async load() {
-      return saved;
-    },
-    async compareAndSet(previous, next) {
-      if (previous !== saved) return false;
-      saved = next;
-      return true;
-    },
-  };
-}
-
 async function demo() {
-  for (const saved of [true, false]) {
-    const storage = memoryStorage();
+  for (const fallback of [Event.Persisted, Event.WriteFailed]) {
+    let record: Awaited<ReturnType<Storage["load"]>> = null;
+    const storage: Storage = {
+      load: async () => record,
+      async compareAndSet(previous, next) {
+        if (previous !== record) return false;
+        record = next;
+        return true;
+      },
+    };
     let downloads = 0;
     const interrupted = new Error();
     const actions: Actions = {
-      async onPersistFallback() {
-        return saved ? Event.Persisted : Event.WriteFailed;
-      },
-      async onCheckFallback() {
-        return saved ? Event.Persisted : Event.WriteFailed;
-      },
+      onPersistFallback: async () => fallback,
+      onCheckFallback: async () => fallback,
       async onDownloadFull() {
         downloads++;
-        throw interrupted; // Simulate a completed download with a lost acknowledgement.
+        throw interrupted; // The download finished but its acknowledgement was lost.
       },
-      async onCheckDownload() {
-        return downloads ? Event.BundleFound : Event.BundleMissing;
-      },
-      async onVerify() {
-        return null;
-      },
+      onCheckDownload: async () => downloads ? Event.BundleFound : Event.BundleMissing,
+      onVerify: async () => null,
     };
+    const start = () => new Machine(actions, { storage });
     try {
-      await new Machine(actions, { storage }).send(Event.BaseMissing);
+      await start().send(Event.BaseMissing);
     } catch (error) {
       if (error !== interrupted) throw error;
     }
-    const state = await new Machine(actions, { storage }).resume();
-    if (
-      state !== (saved ? State.Verifying : State.Stopped) ||
-      downloads !== (saved ? 1 : 0)
-    ) {
-      throw new Error();
-    }
+    const state = await start().resume();
     console.log(State[state], downloads);
   }
 }

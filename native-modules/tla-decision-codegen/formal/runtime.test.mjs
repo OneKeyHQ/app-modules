@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { tlcJar } from "../lib/export.js";
-import { run } from "../lib/runner.js";
+import { compileTypeScript, run, runKotlin, runSwift } from "../lib/runner.js";
 
 function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), "decision-runtime-"));
@@ -69,6 +69,27 @@ function schedule(trace) {
   return command.replace(":", " ") + " " + cuts.join("");
 }
 
+// The fixture allows two faults. At each cut point check that TLC explored
+// every available choice, even if the remaining traces all replay correctly.
+function checkSchedules(cases) {
+  const choices = new Map();
+  for (const line of cases) {
+    for (let i = line.lastIndexOf(" ") + 1; i < line.length; i++) {
+      const prefix = line.slice(0, i);
+      if (!choices.has(prefix)) choices.set(prefix, new Set());
+      choices.get(prefix).add(line[i]);
+    }
+  }
+  for (const [prefix, actual] of choices) {
+    const expected = /[!~].*[!~]/.test(prefix) ? "." : ".!~";
+    assert.deepEqual(
+      actual,
+      new Set(expected),
+      "incomplete schedule: " + prefix
+    );
+  }
+}
+
 function compare(target, expected, output) {
   const actual = output.trim().split(/\r?\n/);
   assert.equal(actual.length, expected.length, target + " output length");
@@ -77,21 +98,7 @@ function compare(target, expected, output) {
   );
 }
 
-function compileNode(dir) {
-  run(dir, "tsc", [
-    "--strict",
-    "--target",
-    "ES2022",
-    "--module",
-    "commonjs",
-    "--skipLibCheck",
-    "--typeRoots",
-    "./empty",
-    "DeliveryDecisions.ts",
-  ]);
-}
-
-test("TLC traces match generated Node, Swift and Kotlin machines", (t) => {
+test("TLC traces match generated Node, Swift and Kotlin machines", async (t) => {
   const dir = setup(t);
   const { status, output } = tlc(dir);
   assert.equal(status, 0, output.slice(-3000));
@@ -115,6 +122,14 @@ test("TLC traces match generated Node, Swift and Kotlin machines", (t) => {
     traces.length,
     "conflicting or duplicated schedules"
   );
+  checkSchedules(cases);
+  await t.test("detect omitted interruption and cancellation branches", () => {
+    for (const cut of ["!", "!~"]) {
+      const missing = "Reconstruct BaseMissing " + cut;
+      const subset = cases.filter((line) => !line.startsWith(missing));
+      assert.throws(() => checkSchedules(subset), /incomplete schedule/);
+    }
+  });
   assert.ok(traces.some((s) => !/[!~]/.test(s)));
   assert.ok(traces.some((s) => /!.*CheckDownload:Busy!/.test(s)));
   assert.ok(traces.some((s) => s.includes("~")));
@@ -129,18 +144,18 @@ test("TLC traces match generated Node, Swift and Kotlin machines", (t) => {
       traces.length +
       " traces per platform"
   );
-  compileNode(dir);
+  compileTypeScript(dir, "DeliveryDecisions.ts");
   compare("Node", traces, run(dir, process.execPath, ["replay.cjs"], input));
-  run(dir, "swiftc", ["DeliveryDecisions.swift", "main.swift", "-o", "probe"]);
-  compare("Swift", traces, run(dir, join(dir, "probe"), [], input));
-  run(dir, "kotlinc", [
-    "DeliveryDecisions.kt",
-    "Replay.kt",
-    "-include-runtime",
-    "-d",
-    "probe.jar",
-  ]);
-  compare("Kotlin", traces, run(dir, "java", ["-jar", "probe.jar"], input));
+  compare(
+    "Swift",
+    traces,
+    runSwift(dir, "DeliveryDecisions.swift", "main.swift", input)
+  );
+  compare(
+    "Kotlin",
+    traces,
+    runKotlin(dir, "DeliveryDecisions.kt", "Replay.kt", input)
+  );
 
   // A compiling runtime that loses the queued event must diverge even
   // when its in-memory send still returns the same final state.
@@ -152,7 +167,7 @@ test("TLC traces match generated Node, Swift and Kotlin machines", (t) => {
   );
   assert.notEqual(mutant, source);
   writeFileSync(path, mutant);
-  compileNode(dir);
+  compileTypeScript(dir, "DeliveryDecisions.ts");
   const normal = traces.find(
     (s) => s.startsWith("Reconstruct:BaseMissing/") && !/[!~]/.test(s)
   );

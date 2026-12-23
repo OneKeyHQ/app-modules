@@ -40,13 +40,9 @@ yarn tla-decisions export formal/Delivery.tla --out generated
 yarn tla-decisions build generated/DeliveryDecisions.json --out generated
 ```
 
-The JSON records the start state, allowed initial states, three sorted domains, restart entries and the
-complete state/event matrix. Each entry contains nextState and effect.
-Checkpoints use the original JSON spelling. An enum member such as `_Type`
-stores `Type`. A malformed record raises InvalidCheckpoint without changing
-the machine, even if a new send would otherwise fail with RecoveryRequired. Preserve
-the canonical bytes and exclude the generated directory from formatters.
-Keep the TLA+ policy and all four artifacts under version control.
+Commit the policy and all four outputs. Exclude generated files from
+formatters. Checkpoints store the original [JSON labels](docs/SPEC.md#platform-behavior-and-limits),
+including names escaped in source code.
 
 Include the generated Swift and Kotlin files in their targets and import the
 TypeScript module. Kotlin uses generated.decisions by default. For a custom
@@ -72,22 +68,15 @@ Choosing a state alone does not dispatch an action.
 | Swift | `try Policy.Machine(actions: actions, initialState: .Verifying)` |
 | Kotlin | `Policy.Machine(actions, initialState = Policy.State.Verifying)` |
 
-An invalid seed raises InvalidInput at construction, before storage access.
-Omit both initialState and maxSteps for the nonthrowing Swift initializer.
-Use `try Policy.Machine(actions: actions, maxSteps: 10)` for a custom budget.
-All targets reject nonpositive limits before I/O. TypeScript requires a safe integer.
-Read `machine.state` directly (await on Swift). With storage, read it after
-`resume()` to see restored progress. A valid checkpoint takes priority over
-the seed, including intermediate states outside InitialStates. A corrupt or
-incompatible checkpoint fails closed. An empty store keeps the selected
-seed until a transition is persisted.
+Read `machine.state` after `resume()` to see restored progress. The seed
+applies only to a fresh transaction. On Swift, use `await` to read state and
+`try` when passing an explicit initial state or step limit.
 
 ## Run a policy
 
-**TLA+ makes business decisions. Actions perform external operations.
-The runtime owns execution.** The public application surface is Machine,
-Actions, Storage and the State and Event enums. The generated module
-keeps effect dispatch and lookup private.
+Register an Actions implementation once and send a new command with
+`machine.send(event)`. Omit Storage for an in-memory machine. With Storage,
+call `resume()` at startup before accepting new commands.
 
 ```ts
 import { Machine, Event, type Actions, type Storage } from './generated/DeliveryDecisions';
@@ -149,36 +138,18 @@ subsequent event goes through the ordinary Decide table.
 | Verify | Verify | Repeat the same safe read with the original step number. |
 | Any action with no safe entry | None | Raise RecoveryRequired and retain the intent. |
 
-The runtime persists intent before invoking an action. After success it
-commits the next state and follow-up event together, then continues.
-A different restart action must return an event. Throwing or returning null
-from that check preserves the original pending record. The check itself
-must be safe to repeat. Only map an action to itself if replay is safe.
-Handlers receive the original step for checking receipts or deduplication.
-A normal null or nil result ends a chain. A completed chain restores its
-saved state without executing anything. A committed follow-up resumes
-automatically. A fresh send cannot overwrite unfinished durable work.
+### Host responsibilities
 
-- Without Storage, each machine starts at its selected state and keeps progress in memory.
-  Read `machine.state` after resume. Swift uses an actor.
-- One send or resume per instance. Overlap and re-entry fail with Busy.
-  The default budget is 512 transitions per call. Exhaustion raises StepLimit.
-  In TypeScript, set the limit with `new Machine(actions, { maxSteps: 10 })`.
-  The budget resets on resume. Only storage preserves queued events across calls.
-- Request cooperative cancellation with `machine.cancel()` during an active
-  send or resume. Swift callers await cancel and handle both Machine.Failure.cancelled
-  and native CancellationError. Kotlin hosts must signal the machine when
-  requesting cancellation. Job.cancel() alone can leave non-suspending actions
-  running and completion callbacks can arrive too late. Check ensureActive()
-  in coroutine handlers around I/O. Bound I/O in the host. A commit in flight
-  may finish after cancellation. Resume before issuing new work.
-- Storage must provide durable `load()` and atomic
-  `compareAndSet(previous,next)`. Return absence only for a fresh key.
-  Reject damaged records and propagate I/O errors. Ensure exclusive
-  transaction ownership across processes and JS heaps. Deduplicate external
-  command delivery separately.
-- External effects need atomic receipts or idempotency. The runtime cannot
-  guarantee exactly-once I/O or schedule its own restart after process death.
+- Bind one storage key and one owner to each transaction, including across
+  processes and JS heaps. Use durable `load()` and atomic
+  `compareAndSet(previous, next)`. Propagate failed reads.
+- Deduplicate incoming commands and use the original step for idempotency
+  or an atomic receipt. A restart check must be safe to repeat. Throw when
+  evidence is uncertain. See [durable execution](docs/SPEC.md#optional-durable-execution).
+- Bound I/O and call `machine.cancel()` when cancelling work. A durable
+  commit may finish during cancellation. Resume before retrying. See
+  [platform cancellation and step limits](docs/SPEC.md#machine-lifecycle-and-concurrency)
+  for Swift tasks and Kotlin coroutines.
 
 ## Consumer CI
 
@@ -192,58 +163,22 @@ yarn tla-decisions check formal/Delivery.tla --out generated
 yarn tla-decisions verify formal/Delivery.tla --out generated
 ```
 
-Both commands evaluate every input with TLC, compare the decoded JSON to
-those results and reject byte drift in JSON and source. Verify compiles the
-checked files in isolation and compares the actual outputs with the original
-TLC vectors. It checks admission or rejection for every state. It restores each state/event pair through the public machine
-and checks pending dispatch, step identity, committed state and follow-up
-event against TLC. It also sends every event from Start, allows the first handler
-to produce a follow-up event and checks the action sequence and final state
-against TLC. Probes do not access real storage.
-A standalone JSON build cannot establish agreement with the TLA+ policy.
-
-The probe traces are bounded. Reuse Decide in a separate lifecycle
-model for concurrency and crash recovery. Test event classification, resource
-writes and source inclusion in the consuming app.
-
-## Runtime conformance in this package
-
-[Runtime.tla](formal/Runtime.tla) models one command, durable dispatch,
-cancellation, lost acknowledgements and restart. RejectBusy represents the
-expected result. The replay probes exercise real re-entry during handlers.
-[DeliveryRuntime.tla](formal/DeliveryRuntime.tla) instantiates it with
-the same InitialStates, Events, Decide and Resume as the generated example.
-It adds independent expectations for the fixture's outcomes and checks
-event retention, intent before action, one logical write per target,
-evidence before progress and eventual termination.
-
-Run the CI gate after building and verifying the committed example.
-
-```sh
-yarn workspace @onekeyfe/tla-decision-codegen verify:runtime
-```
-
-TLC enumerates every allowed seed and input, with up to two interruptions
-after intent, handler or commit. Six steps per call suffice for this fixture.
-The model assumes the budget is sufficient and has no StepLimit exit.
-Runtime tests exercise exhaustion separately. The probes
-receive only the seed, command and interruption positions. They run the
-compiled machines and compare observable loads (L), intents (I), handler
-calls with reentrant Busy checks (A), commits (C) and completion (D) to
-TLC. A lost acknowledgement (!) throws at the injection site. Cancellation
-(~) calls the actual cancel method. Each restart uses a new machine and the
-same simulated durable facts. Three negative model checks and an altered
-TypeScript implementation test that the gate catches drift.
-
-The model assumes one owner, atomic storage, trustworthy receipts, finite
-I/O, weak fairness and a host that resumes interrupted work. This test
-covers a bounded fixture. It cannot establish correctness of unmodeled
-policies, device storage, OS scheduling or unbounded failures. Instantiate
-Runtime with application outcomes and add matching probes for other policies.
+Both commands compare committed JSON and sources with TLC. Only `verify`
+compiles and exercises the three targets. Test real action outcomes and
+storage in the app. See [verification scope](docs/SPEC.md#conformance-and-acceptance).
 
 ## Package development
 
-From the app-modules root, set TLA2TOOLS_JAR and run yarn install --immutable
-followed by yarn workspace @onekeyfe/tla-decision-codegen test. This checks
-the committed example first, then exercises failure cases in temporary
-directories.
+Set TLA2TOOLS_JAR and run these commands from the app-modules root.
+
+```sh
+yarn install --immutable
+yarn workspace @onekeyfe/tla-decision-codegen test
+yarn workspace @onekeyfe/tla-decision-codegen verify:runtime
+```
+
+The first suite checks committed outputs before testing changes in temporary
+directories. The second replays [DeliveryRuntime](formal/DeliveryRuntime.tla)
+fault schedules against the three machines. See [Runtime.tla](formal/Runtime.tla)
+and the [model assumptions and coverage](docs/SPEC.md#runtime-model-and-trace-conformance)
+before adapting it to another policy.
