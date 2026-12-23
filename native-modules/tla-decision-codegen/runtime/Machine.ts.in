@@ -41,12 +41,15 @@ export class Machine {
   #cancelled = false;
   readonly #actions: Actions;
   readonly #maxSteps: number;
-  readonly #storage?: Storage;
+  readonly #storage: Storage | undefined;
 
   constructor(actions: Actions, options: { storage?: Storage; initialState?: State; maxSteps?: number } = {}) {
     if (!options || typeof options !== "object") throw new MachineError(MachineFailure.InvalidInput);
     const { initialState = __POLICY__.start, storage, maxSteps = 512 } = options;
-    if (!initialStates.has(initialState) || storage === null) throw new MachineError(MachineFailure.InvalidInput);
+    if (!initialStates.has(initialState) ||
+        (storage !== undefined && (typeof storage?.load !== "function" || typeof storage?.compareAndSet !== "function"))) {
+      throw new MachineError(MachineFailure.InvalidInput);
+    }
     this.#actions = actions;
     this.#state = initialState;
     this.#storage = storage;

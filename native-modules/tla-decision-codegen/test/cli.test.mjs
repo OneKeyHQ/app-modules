@@ -197,7 +197,7 @@ test("targets share checkpoint constants and use no quoted decision labels", () 
       .replace(id[0], "")
       .replace('noEvent = ""', "")
       .replace(
-        /typeof (options !== "object"|saved\.pending !== "boolean")/g,
+        /typeof (options !== "object"|saved\.pending !== "boolean"|storage\?\.(load|compareAndSet) !== "function")/g,
         ""
       );
     assert.doesNotMatch(dispatch, /["'`]/);

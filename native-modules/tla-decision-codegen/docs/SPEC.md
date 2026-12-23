@@ -108,7 +108,12 @@ embeds the matching implementation alongside the policy in one source file.
 Create a Machine with actions for each transaction. The optional initialState
 selects an allowed state, defaulting to Start. Construction rejects forbidden
 values with InvalidInput before I/O. The explicit initialState initializer in
-Swift throws. Omitting it preserves the nonthrowing initializer. The machine
+Swift throws. Omitting it preserves the nonthrowing initializer.
+In TypeScript, omitting storage selects in-memory execution. JavaScript
+callers passing undefined get the same default. Any other value must provide
+callable load and compareAndSet methods. Reject invalid adapters with
+InvalidInput at construction, before I/O or dispatch. Generated TypeScript
+must compile with strict and exactOptionalPropertyTypes enabled. The machine
 exposes its seed as read-only state until the first load. A valid checkpoint
 always overrides a valid seed, even if its committed state is outside
 InitialStates. Never use a seed to replace pending work or recover from a

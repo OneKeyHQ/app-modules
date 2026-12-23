@@ -341,6 +341,42 @@ test("pending downloads use the policy check, retry only on confirmed absence an
   ]);
 });
 
+test("invalid storage cannot silently select memory execution", async (t) => {
+  const { Machine, State, Event } = createRequire(import.meta.url)(
+    join(compile(t), "DeliveryDecisions.js")
+  );
+  let calls = 0;
+  const actions = {
+    async onPersistFallback() {
+      calls++;
+      return Event.WriteFailed;
+    },
+  };
+  const load = async () => assert.fail("unexpected load");
+  const compareAndSet = async () => assert.fail("unexpected write");
+  for (const storage of [
+    false,
+    0,
+    "",
+    null,
+    {},
+    { load },
+    { compareAndSet },
+    { load: true, compareAndSet },
+    { load, compareAndSet: 1 },
+  ]) {
+    assert.throws(() => new Machine(actions, { storage }), {
+      reason: Machine.Failure.InvalidInput,
+    });
+  }
+  assert.equal(calls, 0);
+  for (const options of [{}, { storage: undefined }]) {
+    const machine = new Machine(actions, options);
+    assert.equal(await machine.send(Event.BaseMissing), State.Stopped);
+  }
+  assert.equal(calls, 2);
+});
+
 test("initialState is allowlisted and cannot replace stored progress", async (t) => {
   const { Machine, State, Event } = createRequire(import.meta.url)(
     join(compile(t), "DeliveryDecisions.js")
