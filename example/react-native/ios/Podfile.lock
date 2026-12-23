@@ -4006,7 +4006,7 @@ SPEC CHECKSUMS:
   ReactAppDependencyProvider: 782ee9546c9cd3b53b73f1e9e3dd728540085fc7
   ReactCodegen: 6b0a01dfedf4d3949c11b9ed9ca17f1407c8b70a
   ReactCommon: 145a14b942b19fc2fe38927f261955ada56978aa
-  ReactNativeAppUpdate: af43b4205b627ed7c77866b53a69ed4b00c6ec41
+  ReactNativeAppUpdate: ded43d520fbf76e9207043313114f134fef73253
   ReactNativeBundleCrypto: 027a93b29ccf35c70054d8f584d520bd1d135cc8
   ReactNativeBundleUpdate: 7ea2f4e399960162635c5836a10985104c78b25f
   ReactNativeCaptureProtection: 81ff6a3deff2b2535be1719da00323ed3e35d64d
