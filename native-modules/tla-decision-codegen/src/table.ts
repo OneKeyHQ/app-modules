@@ -3,12 +3,13 @@ import type { Policy, Row } from "./export.js";
 
 type Decision = { nextState: string; effect: string };
 export type Table = Omit<Policy, "rows"> & {
-  schemaVersion: 2;
+  schemaVersion: 3;
   table: Record<string, Record<string, Decision>>;
 };
 
 export function serialize({
   start,
+  initialStates,
   states,
   events,
   effects,
@@ -21,7 +22,16 @@ export function serialize({
     table[s][e] = { nextState, effect };
   return (
     JSON.stringify(
-      { schemaVersion: 2, start, states, events, effects, resume, table },
+      {
+        schemaVersion: 3,
+        start,
+        initialStates,
+        states,
+        events,
+        effects,
+        resume,
+        table,
+      },
       null,
       2
     ) + "\n"
@@ -47,9 +57,15 @@ function domain(items: unknown): asserts items is string[] {
 // Reconstruct the input/output vectors independently of the source templates.
 export function readTable(text: string, oracle?: Policy): Table {
   const data = JSON.parse(text);
-  assert(data?.schemaVersion === 2, "Unsupported decision schema version");
-  const { states, events, effects, resume, start, table } = data;
+  assert(data?.schemaVersion === 3, "Unsupported decision schema version");
+  const { states, events, effects, resume, start, initialStates, table } = data;
   domain(states);
+  domain(initialStates);
+  assert(
+    initialStates.includes(start) &&
+      initialStates.every((s: string) => states.includes(s)),
+    "Invalid initial states"
+  );
   domain(events);
   domain(effects);
   assert(
@@ -75,7 +91,15 @@ export function readTable(text: string, oracle?: Policy): Table {
       );
       rows.push([s, e, r.nextState, r.effect]);
     }
-  const actual = { start, states, events, effects, resume, rows };
+  const actual = {
+    start,
+    initialStates,
+    states,
+    events,
+    effects,
+    resume,
+    rows,
+  };
   if (oracle)
     assert.deepEqual(actual, oracle, "JSON decisions differ from TLC");
   // Reject duplicate keys, extra fields and noncanonical ordering or formatting.

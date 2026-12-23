@@ -33,6 +33,7 @@ function invoke(cmd, out, file = "examples/Delivery.tla", ...args) {
 test("domain must be complete, unique and safe to embed", () => {
   const domain = [
     "start|A",
+    "initial|A",
     "state|A",
     "event|E",
     "event|B",
@@ -92,6 +93,12 @@ test("rebuilding every target from a changed JSON decision still fails TLC verif
   invoke("export", dir);
   const path = join(dir, "DeliveryDecisions.json");
   const table = JSON.parse(readFileSync(path, "utf8"));
+  const allowed = table.initialStates;
+  table.initialStates = table.states;
+  writeFileSync(path, JSON.stringify(table, null, 2) + "\n");
+  invoke("build", dir, path);
+  assert.throws(() => invoke("verify", dir), /JSON decisions differ from TLC/);
+  table.initialStates = allowed;
   table.resume.DownloadFull = "DownloadFull";
   writeFileSync(path, JSON.stringify(table, null, 2) + "\n");
   invoke("build", dir, path);
@@ -133,6 +140,17 @@ test("the build contract rejects malformed and noncanonical data", () => {
     () => readTable(mutate((d) => (d.states[0] = 'invalid"'))),
     /identifier/
   );
+  for (const initial of [
+    [],
+    ["Full"],
+    ["Missing", "Reconstruct"],
+    ["Reconstruct", "Reconstruct"],
+  ]) {
+    assert.throws(
+      () => readTable(mutate((d) => (d.initialStates = initial))),
+      /[Ii]nvalid|unique/
+    );
+  }
   for (const mutateResume of [
     (d) => delete d.resume.DownloadFull,
     (d) => (d.resume.None = "DownloadFull"),
@@ -145,8 +163,8 @@ test("the build contract rejects malformed and noncanonical data", () => {
     () =>
       readTable(
         text.replace(
-          '  "schemaVersion": 2,',
-          '  "schemaVersion": 2, "schemaVersion": 2,'
+          '  "schemaVersion": 3,',
+          '  "schemaVersion": 3, "schemaVersion": 3,'
         )
       ),
     /Noncanonical/
@@ -201,6 +219,7 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
   for (const [from, to] of [
     ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
     ["actions.onDownloadFull(step)", "actions.onVerify(step)"],
+    ["if (!initialStates.has(initialState)", "if (false"],
     [
       "[Effect.DownloadFull]: Effect.CheckDownload",
       "[Effect.DownloadFull]: Effect.DownloadFull",
@@ -319,6 +338,7 @@ test("a blocked restart route is enforced through Machine on all targets", (t) =
     input,
     `------------------ MODULE Blocked ------------------
 Start == "Idle"
+InitialStates == {Start}
 States == {"Idle"}
 Events == {"Run"}
 Effects == {"Once"}
@@ -329,4 +349,21 @@ Resume(a) == "None"
   );
   invoke("generate", dir, input);
   assert.match(invoke("verify", dir, input), /verify passed/);
+});
+
+test("TLC rejects unsafe entry declarations before generation", (t) => {
+  const dir = scratch(t);
+  const path = join(dir, "Delivery.tla");
+  const original = readFileSync("examples/Delivery.tla", "utf8");
+  for (const invalid of ['{"Full"}', '{Start, "Unknown"}', "{}"]) {
+    writeFileSync(
+      path,
+      original.replace(/^InitialStates == .*$/m, "InitialStates == " + invalid)
+    );
+    assert.throws(
+      () => invoke("generate", dir, path),
+      /Expected Start in InitialStates/
+    );
+  }
+  assert.deepEqual(readdirSync(dir), ["Delivery.tla"]);
 });

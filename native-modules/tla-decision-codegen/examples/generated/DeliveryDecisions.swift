@@ -22,6 +22,7 @@ public enum DeliveryDecisions {
         }
     }
 
+    private static let initialStates: Set<State> = [State.Reconstruct, State.Verifying]
     private static let restart: [Effect: Effect] = [
         .CheckDownload: .CheckDownload,
         .CheckFallback: .None,
@@ -31,7 +32,7 @@ public enum DeliveryDecisions {
         .Verify: .Verify
     ]
 
-    private static let policyId = "a969918bbabcbdbf3d1e9c6cb827a4670c61d4bbc3685a952bc9f7aca3b0826b"
+    private static let policyId = "77abd096f34a191073be056e18a90eb21ac67afef0fe48b6c0ee2577a381e640"
     private static let noEvent = ""
 
     public protocol Storage: Sendable {
@@ -61,6 +62,14 @@ public enum DeliveryDecisions {
         private var cancelled = false
 
         public init(actions: any Actions, storage: (any Storage)? = nil, maxSteps: Int = 512) {
+            self.actions = actions
+            self.storage = storage
+            self.maxSteps = maxSteps
+        }
+
+        public init(actions: any Actions, storage: (any Storage)? = nil, initialState: State, maxSteps: Int = 512) throws {
+            guard initialStates.contains(initialState) else { throw Failure.invalidInput }
+            self.state = initialState
             self.actions = actions
             self.storage = storage
             self.maxSteps = maxSteps

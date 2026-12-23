@@ -318,3 +318,59 @@ test("pending downloads use the policy check, retry only on confirmed absence an
     ["verify", 5],
   ]);
 });
+
+test("initialState is allowlisted and cannot replace stored progress", async (t) => {
+  const { Machine, State, Event } = createRequire(import.meta.url)(
+    join(compile(t), "DeliveryDecisions.js")
+  );
+  let saved = null;
+  let loads = 0;
+  const storage = {
+    async load() {
+      loads++;
+      return saved;
+    },
+    async compareAndSet(previous, next) {
+      assert.equal(previous, saved);
+      saved = next;
+      return true;
+    },
+  };
+  const actions = {
+    async onPersistFallback() {
+      return Event.WriteFailed;
+    },
+  };
+  assert.equal(new Machine(actions).state, State.Reconstruct);
+  assert.equal(
+    new Machine(actions, { initialState: State.Verifying }).state,
+    State.Verifying
+  );
+  for (const initialState of [
+    State.Full,
+    State.Saving,
+    State.Stopped,
+    999,
+    -1,
+    null,
+    "Reconstruct",
+  ]) {
+    assert.throws(() => new Machine(actions, { storage, initialState }), {
+      reason: Machine.Failure.InvalidInput,
+    });
+  }
+  assert.equal(loads, 0);
+  const fresh = () =>
+    new Machine(actions, { storage, initialState: State.Verifying });
+  assert.equal(await fresh().resume(), State.Verifying);
+  assert.equal(saved, null);
+  assert.equal(
+    await new Machine(actions, { storage }).send(Event.BaseMissing),
+    State.Stopped
+  );
+  assert.equal(await fresh().resume(), State.Stopped);
+  saved = { ...saved, policy: "obsolete" };
+  await assert.rejects(fresh().resume(), {
+    reason: Machine.Failure.InvalidCheckpoint,
+  });
+});

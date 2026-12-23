@@ -9,7 +9,8 @@ interface Storage {
 class Machine(
     private val actions: Actions,
     private val maxSteps: Int = 512,
-    private val storage: Storage? = null
+    private val storage: Storage? = null,
+    initialState: State = start
 ) {
     enum class Failure {
         Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
@@ -18,8 +19,12 @@ class Machine(
 
     data class Checkpoint(val policy: String, val step: Int, val state: String, val event: String, val pending: Boolean)
 
+    init {
+        if (initialState !in initialStates) throw MachineError(Failure.InvalidInput)
+    }
+
     @Volatile
-    var state: State = start
+    var state: State = initialState
         private set
 
     private var lastStep = 0

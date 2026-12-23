@@ -5,7 +5,14 @@ import parser from "@typescript-eslint/parser";
 export default [
   js.configs.recommended,
   {
-    files: ["src/**/*.ts", "test/**/*.mjs"],
+    files: ["formal/*.cjs"],
+    languageOptions: {
+      sourceType: "commonjs",
+      globals: { require: "readonly" },
+    },
+  },
+  {
+    files: ["src/**/*.ts", "test/**/*.mjs", "formal/*.{mjs,cjs}"],
     plugins: { "@typescript-eslint": typescript },
     rules: {
       "no-unused-vars": "off",

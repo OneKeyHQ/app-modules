@@ -14,7 +14,9 @@ VARIABLES s, e
 ASSUME Assert(Cardinality(P!States) * Cardinality(P!Events) \in 1..512,
               "Expected 1 to 512 state/event pairs")
 ASSUME Assert(Cardinality(P!Effects) \in 1..512, "Expected 1 to 512 effects")
-ASSUME Assert(P!Start \in P!States, "Start must belong to States")
+ASSUME Assert(P!Start \in P!InitialStates /\ P!InitialStates \subseteq P!States,
+              "Expected Start in InitialStates and InitialStates within States")
+ASSUME \A st \in P!InitialStates : PrintT("initial|" \o st)
 ASSUME PrintT("start|" \o P!Start)
 ASSUME \A st \in P!States : PrintT("state|" \o st)
 ASSUME \A ev \in P!Events : PrintT("event|" \o ev)
@@ -34,6 +36,7 @@ Emit == PrintT("row|" \o s \o "|" \o e \o "|" \o result[1] \o "|" \o result[2])
 export type Row = [state: string, event: string, next: string, effect: string];
 export type Policy = {
   start: string;
+  initialStates: string[];
   states: string[];
   events: string[];
   effects: string[];
@@ -42,7 +45,8 @@ export type Policy = {
 };
 
 export function parseOutput(text: string): Policy {
-  const states = new Set<string>(),
+  const initialStates = new Set<string>(),
+    states = new Set<string>(),
     events = new Set<string>(),
     effects = new Set<string>();
   const resume: Policy["resume"] = Object.create(null);
@@ -59,6 +63,7 @@ export function parseOutput(text: string): Policy {
       if (rows.has(key)) throw new Error("Duplicate decision: " + key);
       rows.set(key, [s, e, next, effect]);
     } else if (fields.length === 1 && kind === "state") states.add(s);
+    else if (fields.length === 1 && kind === "initial") initialStates.add(s);
     else if (fields.length === 1 && kind === "event") events.add(s);
     else if (fields.length === 2 && kind === "effect" && !effects.has(s)) {
       effects.add(s);
@@ -70,7 +75,8 @@ export function parseOutput(text: string): Policy {
       );
   }
   if (
-    !states.has(start) ||
+    !initialStates.has(start) ||
+    [...initialStates].some((s) => !states.has(s)) ||
     !rows.size ||
     [...effects].some(
       (a) => resume[a] !== "None" && (a === "None" || !effects.has(resume[a]))
@@ -90,6 +96,7 @@ export function parseOutput(text: string): Policy {
     sortedEvents = [...events].sort();
   return {
     start,
+    initialStates: [...initialStates].sort(),
     states: sortedStates,
     events: sortedEvents,
     effects: [...effects].sort(),
@@ -100,7 +107,7 @@ export function parseOutput(text: string): Policy {
   };
 }
 
-export function evaluate(file: string, moduleName: string, tmp: string) {
+export function tlcJar() {
   const jar = process.env.TLA2TOOLS_JAR;
   if (
     !jar ||
@@ -112,6 +119,10 @@ export function evaluate(file: string, moduleName: string, tmp: string) {
         ")"
     );
   }
+  return resolve(jar);
+}
+
+export function evaluate(file: string, moduleName: string, tmp: string) {
   const base = join(tmp, "OneKeyDecisionExport");
   writeFileSync(
     base + ".tla",
@@ -123,7 +134,7 @@ export function evaluate(file: string, moduleName: string, tmp: string) {
     "-Xmx512m",
     "-DTLA-Library=" + dirname(file),
     "-cp",
-    resolve(jar),
+    tlcJar(),
     "tlc2.TLC",
     "-workers",
     "1",

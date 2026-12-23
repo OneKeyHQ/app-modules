@@ -15,7 +15,7 @@ export function symbol(label: string) {
 
 export function fingerprint(name: string, canonical: string) {
   return createHash("sha256")
-    .update("checkpoint-v2:")
+    .update("checkpoint-v3:")
     .update(name)
     .update(canonical)
     .digest("hex");
@@ -24,9 +24,18 @@ export function fingerprint(name: string, canonical: string) {
 export function render(
   name: string,
   pkg: string,
-  { start, states, events, effects: declared, resume, table }: Table,
+  {
+    start,
+    initialStates,
+    states,
+    events,
+    effects: declared,
+    resume,
+    table,
+  }: Table,
   canonical: string
 ) {
+  const seeds = initialStates.map((s) => "State." + symbol(s)).join(", ");
   const policyId = fingerprint(name, canonical);
   const effects = declared.includes("None") ? declared : [...declared, "None"];
   const restart = (print: (effect: string, target: string) => string) =>
@@ -101,6 +110,7 @@ export interface Actions {
 ${handlers((a) => `  on${a}(step: number): Promise<Event | null>;`)}
 }
 
+const initialStates = new Set<State>([${seeds}]);
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
 const row = (nextState: State, effect: Effect) => Object.freeze({ nextState, effect });
 const table: Record<State, Record<Event, Decision>> = {
@@ -151,6 +161,7 @@ ${handlers((a) => `        func on${a}(_ step: Int) async throws -> Event?`)}
         }
     }
 
+    private static let initialStates: Set<State> = [${seeds}]
     private static let restart: [Effect: Effect] = [
 ${restart((a, b) => `        .${a}: .${b}`)}
     ]
@@ -189,6 +200,7 @@ ${enums(
 ${handlers((a) => `        suspend fun on${a}(step: Int): Event?`)}
     }
 
+    private val initialStates = setOf(${seeds})
     private val restart = mapOf(
 ${restart((a, b) => `        Effect.${a} to Effect.${b}`)}
     )

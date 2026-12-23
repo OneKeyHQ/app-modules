@@ -49,6 +49,34 @@ Include the generated Swift and Kotlin files in their targets and import the
 TypeScript module. Kotlin uses generated.decisions by default. For a custom
 namespace pass the same --kotlin-package to generation and CI.
 
+## Select the initial state
+
+Declare both the default and the complete set of safe entry points in TLA+.
+
+```tla
+Start == "Reconstruct"
+InitialStates == {Start, "Verifying"}
+```
+
+Use `InitialStates == {Start}` when callers must always enter at Start.
+The set must include Start and be a subset of States. In this example
+Verifying is a phase, never evidence that a bundle passed verification.
+Choosing a state alone does not dispatch an action.
+
+| Target | Optional initial state |
+| --- | --- |
+| TypeScript | `new Machine(actions, { initialState: State.Verifying })` |
+| Swift | `try Policy.Machine(actions: actions, initialState: .Verifying)` |
+| Kotlin | `Policy.Machine(actions, initialState = Policy.State.Verifying)` |
+
+An invalid seed raises InvalidInput at construction, before storage access.
+Omit initialState for the default and the nonthrowing Swift initializer.
+Read `machine.state` directly (await on Swift). With storage, read it after
+`resume()` to see restored progress. A valid checkpoint takes priority over
+the seed, including intermediate states outside InitialStates. A corrupt or
+incompatible checkpoint fails closed. An empty store keeps the selected
+seed until a transition is persisted.
+
 ## Run a policy
 
 **TLA+ makes business decisions. Actions perform external operations.
@@ -126,7 +154,7 @@ A normal null or nil result ends a chain. A completed chain restores its
 saved state without executing anything. A committed follow-up resumes
 automatically. A fresh send cannot overwrite unfinished durable work.
 
-- Without Storage, each machine starts at Start and keeps state in memory.
+- Without Storage, each machine starts at its selected state and keeps progress in memory.
   Read `machine.state` after resume. Swift uses an actor.
 - One send or resume per instance. Overlap and re-entry fail with Busy.
   The default budget is 512 transitions per call. Exhaustion raises StepLimit.
@@ -142,7 +170,8 @@ automatically. A fresh send cannot overwrite unfinished durable work.
 
 ## Upgrading the preview
 
-JSON v2 includes the resume mapping in the policy fingerprint. Add Resume,
+JSON v3 fingerprints both the resume mapping and the initial state allowlist.
+Add InitialStates and Resume,
 regenerate all targets and move restart checks into ordinary Actions.
 Replace callback-based recovery with parameterless resume. Import Machine
 directly in TypeScript. Checkpoint and error types on Swift and Kotlin are
@@ -164,7 +193,7 @@ yarn tla-decisions verify formal/Delivery.tla --out generated
 Both commands evaluate every input with TLC, compare the decoded JSON to
 those results and reject byte drift in JSON and source. Verify compiles the
 checked files in isolation and compares the actual outputs with the original
-TLC vectors. It restores each state/event pair through the public machine
+TLC vectors. It checks admission or rejection for every state. It restores each state/event pair through the public machine
 and checks pending dispatch, step identity, committed state and follow-up
 event against TLC. It also sends every event from Start, allows the first handler
 to produce a follow-up event and checks the action sequence and final state
@@ -174,6 +203,38 @@ A standalone JSON build cannot establish agreement with the TLA+ policy.
 The probe traces are bounded. Reuse Decide in a separate lifecycle
 model for concurrency and crash recovery. Test event classification, resource
 writes and source inclusion in the consuming app.
+
+## Runtime conformance in this package
+
+[Runtime.tla](formal/Runtime.tla) models durable dispatch, rejection of
+overlapping sends, cancellation, lost acknowledgements and restart.
+[DeliveryRuntime.tla](formal/DeliveryRuntime.tla) instantiates it with
+the same InitialStates, Events, Decide and Resume as the generated example.
+It adds independent expectations for the fixture's outcomes and checks
+event retention, intent before action, one logical write per target,
+evidence before progress and eventual termination.
+
+Run the CI gate after building and verifying the committed example.
+
+```sh
+yarn workspace @onekeyfe/tla-decision-codegen verify:runtime
+```
+
+TLC enumerates every allowed seed and input, with up to two interruptions
+after intent, handler or commit, bounded to six steps per call. The probes
+receive only the seed, command and interruption positions. They run the
+compiled machines and compare observable loads (L), intents (I), handler
+calls with reentrant Busy checks (A), commits (C) and completion (D) to
+TLC. A lost acknowledgement (!) throws at the injection site. Cancellation
+(~) calls the actual cancel method. Each restart uses a new machine and the
+same simulated durable facts. Three negative model checks and an altered
+TypeScript implementation test that the gate catches drift.
+
+The model assumes one owner, atomic storage, trustworthy receipts, finite
+I/O, weak fairness and a host that resumes interrupted work. This test
+covers a bounded fixture. It cannot establish correctness of unmodeled
+policies, device storage, OS scheduling or unbounded failures. Instantiate
+Runtime with application outcomes and add matching probes for other policies.
 
 ## Package development
 

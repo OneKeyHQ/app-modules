@@ -11,6 +11,7 @@ export interface Actions {
   onVerify(step: number): Promise<Event | null>;
 }
 
+const initialStates = new Set<State>([State.Reconstruct, State.Verifying]);
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
 const row = (nextState: State, effect: Effect) => Object.freeze({ nextState, effect });
 const table: Record<State, Record<Event, Decision>> = {
@@ -76,7 +77,7 @@ class MachineError extends Error {
   }
 }
 
-const policyId = "a969918bbabcbdbf3d1e9c6cb827a4670c61d4bbc3685a952bc9f7aca3b0826b";
+const policyId = "77abd096f34a191073be056e18a90eb21ac67afef0fe48b6c0ee2577a381e640";
 const noEvent = "";
 
 type Checkpoint = Readonly<{
@@ -111,12 +112,14 @@ export class Machine {
   readonly #maxSteps: number;
   readonly #storage?: Storage;
 
-  constructor(actions: Actions, options: number | { storage: Storage; maxSteps?: number } = 512) {
+  constructor(actions: Actions, options: number | { storage?: Storage; initialState?: State; maxSteps?: number } = 512) {
     this.#actions = actions;
     const limit = typeof options === "number" ? options : options.maxSteps ?? 512;
     this.#maxSteps = Number.isSafeInteger(limit) ? limit : 0;
     if (typeof options !== "number") {
-      if (!options.storage) throw new MachineError(MachineFailure.InvalidInput);
+      const { initialState = DeliveryDecisions.start } = options;
+      if (!initialStates.has(initialState) || options.storage === null) throw new MachineError(MachineFailure.InvalidInput);
+      this.#state = initialState;
       this.#storage = options.storage;
     }
   }

@@ -33,6 +33,14 @@ public actor Machine {
         self.maxSteps = maxSteps
     }
 
+    public init(actions: any Actions, storage: (any Storage)? = nil, initialState: State, maxSteps: Int = 512) throws {
+        guard initialStates.contains(initialState) else { throw Failure.invalidInput }
+        self.state = initialState
+        self.actions = actions
+        self.storage = storage
+        self.maxSteps = maxSteps
+    }
+
     public func cancel() {
         if busy { cancelled = true }
     }

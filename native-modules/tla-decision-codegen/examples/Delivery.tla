@@ -1,5 +1,6 @@
 ------------------------------ MODULE Delivery -----------------------------
 Start == "Reconstruct"
+InitialStates == {Start, "Verifying"}
 States == {"Reconstruct", "Saving", "Full", "Verifying", "Stopped"}
 Events == {"BaseMissing", "SignatureRejected", "Built", "Persisted", "WriteFailed",
            "DownloadFinished", "BundleFound", "BundleMissing"}

@@ -1,6 +1,6 @@
 # TLA+ decision code generation contract
 
-Status: v2 implemented and tested on Node, host Swift and Kotlin/JVM. This build-time CLI turns finite, deterministic decisions
+Status: v3 implemented and tested on Node, host Swift and Kotlin/JVM. This build-time CLI turns finite, deterministic decisions
 into versioned data, embedded lookup tables and a per-policy runtime. It implements no updater.
 Consumers own policy correctness and host behavior.
 
@@ -66,7 +66,11 @@ different action is a repeatable fact check. Mapping to itself explicitly
 authorizes same-step replay of a read or an idempotent operation. Missing
 mappings fail generation. Never infer replay safety from an action name.
 
-JSON v2 contains schemaVersion, start, sorted states, events, effects,
+Every policy must declare a nonempty InitialStates subset of States containing
+Start. Use {Start} when only the default is safe. The allowlist applies to
+fresh instances, never to the set of states reachable by transitions.
+
+JSON v3 contains schemaVersion, start, sorted initialStates, sorted states, events, effects,
 resume[effect] and table[state][event] = { nextState, effect }. Every pair appears exactly once,
 including unreachable pairs. Sorted keys, stable formatting, UTF-8 and LF
 make artifacts reproducible. Reject unknown versions, malformed or incomplete
@@ -75,7 +79,7 @@ CI must verify against TLA+ before accepting generated outputs.
 
 ## Platform behavior and limits
 
-JSON v2 keeps the original symbolic names. Generated modules expose State
+JSON v3 keeps the original symbolic names. Generated modules expose State
 and Event enums. Effect is private. PascalCase labels are preserved. Prefix lowercase
 initials and the Swift names Any, Self, Type and Protocol with an underscore.
 Input labels must start with a letter, keeping this mapping injective.
@@ -99,8 +103,15 @@ registry. Swift implementations must be Sendable. Kotlin uses suspend methods.
 
 The npm package ships one runtime template per language. Code generation
 embeds the matching implementation alongside the policy in one source file.
-Create a Machine with actions for each transaction. It starts at Start, owns
-one read-only observable state, and retains its handlers for its lifetime.
+Create a Machine with actions for each transaction. The optional initialState
+selects an allowed state, defaulting to Start. Construction rejects forbidden
+values with InvalidInput before I/O. The explicit initialState initializer in
+Swift throws. Omitting it preserves the nonthrowing initializer. The machine
+exposes its seed as read-only state until the first load. A valid checkpoint
+always overrides a valid seed, even if its committed state is outside
+InitialStates. Never use a seed to replace pending work or recover from a
+damaged record. Construction alone does not persist a seed. The policy
+fingerprint covers the allowlist. The machine retains its handlers for its lifetime.
 Instances have no global, cross-heap, process or disk synchronization. The
 host must route a transaction to one owner. Do not persist enum ordinals.
 
@@ -109,7 +120,7 @@ handler, commits the next state and feeds any returned Event into the next
 iteration. None invokes no handler. A null or nil result ends this send and
 returns the committed state. It does not imply installation success. Further
 sends continue from that state. The host neither advances state nor pumps
-events. JSON v2 declares the event domain, not per-effect result subsets.
+events. JSON v3 declares the event domain, not per-effect result subsets.
 
 - A busy instance rejects overlapping and reentrant sends with Busy. No queue,
   implicit retry or lock held while running user code. TypeScript owns the
@@ -125,7 +136,7 @@ events. JSON v2 declares the event domain, not per-effect result subsets.
   cooperative. It cannot undo I/O, terminate a hung handler or unlock the
   machine before that handler settles. Hosts must bound I/O and reconcile
   external effects before retrying. A later send can reuse the instance.
-- Without storage, a new instance starts at Start. The consumer owns external
+- Without storage, a new instance starts at its selected seed. The consumer owns external
   facts, error classification, cleanup and rejection of stale callbacks.
 
 ## Optional durable execution
@@ -139,7 +150,7 @@ compares the entire prior Checkpoint (including absence) and durably replaces
 it, returning false on conflict. Never delete, roll back or reuse a live key.
 Surface read, decode and write errors. No implicit reset or migration.
 
-- Each send and resume reloads one checkpoint. State before first load is Start.
+- Each send and resume reloads one checkpoint. State before first load is the seed.
   A checkpoint carries a versioned policy fingerprint, positive step number
   (up to 2147483647), symbolic state and event names (empty event ends a
   chain) and a pending flag. Reject incompatible or invalid records. The
@@ -165,8 +176,8 @@ Surface read, decode and write errors. No implicit reset or migration.
   keeps the original nullable result contract.
 - New sends cannot replace pending or queued work. A fresh send after
   completion is a new command. Callers deduplicate external inputs. Each
-  resume has its own step budget. The v2 policy fingerprint includes restart
-  mappings. Reject v1 tables and checkpoints. Finish or migrate existing
+  resume has its own step budget. The v3 policy fingerprint includes restart
+  mappings. Reject older tables and checkpoints. Finish or migrate existing
   transactions with the old policy before upgrading.
 - No generic exactly-once guarantee for external I/O. Use an atomic business
   receipt or a target that deduplicates requests and retains their outcomes.
@@ -174,10 +185,30 @@ Surface read, decode and write errors. No implicit reset or migration.
   errors and process exit may leave pending work. Production adapters, device crash tests, timeouts and
   migration between policy versions belong to consumers.
 
+## Runtime model and trace conformance
+
+Runtime.tla models a single durable owner, dispatch and reentrant rejection,
+intent, action, atomic commit of state and event, cancellation, interruption
+and resume. DeliveryRuntime.tla instantiates the model with the checked Delivery policy,
+every allowed seed and input, at most two interruptions and six steps per
+call. Check allowed entry, intent before dispatch, no duplicate
+business writes, retained follow-ups, evidence before progress and eventual
+completion under weak fairness, bounded faults and eventual host restart.
+Safe reads can run repeatedly. The initial command remains available until
+the first durable write. Adapters supply trusted receipts and exclusive
+ownership. Unlimited failure and indefinitely hung I/O are outside the model.
+
+The verify:runtime CI gate must extract complete traces from TLC, replay the fault schedules on the
+three checked-in generated machines, and compare observed action, step,
+checkpoint, restart and terminal behavior. Require nonempty coverage of
+normal execution, interruption, cancellation and repeated interruption.
+Include negative controls for model and implementation drift. This is bounded
+trace conformance. It supplies no universal source-level refinement proof.
+
 ## Conformance and acceptance
 
 A failed invocation exits nonzero. Check and verify never refresh outputs.
-Verify compares the start value, each normal transition and each reachable
+Verify tests every state for initial admission against TLC and compares the start value, each normal transition and each reachable
 kind of pending dispatch through Machine on Node, host Swift and Kotlin/JVM.
 It also runs send from Start for every event, with
 one follow-up event from the first handler. It compares action order and
@@ -190,6 +221,10 @@ concurrency and interruption recovery require consumer tests.
 
 ## Implementation and evidence
 
+- formal/Runtime.tla and formal/DeliveryRuntime.tla define the protocol
+  and fixture. formal/runtime.test.mjs runs TLC and compares the three
+  compiled probes with its traces. It checks negative controls for dropped
+  events, unsafe replay and a lost wake-up.
 - src/export.ts enumerates the input product and evaluates ValidDecision.
 - src/table.ts checks the interchange format and compares decoded rows to TLC.
 - src/render.ts embeds runtime templates, enums, tables and dispatchers. src/verify.ts and src/runner.ts

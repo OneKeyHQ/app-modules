@@ -12,6 +12,7 @@
   "files": [
     "lib",
     "runtime",
+    "formal",
     "docs",
     "examples"
   ],
@@ -19,10 +20,11 @@
     "build": "tsc",
     "prepack": "yarn build",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src test && prettier --check src test",
+    "lint": "eslint src test formal && prettier --check src test formal/*.mjs formal/*.cjs",
     "test": "yarn build && yarn verify:example && yarn demo && node --test test/*.test.mjs",
     "release": "yarn build && npm whoami && npm publish --access public",
     "demo": "bash examples/registration/run.sh",
+    "verify:runtime": "node --test formal/runtime.test.mjs",
     "verify:example": "node lib/cli.js verify examples/Delivery.tla --out examples/generated"
   },
   "repository": {

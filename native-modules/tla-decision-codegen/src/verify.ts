@@ -11,7 +11,12 @@ export function verify(dir: string, name: string, pkg: string, policy: Policy) {
   const { start, rows, effects, events, resume } = policy;
   const id = fingerprint(name, serialize(policy));
   const first = symbol(events[0]);
-  const expected = [symbol(start)];
+  const expected = [
+    symbol(start),
+    ...policy.states.map((s) =>
+      policy.initialStates.includes(s) ? symbol(s) : "rejected"
+    ),
+  ];
   const cases: string[] = [];
   // Resume a queued input or its interrupted intent. The one-step budget
   // exposes exactly the first commit, including its durable follow-up.
@@ -90,6 +95,13 @@ ${handlers(
 }
 async function probe() {
   console.log(State[new Machine(makeActions()).state]);
+  for (const initialState of values(State)) {
+    try { console.log(State[new Machine(makeActions(), {initialState}).state]); }
+    catch (e) {
+      if (e.reason !== Machine.Failure.InvalidInput) throw e;
+      console.log("rejected");
+    }
+  }
   for(const line of require("node:fs").readFileSync(0,"utf8").trim().split("\\n")) {
     const [state,event,flag]=line.split(" ");
     let saved={policy:"${id}",state,event,step:1,pending:flag==="1"};
@@ -103,7 +115,9 @@ async function probe() {
         return true;
       }
     };
-    const machine=new Machine(makeActions(),{storage,maxSteps:1});
+    const machine=new Machine(makeActions(),{storage,maxSteps:1,initialState:State.${symbol(
+      policy.initialStates[0]
+    )}});
     try { await machine.resume(); }
     catch(e) {
       if(e.reason===Machine.Failure.RecoveryRequired) console.log("blocked");
@@ -151,9 +165,17 @@ actor Store: Policy.Storage {
     }
 }
 print(await Policy.Machine(actions: Probe()).state)
+for seed in Policy.State.allCases {
+    do {
+        let m = try Policy.Machine(actions: Probe(), initialState: seed)
+        print(await m.state)
+    } catch Policy.Machine.Failure.invalidInput { print("rejected") }
+}
 while let line = readLine() {
     let store = Store(line.split(separator: " ").map(String.init))
-    let machine = Policy.Machine(actions: Probe(), storage: store, maxSteps: 1)
+    let machine = try Policy.Machine(actions: Probe(), storage: store, initialState: .${symbol(
+      policy.initialStates[0]
+    )}, maxSteps: 1)
     do { _ = try await machine.resume() }
     catch Policy.Machine.Failure.recoveryRequired { print("blocked") }
     catch Policy.Machine.Failure.stepLimit {}
@@ -197,9 +219,18 @@ private class Store(parts: List<String>) : Policy.Storage {
 }
 suspend fun main() {
     println(Policy.Machine(Probe()).state.name)
+    for (seed in Policy.State.entries) {
+        try { println(Policy.Machine(Probe(), initialState = seed).state.name) }
+        catch (e: Policy.Machine.MachineError) {
+            check(e.reason == Policy.Machine.Failure.InvalidInput)
+            println("rejected")
+        }
+    }
     while (true) {
         val store = Store(readlnOrNull()?.split(" ") ?: break)
-        val machine = Policy.Machine(Probe(), maxSteps = 1, storage = store)
+        val machine = Policy.Machine(Probe(), maxSteps = 1, storage = store, initialState = Policy.State.${symbol(
+          policy.initialStates[0]
+        )})
         try { machine.resume() } catch (e: Policy.Machine.MachineError) {
             when(e.reason) {
                 Policy.Machine.Failure.RecoveryRequired -> println("blocked")

@@ -14,6 +14,7 @@ object DeliveryDecisions {
         suspend fun onVerify(step: Int): Event?
     }
 
+    private val initialStates = setOf(State.Reconstruct, State.Verifying)
     private val restart = mapOf(
         Effect.CheckDownload to Effect.CheckDownload,
         Effect.CheckFallback to Effect.None,
@@ -25,7 +26,7 @@ object DeliveryDecisions {
 
     private data class Decision(val nextState: State, val effect: Effect)
 
-    private const val policyId = "a969918bbabcbdbf3d1e9c6cb827a4670c61d4bbc3685a952bc9f7aca3b0826b"
+    private const val policyId = "77abd096f34a191073be056e18a90eb21ac67afef0fe48b6c0ee2577a381e640"
     private const val noEvent = ""
 
     interface Storage {
@@ -36,7 +37,8 @@ object DeliveryDecisions {
     class Machine(
         private val actions: Actions,
         private val maxSteps: Int = 512,
-        private val storage: Storage? = null
+        private val storage: Storage? = null,
+        initialState: State = start
     ) {
         enum class Failure {
             Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
@@ -45,8 +47,12 @@ object DeliveryDecisions {
 
         data class Checkpoint(val policy: String, val step: Int, val state: String, val event: String, val pending: Boolean)
 
+        init {
+            if (initialState !in initialStates) throw MachineError(Failure.InvalidInput)
+        }
+
         @Volatile
-        var state: State = start
+        var state: State = initialState
             private set
 
         private var lastStep = 0

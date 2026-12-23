@@ -1,6 +1,10 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "start": "Reconstruct",
+  "initialStates": [
+    "Reconstruct",
+    "Verifying"
+  ],
   "states": [
     "Full",
     "Reconstruct",
