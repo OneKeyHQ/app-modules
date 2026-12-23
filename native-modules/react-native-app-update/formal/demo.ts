@@ -5,7 +5,7 @@ import {
   type Actions,
   type Storage,
   type Checkpoint,
-} from "../generated/UpdatePolicyDecisions";
+} from '../src/policy/generated/UpdatePolicyDecisions';
 
 // One simulated, immutable silent OTA transaction. Keep business receipts
 // separate from the machine checkpoint across process replacements.
@@ -23,11 +23,12 @@ async function demo() {
     switches = 0,
     downloads = 0,
     active = false;
-  const lost = new Error("lost acknowledgement");
+  const lost = new Error('lost acknowledgement');
   const unexpected = async (): Promise<never> => {
-    throw new Error("unexpected operation");
+    throw new Error('unexpected operation');
   };
   const actions: Actions = {
+    onReadRelease: async () => Event.Compare,
     onAssessTarget: async () => Event.BundleNewer,
     onReadMode: async () => Event.Silent,
     onReadArtifact: async () => Event.Delta,
@@ -41,7 +42,7 @@ async function demo() {
     onInspectFallback: async (step) =>
       step === fallbackStep ? Event.Persisted : Event.WriteFailed,
     async onDownloadFull() {
-      if (!fallbackStep) throw new Error("missing receipt");
+      if (!fallbackStep) throw new Error('missing receipt');
       downloads++;
       return Event.Downloaded;
     },
@@ -52,12 +53,28 @@ async function demo() {
     onReadReadyMode: async () => Event.Silent,
     onQueueTarget: async () => Event.Stored,
     onCheckGate: async () => Event.Allowed,
-    async onApply() {
+    async onRevalidateAndApply() {
       switches++;
       throw lost;
     },
     onInspectActivation: async () => (active ? Event.Active : Event.HandedOff),
     onFinalize: async () => null,
+    onReadPreference: async () => Event.Enabled,
+    onReadStartup: async () => Event.PendingValid,
+    onCheckPatchPackage: unexpected,
+    onClearBuiltin: unexpected,
+    onFreeze: unexpected,
+    onInspectRollback: unexpected,
+    onInspectStore: unexpected,
+    onMarkTransportFallback: unexpected,
+    onQueueRollback: unexpected,
+    onReadChannel: unexpected,
+    onReadRecoveryBudget: unexpected,
+    onReadRevision: unexpected,
+    onRefreshSignedUrl: unexpected,
+    onRestartOnly: unexpected,
+    onRestoreBuiltin: unexpected,
+    onRetire: unexpected,
     onInspectDelta: unexpected,
     onInspectFull: unexpected,
     onReadBudget: unexpected,
@@ -76,7 +93,7 @@ async function demo() {
       if (error !== lost) throw error;
       return open().resume();
     }
-    throw new Error("expected interruption");
+    throw new Error('expected interruption');
   }
   const pending = await interrupted(Event.Check);
   const confirm = await interrupted(Event.Startup);
@@ -84,4 +101,6 @@ async function demo() {
   const done = await open().send(Event.Startup);
   console.log(State[pending], State[confirm], State[done], downloads, switches);
 }
-void demo();
+demo().catch((error) => {
+  throw error;
+});

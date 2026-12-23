@@ -386,16 +386,10 @@ Monitor operators do not affect generated code or checkpoint identity.
   Host Swift and Kotlin/JVM use injected commit failures and new instances.
   These tests cover neither device power loss nor production storage.
 
-## Update workflow acceptance
+## Read-only projections
 
-Implemented in examples/update/UpdatePolicy.tla. Verified using host probes. One owner and immutable release per
-transaction. Model shell, store, OTA upgrade, downgrade and explicit return
-to built-in, manual, force, silent and seamless modes, desktop preferences,
-withdrawal, retries, restart gates and post-handoff confirmation. Missing
-baseline requires a durable fallback before a full download. Never permit
-fallback on a security rejection. Check signature and package before preparing,
-check the gate before apply, inspect interrupted handoffs and finalize only
-on observed activation. Quarantine boot rollback. Require progress to a wait
-or terminal state under fair dispatch. Hosts supply trustworthy observations,
-transaction-scoped receipts, budgets, wakeups and real I/O. The example uses
-simulated Actions on all targets. It changes no SDK or installed app.
+Expose destination(state, event) on each target for existing owners of
+durable state. It returns the same next state as the generated machine,
+with no dispatch, storage or authorization. Invalid numeric inputs in
+JavaScript fail with InvalidInput. Effect identities remain private.
+The application policy and its tests live in react-native-app-update.

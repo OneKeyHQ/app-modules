@@ -205,6 +205,12 @@ ${dispatch((e, call) => `      case Effect.${e}: return ${call || "null"};`)}
     }
   },
 } as const;
+
+export function destination(state: State, event: Event): State {
+  const result = ${name}.decide(state, event);
+  if (!result) throw new MachineError(MachineFailure.InvalidInput);
+  return result.nextState;
+}
 `;
 
   const swift = `${header}
@@ -266,6 +272,11 @@ ${entries("swift")}
 
     private static func decide(_ state: State, _ event: Event) -> Decision? {
         table[state]?[event]${sparse ? " ?? Decision(state, .None)" : ""}
+    }
+
+    public static func destination(_ state: State, _ event: Event) -> State {
+        guard let decision = decide(state, event) else { preconditionFailure() }
+        return decision.nextState
     }
 
     private static func accepts(_ effect: Effect, _ value: Event?) -> Bool {
@@ -337,6 +348,8 @@ ${entries("kt")}
     private fun decide(state: State, event: Event): Decision? = table[state]?.get(event)${
       sparse ? " ?: Decision(state, Effect.None)" : ""
     }
+
+    fun destination(state: State, event: Event): State = requireNotNull(decide(state, event)).nextState
 
     private fun accepts(effect: Effect, value: Event?): Boolean = when (effect) {
 ${cases(

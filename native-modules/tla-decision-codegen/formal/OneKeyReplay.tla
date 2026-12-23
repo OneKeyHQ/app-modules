@@ -9,7 +9,11 @@ R == INSTANCE Runtime WITH Entries <- P!InitialStates, Inputs <- Commands,
      Writes <- {}, Result <- Results, MaxFaults <- 1, MaxSteps <- __LIMIT__
 \* Calls never influence Results here. The separate Delivery receipt model
 \* keeps its full history and call counts.
-Protocol == [m EXCEPT !.trace = "", !.outcomes = "", !.calls = <<>>]
+\* Execute alone reads the action. Commit alone reads the result.
+\* Ignore stale fields after those steps, keeping pending work and budgets.
+Protocol == [m EXCEPT !.trace = "", !.outcomes = "", !.calls = <<>>,
+                      !.action = IF m.pc = "Invoke" THEN @ ELSE "",
+                      !.result = IF m.pc = "Result" THEN @ ELSE ""]
 Spec == R!Spec
 Safe == R!AllowedEntry /\ R!IntentBeforeAction /\ R!EventRetained /\ R!NoEarlyReturn
 Returns == <>R!Stopped

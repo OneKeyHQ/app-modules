@@ -85,5 +85,7 @@ suspend fun main() {
             println("rejected")
         }
     }
+    for (state in P.State.entries) for (event in P.Event.entries)
+        println(P.destination(state, event).name.removePrefix("_"))
     while (true) println(Probe(readlnOrNull()?.split(" ") ?: break).replay())
 }

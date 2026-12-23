@@ -265,6 +265,11 @@ public enum DeliveryDecisions {
         table[state]?[event]
     }
 
+    public static func destination(_ state: State, _ event: Event) -> State {
+        guard let decision = decide(state, event) else { preconditionFailure() }
+        return decision.nextState
+    }
+
     private static func accepts(_ effect: Effect, _ value: Event?) -> Bool {
         switch effect {
         case .CheckDownload: return value == Event.BundleFound || value == Event.BundleMissing

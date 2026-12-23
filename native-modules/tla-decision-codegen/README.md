@@ -221,23 +221,18 @@ behaved as modeled. It gives no guarantee of eventual business success.
 For example, Delivery can keep downloading if a bundle is always missing.
 Test real action outcomes and storage in the app. See [verification scope](docs/SPEC.md#conformance-and-acceptance).
 
-## Full update example
+## Production policy consumer
 
-[UpdatePolicy.tla](examples/update/UpdatePolicy.tla) uses the same generator
-as Delivery. One policy covers channel selection, download, delta fallback,
-verification, installation and startup confirmation. Run from this package
-after building the CLI and setting TLA2TOOLS_JAR.
+The [update SDK](../react-native-app-update/formal/README.md) owns the
+cross-command policy and the generated source files. Its lifecycle monitor
+checks evidence across sends. From the repository root run
 
 ```sh
-node lib/cli.js verify examples/update/UpdatePolicy.tla --out examples/update/generated
+yarn workspace @onekeyfe/react-native-app-update test:policy
 ```
 
-The optional [lifecycle monitor](docs/SPEC.md#lifecycle-monitor) in that
-file tracks evidence across commands. TLC checks safety and whether each
-internal chain eventually returns control. The verifier finds routes to
-each reachable terminal class and replays them automatically. See the
-[flow and host assumptions](examples/update/README.md) and the
-[simulated receipt adapter](examples/update/actions/demo.ts).
+Use `destination(state, event)` to inspect the resulting state without
+dispatch or storage. Only a host with live evidence can authorize an action.
 
 ## Package development
 

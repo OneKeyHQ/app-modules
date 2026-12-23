@@ -212,6 +212,8 @@ object DeliveryDecisions {
 
     private fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
 
+    fun destination(state: State, event: Event): State = requireNotNull(decide(state, event)).nextState
+
     private fun accepts(effect: Effect, value: Event?): Boolean = when (effect) {
         Effect.CheckDownload -> value == Event.BundleFound || value == Event.BundleMissing
         Effect.CheckFallback -> value == Event.Persisted || value == Event.WriteFailed

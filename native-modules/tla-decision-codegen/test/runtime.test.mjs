@@ -70,7 +70,14 @@ const api = createRequire(import.meta.url)(compiled);
 const { Machine, Event, State } = api;
 
 test("send owns state, rejects overlap and drops cancelled results", async () => {
-  assert.deepEqual(Object.keys(api).sort(), ["Event", "Machine", "State"]);
+  assert.deepEqual(Object.keys(api).sort(), [
+    "Event",
+    "Machine",
+    "State",
+    "destination",
+  ]);
+  assert.throws(() => api.destination(-1, Event.Built), /InvalidInput/);
+  assert.throws(() => api.destination(State.Full, 0.5), /InvalidInput/);
   const failed = (reason) => (err) =>
     err instanceof Machine.Error && err.reason === reason;
   let resume;

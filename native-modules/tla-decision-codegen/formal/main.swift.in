@@ -92,6 +92,9 @@ for state in P.State.allCases {
         print(await machine.state.rawValue)
     } catch P.Machine.Failure.invalidInput { print("rejected") }
 }
+for state in P.State.allCases {
+    for event in P.Event.allCases { print(P.destination(state, event).rawValue) }
+}
 while let line = readLine() {
     print(try await Probe(line.split(separator: " ").map(String.init)).replay())
 }

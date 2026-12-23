@@ -3,6 +3,7 @@ name: TLA decision codegen
 on:
   pull_request:
     paths:
+      - 'native-modules/react-native-app-update/**'
       - 'native-modules/tla-decision-codegen/**'
       - '.github/workflows/tla-decision-codegen.yml'
       - 'scripts/install-kotlin.mjs'
@@ -41,3 +42,4 @@ jobs:
           yarn workspace @onekeyfe/tla-decision-codegen lint
           yarn workspace @onekeyfe/tla-decision-codegen typecheck
           yarn workspace @onekeyfe/tla-decision-codegen test
+          yarn workspace @onekeyfe/react-native-app-update test:policy

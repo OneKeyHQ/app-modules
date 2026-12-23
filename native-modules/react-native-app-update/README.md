@@ -19,6 +19,20 @@ download cancellation; the application owns release selection and user-facing
 retry decisions. iOS exposes the same API as no-op stubs, so shared code runs on
 both platforms but only Android performs real work.
 
+## Shared update policy
+
+Use the standalone entry for a pure decision in an existing task owner.
+
+```ts
+import { destination, State, Event } from '@onekeyfe/react-native-app-update/policy';
+
+const queueForRestart = destination(State.Ready, Event.Silent) === State.Queue;
+```
+
+This import needs no React Native initialization. It exposes the generated
+types and Machine too. See the [single source and verification commands](formal/README.md).
+The root import still owns the native APK API.
+
 ## Features
 
 - **Complete update pipeline** — `downloadAPK`, `downloadASC`, `verifyASC`,

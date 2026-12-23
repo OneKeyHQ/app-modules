@@ -30,6 +30,7 @@ export function verify(
     ...policy.states.map((s) =>
       policy.initialStates.includes(s) ? s : "rejected"
     ),
+    ...rows.map((row) => row[2]),
   ];
   const cases: string[] = [];
   const header = expected.length;
@@ -138,7 +139,7 @@ export function verify(
       assert.deepEqual(
         rows.slice(0, header),
         expected.slice(0, header),
-        platform + " mismatch in initial states"
+        platform + " mismatch in initial states or destinations"
       );
       return rows.slice(i ? header : 0);
     });

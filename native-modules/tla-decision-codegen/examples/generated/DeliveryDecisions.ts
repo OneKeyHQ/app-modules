@@ -249,3 +249,9 @@ const DeliveryDecisions = {
     }
   },
 } as const;
+
+export function destination(state: State, event: Event): State {
+  const result = DeliveryDecisions.decide(state, event);
+  if (!result) throw new MachineError(MachineFailure.InvalidInput);
+  return result.nextState;
+}

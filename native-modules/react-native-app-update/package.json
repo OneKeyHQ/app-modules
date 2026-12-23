@@ -10,11 +10,18 @@
       "types": "./lib/typescript/src/index.d.ts",
       "default": "./lib/module/index.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./policy": {
+      "source": "./src/policy/index.ts",
+      "types": "./lib/typescript/src/policy/index.d.ts",
+      "default": "./lib/module/policy/index.js"
+    }
   },
   "files": [
     "src",
     "lib",
+    "!lib/module/policy/generated/*.{json,kt,swift}",
+    "formal/UpdatePolicy.tla",
     "android",
     "ios",
     "cpp",
@@ -41,7 +48,10 @@
     "typecheck": "tsc",
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
     "test": "jest",
-    "release": "yarn prepare && npm whoami && npm publish --access public"
+    "release": "yarn prepare && npm whoami && npm publish --access public",
+    "generate:policy": "yarn workspace @onekeyfe/tla-decision-codegen build && node ../tla-decision-codegen/lib/cli.js generate formal/UpdatePolicy.tla --out src/policy/generated --kotlin-package com.onekey.appupdate.policy",
+    "verify:policy": "yarn workspace @onekeyfe/tla-decision-codegen build && node ../tla-decision-codegen/lib/cli.js verify formal/UpdatePolicy.tla --out src/policy/generated --kotlin-package com.onekey.appupdate.policy",
+    "test:policy": "yarn verify:policy && yarn prepare && node --test test/policy.test.mjs"
   },
   "keywords": [
     "react-native",

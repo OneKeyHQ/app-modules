@@ -25,7 +25,8 @@ Move(e,emit) ==
                /\ state' = row[1] /\ queued' = o
                /\ facts' = Observe(facts,state,e,a,o)
                \* Distinguish a self-loop that consumes CPU from stuttering.
-               /\ tick' = ~tick
+               /\ tick' = IF state' = state /\ queued' = queued /\ facts' = facts
+                          THEN ~tick ELSE FALSE
                /\ (~emit \/ PrintT(Node(state,queued,facts) \o "\t" \o e \o "\t" \o normal \o "\t" \o a
                                     \o "\t" \o Node(state',queued',facts')))
 
