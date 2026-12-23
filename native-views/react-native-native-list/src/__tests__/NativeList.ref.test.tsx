@@ -2100,4 +2100,104 @@ describe('NativeList delivery order', () => {
       await act(async () => renderer?.unmount());
     }
   });
+
+  it('keeps the committed prop when a render with another snapshot is abandoned', async () => {
+    const { NativeList } = jest.requireActual(
+      '../NativeList'
+    ) as typeof import('../NativeList');
+    const ref = createRef<NativeListRef>();
+    const never = new Promise<never>(() => {});
+    function Hold({ active }: { active: boolean }) {
+      if (active) throw never;
+      return null;
+    }
+    function Tree({
+      snapshot: treeSnapshot,
+      hold,
+    }: {
+      snapshot: NativeListSnapshot;
+      hold: boolean;
+    }) {
+      return (
+        <React.Suspense fallback={null}>
+          <NativeList ref={ref} snapshot={treeSnapshot} />
+          <Hold active={hold} />
+        </React.Suspense>
+      );
+    }
+    const prices = { ETH: '1', USDC: '2' };
+    const committed = tokens(['ETH', 'USDC'], prices);
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <Tree snapshot={committed} hold={false} />
+        );
+      });
+      const committedProp = currentSnapshotProp();
+      act(() => ref.current?.applyPatches(reprice('USDC', '3')));
+
+      // A transition renders the list with another snapshot, then suspends,
+      // so that render never commits.
+      await act(async () => {
+        React.startTransition(() => {
+          renderer.update(
+            <Tree snapshot={tokens(['USDC', 'ETH'], prices)} hold />
+          );
+        });
+      });
+      const abandonedProp = currentSnapshotProp();
+      expect(sequenceOf(abandonedProp)).toBeGreaterThan(
+        sequenceOf(committedProp) as number
+      );
+
+      await act(async () => {
+        renderer.update(<Tree snapshot={committed} hold={false} />);
+      });
+
+      // An equal prop string: the host does not apply the snapshot again over
+      // the patch it already presents.
+      expect(currentSnapshotProp()).toBe(committedProp);
+    } finally {
+      await act(async () => renderer?.unmount());
+    }
+  });
+
+  it('owns the sequence field when the caller snapshot carries one', async () => {
+    const { NativeList } = jest.requireActual(
+      '../NativeList'
+    ) as typeof import('../NativeList');
+    const ref = createRef<NativeListRef>();
+    const prices = { ETH: '1', USDC: '2' };
+    const withCallerSequence = (order: readonly string[]) =>
+      ({ ...tokens(order, prices), sequence: 0 } as NativeListSnapshot);
+    const sequenceFields = (json: string) => json.match(/"sequence":/g)?.length;
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <NativeList
+            ref={ref}
+            snapshot={withCallerSequence(['ETH', 'USDC'])}
+          />
+        );
+      });
+      const prop = currentSnapshotProp();
+      expect(sequenceFields(prop)).toBe(1);
+      expect(sequenceOf(prop)).toBeGreaterThan(0);
+
+      act(() =>
+        ref.current?.applySnapshot(withCallerSequence(['USDC', 'ETH']))
+      );
+      const imperative = mockNativeMethods.applySnapshot.mock.calls.at(
+        -1
+      )?.[0] as string;
+      expect(sequenceFields(imperative)).toBe(1);
+      expect(sequenceOf(imperative)).toBeGreaterThan(
+        sequenceOf(prop) as number
+      );
+    } finally {
+      await act(async () => renderer?.unmount());
+    }
+  });
 });

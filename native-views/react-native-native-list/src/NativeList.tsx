@@ -21,6 +21,7 @@ import { Platform, View } from 'react-native';
 import { callback, getHostComponent } from 'react-native-nitro-modules';
 import {
   nextSnapshotSequence,
+  serializeSnapshot,
   stampPatchesJson,
   stampSnapshotJson,
 } from './deliverySequence';
@@ -445,7 +446,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
         }) ?? '',
       [scrollPositionThresholds]
     );
-    const snapshotJson = useMemo(() => JSON.stringify(snapshot), [snapshot]);
+    const snapshotJson = useMemo(() => serializeSnapshot(snapshot), [snapshot]);
     const previousSnapshotJsonRef = useRef(snapshotJson);
     const snapshotChanged = previousSnapshotJsonRef.current !== snapshotJson;
     if (snapshotChanged) {
@@ -456,33 +457,40 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       snapshotRef.current = snapshot;
       initializedSnapshot.current = true;
     }
-    // The prop the host receives. It changes only with the snapshot, so an
-    // equal snapshot is not applied a second time.
-    const propDeliveryRef = useRef<
+    // The prop the host receives. A snapshot equal to the committed one keeps
+    // the committed string, so the host does not apply it again over its
+    // patches. The committed delivery moves only at commit: a render that is
+    // abandoned must not make the committed snapshot look new.
+    const committedPropDeliveryRef = useRef<
       { json: string; sequence: number; stamped: string } | undefined
     >(undefined);
-    if (propDeliveryRef.current?.json !== snapshotJson) {
+    const candidatePropDelivery = useMemo(() => {
       const sequence = nextSnapshotSequence();
-      propDeliveryRef.current = {
+      return {
         json: snapshotJson,
         sequence,
         stamped: stampSnapshotJson(snapshotJson, sequence),
       };
-    }
-    const propDelivery = propDeliveryRef.current;
+    }, [snapshotJson]);
+    const propDelivery =
+      committedPropDeliveryRef.current?.json === snapshotJson
+        ? committedPropDeliveryRef.current
+        : candidatePropDelivery;
     // The snapshot patches are planned against: the last one a commit or an
-    // imperative call handed to the host. A render that never commits does not
-    // move it.
+    // imperative call handed to the host.
     const deliveredSequenceRef = useRef(0);
     useLayoutEffect(() => {
+      committedPropDeliveryRef.current = propDelivery;
       deliveredSequenceRef.current = propDelivery.sequence;
-    }, [propDelivery.sequence]);
+    }, [propDelivery]);
     const deliverSnapshot = (
       native: NativeListMethods,
       next: NativeListSnapshot
     ) => {
       const sequence = nextSnapshotSequence();
-      native.applySnapshot(stampSnapshotJson(JSON.stringify(next), sequence));
+      native.applySnapshot(
+        stampSnapshotJson(serializeSnapshot(next), sequence)
+      );
       deliveredSequenceRef.current = sequence;
     };
     const deliverSnapshotRef = useRef(deliverSnapshot);

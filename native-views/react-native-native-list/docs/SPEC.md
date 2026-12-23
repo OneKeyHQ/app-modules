@@ -762,10 +762,10 @@ UI thread; [DESIGN.md](DESIGN.md) describes update and event ownership.
 ### Patch delivery order (OK-70175)
 
 Status: implemented in local source, unreleased. The wrapper, sequencer and
-view-level cases below fail without this change and pass with it: 404 package
+view-level cases below fail without this change and pass with it: 406 package
 JS tests, 134 iOS pod XCTest cases on an iPhone 17 simulator (iOS 26.0), the
-Android JVM unit tests and both `NativeListPatchDeliveryOrderTest` cases on an
-API 36 arm64 emulator. Runtime: on the example app's Native List Benchmark
+Android JVM unit tests and the three `NativeListPatchDeliveryOrderTest` cases on
+an API 36 arm64 emulator. Runtime: on the example app's Native List Benchmark
 page, "Reorder + patch" leaves the top row at its old subtitle when the batch
 is sent without `snapshotSequence` and presents the patched subtitle with it,
 on the same simulator and emulator (debug builds served by Metro). Physical
@@ -788,9 +788,13 @@ The wrapper and the iOS and Android hosts order the two paths:
 - The wrapper MUST give every snapshot it hands to a native host a `sequence`:
   a positive integer that increases across all lists of the JS runtime. This
   covers the prop, the imperative method and the snapshot delivered when a host
-  binds. It travels as a top-level field of the snapshot JSON. The prop string
-  MUST change only when the snapshot does, so an equal snapshot is not applied
-  again.
+  binds. It travels as a top-level field of the snapshot JSON. The field is
+  reserved: a caller's own top-level `sequence` is dropped before
+  serialization, so the JSON carries exactly one.
+- The prop string MUST change only when the snapshot differs from the last
+  committed one, so an equal snapshot is not applied again over the host's
+  patches. A render that does not commit MUST NOT change the string the next
+  commit sends for an equal snapshot.
 - Each patch batch MUST name the snapshot it was planned against in
   `snapshotSequence` on its first patch object: the last snapshot that a commit
   or an imperative call handed to the host. A render that does not commit MUST
@@ -836,7 +840,8 @@ Conformance: the wrapper's delivery-order cases in
 `ios/tests/NativeListLifecycleTests.swift` and in
 `native-tests/android/NativeListPatchDeliveryOrderTest.kt`, whose
 `testHeldPatchLeavesTheSnapshotItsCommitWork` covers the Market first-row
-anchor. Runtime acceptance
+anchor and `testHeldPatchLeavesAStructuralTransitionToStart` a pending
+structural transition. Runtime acceptance
 MUST show, on iOS and Android with the installed package, that a reorder and a
 value change published in one JS task present the new values; the example
 app's "Reorder + patch" control publishes exactly that.
