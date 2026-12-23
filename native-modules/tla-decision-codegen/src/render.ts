@@ -1,3 +1,4 @@
+import { renderRules } from "./facts.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { allTargets, type Target } from "./targets.js";
@@ -34,10 +35,13 @@ export function render(
     resume,
     outcomes,
     table,
+    rules,
   }: Table,
   canonical: string,
   targets: readonly Target[] = allTargets
 ) {
+  if (rules && (targets.length !== 1 || targets[0] !== "ts"))
+    throw new Error("MachineRules requires --targets ts");
   const sparse = states.length * events.length > domainLimit;
   const inputs = commands({ events, outcomes })
     .map((e) => "Event." + symbol(e))
@@ -56,6 +60,8 @@ export function render(
       .trim()
       .replaceAll("__POLICY__", name)
       .replaceAll("__ID__", policyId);
+    if (rules && language === "ts")
+      return source.replace("export class Machine {", () => renderRules(rules));
     return language === "ts" ? source : source.replace(/^(?=.)/gm, "    ");
   }
   const domains = { State: states, Event: events, Effect: effects };

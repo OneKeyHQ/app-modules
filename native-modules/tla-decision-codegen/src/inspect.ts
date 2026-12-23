@@ -57,6 +57,16 @@ export function changes(previous: Snapshot, current: Snapshot) {
       after.effects.includes(action) ? after.outcomes[action] : []
     );
   }
+  for (const name of new Set([
+    ...Object.keys(before.rules ?? {}),
+    ...Object.keys(after.rules ?? {}),
+  ])) {
+    const rule = (p: typeof before) =>
+      Object.hasOwn(p.rules ?? {}, name)
+        ? [JSON.stringify(p.rules![name])]
+        : [];
+    compare(name + " · 决策条件", rule(before), rule(after));
+  }
   const old = new Map(before.rows.map((r) => [key(r), r]));
   const next = new Map(after.rows.map((r) => [key(r), r]));
   for (const pair of new Set([...old.keys(), ...next.keys()])) {
@@ -137,6 +147,7 @@ export function inspect(
   );
   return {
     name,
+    rules: policy.rules,
     layout: layout(policy.states, policy.start, terminal, cells, inputs),
     guide: journeys(parts, paths, cells, inputs, available),
     source,

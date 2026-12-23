@@ -1,3 +1,4 @@
+import { validateRules } from "./facts.js";
 import assert from "node:assert/strict";
 import type { Policy, Row } from "./export.js";
 
@@ -15,6 +16,7 @@ export function fromPolicy({
   resume,
   outcomes,
   rows,
+  rules,
 }: Policy) {
   const table: Table["table"] = Object.create(null);
   for (const s of states) table[s] = Object.create(null);
@@ -31,6 +33,7 @@ export function fromPolicy({
     effects,
     resume,
     outcomes,
+    ...(rules ? { rules } : {}),
     table,
   };
   return { data, json: JSON.stringify(data, null, 2) + "\n" };
@@ -162,6 +165,7 @@ export function readTable(text: string, oracle?: Policy): Table {
       rows.push([s, e, r.nextState, r.effect]);
     }
   validateSize(rows);
+  if (data.rules !== undefined) validateRules(data.rules);
   const actual = {
     start,
     initialStates,
@@ -170,6 +174,7 @@ export function readTable(text: string, oracle?: Policy): Table {
     effects,
     resume,
     outcomes,
+    ...(data.rules ? { rules: data.rules } : {}),
     rows,
   };
   if (oracle)

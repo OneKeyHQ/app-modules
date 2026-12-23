@@ -40,6 +40,7 @@ const tabs = {
   branches: "全流程图",
   overview: "拓扑图",
   rules: "流转规则",
+  ...(model.rules ? { facts: "决策条件" } : {}),
   ...(model.guide.questions.length ? { walk: "分支审查" } : {}),
   matrix: "命令矩阵",
   flow: "状态关系",
@@ -476,6 +477,35 @@ function flow() {
   };
 }
 
+function facts() {
+  const names = Object.keys(model.rules);
+  $("app")
+    .replaceChildren(markup`<div class="panel pad"><div class="row tool"><b>输入事实与决策结果</b>
+ <select aria-label="决策规则" id="factRule">${names.map(
+   (n) => markup`<option>${n}</option>`
+ )}</select>
+ <span id="factCount"></span></div><div id="factTable"></div></div>`);
+  const renderRows = () => {
+    const { axes, results } = model.rules[$("factRule").value];
+    let rows = [[]];
+    for (const axis of Object.values(axes))
+      rows = rows.flatMap((r) => axis.map((v) => [...r, v]));
+    $("factCount").textContent = rows.length + " 种输入组合";
+    $("factTable").replaceChildren(
+      markup`<table><thead><tr>${Object.keys(axes).map(
+        (k) => markup`<th>${k}</th>`
+      )}<th>结果</th></tr></thead><tbody>${rows.map(
+        (r, i) =>
+          markup`<tr>${r.map(
+            (v) => markup`<td>${String(v)}</td>`
+          )}<td><b>${String(results[i])}</b></td></tr>`
+      )}</tbody></table>`
+    );
+  };
+  $("factRule").onchange = renderRows;
+  renderRows();
+}
+
 function actions() {
   if (!action) {
     $("app").replaceChildren(
@@ -621,9 +651,18 @@ function render() {
       }">${title}${pill}</button>`;
     })
   );
-  ({ branches, overview, rules, walk, matrix, flow, actions, diff, source })[
-    tab
-  ]();
+  ({
+    branches,
+    overview,
+    rules,
+    facts,
+    walk,
+    matrix,
+    flow,
+    actions,
+    diff,
+    source,
+  })[tab]();
 }
 
 document.addEventListener("click", (event) => {

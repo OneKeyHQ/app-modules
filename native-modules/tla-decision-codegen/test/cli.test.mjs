@@ -770,3 +770,72 @@ test("the README policy needs only one file for TLC and three-target replay", (t
     "FetchDecisions.ts",
   ]);
 });
+
+test("finite rules replay all typed facts and dispatch only the chosen callback", (t) => {
+  const dir = scratch(t),
+    file = join(dir, "Delivery.tla");
+  const source = readFileSync("examples/Delivery.tla", "utf8");
+  const write = (rules) =>
+    writeFileSync(
+      file,
+      source.replace(
+        "INSTANCE DecisionGraph",
+        rules + "\nINSTANCE DecisionGraph"
+      )
+    );
+  write(
+    String.raw`MachineRules == [Retry |-> [f \in [failed: BOOLEAN, step: {"file","signature"}] |-> IF f.failed THEN f.step ELSE "stop"]]`
+  );
+  assert.throws(() => invoke("generate", dir, file), /--targets ts/);
+  invoke("generate", dir, file, "--targets", "ts");
+  assert.match(
+    invoke("verify", dir, file, "--targets", "ts", "--report", dir),
+    /4 combinations/
+  );
+  const { window } = new JSDOM(
+    readFileSync(join(dir, "Delivery.html"), "utf8"),
+    { runScripts: "outside-only" }
+  );
+  t.after(() => window.close());
+  window.eval(
+    window.document.querySelector('script[type="module"]').textContent
+  );
+  window.document.querySelector('[data-tab="facts"]').click();
+  assert.equal(
+    window.document.querySelectorAll("#factTable tbody tr").length,
+    4
+  );
+  const json = JSON.parse(
+    readFileSync(join(dir, "DeliveryDecisions.json"), "utf8")
+  );
+  json.rules.Retry.results.pop();
+  assert.throws(() => readTable(JSON.stringify(json)), /complete/);
+  writeFileSync(
+    join(dir, "facts.ts"),
+    `import {Machine} from "./DeliveryDecisions";
+ const choose=Machine.rules.Retry;
+ const step=choose({failed:true,step:"file"});
+ const selected=Machine.act(step,{file:()=>1,signature:()=>2,stop:()=>3});
+ if(selected!==1)throw Error("wrong action");
+ if(false){
+ // @ts-expect-error unknown step
+ choose({failed:true,step:"unknown"});
+ // @ts-expect-error missing result binding
+ Machine.act(step,{file:()=>1,stop:()=>0});
+ }`
+  );
+  compileTypeScript(dir, "facts.ts");
+  run(dir, process.execPath, [
+    "-e",
+    `require("./facts.js");const {Machine}=require("./DeliveryDecisions.js"); const assert=require("node:assert/strict");
+ assert.throws(()=>Machine.rules.Retry({failed:0,step:"file"}),/InvalidInput/);
+ assert.throws(()=>Machine.act("missing",{}),/InvalidInput/);`,
+  ]);
+  write(
+    String.raw`MachineRules == [Retry |-> [f \in {[a |-> TRUE,b |-> TRUE],[a |-> FALSE,b |-> FALSE]} |-> "stop"]]`
+  );
+  assert.throws(
+    () => invoke("generate", dir, file, "--targets", "ts"),
+    /complete/
+  );
+});

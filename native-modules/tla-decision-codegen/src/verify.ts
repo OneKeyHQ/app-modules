@@ -1,3 +1,4 @@
+import { verifyRules } from "./facts.js";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -158,6 +159,7 @@ export function verify(
 
   if (targets.includes("ts")) {
     compileTypeScript(dir, name + ".ts");
+    if (policy.rules) verifyRules(dir, name, policy.rules);
     probe(
       "probe.cjs",
       handlers((a) => `    on${a}(step) { return action("${a}", step); },`)

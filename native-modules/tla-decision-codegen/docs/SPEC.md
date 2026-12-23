@@ -207,8 +207,8 @@ Every policy must declare a nonempty InitialStates subset of States containing
 Start. Use {Start} when only the default is safe. The allowlist applies to
 fresh instances, never to the set of states reachable by transitions.
 
-The JSON contains only start, sorted initialStates, states, events, effects,
-resume[effect], sorted outcomes[effect] (empty array for no event) and table[state][event] = { nextState, effect }. For products above 512 omit identity transitions with None in JSON
+The JSON contains start, sorted initialStates, states, events, effects,
+optional rules, resume[effect], sorted outcomes[effect] (empty array for no event) and table[state][event] = { nextState, effect }. For products above 512 omit identity transitions with None in JSON
 and generated tables. A missing entry within this sparse domain means identity
 with None. Validate every pair with TLC including unreachable pairs. Sorted keys, stable formatting, UTF-8 and LF
 make artifacts reproducible. Normalize template line endings before embedding.
@@ -559,3 +559,29 @@ validation as destination. The effect enum and dispatch stay private. The
 Node probe checks both projections against every TLC row. Neither projection
 is an external command API or evidence that an effect completed.
 Application policies and their tests belong to their consuming applications.
+
+## TypeScript finite decisions and action dispatch
+
+A policy may declare a top-level MachineRules == record in its own module.
+Each named function maps the complete Cartesian product of a nonempty
+record of finite facts to one scalar. Use identifiers for names and string
+values, booleans for flags and nonnegative 32-bit integers for counts.
+Each input axis uses one scalar type. TLC evaluates every row, including
+unreachable combinations and any policy assertions. Limit the sum to
+8192 combinations, 16 fields per rule, 512 rules and 512 values per axis.
+Export these as optional canonical JSON rules with sorted axes and a dense
+row-major result vector. Validate structure and completeness on build,
+compare against the TLC oracle on check and replay every vector through the
+compiled TypeScript on verify. Display fact inputs and results in the HTML.
+Rules require --targets ts for language generation. Other policies keep
+their existing API, artifacts and verification on all targets.
+
+Machine.rules exposes typed pure decision functions. Reject missing, extra
+or out-of-domain facts with InvalidInput before dispatch. Machine.act selects
+exactly one named callback using a string decision with exhaustive bindings.
+Use fresh facts on each call. Never retain inputs or hold a lock in generated
+code. Callbacks own effects and report results to their caller, including
+errors. These helpers do not commit a transition or grant permission to
+repeat an effect. A consumer must validate the live snapshot when committing
+side effects. The graph continues to validate every action result. Verification
+of decision tables alone does not prove the host supplied accurate facts.

@@ -14,6 +14,7 @@ import {
   identifier,
   validateOutcomes,
 } from "./table.js";
+import { factExport, readRules, type Rules } from "./facts.js";
 import { run } from "./runner.js";
 
 const jarSha256 =
@@ -63,6 +64,7 @@ export type Policy = {
   effects: string[];
   resume: Record<string, string>;
   outcomes: Record<string, string[]>;
+  rules?: Rules;
   rows: Row[];
 };
 
@@ -74,9 +76,14 @@ export function parseOutput(text: string): Policy {
   const resume: Policy["resume"] = Object.create(null);
   const outcomes = new Map<string, string[]>();
   const rows = new Map<string, Row>();
+  const vectors: string[][] = [];
   let start = "";
   for (const line of text.trim().split(/\r?\n/)) {
     const [kind, ...fields] = JSON.parse(line).split("|") as string[];
+    if (kind === "fact") {
+      vectors.push(fields);
+      continue;
+    }
     const [s, e, next, effect] = fields;
     if (!fields.every((x) => identifier.test(x))) {
       throw new Error("Expected an ASCII identifier (1-64 characters)");
@@ -144,6 +151,7 @@ export function parseOutput(text: string): Policy {
     effects: sortedEffects,
     outcomes: results,
     resume: Object.fromEntries(sortedEffects.map((a) => [a, resume[a]])),
+    ...(vectors.length ? { rules: readRules(vectors) } : {}),
     rows: sortedStates.flatMap((s) =>
       sortedEvents.map((e) => rows.get(s + ":" + e)!)
     ),
@@ -195,6 +203,11 @@ ASSUME \A rule \in P!Rules : \A input \in DOMAIN rule.on :
   PrintT("declared|" \o rule.at \o "|" \o input)`
     );
   }
+  if (/^[ \t]*MachineRules\s*==/m.test(readFileSync(file, "utf8")))
+    model = model.replace(
+      "VARIABLES s, e, domains, result",
+      "VARIABLES s, e, domains, result\n" + factExport
+    );
   writeFileSync(base + ".tla", model);
   writeFileSync(base + ".cfg", "INIT Init\nNEXT Next\nINVARIANTS Valid Emit\n");
   const output = modelCheck(tmp, file, "OneKeyDecisionExport");
