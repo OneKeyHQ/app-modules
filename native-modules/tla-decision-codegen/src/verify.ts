@@ -103,7 +103,7 @@ actor Probe: Policy.Actions {
     private func take() -> Policy.Event? { defer { next = nil }; return next }
 ${handlers(
   (a) =>
-    `    func on${a}() async throws -> Policy.Event? { print("${a}"); return take() }`
+    `    func on${a}(_ step: Int) async throws -> Policy.Event? { print("${a}"); return take() }`
 )}
 }
 print(Policy.start)
@@ -137,7 +137,7 @@ private class Probe : Policy.Actions {
     private var next: Policy.Event? = Policy.Event.${first}
 ${handlers(
   (a) =>
-    `    override suspend fun on${a}(): Policy.Event? { println("${a}"); return next.also { next = null } }`
+    `    override suspend fun on${a}(step: Int): Policy.Event? { println("${a}"); return next.also { next = null } }`
 )}
 }
 suspend fun main() {

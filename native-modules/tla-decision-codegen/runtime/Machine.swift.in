@@ -1,16 +1,48 @@
 public enum MachineError: Error {
-    case busy, cancelled, invalidInput, stepLimit
+    case busy, cancelled, invalidInput, stepLimit, invalidCheckpoint, conflict, recoveryRequired
 }
+
+private static let policyId = "__ID__"
+private static let noEvent = ""
+
+public struct Checkpoint: Codable, Equatable, Sendable {
+    public let policy: String
+    public let step: Int
+    public let state: String
+    public let event: String
+    public let pending: Bool
+}
+
+public protocol Storage: Sendable {
+    func load() async throws -> Checkpoint?
+    func compareAndSet(_ previous: Checkpoint?, _ next: Checkpoint) async throws -> Bool
+}
+
+public struct Pending: Sendable {
+    public let step: Int
+    public let state: State
+    public let event: Event
+    public let effect: Effect
+}
+
+public enum Recovery: Sendable {
+    case retry, completed(Event?)
+}
+
+public typealias Reconcile = @Sendable (Pending) async throws -> Recovery
 
 public actor Machine {
     public private(set) var state = __POLICY__.start
+    private var lastStep = 0
     private let actions: any Actions
+    private let storage: (any Storage)?
     private let maxSteps: Int
     private var busy = false
     private var cancelled = false
 
-    public init(actions: any Actions, maxSteps: Int = 512) {
+    public init(actions: any Actions, storage: (any Storage)? = nil, maxSteps: Int = 512) {
         self.actions = actions
+        self.storage = storage
         self.maxSteps = maxSteps
     }
 
@@ -18,27 +50,83 @@ public actor Machine {
         if busy { cancelled = true }
     }
 
+    private func check() throws {
+        guard !cancelled else { throw MachineError.cancelled }
+        try Task.checkCancellation()
+    }
+
     public func send(_ input: Event) async throws -> State {
+        try await run(input, nil)
+    }
+
+    public func resume(_ reconcile: Reconcile? = nil) async throws -> State {
+        try await run(nil, reconcile)
+    }
+
+    private func run(_ input: Event?, _ reconcile: Reconcile?) async throws -> State {
         guard !busy else { throw MachineError.busy }
         busy = true
         cancelled = false
         defer { busy = false }
 
+        try check()
+        var saved = try await storage?.load()
+        try check()
         var event = input
-        var remaining = maxSteps
-        while remaining > 0 {
-            remaining -= 1
-            try Task.checkCancellation()
-            guard let step = __POLICY__.decide(state, event) else {
-                throw MachineError.invalidInput
-            }
-            let next = try await __POLICY__.execute(step.effect, using: actions)
-            guard !cancelled else { throw MachineError.cancelled }
-            try Task.checkCancellation()
-            state = step.nextState
-            guard let followUp = next else { return state }
-            event = followUp
+        if let record = saved {
+            let queued = Event(rawValue: record.event)
+            guard record.policy == policyId, (1...2147483647).contains(record.step),
+                  let restored = State(rawValue: record.state),
+                  queued != nil || (record.event == noEvent && !record.pending)
+            else { throw MachineError.invalidCheckpoint }
+            state = restored
+            lastStep = record.step
+            if queued != nil && input != nil { throw MachineError.recoveryRequired }
+            event = queued ?? input
+        } else if storage != nil && lastStep != 0 {
+            throw MachineError.invalidCheckpoint
         }
-        throw MachineError.stepLimit
+
+        var remaining = maxSteps
+        while let current = event {
+            guard remaining > 0 else { throw MachineError.stepLimit }
+            remaining -= 1
+            guard let row = __POLICY__.decide(state, current) else { throw MachineError.invalidInput }
+            let hasAction = __HAS_ACTION__
+            let pending = saved?.pending == true
+            guard pending || lastStep < 2147483647 else { throw MachineError.stepLimit }
+            let step = pending ? lastStep : lastStep + 1
+            var resolution = Recovery.retry
+            if pending {
+                guard hasAction else { throw MachineError.invalidCheckpoint }
+                guard let reconcile else { throw MachineError.recoveryRequired }
+                resolution = try await reconcile(Pending(step: step, state: state, event: current, effect: row.effect))
+                try check()
+            } else if let storage, hasAction {
+                let intent = Checkpoint(policy: policyId, step: step, state: state.rawValue,
+                                        event: current.rawValue, pending: true)
+                guard try await storage.compareAndSet(saved, intent) else { throw MachineError.conflict }
+                saved = intent
+                try check()
+            }
+
+            let next: Event?
+            switch resolution {
+            case .retry: next = try await __POLICY__.execute(row.effect, using: actions, step: step)
+            case .completed(let result): next = result
+            }
+            try check()
+            if let storage {
+                let commit = Checkpoint(policy: policyId, step: step, state: row.nextState.rawValue,
+                                        event: next?.rawValue ?? noEvent, pending: false)
+                guard try await storage.compareAndSet(saved, commit) else { throw MachineError.conflict }
+                saved = commit
+            }
+            lastStep = step
+            state = row.nextState
+            try check()
+            event = next
+        }
+        return state
     }
 }

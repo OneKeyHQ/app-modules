@@ -111,8 +111,78 @@ event pump, npm runtime import or JSON asset to bundle.
   your adapter. Reconcile writes before retrying.
 - Each send is limited to 512 steps by default. Pass maxSteps to the
   constructor to adjust the limit. No extra handler runs after exhaustion.
-- The state is in memory. After restart, use observed durable facts to
-  drive recovery in the policy. Never persist enum ordinals.
+- State is in memory by default. With storage, call resume at startup.
+  Every action receives a step number. Use it for durable deduplication
+  only with a transaction-scoped storage adapter. Never persist ordinals.
+
+## Recover after process death
+
+Use one durable storage key per immutable transaction and target. Acquire
+exclusive ownership before recovery or dispatch, including across processes
+and JS heaps. Keep that ownership until the call settles. Bind the same
+transaction to the actions, receipts and storage adapter.
+
+| Target | Construct | Restore on startup |
+| --- | --- | --- |
+| TypeScript | `new Policy.Machine(actions, { storage })` | `await machine.resume(reconcile)` |
+| Swift | `Policy.Machine(actions: actions, storage: storage)` | `try await machine.resume(reconcile)` |
+| Kotlin | `Policy.Machine(actions, storage = storage)` | `machine.resume(reconcile)` |
+
+Implement the generated Storage contract with two operations. `load()`
+reads the last complete checkpoint. Return null or nil only for a new
+transaction. `compareAndSet(previous, next)` atomically replaces the entire
+record if it still equals previous, including the absent case. Return true
+only after durable commit. A conflict stops the machine. Propagate I/O and
+decode errors. A read followed by an unguarded write is unsafe with multiple
+owners. Use storage transactions and keep blocking I/O off the UI thread.
+
+The runtime saves intent before calling an action. After the action returns,
+it saves the next state and follow-up event in one commit. On restart,
+`resume()` reloads the checkpoint and runs any committed follow-up. It
+returns the current state when idle. Only send **new** inputs with `send`.
+A new send cannot overwrite unfinished work. Deduplicate external commands
+at ingress if a sender might redeliver an acknowledged command.
+
+A pending intent could mean the process died either side of the external
+write. The runtime raises RecoveryRequired unless a resolver is provided.
+Use the same transaction ID and step number as the handler to look up the
+business outcome. For example, let `saveOnce` atomically store the fallback
+and its result, or use the same idempotency key at a service that remembers
+the result.
+
+```ts
+import { type Reconcile, Recovery } from './generated/DeliveryDecisions';
+
+// onPersistFallback(step) calls saveOnce(transactionId, step, target).
+const reconcile: Reconcile = async ({ step, effect }) => {
+  const evidence = await receipts.inspect(transactionId, step, effect, target);
+  if (evidence.completed) return { completed: evidence.originalEvent };
+  if (evidence.safeToRetry) return Recovery.Retry;
+  throw new OutcomeUnknown();
+};
+
+const machine = new Policy.Machine(actions, { storage });
+await machine.resume(reconcile);
+```
+
+| Evidence | TypeScript | Swift | Kotlin |
+| --- | --- | --- | --- |
+| Completed | `{ completed: event }` | `.completed(event)` | `Policy.Recovery.Completed(event)` |
+| Proven absent or deduplicated | `Recovery.Retry` | `.retry` | `Policy.Recovery.Retry` |
+| Unknown | Throw | Throw | Throw |
+
+The original event may be null or nil. A separate receipt written **after**
+the effect has the same crash window. Missing evidence alone cannot justify
+a retry. Never treat a checkpoint as proof of bundle verification. Check
+the exact target and its actual durable facts. Preserve pending work on
+failure and retry reconciliation after the evidence becomes available.
+There is no exactly-once guarantee for an arbitrary external action.
+
+Cancellation during a commit can leave that commit durable. Call resume
+before sending new work. Reusing a key with a different policy is rejected.
+Migrate old transactions deliberately or finish with their original policy.
+See the [Node crash fixture](test/runtime/crash.mjs) and fault injection on
+[Swift](test/runtime/main.swift) and [Kotlin](test/runtime/Runtime.kt).
 
 ## Consumer CI
 

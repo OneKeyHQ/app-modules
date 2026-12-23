@@ -141,14 +141,27 @@ test("the build contract rejects malformed and noncanonical data", () => {
   );
 });
 
-test("generated runtime files use enums and contain no quoted labels", () => {
+test("targets share checkpoint constants and use no quoted decision labels", () => {
+  const ids = new Set();
   for (const ext of ["ts", "swift", "kt"]) {
     const code = readFileSync(
       "examples/generated/DeliveryDecisions." + ext,
       "utf8"
     );
-    assert.doesNotMatch(code, /["'`]/);
+    const id = code.match(/policyId = "([a-f0-9]{64})"/);
+    assert.ok(id);
+    ids.add(id[1]);
+    assert.match(code, /noEvent = ""/);
+    const dispatch = code
+      .replace(id[0], "")
+      .replace('noEvent = ""', "")
+      .replace(
+        /typeof (options|saved\.pending) [!=]== "(number|boolean)"/g,
+        ""
+      );
+    assert.doesNotMatch(dispatch, /["'`]/);
   }
+  assert.equal(ids.size, 1);
   assert.deepEqual(
     ["None", "Self", "if", "Any", "Type", "Protocol"].map(symbol),
     ["None", "_Self", "_if", "_Any", "_Type", "_Protocol"]
@@ -157,9 +170,11 @@ test("generated runtime files use enums and contain no quoted labels", () => {
 
 test("compiled probes detect a wrong decision and a wrong external action", (t) => {
   const dir = scratch(t);
-  const data = readTable(
-    readFileSync("examples/generated/DeliveryDecisions.json", "utf8")
+  const json = readFileSync(
+    "examples/generated/DeliveryDecisions.json",
+    "utf8"
   );
+  const data = readTable(json);
   const policy = {
     ...data,
     rows: data.states.flatMap((s) =>
@@ -170,10 +185,10 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
     ),
   };
   const name = "DeliveryDecisions";
-  const source = render(name, "example", data)[name + ".ts"];
+  const source = render(name, "example", data, json)[name + ".ts"];
   for (const [from, to] of [
     ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
-    ["actions.onDownloadFull()", "actions.onVerify()"],
+    ["actions.onDownloadFull(step)", "actions.onVerify(step)"],
   ]) {
     assert.ok(source.includes(from));
     writeFileSync(join(dir, name + ".ts"), source.replace(from, to));
@@ -200,16 +215,16 @@ test("all three compilers reject a missing external handler", (t) => {
   writeFileSync(
     join(dir, "Missing.swift"),
     `struct Missing: DeliveryDecisions.Actions {
-      func onDownloadFull() async throws -> DeliveryDecisions.Event? { nil }
-      func onPersistFallback() async throws -> DeliveryDecisions.Event? { nil }
+      func onDownloadFull(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
+      func onPersistFallback(_ step: Int) async throws -> DeliveryDecisions.Event? { nil }
     }`
   );
   writeFileSync(
     join(dir, "Missing.kt"),
     `import generated.decisions.DeliveryDecisions
     class Missing : DeliveryDecisions.Actions {
-      override suspend fun onDownloadFull(): DeliveryDecisions.Event? = null
-      override suspend fun onPersistFallback(): DeliveryDecisions.Event? = null
+      override suspend fun onDownloadFull(step: Int): DeliveryDecisions.Event? = null
+      override suspend fun onPersistFallback(step: Int): DeliveryDecisions.Event? = null
     }`
   );
   assert.throws(

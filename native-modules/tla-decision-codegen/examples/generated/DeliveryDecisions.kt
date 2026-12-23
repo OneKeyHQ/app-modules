@@ -7,21 +7,45 @@ object DeliveryDecisions {
     enum class Effect { DownloadFull, None, PersistFallback, Verify }
 
     interface Actions {
-        suspend fun onDownloadFull(): Event?
-        suspend fun onPersistFallback(): Event?
-        suspend fun onVerify(): Event?
+        suspend fun onDownloadFull(step: Int): Event?
+        suspend fun onPersistFallback(step: Int): Event?
+        suspend fun onVerify(step: Int): Event?
     }
 
     data class Decision(val nextState: State, val effect: Effect)
 
-    enum class MachineFailure { Busy, Cancelled, InvalidInput, StepLimit }
+    enum class MachineFailure {
+        Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
+    }
     class MachineError(val reason: MachineFailure) : IllegalStateException(reason.name)
 
-    class Machine(private val actions: Actions, private val maxSteps: Int = 512) {
+    private const val policyId = "a7ac9d3a0fe989f101ed0eb3465de0eef0d76123235a2ff5a8894ee46ec4decb"
+    private const val noEvent = ""
+
+    data class Checkpoint(val policy: String, val step: Int, val state: String, val event: String, val pending: Boolean)
+
+    interface Storage {
+        suspend fun load(): Checkpoint?
+        suspend fun compareAndSet(previous: Checkpoint?, next: Checkpoint): Boolean
+    }
+
+    data class Pending(val step: Int, val state: State, val event: Event, val effect: Effect)
+
+    sealed interface Recovery {
+        object Retry : Recovery
+        data class Completed(val event: Event?) : Recovery
+    }
+
+    class Machine(
+        private val actions: Actions,
+        private val maxSteps: Int = 512,
+        private val storage: Storage? = null
+    ) {
         @Volatile
         var state: State = start
             private set
 
+        private var lastStep = 0
         private val gate = Any()
         private var busy = false
         private var cancelled = false
@@ -30,29 +54,80 @@ object DeliveryDecisions {
             if (busy) cancelled = true
         }
 
-        suspend fun send(input: Event): State {
+        private fun checkActive() = synchronized(gate) {
+            if (cancelled) throw MachineError(MachineFailure.Cancelled)
+        }
+
+        suspend fun send(input: Event): State = run(input, null)
+
+        suspend fun resume(reconcile: (suspend (Pending) -> Recovery)? = null): State = run(null, reconcile)
+
+        private suspend fun run(input: Event?, reconcile: (suspend (Pending) -> Recovery)?): State {
             synchronized(gate) {
                 if (busy) throw MachineError(MachineFailure.Busy)
                 busy = true
                 cancelled = false
             }
             try {
+                var saved = storage?.load()
+                checkActive()
                 var event = input
-                var remaining = maxSteps
-                while (remaining > 0) {
-                    remaining--
-                    val step = synchronized(gate) {
-                        if (cancelled) throw MachineError(MachineFailure.Cancelled)
-                        decide(state, event) ?: throw MachineError(MachineFailure.InvalidInput)
-                    }
-                    val next = execute(step.effect, actions)
-                    synchronized(gate) {
-                        if (cancelled) throw MachineError(MachineFailure.Cancelled)
-                        state = step.nextState
-                    }
-                    event = next ?: return state
+                if (saved != null) {
+                    val record = saved
+                    val queued = Event.entries.find { it.name == record.event }
+                    if (record.policy != policyId || record.step < 1 ||
+                        (queued == null && (record.event != noEvent || record.pending))
+                    ) throw MachineError(MachineFailure.InvalidCheckpoint)
+                    state = State.entries.find { it.name == record.state }
+                        ?: throw MachineError(MachineFailure.InvalidCheckpoint)
+                    lastStep = record.step
+                    if (queued != null && input != null) throw MachineError(MachineFailure.RecoveryRequired)
+                    event = queued ?: input
+                } else if (storage != null && lastStep != 0) {
+                    throw MachineError(MachineFailure.InvalidCheckpoint)
                 }
-                throw MachineError(MachineFailure.StepLimit)
+
+                var remaining = maxSteps
+                while (event != null) {
+                    checkActive()
+                    if (remaining-- <= 0) throw MachineError(MachineFailure.StepLimit)
+                    val row = decide(state, event) ?: throw MachineError(MachineFailure.InvalidInput)
+                    val hasAction = row.effect != Effect.None
+                    val pending = saved?.pending == true
+                    if (!pending && lastStep == Int.MAX_VALUE) throw MachineError(MachineFailure.StepLimit)
+                    val step = if (pending) lastStep else lastStep + 1
+                    var resolution: Recovery = Recovery.Retry
+                    if (pending) {
+                        if (!hasAction) throw MachineError(MachineFailure.InvalidCheckpoint)
+                        if (reconcile == null) throw MachineError(MachineFailure.RecoveryRequired)
+                        resolution = reconcile(Pending(step, state, event, row.effect))
+                        checkActive()
+                    } else if (storage != null && hasAction) {
+                        val intent = Checkpoint(policyId, step, state.name, event.name, true)
+                        if (!storage.compareAndSet(saved, intent)) throw MachineError(MachineFailure.Conflict)
+                        saved = intent
+                        checkActive()
+                    }
+
+                    val next = when (resolution) {
+                        Recovery.Retry -> execute(row.effect, actions, step)
+                        is Recovery.Completed -> resolution.event
+                    }
+                    checkActive()
+                    if (storage != null) {
+                        val commit = Checkpoint(policyId, step, row.nextState.name, next?.name ?: noEvent, false)
+                        if (!storage.compareAndSet(saved, commit)) throw MachineError(MachineFailure.Conflict)
+                        saved = commit
+                    }
+                    synchronized(gate) {
+                        if (storage == null) checkActive()
+                        lastStep = step
+                        state = row.nextState
+                    }
+                    checkActive()
+                    event = next
+                }
+                return state
             } finally {
                 synchronized(gate) { busy = false }
             }
@@ -100,10 +175,10 @@ object DeliveryDecisions {
 
     fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
 
-    suspend fun execute(effect: Effect, actions: Actions): Event? = when (effect) {
-        Effect.DownloadFull -> actions.onDownloadFull()
+    suspend fun execute(effect: Effect, actions: Actions, step: Int = 0): Event? = when (effect) {
+        Effect.DownloadFull -> actions.onDownloadFull(step)
         Effect.None -> null
-        Effect.PersistFallback -> actions.onPersistFallback()
-        Effect.Verify -> actions.onVerify()
+        Effect.PersistFallback -> actions.onPersistFallback(step)
+        Effect.Verify -> actions.onVerify(step)
     }
 }

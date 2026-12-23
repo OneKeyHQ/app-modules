@@ -5,16 +5,16 @@ struct Handlers: Policy.Actions {
     let download: @Sendable () async throws -> Void
     let verify: @Sendable () async throws -> Void
 
-    func onPersistFallback() async throws -> Policy.Event? {
+    func onPersistFallback(_ step: Int) async throws -> Policy.Event? {
         try await persist() ? .Persisted : .WriteFailed
     }
 
-    func onDownloadFull() async throws -> Policy.Event? {
+    func onDownloadFull(_ step: Int) async throws -> Policy.Event? {
         try await download()
         return nil
     }
 
-    func onVerify() async throws -> Policy.Event? {
+    func onVerify(_ step: Int) async throws -> Policy.Event? {
         try await verify()
         return nil
     }

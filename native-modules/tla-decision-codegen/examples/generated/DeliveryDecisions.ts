@@ -4,9 +4,9 @@ export enum Event { BaseMissing, Built, Persisted, SignatureRejected, WriteFaile
 export enum Effect { DownloadFull, None, PersistFallback, Verify }
 
 export interface Actions {
-  onDownloadFull(): Promise<Event | null>;
-  onPersistFallback(): Promise<Event | null>;
-  onVerify(): Promise<Event | null>;
+  onDownloadFull(step: number): Promise<Event | null>;
+  onPersistFallback(step: number): Promise<Event | null>;
+  onVerify(step: number): Promise<Event | null>;
 }
 
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
@@ -49,7 +49,9 @@ const table: Record<State, Record<Event, Decision>> = {
   }
 };
 
-export enum MachineFailure { Busy, Cancelled, InvalidInput, StepLimit }
+export enum MachineFailure {
+  Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
+}
 
 export class MachineError extends Error {
   constructor(readonly reason: MachineFailure) {
@@ -57,16 +59,53 @@ export class MachineError extends Error {
   }
 }
 
+const policyId = "a7ac9d3a0fe989f101ed0eb3465de0eef0d76123235a2ff5a8894ee46ec4decb";
+const noEvent = "";
+
+export type Checkpoint = Readonly<{
+  policy: string; step: number; state: string; event: string; pending: boolean;
+}>;
+
+export interface Storage {
+  load(): Promise<Checkpoint | null>;
+  compareAndSet(previous: Checkpoint | null, next: Checkpoint): Promise<boolean>;
+}
+
+export type Pending = Readonly<{ step: number; state: State; event: Event; effect: Effect }>;
+export class Recovery {
+  static readonly Retry = Symbol();
+}
+export type Reconcile = (pending: Pending) => Promise<typeof Recovery.Retry | { completed: Event | null }>;
+
+function decode(saved: Checkpoint) {
+  const state = State[saved.state as keyof typeof State];
+  const event = saved.event === noEvent ? null : Event[saved.event as keyof typeof Event];
+  if (saved.policy !== policyId || !Number.isInteger(saved.step) || saved.step < 1 ||
+      saved.step > 2147483647 || typeof saved.pending !== "boolean" ||
+      !Number.isInteger(state) || State[state] !== saved.state ||
+      (event === null ? saved.pending : !Number.isInteger(event) || Event[event] !== saved.event)) {
+    throw new MachineError(MachineFailure.InvalidCheckpoint);
+  }
+  return { state, event };
+}
+
 export class Machine {
   #state: State = DeliveryDecisions.start;
+  #step = 0;
   #busy = false;
   #cancelled = false;
   readonly #actions: Actions;
   readonly #maxSteps: number;
+  readonly #storage?: Storage;
 
-  constructor(actions: Actions, maxSteps = 512) {
+  constructor(actions: Actions, options: number | { storage: Storage; maxSteps?: number } = 512) {
     this.#actions = actions;
-    this.#maxSteps = Number.isSafeInteger(maxSteps) ? maxSteps : 0;
+    const limit = typeof options === "number" ? options : options.maxSteps ?? 512;
+    this.#maxSteps = Number.isSafeInteger(limit) ? limit : 0;
+    if (typeof options !== "number") {
+      if (!options.storage) throw new MachineError(MachineFailure.InvalidInput);
+      this.#storage = options.storage;
+    }
   }
 
   get state(): State { return this.#state; }
@@ -75,21 +114,73 @@ export class Machine {
     if (this.#busy) this.#cancelled = true;
   }
 
-  async send(event: Event): Promise<State> {
+  #check() {
+    if (this.#cancelled) throw new MachineError(MachineFailure.Cancelled);
+  }
+
+  send(event: Event): Promise<State> {
+    if (!Number.isInteger(event)) return Promise.reject(new MachineError(MachineFailure.InvalidInput));
+    return this.#run(event);
+  }
+
+  resume(reconcile?: Reconcile): Promise<State> {
+    return this.#run(null, reconcile);
+  }
+
+  async #run(input: Event | null, reconcile?: Reconcile): Promise<State> {
     if (this.#busy) throw new MachineError(MachineFailure.Busy);
     this.#busy = true;
     this.#cancelled = false;
     try {
-      for (let remaining = this.#maxSteps; remaining > 0; remaining--) {
-        const step = DeliveryDecisions.decide(this.#state, event);
-        if (!step) throw new MachineError(MachineFailure.InvalidInput);
-        const next = await DeliveryDecisions.execute(step.effect, this.#actions);
-        if (this.#cancelled) throw new MachineError(MachineFailure.Cancelled);
-        this.#state = step.nextState;
-        if (next === null) return this.#state;
+      const storage = this.#storage;
+      let saved = storage ? await storage.load() : null;
+      this.#check();
+      let event = input;
+      if (saved !== null) {
+        const restored = decode(saved);
+        this.#state = restored.state;
+        this.#step = saved.step;
+        if (restored.event !== null && input !== null) throw new MachineError(MachineFailure.RecoveryRequired);
+        event = restored.event ?? input;
+      } else if (storage && this.#step !== 0) {
+        throw new MachineError(MachineFailure.InvalidCheckpoint);
+      }
+
+      for (let remaining = this.#maxSteps; event !== null; remaining--) {
+        if (remaining <= 0) throw new MachineError(MachineFailure.StepLimit);
+        const row = DeliveryDecisions.decide(this.#state, event);
+        if (!row) throw new MachineError(MachineFailure.InvalidInput);
+        const hasAction = row.effect !== Effect.None;
+        const step = saved?.pending ? saved.step : this.#step + 1;
+        if (step > 2147483647) throw new MachineError(MachineFailure.StepLimit);
+        let resolution: Awaited<ReturnType<Reconcile>> = Recovery.Retry;
+        if (saved?.pending) {
+          if (!hasAction) throw new MachineError(MachineFailure.InvalidCheckpoint);
+          if (!reconcile) throw new MachineError(MachineFailure.RecoveryRequired);
+          resolution = await reconcile({ step, state: this.#state, event, effect: row.effect });
+          this.#check();
+        } else if (storage && hasAction) {
+          const intent = { policy: policyId, step, state: State[this.#state], event: Event[event], pending: true };
+          if (!(await storage.compareAndSet(saved, intent))) throw new MachineError(MachineFailure.Conflict);
+          saved = intent;
+          this.#check();
+        }
+        const next = resolution === Recovery.Retry
+          ? await DeliveryDecisions.execute(row.effect, this.#actions, step)
+          : resolution.completed;
+        this.#check();
+        if (next !== null && !DeliveryDecisions.decide(row.nextState, next)) throw new MachineError(MachineFailure.InvalidInput);
+        if (storage) {
+          const commit = { policy: policyId, step, state: State[row.nextState], event: next === null ? noEvent : Event[next], pending: false };
+          if (!(await storage.compareAndSet(saved, commit))) throw new MachineError(MachineFailure.Conflict);
+          saved = commit;
+        }
+        this.#step = step;
+        this.#state = row.nextState;
+        this.#check();
         event = next;
       }
-      throw new MachineError(MachineFailure.StepLimit);
+      return this.#state;
     } finally {
       this.#busy = false;
     }
@@ -103,12 +194,12 @@ export const DeliveryDecisions = {
     if (!Number.isInteger(state) || !Number.isInteger(event)) return null;
     return table[state]?.[event] ?? null;
   },
-  async execute(effect: Effect, actions: Actions): Promise<Event | null> {
+  async execute(effect: Effect, actions: Actions, step = 0): Promise<Event | null> {
     switch (effect) {
-      case Effect.DownloadFull: return actions.onDownloadFull();
+      case Effect.DownloadFull: return actions.onDownloadFull(step);
       case Effect.None: return null;
-      case Effect.PersistFallback: return actions.onPersistFallback();
-      case Effect.Verify: return actions.onVerify();
+      case Effect.PersistFallback: return actions.onPersistFallback(step);
+      case Effect.Verify: return actions.onVerify(step);
       default: throw new RangeError();
     }
   },

@@ -5,15 +5,15 @@ class Handlers(
     private val download: suspend () -> Unit,
     private val verify: suspend () -> Unit,
 ) : Policy.Actions {
-    override suspend fun onPersistFallback(): Policy.Event =
+    override suspend fun onPersistFallback(step: Int): Policy.Event =
         if (persist()) Policy.Event.Persisted else Policy.Event.WriteFailed
 
-    override suspend fun onDownloadFull(): Policy.Event? {
+    override suspend fun onDownloadFull(step: Int): Policy.Event? {
         download()
         return null
     }
 
-    override suspend fun onVerify(): Policy.Event? {
+    override suspend fun onVerify(step: Int): Policy.Event? {
         verify()
         return null
     }

@@ -75,7 +75,7 @@ function main() {
       ? readFileSync(jsonFile, "utf8")
       : serialize(oracle);
     const data = readTable(json, oracle);
-    const files = mode === "export" ? {} : render(name, pkg, data);
+    const files = mode === "export" ? {} : render(name, pkg, data, json);
     if (!checking) {
       mkdirSync(values.out, { recursive: true });
       if (oracle) writeFileSync(jsonFile, json);

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Table } from "./table.js";
 
@@ -15,13 +16,30 @@ export function symbol(label: string) {
 export function render(
   name: string,
   pkg: string,
-  { start, states, events, effects, table }: Table
+  { start, states, events, effects, table }: Table,
+  canonical: string
 ) {
+  const policyId = createHash("sha256")
+    .update("checkpoint-v1:")
+    .update(name)
+    .update(canonical)
+    .digest("hex");
   function runtime(language: "ts" | "swift" | "kt") {
     const file = new URL(`../runtime/Machine.${language}.in`, import.meta.url);
     const source = readFileSync(file, "utf8")
       .trim()
-      .replaceAll("__POLICY__", name);
+      .replaceAll("__POLICY__", name)
+      .replaceAll("__ID__", policyId)
+      .replaceAll(
+        "__HAS_ACTION__",
+        effects.includes("None")
+          ? language === "swift"
+            ? "row.effect != .None"
+            : language === "ts"
+            ? "row.effect !== Effect.None"
+            : "row.effect != Effect.None"
+          : "true"
+      );
     return language === "ts" ? source : source.replace(/^(?=.)/gm, "    ");
   }
   const domains = { State: states, Event: events, Effect: effects };
@@ -36,7 +54,7 @@ export function render(
       .join("\n");
   const dispatch = (print: (member: string, call: string) => string) =>
     effects
-      .map((a) => print(symbol(a), a === "None" ? "" : `actions.on${a}()`))
+      .map((a) => print(symbol(a), a === "None" ? "" : `actions.on${a}(step)`))
       .join("\n");
 
   function entries(language: "ts" | "swift" | "kt") {
@@ -81,7 +99,7 @@ export function render(
 ${enums((k, m) => `export enum ${k} { ${m} }`)}
 
 export interface Actions {
-${handlers((a) => `  on${a}(): Promise<Event | null>;`)}
+${handlers((a) => `  on${a}(step: number): Promise<Event | null>;`)}
 }
 
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
@@ -99,7 +117,7 @@ export const ${name} = {
     if (!Number.isInteger(state) || !Number.isInteger(event)) return null;
     return table[state]?.[event] ?? null;
   },
-  async execute(effect: Effect, actions: Actions): Promise<Event | null> {
+  async execute(effect: Effect, actions: Actions, step = 0): Promise<Event | null> {
     switch (effect) {
 ${dispatch((e, call) => `      case Effect.${e}: return ${call || "null"};`)}
       default: throw new RangeError();
@@ -110,10 +128,12 @@ ${dispatch((e, call) => `      case Effect.${e}: return ${call || "null"};`)}
 
   const swift = `${header}
 public enum ${name} {
-${enums((k, m) => `    public enum ${k}: CaseIterable, Sendable { case ${m} }`)}
+${enums(
+  (k, m) => `    public enum ${k}: String, CaseIterable, Sendable { case ${m} }`
+)}
 
     public protocol Actions: Sendable {
-${handlers((a) => `        func on${a}() async throws -> Event?`)}
+${handlers((a) => `        func on${a}(_ step: Int) async throws -> Event?`)}
     }
 
     public struct Decision: Equatable, Sendable {
@@ -137,7 +157,7 @@ ${entries("swift")}
         table[state]?[event]
     }
 
-    public static func execute(_ effect: Effect, using actions: any Actions) async throws -> Event? {
+    public static func execute(_ effect: Effect, using actions: any Actions, step: Int = 0) async throws -> Event? {
         switch effect {
 ${dispatch(
   (e, call) =>
@@ -155,7 +175,7 @@ object ${name} {
 ${enums((k, m) => `    enum class ${k} { ${m} }`)}
 
     interface Actions {
-${handlers((a) => `        suspend fun on${a}(): Event?`)}
+${handlers((a) => `        suspend fun on${a}(step: Int): Event?`)}
     }
 
     data class Decision(val nextState: State, val effect: Effect)
@@ -169,7 +189,7 @@ ${entries("kt")}
 
     fun decide(state: State, event: Event): Decision? = table[state]?.get(event)
 
-    suspend fun execute(effect: Effect, actions: Actions): Event? = when (effect) {
+    suspend fun execute(effect: Effect, actions: Actions, step: Int = 0): Event? = when (effect) {
 ${dispatch((e, call) => `        Effect.${e} -> ${call || "null"}`)}
     }
 }

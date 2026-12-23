@@ -68,7 +68,7 @@ or policy interpreter is needed at runtime.
 ## External actions
 
 The generated Actions interface (Swift protocol) requires one async method
-named on<Effect> per declared effect except the reserved no-op None. Register once by passing a conforming value to Machine. The low-level
+named on<Effect>(step) per declared effect except the reserved no-op None. Register once by passing a conforming value to Machine. The low-level
 execute function remains available for single steps. Missing methods
 are compile errors for typed clients. Methods capture dependencies in an
 instance or closure. Use one instance per transaction, with no global
@@ -104,9 +104,47 @@ events. JSON v1 declares the event domain, not per-effect result subsets.
   cooperative. It cannot undo I/O, terminate a hung handler or unlock the
   machine before that handler settles. Hosts must bound I/O and reconcile
   external effects before retrying. A later send can reuse the instance.
-- A new instance always starts from the policy's initial state. The consumer
-  supplies observed recovery events, persists external facts, classifies
-  failures, owns resource cleanup and rejects callbacks for stale targets.
+- Without storage, a new instance starts at Start. The consumer owns external
+  facts, error classification, cleanup and rejection of stale callbacks.
+
+## Optional durable execution
+
+Implemented for Node, Swift and Kotlin/JVM. Bind Storage to one immutable
+transaction ID and target. Exactly one owner holds an exclusive lease across
+load, handlers, reconciliation and writes. This includes UI/background JS
+heaps and separate processes. The adapter owns locking and durable I/O.
+load returns absence only for a fresh transaction. compareAndSet atomically
+compares the entire prior Checkpoint (including absence) and durably replaces
+it, returning false on conflict. Never delete, roll back or reuse a live key.
+Surface read, decode and write errors. No implicit reset or migration.
+
+- Each send and resume reloads one checkpoint. State before first load is Start.
+  A checkpoint carries a versioned policy fingerprint, positive step number
+  (up to 2147483647), symbolic state and event names (empty event ends a
+  chain) and a pending flag. Reject incompatible or invalid records. The
+  fingerprint identifies the generated policy, not the integrity of storage.
+  Adapters must preserve every field and reject damage. Only trusted storage
+  is supported. Never infer verification or activation rights from a journal.
+- Before dispatch persist the pending state, input and step. Pass that step
+  to the handler. None needs only the commit. Scope idempotency keys to transaction and step. Direct
+  execute defaults to 0 and bypasses persistence. After the handler succeeds,
+  commit state and follow-up event together, then publish state. A failed
+  write or conflict stops the chain. A commit already in flight can succeed
+  despite cancellation. Reload before deciding what happened.
+- At startup call resume(). A completed chain returns its saved state.
+  A committed follow-up continues automatically. A pending action requires
+  an explicit reconciliation callback on resume, even if it may never have
+  started. Return completed with its original result to skip dispatch or
+  retry only when safe with the same step. Throw on uncertainty. Without
+  reconciliation report RecoveryRequired. New sends cannot replace pending
+  or queued work. A fresh send after completion is a new command. Callers
+  must deduplicate external inputs. Each resume has its own step budget.
+- No generic exactly-once guarantee for external I/O. Use an atomic business
+  receipt or a target that deduplicates requests and retains their outcomes.
+  A missing receipt alone need not prove absence. Cancellation, handler
+  errors and process exit may leave pending work. Reconciliation must be
+  safe to repeat. Production adapters, device crash tests, timeouts and
+  migration between policy versions belong to consumers.
 
 ## Conformance and acceptance
 
@@ -132,3 +170,6 @@ concurrency and interruption recovery require consumer tests.
   missing handlers. examples/registration runs simulated success and write
   failure through Machine.send on each target. test/runtime.test.mjs and
   test/runtime exercise cancellation, overlap, step limits and reuse.
+  Node child processes are killed before and after a checkpoint commit.
+  Host Swift and Kotlin/JVM use injected commit failures and new instances.
+  These tests cover neither device power loss nor production storage.
