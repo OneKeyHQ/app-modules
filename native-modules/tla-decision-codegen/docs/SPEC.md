@@ -214,6 +214,9 @@ with None. Validate every pair with TLC including unreachable pairs. Sorted keys
 make artifacts reproducible. Normalize template line endings before embedding.
 Reject extra fields, malformed or incomplete tables and out-of-domain results. A standalone build validates structure only.
 Generate and export construct the table directly from the validated TLC rows.
+Bind the state and effect domains once before enumerating the input product.
+For each pair, validate and emit the same evaluated decision. Keep both
+domain membership and the consumer's ValidDecision check in TLC.
 Build, check and verify independently decode incoming JSON and require a
 canonical byte match. Check and verify also compare decoded rows with TLC.
 

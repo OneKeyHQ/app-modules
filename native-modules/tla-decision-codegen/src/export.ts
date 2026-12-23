@@ -23,7 +23,7 @@ const jarSha256 =
 const wrapper = String.raw`-------------------- MODULE OneKeyDecisionExport --------------------
 EXTENDS TLC, Sequences, FiniteSets, Naturals
 P == INSTANCE InputPolicy
-VARIABLES s, e
+VARIABLES s, e, domains, result
 ASSUME Assert(Cardinality(P!States) * Cardinality(P!Events) \in 1..${productLimit},
               "Expected 1 to ${productLimit} state/event pairs")
 ASSUME Assert(Cardinality(P!States) <= ${domainLimit} /\ Cardinality(P!Events) <= ${domainLimit}, "Expected at most 512 states or events")
@@ -43,10 +43,13 @@ ASSUME \A a \in P!Effects :
      ELSE /\ Assert(a # "None" /\ results # {} /\ results \subseteq P!Events, "Invalid outcomes")
           /\ \A r \in results : PrintT("outcome|" \o a \o "|" \o r)
   /\ PrintT("effect|" \o a \o "|" \o target)
-Init == /\ s \in P!States /\ e \in P!Events
-Next == UNCHANGED <<s, e>>
-result == P!Decide(s,e)
-Valid == /\ result \in P!States \X P!Effects
+\* Bind before branching so DecisionGraph validates its producers once
+\* for this domain, without re-evaluating WellFormed on every row.
+Init == /\ domains = <<P!States, P!Effects>>
+        /\ s \in domains[1] /\ e \in P!Events
+        /\ result = P!Decide(s,e)
+Next == UNCHANGED <<s, e, domains, result>>
+Valid == /\ result \in domains[1] \X domains[2]
          /\ P!ValidDecision(s,e,result)
 Emit == PrintT("row|" \o s \o "|" \o e \o "|" \o result[1] \o "|" \o result[2])
 =====================================================================`;
@@ -186,8 +189,8 @@ export function evaluate(
   ) {
     evidence.declared = new Set();
     model = model.replace(
-      "VARIABLES s, e",
-      String.raw`VARIABLES s, e
+      "VARIABLES s, e, domains, result",
+      String.raw`VARIABLES s, e, domains, result
 ASSUME \A rule \in P!Rules : \A input \in DOMAIN rule.on :
   PrintT("declared|" \o rule.at \o "|" \o input)`
     );
