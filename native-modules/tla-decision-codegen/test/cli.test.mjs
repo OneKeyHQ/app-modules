@@ -119,6 +119,11 @@ test("export and build reproduce one-step generation without a runtime JSON depe
   const run = (cmd) => invoke(cmd, dir, "examples/Delivery.tla", ...options);
   assert.match(run("generate"), /40 decisions/);
   assert.match(run("check"), /check passed/);
+  // Babel class field transforms can run without private method support.
+  assert.doesNotMatch(
+    readFileSync(join(dir, "DeliveryDecisions.ts"), "utf8"),
+    /^\s*(?:async\s+)?#\w+\s*\(/m
+  );
   const input = join(split, "DeliveryDecisions.json");
   invoke("export", split);
   assert.deepEqual(readdirSync(split), ["DeliveryDecisions.json"]);

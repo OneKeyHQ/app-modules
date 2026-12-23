@@ -166,6 +166,9 @@ Reject mixed command/result labels in graphs and policies with no command.
 On all targets send rejects internal results with InvalidInput before I/O
 (after the Busy guard). Trusted queued results remain resumable.
 The graph derives States, Events, Commands, Effects, Decide, Resume and Outcomes.
+Generated TypeScript must compile with class field transforms even when the
+consumer has no private method transform. Keep the mutable runtime and its
+internal entry points private. Use private arrow fields for internal helpers.
 TypeScript exports Command as an Event subset for send, plus Checkpoint
 for storage adapters. Native send retains its Event parameter. Callers
 must stop injecting results directly and use durable resume for queued work.

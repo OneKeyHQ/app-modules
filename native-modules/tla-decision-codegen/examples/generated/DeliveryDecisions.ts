@@ -152,9 +152,9 @@ export class Machine {
     if (this.#busy) this.#cancelled = true;
   }
 
-  #check() {
+  readonly #check = () => {
     if (this.#cancelled) throw new MachineError(MachineFailure.Cancelled);
-  }
+  };
 
   send(event: Command): Promise<State> {
     if (!Number.isInteger(event)) return Promise.reject(new MachineError(MachineFailure.InvalidInput));
@@ -165,7 +165,7 @@ export class Machine {
     return this.#run(null);
   }
 
-  async #run(input: Event | null): Promise<State> {
+  readonly #run = async (input: Event | null): Promise<State> => {
     if (this.#busy) throw new MachineError(MachineFailure.Busy);
     if (input !== null && !commands.has(input)) throw new MachineError(MachineFailure.InvalidInput);
     this.#busy = true;
@@ -220,7 +220,7 @@ export class Machine {
     } finally {
       this.#busy = false;
     }
-  }
+  };
 }
 
 type Entry = {
