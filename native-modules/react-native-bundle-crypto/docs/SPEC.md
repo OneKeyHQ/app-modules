@@ -31,6 +31,18 @@ Android path checks and filesystem moves support API 24 and later.
 same-directory rename. `safeRename` promotes a file or directory on the same
 filesystem and removes an existing destination before promotion.
 
+Verification requires a complete directory walk. Missing roots, unreadable
+subtrees and unsupported file types fail verification. Android replacement
+and cleanup share a non-following directory deletion primitive. Android
+also checks signing-key usage, expiry, revocation, signature lifetime,
+armor framing and signed JSON field types for the applicable PGP messages.
+
+On iOS, `hashDir` throws `HASH_FAILED` if the root is missing or the walk
+cannot finish. On Android, `hashDir` returns an empty list for a missing
+root. Both platforms reject a missing root in `verifyDirAgainstHashes`.
+The [bundle update contract](../../react-native-bundle-update/docs/SPEC.md#mobile-verification-and-recovery)
+defines metadata limits, signature lookup and recheck errors.
+
 ## Mac Catalyst framework packaging
 
 Implemented; extracted npm-package Catalyst Swift import verified. Full consumer
@@ -43,12 +55,6 @@ including dangling links; correct links and materialized files or directories
 MUST be preserved. Targets stay inside the packaged framework. This repair MUST NOT
 modify the versioned binary or headers, verification behavior, or iOS/Android
 runtime behavior, and repeated Pod installation MUST be idempotent.
-
-Verification requires a complete directory walk. Missing roots, unreadable
-subtrees and unsupported file types fail verification. Android replacement
-and cleanup share a non-following directory deletion primitive. Android
-also checks signing-key usage, expiry, revocation, signature lifetime,
-armor framing and signed JSON field types for the applicable PGP messages.
 
 ## Conformance and acceptance
 

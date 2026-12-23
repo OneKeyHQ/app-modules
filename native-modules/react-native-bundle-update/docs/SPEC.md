@@ -194,10 +194,17 @@ is committed only when installation succeeds.
   in `asc/<appVersion>-<bundleVersion>-pending.asc` before promotion.
   Use atomic replacement, at most 64 KiB, and no development-override writes.
   A write failure prevents promotion. The installed ASC stays separate. Download
-  cleanup retains it, extract cleanup and stale pruning remove it. Reverify
-  candidates from the pending ASC, installed ASC, rollback list and matching
-  diff descriptor against the signed identity and current metadata. Missing
-  or invalid trust fails with INTEGRITY_FAILED. Never infer trust from a cache hit.
+  cleanup retains it. Extract cleanup and stale pruning remove it.
+- With GPG verification enabled, `verifyExtractedBundle(appVersion, bundleVersion)`
+  tries the pending ASC, installed ASC, matching rollback entries and matching
+  diff descriptor in that order. It stops at the first signature that verifies
+  the platform, version pair, filename and SHA-256 of the current `metadata.json`.
+  File hashes and bundle compatibility must still pass.
+- Local rechecks report errors at step `verifyPackage`. A missing bundle or
+  missing `metadata.json` returns `PACKAGE_MISSING`. An unsafe path or metadata
+  exceeding 16 MiB returns `SECURITY_REJECTED`. If no signature candidate is
+  available or none verifies, the recheck returns `INTEGRITY_FAILED` when
+  GPG verification is enabled.
 - Native startup, full and diff verification, local rechecks and activation
   limit metadata to 16 MiB. Hash and parse the same bounded bytes. Android
   reads descriptors and diff manifests as strict JSON objects with at most
