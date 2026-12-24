@@ -720,7 +720,8 @@ reconcile incompatible journals separately, never reinterpret them as current.
 Instrumented recovery records the restored input and checks the actual
 inspection route separately from external command coverage. An invalid
 outcome fails binding verification even when caught. Read the baseline
-before writing the current report.
+before writing the current report. A coverage regression must preserve the
+previous baseline even if both paths name the same file.
 
 For transient UI actions --owner also exposes createCommandHost and
 connectCommands. The background host owns command execution. Only a session

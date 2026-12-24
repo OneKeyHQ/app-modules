@@ -1019,6 +1019,9 @@ test("host verification checks actual entry, action result and successor", (t) =
     () => verifyBindings(data, file, baseline),
     /Lost command bindings/
   );
+  assert.deepEqual(JSON.parse(readFileSync(baseline, "utf8")).entries, [
+    "Absent.X",
+  ]);
   const check = (trace) => {
     writeFileSync(file, JSON.stringify(["test", trace]));
     return verifyBindings(data, file);

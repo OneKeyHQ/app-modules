@@ -87,9 +87,6 @@ export function verifyBindings(
   baseline?: string,
   strict = false
 ) {
-  const prior = baseline
-    ? JSON.parse(readFileSync(baseline, "utf8"))
-    : undefined;
   const instances = new Map<string, string>();
   const inputs = commands(data);
   const missing = new Set(inputs);
@@ -203,6 +200,15 @@ export function verifyBindings(
     observed: [...observed].sort(),
     unobserved: expected.filter((pair) => !observed.has(pair)),
   };
+  if (baseline) {
+    const prior = JSON.parse(readFileSync(baseline, "utf8"));
+    const lost = prior.entries.filter((entry: string) => !entries.has(entry));
+    const gaps = report.unobserved.filter(
+      (pair) => !prior.unobserved.includes(pair)
+    );
+    assert(!lost.length, "Lost command bindings: " + lost.join(", "));
+    assert(!gaps.length, "Unverified outcomes: " + gaps.join(", "));
+  }
   writeFileSync(
     path + ".coverage.json",
     JSON.stringify(report, null, 2) + "\n"
@@ -222,13 +228,5 @@ export function verifyBindings(
       !report.unobserved.length,
       "Unverified outcomes: " + report.unobserved.join(", ")
     );
-  if (baseline) {
-    const lost = prior.entries.filter((entry: string) => !entries.has(entry));
-    const gaps = report.unobserved.filter(
-      (pair) => !prior.unobserved.includes(pair)
-    );
-    assert(!lost.length, "Lost command bindings: " + lost.join(", "));
-    assert(!gaps.length, "Unverified outcomes: " + gaps.join(", "));
-  }
   return report;
 }
