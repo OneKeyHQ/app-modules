@@ -64,7 +64,7 @@ Commit ==
 \* loses the acknowledgement. Cancel returns an explicit cancellation error.
 Interrupt(tag) ==
   /\ m.canCut /\ m.faults < MaxFaults
-  /\ m' = [m EXCEPT !.pc = "Interrupted", !.faults = @ + 1, !.faultKind = tag, !.canCut = FALSE,
+  /\ m' = [m EXCEPT !.pc = "Interrupted", !.faults = @ + 1, !.faultKind = m.pc \o tag, !.canCut = FALSE,
                    !.result = "", !.action = "", !.trace = @ \o tag]
 
 Wake ==

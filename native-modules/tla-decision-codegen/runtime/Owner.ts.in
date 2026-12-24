@@ -212,7 +212,13 @@ export function createOwner<D, S extends State, C extends AtSeed<S>>(
     cancel(id: string) {
       return write(async () => {
         const prior = await load();
-        if (!prior || prior.id !== id || prior.status !== "active")
+        if (
+          !id ||
+          typeof id !== "string" ||
+          !prior ||
+          (prior.id !== id && prior.joined !== id) ||
+          prior.status !== "active"
+        )
           return false;
         await save(prior, { ...prior, status: "cancelled" });
         active?.machine.cancel();

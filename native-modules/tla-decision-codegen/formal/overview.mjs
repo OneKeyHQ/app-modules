@@ -73,8 +73,28 @@ window.createOverview = ({
         ),
     ])
   );
+  const rowKeys = new Set(cells.map((c) => pair(c.state, c.event)));
+  const removedByState = new Map(states.map((s) => [s, []]));
+  for (const d of model.changes ?? []) {
+    if (
+      d.kind === "lost" &&
+      d.state &&
+      removedByState.has(d.state) &&
+      !rowKeys.has(pair(d.state, d.event))
+    ) {
+      removedByState.get(d.state).push({
+        state: d.state,
+        event: d.event,
+        before: d.before,
+        removed: true,
+      });
+    }
+  }
   const lostRules = new Map(
-    states.map((s) => [s, rows.get(s).filter(changed)])
+    states.map((s) => [
+      s,
+      [...rows.get(s).filter(changed), ...removedByState.get(s)],
+    ])
   );
 
   const svg = (tag, attrs) => {
@@ -238,7 +258,9 @@ window.createOverview = ({
     badges.className = "v-badges";
     if (losses) {
       badges.append(
-        markup`<span class="v-badge missing" title="旧版规则已移除">! 疑似遗漏</span>`
+        markup`<span class="v-badge missing" title="${losses} 条旧版规则已移除">! 疑似遗漏${
+          losses > 1 ? " " + losses : ""
+        }</span>`
       );
     }
     if (ignores) {
@@ -727,6 +749,17 @@ window.createOverview = ({
     const kind = roleOf(selected);
 
     const decisionRow = (c) => {
+      if (c.removed) {
+        return markup`<div class="branchRow"><button class="condition lost" data-tab="diff" title="${
+          c.event
+        }"><strong class="role-event">已移除 · ${eventName(
+          c.event
+        )}</strong> <code class="muted">${
+          c.event
+        }</code><small><span class="role-action">旧版规则 · ${
+          c.before
+        }（当前不在定义域）</span></small><small>查看版本差异 ↗</small></button></div>`;
+      }
       const qi = questions.get(pair(c.state, c.event));
       const isLost = changed(c);
       const isWait = c.status === "wait";
@@ -1097,6 +1130,16 @@ window.createOverview = ({
       if (
         s.toLowerCase().includes(needle) ||
         stateName(s).toLowerCase().includes(needle)
+      )
+        return true;
+      if (
+        lostRules
+          .get(s)
+          .some(
+            (c) =>
+              c.event.toLowerCase().includes(needle) ||
+              eventName(c.event).toLowerCase().includes(needle)
+          )
       )
         return true;
       return rows

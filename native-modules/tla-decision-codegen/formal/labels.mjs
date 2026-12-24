@@ -6,7 +6,7 @@ window.readPolicyLabels = (source) => {
   let found = false;
   for (const line of source.split("\n")) {
     const match =
-      /^\s*\\\*\s+@(state|action|event)\s+([A-Za-z][A-Za-z0-9]*)\s+(.+?)\s*$/.exec(
+      /^\s*\\\*\s+@(state|action|event)\s+([A-Za-z][A-Za-z0-9_]{0,63})\s+(.+?)\s*$/.exec(
         line
       );
     if (match) {

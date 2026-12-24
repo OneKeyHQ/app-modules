@@ -89,6 +89,21 @@ test("inspect distinguishes explicit waits, default waits and deleted rules", (t
   find('.self-action[data-transition="Idle:Idle"]').click();
   assert.match(find(".selected-transition").textContent, /Ping/);
   assert.match(find(".selected-transition").textContent, /Ignore/);
+  assert.equal(
+    find('.vertex[data-vertex="Done"] .v-badge.missing').textContent,
+    "! 疑似遗漏 2"
+  );
+  find('[data-vertex="Done"]').click();
+  assert.match(find("#atlasDetail .callout.lost").textContent, /疑似遗漏（2）/);
+  const removedRule = find('#atlasDetail .condition.lost[data-tab="diff"]');
+  assert.ok(removedRule);
+  assert.equal(removedRule.dataset.rule, undefined);
+  assert.match(removedRule.textContent, /Removed/);
+  assert.match(removedRule.textContent, /Idle/);
+  removedRule.click();
+  assert.equal(find("nav.tabs button.active").dataset.tab, "diff");
+  assert.match(find("#app").textContent, /Done × Removed/);
+  find('[data-tab="overview"]').click();
   find('[data-vertex="Idle"]').click();
   assert.match(find("#atlasDetail").textContent, /明确忽略/);
   assert.match(
@@ -292,17 +307,18 @@ test("the map preserves independent entries, terminal labels and graph coordinat
   writeFileSync(
     file,
     `-------------------------- MODULE Network --------------------------
+\\* @event Try_Again 再次尝试
 Start == "Start"
 InitialStates == {Start, "Seed"}
 Rules == {
   [at |-> Start, from |-> {}, on |-> [Go |-> <<"A","None">>, Finish |-> <<"Done","None">>]],
   [at |-> "A", from |-> {}, on |-> [Go |-> <<"toString","None">>, Finish |-> <<"Done","None">>, Retry |-> <<"Pause","None">>, Extra |-> <<"Shared","None">>]],
-  [at |-> "Pause", from |-> {}, on |-> [Again |-> <<"A","None">>]],
+  [at |-> "Pause", from |-> {}, on |-> [Try_Again |-> <<"A","None">>]],
   [at |-> "toString", from |-> {}, on |-> [Go |-> <<"B","None">>, Finish |-> <<"Done","None">>]],
   [at |-> "B", from |-> {}, on |-> [Go |-> <<"C","None">>, Finish |-> <<"Done","None">>, Extra |-> <<"Shared","None">>]],
-  [at |-> "Shared", from |-> {}, on |-> [Again |-> <<"B","None">>]],
+  [at |-> "Shared", from |-> {}, on |-> [Try_Again |-> <<"B","None">>]],
   [at |-> "C", from |-> {}, on |-> [Go |-> <<"End","None">>, Finish |-> <<"Done","None">>, Retry |-> <<"Seed","None">>]],
-  [at |-> "Seed", from |-> {}, on |-> [Again |-> <<"C","None">>]],
+  [at |-> "Seed", from |-> {}, on |-> [Try_Again |-> <<"C","None">>]],
   [at |-> "End", from |-> {}, on |-> [Finish |-> <<"Done","None">>]]
 }
 Recovery == <<>>
@@ -371,6 +387,58 @@ ValidDecision(s,e,r) == TRUE
   mm.onpointermove({ clientX: 0, clientY: 5000 });
   assert.deepEqual(center(), [0, layout.height]);
   mm.onpointerup();
+
+  // Underscored @state/@action/@event display labels work end-to-end.
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        window.readPolicyLabels(
+          "\\* @state Wait_1 等待\n\\* @action Check_2 检查\n\\* @event Try_Again 再次尝试"
+        )
+      )
+    ),
+    {
+      states: { Wait_1: "等待" },
+      actions: { Check_2: "检查" },
+      events: { Try_Again: "再次尝试" },
+    }
+  );
+  find("#foldSats").click();
+  find('.vertex[data-vertex="Pause"]').click();
+  assert.match(find("#atlasDetail").textContent, /再次尝试/);
+
+  // Terminal states expose no command trigger in overview strip or rules picker.
+  find('.vertex[data-vertex="Done"]').click();
+  assert.match(find("#ruleStrip").textContent, /暂无可审查的流转/);
+  assert.equal(find("#ruleStrip [data-rule]"), null);
+  find('[data-tab="rules"]').click();
+  assert.ok(
+    ![...find("#ruleState").options].some((opt) => opt.value === "Done")
+  );
+  assert.ok(
+    ![...window.document.querySelectorAll(".rule-choice")].some((btn) =>
+      btn.dataset.rule.startsWith("Done:")
+    )
+  );
+
+  // Opening a terminal cell directly from the matrix identifies it as terminal.
+  find('[data-tab="matrix"]').click();
+  find("#scope").value = "all";
+  find("#scope").onchange({ target: find("#scope") });
+  find('[data-cell="Done:Go"]').click();
+  find('#detail [data-rule="Done:Go"]').click();
+  assert.equal(find("nav.tabs button.active").dataset.tab, "rules");
+  assert.equal(find("#ruleState").value, "Done");
+  assert.deepEqual(
+    [...window.document.querySelectorAll(".rule-choice")].map(
+      (btn) => btn.dataset.rule
+    ),
+    ["Done:Go"]
+  );
+  assert.match(find('.rule-choice[data-rule="Done:Go"]').textContent, /已终止/);
+  assert.match(find(".rule-page section").textContent, /已终止/);
+  assert.match(find(".rule-page section").textContent, /当前状态为终态/);
+  assert.doesNotMatch(find(".rule-page section").textContent, /TLC 可达/);
 });
 
 test("layered layout avoids node overlaps, pass-throughs and collinear edge overlaps", async () => {
@@ -535,11 +603,24 @@ CommandBoundaries ==
     /Missing CommandBoundaries/
   );
   // Adding review evidence must leave the already generated machine intact.
+  mkdirSync(join(cwd, "old"));
+  writeFileSync(
+    join(cwd, "old", "Branch.tla"),
+    closed.replace("Ack |->", 'Removed |-> <<Start,"None">>, Ack |->')
+  );
   write(
     'Prose with an open " and (* marker.\n' + closed + "\nInitialFacts == 123\n"
   );
   assert.match(
-    run("verify", ...target, "--strict-commands", "--report", cwd),
+    run(
+      "verify",
+      ...target,
+      "--strict-commands",
+      "--report",
+      cwd,
+      "--baseline",
+      join("old", "Branch.tla")
+    ),
     /3 rejected, 1 separate entries, 0 unclassified/
   );
   const html = readFileSync(join(cwd, "Branch.html"), "utf8");
@@ -549,7 +630,14 @@ CommandBoundaries ==
   window.scrollTo = () => {};
   const find = (selector) => window.document.querySelector(selector);
   window.eval(find('script[type="module"]').textContent);
+  find('[data-tab="overview"]').click();
+  assert.equal(find("#auditToggle").textContent, "审计关注 (2)");
+  assert.equal(
+    find('.vertex[data-vertex="Done"] .v-badge.missing').textContent,
+    "! 疑似遗漏"
+  );
   find('[data-tab="matrix"]').click();
+  assert.equal(find("#matrix tbody tr td [data-node]").dataset.node, "Done");
   assert.equal(find(".cell.reject").textContent.trim(), "×");
   find(".cell.separate").click();
   const entry = find('.callout [data-cell="Idle:Open"]');

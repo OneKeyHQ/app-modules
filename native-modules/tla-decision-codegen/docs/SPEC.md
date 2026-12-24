@@ -96,8 +96,9 @@ Keep the runtime table and checkpoint identity independent of review evidence.
   current state, external command or queued result, dispatched action and
   state committed on success. Show the evaluated Decide tuple. For each
   allowed result, resolve the next decision in the committed state and
-  allow following it. Distinguish no action, no result, interrupted recovery
-  and default waits. A recovery link retains the original Decide tuple and
+  allow following it. Distinguish no action, no result, interrupted recovery,
+  terminal states and default waits. Omit terminal commands from the rule
+  trigger list and identify them as terminal when opened directly. A recovery link retains the original Decide tuple and
   shows the selected Resume handler and its results in the rule chain,
   including after following a result and going back. Explain interruptions
   per caller. An interrupted inspection repeats under the original pending
@@ -380,7 +381,8 @@ A cycle alone contributes no exit. Preserve the state-only return convention
 of runCommand and runFromSnapshot with narrower return types. Expose the
 pair through runCommandResult and runSnapshotResult. Both use the same
 validated execution as the state-only API. Mapped errors must belong to the
-entry's common outcome set. Never pass MachineError to a host error mapper.
+outcome set common to every reachable handler across the selected entry or
+union. Never pass MachineError to a host error mapper.
 
 subcommand(command, actions, routes, mapError?) binds a child to a parent
 action. Capture handlers and an exhaustive mapping from child exit events
@@ -556,7 +558,8 @@ interruption or cancellation, and bounded protocol windows. Use the number
 of non-identity decisions plus one for the final no-op, clamped to 6–512
 steps per invocation. Longer chains must repeat a row or exhaust the
 default runtime budget. Merge equivalent
-protocol states independently of log history. Separately explore reachable
+protocol states independently of log history while distinguishing post-action
+faults from write-boundary faults. Separately explore reachable
 commands and action results across calls, including recovery inspections.
 Build witnesses automatically from the finite graph. Compare repeated sends
 on the same machine and durable restarts, including edges past the protocol
@@ -779,7 +782,7 @@ It must reconcile live storage through a fresh command. Never use the bridge
 to automatically repeat a native effect after process loss. Recovery of an
 operation already joined by start preserves the original and joined request
 IDs across retries of either ID. Reject a third ID with Busy until completion
-or cancellation. Save the join before invoking a recovery action.
+or cancellation by either ID. Save the join before invoking a recovery action.
 The owner also rejects checkpoints unreachable at the recorded step from
 its declared entry, including invalid pending flags. Owner checkpoints use the
 cumulative Machine step domain through 2147483647. Each resume gets a fresh

@@ -519,6 +519,17 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
   }
   lines.push("end|" + node);
   verify(dir, name, "example", policy, traces, { lines, monitored: true });
+  assert.throws(
+    () =>
+      verify(
+        dir,
+        name,
+        "example",
+        policy,
+        traces.filter((line) => !line.includes(":Busy~"))
+      ),
+    /Missing TLC fault cut/
+  );
   for (const [from, to] of [
     ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
     ["actions.onDownloadFull(step)", "actions.onVerify(step)"],
@@ -526,6 +537,10 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
     [
       "[Effect.DownloadFull]: Effect.CheckDownload",
       "[Effect.DownloadFull]: Effect.DownloadFull",
+    ],
+    [
+      "const next = await DeliveryDecisions.execute(effect, this.#actions, step);\n        this.#check();",
+      "const next = await DeliveryDecisions.execute(effect, this.#actions, step);",
     ],
   ]) {
     assert.ok(source.includes(from));
@@ -928,7 +943,7 @@ test("the README policy needs only one file for TLC and three-target replay", (t
   const report = run("verify");
   assert.match(
     report,
-    /2 in-memory, 12 durable \(0 StepLimit, 2 RecoveryRequired\)/
+    /2 in-memory, 14 durable \(0 StepLimit, 4 RecoveryRequired\)/
   );
   assert.match(report, /12 decisions/);
   assert.deepEqual(readdirSync(dir).sort(), [
@@ -1359,6 +1374,8 @@ test("durable command owner fences late results and recovers an interrupted acti
   await waiting;
   assert.equal(disk.checkpoint.pending, true);
   assert.equal(await owner.cancel("other"), false);
+  assert.equal(await owner.cancel(""), false);
+  assert.equal(await owner.cancel(undefined), false);
   await assert.rejects(owner.send("B", "new"), /Busy/);
   assert.equal(await owner.cancel("A"), true);
   const committed = await owner.send("B", "new");
@@ -1815,6 +1832,31 @@ test("owner recovery survives interruption at command and transport boundaries",
         await owner({ onPersistFallback: crash }).start("B", null),
         done
       );
+      disk = null;
+      await assert.rejects(
+        owner({ onPersistFallback: crash }).start("A", null),
+        /offline/
+      );
+      assert.equal(await owner().cancel(""), false);
+      let releaseJoined, joinedRunning;
+      const joinedStarted = new Promise((r) => (joinedRunning = r));
+      const live = owner({
+        async onDownloadFull() {
+          await new Promise((r) => {
+            releaseJoined = r;
+            joinedRunning();
+          });
+          return Event.DownloadFinished;
+        },
+      });
+      const inFlight = live.start("B", null);
+      await joinedStarted;
+      assert.equal(disk.joined, "B");
+      assert.equal(await live.cancel("B"), true);
+      assert.equal(disk.status, "cancelled");
+      releaseJoined();
+      await assert.rejects(inFlight, /Cancelled/);
+      assert.equal((await owner().send("C", null)).status, "completed");
     }
   );
   const host = (message) => createCommandHost(storage)(message);
@@ -1935,4 +1977,97 @@ test("owner recovery survives interruption at command and transport boundaries",
       );
     }
   );
+});
+
+test("command union error mappers require an outcome shared by all reachable handlers", (t) => {
+  const dir = scratch(t);
+  const states = ["Done", "Idle"];
+  const events = [
+    "CmdA",
+    "CmdB",
+    "CmdC",
+    "CmdStop",
+    "CmdVoid",
+    "OnlyA",
+    "OnlyB",
+    "Shared",
+  ];
+  const transitions = new Map([
+    ["Idle:CmdA", ["Done", "ActA"]],
+    ["Idle:CmdB", ["Done", "ActB"]],
+    ["Idle:CmdC", ["Done", "ActC"]],
+    ["Idle:CmdVoid", ["Done", "ActVoid"]],
+    ["Idle:CmdStop", ["Done", "None"]],
+  ]);
+  const { json } = fromPolicy({
+    start: "Idle",
+    initialStates: ["Idle"],
+    states,
+    events,
+    effects: ["ActA", "ActB", "ActC", "ActVoid", "None"],
+    outcomes: {
+      ActA: ["OnlyA", "Shared"],
+      ActB: ["OnlyB", "Shared"],
+      ActC: ["OnlyB"],
+      ActVoid: [],
+      None: [],
+    },
+    resume: {
+      ActA: "None",
+      ActB: "None",
+      ActC: "None",
+      ActVoid: "None",
+      None: "None",
+    },
+    rows: states.flatMap((s) =>
+      events.map((e) => {
+        const [next, eff] = transitions.get(s + ":" + e) ?? [s, "None"];
+        return [s, e, next, eff];
+      })
+    ),
+  });
+  const policyFile = join(dir, "UnionDecisions.json");
+  writeFileSync(policyFile, json);
+  invoke("build", dir, policyFile, "--targets", "ts", "--owner");
+  writeFileSync(
+    join(dir, "check.ts"),
+    `import {
+  Event, State, runCommand, runCommandResult, runFromSnapshot,
+  createCommandHost, connectCommands, type Actions,
+} from "./UnionDecisions";
+const actions: Actions = {
+  async onActA() { throw new Error("a"); },
+  async onActB() { throw new Error("b"); },
+  async onActC() { throw new Error("c"); },
+  async onActVoid() { return null; },
+};
+const client = connectCommands(createCommandHost(), () => "u");
+const pick = <T>(a: T, b: T): T => (Math.random() < 2 ? a : b);
+const shared = pick<Event.CmdA | Event.CmdB>(Event.CmdA, Event.CmdB);
+const disjoint = pick<Event.CmdA | Event.CmdC>(Event.CmdA, Event.CmdC);
+const withVoid = pick<Event.CmdA | Event.CmdVoid>(Event.CmdA, Event.CmdVoid);
+const withStop = pick<Event.CmdA | Event.CmdStop>(Event.CmdA, Event.CmdStop);
+if (false) {
+  // @ts-expect-error OnlyA is not valid when CmdB throws
+  void runCommand(shared, actions, () => Event.OnlyA);
+  // @ts-expect-error disjoint outcomes have no common error outcome
+  void runCommand(disjoint, actions, () => Event.OnlyA);
+  // @ts-expect-error disjoint outcomes rejected on connectCommands too
+  void client.runCommand(disjoint, actions, () => Event.OnlyB);
+  // @ts-expect-error union with a no-result handler has no common error outcome
+  void runFromSnapshot(State.Idle, withVoid, actions, () => Event.Shared);
+  // @ts-expect-error no-handler command has no error outcome
+  void runCommand(Event.CmdStop, {}, () => Event.Shared);
+}
+(async () => {
+  const r1 = await runCommandResult(Event.CmdA as Event.CmdA | Event.CmdB, actions, () => Event.Shared);
+  const r2 = await runCommandResult(Event.CmdB as Event.CmdA | Event.CmdB, actions, () => Event.Shared);
+  const r3 = await client.runCommandResult(withStop, actions, () => Event.OnlyA);
+  const r4 = await runCommand(Event.CmdStop as Event.CmdA | Event.CmdStop, actions, () => Event.OnlyA);
+  if (r1.event !== Event.Shared || r2.event !== Event.Shared || r3.event !== Event.OnlyA || r4 !== State.Done)
+    throw new Error("unexpected mapped outcome");
+})();`
+  );
+  compileTypeScript(dir, "check.ts");
+  run(dir, process.execPath, ["check.js"]);
 });

@@ -123,9 +123,12 @@ const changed = (c) => losses.has(pair(c.state, c.event));
 const priority = new Set(
   cells.filter((c) => relevant(c) && c.status === "wait").map((c) => c.state)
 );
-const lostStates = new Set(
-  cells.filter((c) => relevant(c) && changed(c)).map((c) => c.state)
-);
+const lostStates = new Set([
+  ...cells.filter((c) => relevant(c) && changed(c)).map((c) => c.state),
+  ...(changes
+    ?.filter((d) => d.kind === "lost" && d.state && available.includes(d.state))
+    .map((d) => d.state) ?? []),
+]);
 const rank = (s) => (lostStates.has(s) ? 2 : priority.has(s) ? 1 : 0);
 const ordered = [...available].sort((a, b) => rank(b) - rank(a));
 let focus =

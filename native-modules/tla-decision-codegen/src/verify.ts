@@ -99,6 +99,24 @@ export function verify(
     ),
     "Incomplete TLC trace origins"
   );
+  if (
+    policy.initialStates.some((s) =>
+      external.some((e) =>
+        rows.some(([rs, re, , eff]) => rs === s && re === e && eff !== "None")
+      )
+    )
+  ) {
+    for (const cut of [
+      /\/I\d+:[^/|]+!/,
+      /\/I\d+:[^/|]+~/,
+      /\/A\d+:[^/|]+:Busy!/,
+      /\/A\d+:[^/|]+:Busy~/,
+    ])
+      assert.ok(
+        traces.some((line) => cut.test(line)),
+        "Missing TLC fault cut " + cut
+      );
+  }
   const paths = flow && witnesses(flow);
   if (paths)
     for (const { input, trace } of paths.scripts) {

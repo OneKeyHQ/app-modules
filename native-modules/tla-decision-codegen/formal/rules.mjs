@@ -18,7 +18,10 @@ window.createRuleView = ({
   const questions = new Map(guide.questions.map((q, i) => [key(q), i]));
   const byState = new Map(states.map((s) => [s, []]));
   for (const c of model.cells) {
-    if (c.reachable || c.status === "handled" || c.status === "wait")
+    if (
+      c.status !== "terminal" &&
+      (c.reachable || c.status === "handled" || c.status === "wait")
+    )
       byState.get(c.state).push(c);
   }
   const rank = (c) =>
@@ -48,7 +51,8 @@ window.createRuleView = ({
   let current = {
     cell:
       first(model.start) ??
-      model.cells.find((c) => c.reachable) ??
+      states.map(first).find(Boolean) ??
+      model.cells.find((c) => c.reachable && c.status !== "terminal") ??
       model.cells[0],
     recovering: false,
   };
@@ -84,8 +88,14 @@ window.createRuleView = ({
   const action = (a) => (a === "None" ? "无动作" : name(a, actionName(a)));
   const event = (e) => name(e, eventName(e));
   const end = (s) => (terminal.includes(s) ? "到达终态" : "等待外部命令");
-  const boundaryLabel = { reject: "拒绝命令", separate: "独立入口" };
+  const boundaryLabel = {
+    reject: "拒绝命令",
+    separate: "独立入口",
+    terminal: "已终止",
+  };
   function returns(c, a) {
+    if (c.status === "terminal")
+      return markup`<p>当前状态为终态，外部输入不会推进事务，状态保持不变。</p>`;
     if (c.status === "reject")
       return markup`<p>当前状态不允许此命令。不执行动作，状态保持不变。</p>`;
     if (c.status === "separate")
@@ -149,7 +159,9 @@ window.createRuleView = ({
         )}" aria-pressed="${c === r}">
       <small>${external(r) ? "命令" : "返回"}</small>${eventName(r.event)}
       ${
-        !r.reachable
+        r.status === "terminal"
+          ? " · 已终止"
+          : !r.reachable
           ? " · 未到达"
           : r.status === "wait"
           ? " · 明确等待"
@@ -190,7 +202,9 @@ window.createRuleView = ({
               : ""
           }<b>流转规则</b>
           <small>${
-            !c.reachable
+            c.status === "terminal"
+              ? "已终止"
+              : !c.reachable
               ? "TLC 未到达此输入"
               : c.status === "wait"
               ? "显式等待"
@@ -257,7 +271,8 @@ window.createRuleView = ({
     const menu = active.closest(".rule-choices");
     menu.scrollTop = active.offsetTop - menu.clientHeight / 2;
     $("ruleState").onchange = (e) => {
-      choose(key(first(e.target.value)), false);
+      const next = first(e.target.value);
+      if (next) choose(key(next), false);
       rules();
     };
     if ($("ruleBack"))
