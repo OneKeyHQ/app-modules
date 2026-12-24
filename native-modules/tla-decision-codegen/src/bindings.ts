@@ -44,14 +44,14 @@ export function instrument(source: string, path: string) {
     "if (binding.length) recordBinding(binding,undefined,this.#traceId,input===null);\n      "
   );
   if (source.includes("export async function runPhase")) {
-    rejection("if (!route)");
+    rejection("if (!route && (result !== null || !accepts(effect, null)))");
     rejection("if (observed === null || !accepts(recovery, observed))");
     rejection("if (result === null || !scope.errors.includes(result))");
     rejection("eventNames[message.result] === undefined)\n        )");
     rejection("if (!accepts(effectOf(method), message.result))");
     add(
       "return phaseResult as",
-      `recordBinding([[stateNames[state],eventNames[command],actionNames[effect],eventNames[result],stateNames[nextState],false]],
+      `recordBinding([[stateNames[state],eventNames[command],actionNames[effect],result===null?null:eventNames[result],stateNames[nextState],false]],
         ["phase",stateNames[successor],action]);\n`
     );
     replace(
@@ -116,6 +116,8 @@ export function verifyBindings(
     assert(typeof id === "string", "Invalid binding identity");
     assert(trace !== null, "Invalid binding result");
     assert(Array.isArray(trace) && trace.length > 0, "Empty binding trace");
+    const receipt = metadata?.[0] === "receipt";
+    if (receipt) assert(!resumed, "Invalid receipt boundary");
     let prevState, prevEvent;
     for (const step of trace) {
       assert(Array.isArray(step) && step.length === 6, "Invalid binding trace");
@@ -139,7 +141,7 @@ export function verifyBindings(
           "Invalid binding seed"
         );
         assert(
-          inputs.includes(event) && (!recovery || metadata?.[0] === "receipt"),
+          inputs.includes(event) && (!recovery || receipt),
           "Expected external command"
         );
       } else {
@@ -155,7 +157,12 @@ export function verifyBindings(
         : undefined;
       const effect = row?.effect ?? "None";
       const dispatched = recovery ? data.resume[effect] : effect;
-      assert(!recovery || dispatched !== "None", "Invalid recovery");
+      assert(
+        !recovery ||
+          (dispatched !== "None" &&
+            (!receipt || (dispatched !== effect && result !== null))),
+        "Invalid recovery"
+      );
       assert(
         (row?.nextState ?? state) === destination &&
           action === (dispatched === "None" ? null : dispatched),
@@ -169,7 +176,7 @@ export function verifyBindings(
       if (
         inputs.includes(event) &&
         !resumed &&
-        (!recovery || metadata?.[0] === "receipt") &&
+        (!recovery || receipt) &&
         (action || state !== destination || !productive.has(event))
       ) {
         entries.add(state + "." + event);
@@ -180,12 +187,13 @@ export function verifyBindings(
     instances.set(id, prevState);
     if (metadata?.[0] === "phase") {
       assert(
-        !resumed && trace.length === 1 && !trace[0][5] && prevEvent !== null,
+        !resumed && trace.length === 1 && !trace[0][5] && trace[0][2] !== null,
         "Invalid phase boundary"
       );
-      const route = Object.hasOwn(data.table[prevState], prevEvent)
-        ? data.table[prevState][prevEvent]
-        : undefined;
+      const route =
+        prevEvent !== null && Object.hasOwn(data.table[prevState], prevEvent)
+          ? data.table[prevState][prevEvent]
+          : undefined;
       assert(
         metadata[1] === (route?.nextState ?? prevState) &&
           metadata[2] ===

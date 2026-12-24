@@ -16,7 +16,7 @@ import { domainLimit, fromPolicy, readTable } from "./table.js";
 import { policyName, verifyBoundaries, writeReview } from "./inspect.js";
 import { generatePolicyReport } from "./policy.js";
 import type { Evidence } from "./export.js";
-import { parseTargets } from "./targets.js";
+import { allTargets, parseTargets } from "./targets.js";
 import { instrument, verifyBindings } from "./bindings.js";
 import { renderRules, verifyRules } from "./facts.js";
 import { compileTypeScript } from "./runner.js";
@@ -199,6 +199,7 @@ function main() {
         compileTypeScript(tmp, syncName + ".ts");
         verifyRules(tmp, syncName, oracle.rules, []);
       }
+      const replayTargets = values["replay-native"] ? allTargets : targets;
       if (values["replay-native"]) {
         const graph = { ...data };
         delete graph.rules;
@@ -214,7 +215,7 @@ function main() {
         replayModel(resolve(input), moduleName, tmp, limit),
         flow,
         limit,
-        values["replay-native"] ? ["ts", "swift", "kotlin"] : targets
+        replayTargets
       );
       if (values["replay-native"])
         console.log(
@@ -234,7 +235,7 @@ function main() {
           tmp,
           { policy: oracle, evidence },
           flow,
-          targets,
+          replayTargets,
           report,
           values.baseline
         );

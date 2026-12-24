@@ -166,7 +166,8 @@ export function layout(
   start: string,
   ends: Set<string>,
   cells: LayoutCell[],
-  inputs: string[] = []
+  inputs: string[] = [],
+  initial: string[] = [start]
 ): LayoutResult {
   const inputSet = new Set(inputs);
   const out = new Map<string, Map<string, LayoutCell[]>>(
@@ -197,14 +198,13 @@ export function layout(
   );
   const hubSet = new Set(hubs);
 
-  // Pure two-cycle satellites: non-start, non-terminal nodes whose only
-  // non-terminal outgoing edge returns to a single predecessor host.
+  // Folding must preserve all independent entrances, including fresh starts.
   const satellites = new Map<string, string>();
   for (const s of states) {
-    if (s === start || ends.has(s)) continue;
+    if (initial.includes(s) || ends.has(s)) continue;
     const ntOut = [...(out.get(s)?.keys() ?? [])].filter((t) => !ends.has(t));
-    const ntIn = [...(inc.get(s)?.keys() ?? [])].filter((p) => !ends.has(p));
-    if (ntOut.length === 1 && ntIn.includes(ntOut[0]) && ntOut[0] !== s) {
+    const sources = inc.get(s)!;
+    if (ntOut.length === 1 && sources.size === 1 && sources.has(ntOut[0])) {
       satellites.set(s, ntOut[0]);
     }
   }

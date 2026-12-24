@@ -109,6 +109,33 @@ export function render(
         )
       )
       .join("\n");
+  // Bound the JVM dispatch method by the effect count. Check converted
+  // events independently of their result enum and share equal domains.
+  function kotlinChecks() {
+    const checks = new Map<string, string>();
+    const branches = cases((action, values) => {
+      const branch = `        Effect.${action} -> `;
+      if (values.length <= 1)
+        return branch + "value == " + (values[0] ?? "null");
+      const domain = values.join(", ");
+      const check = checks.get(domain) ?? "accepts" + checks.size;
+      checks.set(domain, check);
+      return branch + check + "(value)";
+    });
+    return [
+      `    private fun accepts(effect: Effect, value: Event?): Boolean = when (effect) {
+${branches}
+    }`,
+      ...Array.from(
+        checks,
+        ([domain, check]) =>
+          `    private fun ${check}(value: Event?) = when (value) {
+        ${domain} -> true
+        else -> false
+    }`
+      ),
+    ].join("\n\n");
+  }
   const dispatch = (
     print: (member: string, call: string, returnsEvent: boolean) => string
   ) =>
@@ -483,14 +510,7 @@ ${entries("kt")}
 
     fun destination(state: State, event: Event): State = requireNotNull(decide(state, event)).nextState
 
-    private fun accepts(effect: Effect, value: Event?): Boolean = when (effect) {
-${cases(
-  (a, values) =>
-    `        Effect.${a} -> ${
-      values.map((v) => "value == " + v).join(" || ") || "value == null"
-    }`
-)}
-    }
+${kotlinChecks()}
 
     private suspend fun execute(effect: Effect, actions: Actions, step: Int): Event? = when (effect) {
 ${dispatch(

@@ -195,7 +195,14 @@ export function inspect(
   return {
     name,
     rules: policy.rules,
-    layout: layout(policy.states, policy.start, terminal, cells, inputs),
+    layout: layout(
+      policy.states,
+      policy.start,
+      terminal,
+      cells,
+      inputs,
+      policy.initialStates
+    ),
     guide: journeys(parts, paths, cells, inputs, available),
     source,
     verified: verifiedTargets.length > 0,

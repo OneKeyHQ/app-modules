@@ -83,13 +83,16 @@ window.createBranches = ({
       s,
       stateName(s)
     )}</button>`;
-  function incoming(c) {
+  function incoming(c, recovery) {
     return markup`<div class="branch-in" data-input="${id(c)}">${state(c.state)}
       <div class="lane"><button class="branch-event" data-rule="${id(
         c
-      )}"><small>${inputs.includes(c.event) ? "外部命令" : "上一步返回"}${
-      c.status === "wait" ? " · 明确等待" : ""
-    }</small>${label(c.event, eventName(c.event))}</button></div>
+      )}" data-recovery="${recovery}"><small>${
+      inputs.includes(c.event) ? "外部命令" : "上一步返回"
+    }${c.status === "wait" ? " · 明确等待" : ""}</small>${label(
+      c.event,
+      eventName(c.event)
+    )}</button></div>
     </div>`;
   }
   function outgoing(g, e) {
@@ -141,7 +144,7 @@ window.createBranches = ({
     return markup`<section class="branch-diagram" id="diagram-${
       g.index
     }" data-dispatch="${a}" data-commit="${s}">
-      <div class="branch-inputs">${rows.map(incoming)}</div>
+      <div class="branch-inputs">${rows.map((c) => incoming(c, recovery))}</div>
       <div class="dispatch">
         ${
           a === "None"

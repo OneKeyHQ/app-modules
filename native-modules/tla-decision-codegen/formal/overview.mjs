@@ -18,7 +18,7 @@ window.createOverview = ({
   const height = layout.height;
   const nodeBoxes = layout.nodes;
   const routedEdges = layout.edges;
-  const satellites = layout.satellites || {};
+  const satellites = Object.assign(Object.create(null), layout.satellites);
   const hubSet = new Set(layout.hubs || []);
   const inputSet = new Set(inputs);
   const terminalSet = new Set(terminal);
@@ -118,7 +118,7 @@ window.createOverview = ({
   const roleLabels = {
     seed: "起点",
     end: "终态",
-    hub: "终止终态",
+    hub: "共享终态",
     satellite: "重试 / 局部等待",
     idle: "等待外部命令",
     work: "内部处理",
@@ -130,7 +130,7 @@ window.createOverview = ({
     fallback: "降级切换",
     back: "恢复 / 回退",
     retry: "重试环",
-    hub: "异常终止",
+    hub: "共享终态",
   };
 
   function resumeText(a) {
@@ -262,7 +262,7 @@ window.createOverview = ({
     if (canHubStop) {
       const stopDot = document.createElement("span");
       stopDot.className = "v-stop";
-      stopDot.title = "存在异常终止分支";
+      stopDot.title = "存在共享终态分支";
       btn.append(stopDot);
     }
     if (stepNumbers.has(s)) {
@@ -328,7 +328,7 @@ window.createOverview = ({
     const fillMap = {
       seed: "#0f766e",
       end: "#10b981",
-      hub: "#e11d48",
+      hub: "#6366f1",
       satellite: "#d97706",
       idle: "#0d9488",
       work: "#64748b",
@@ -390,7 +390,7 @@ window.createOverview = ({
       fallback: cssVar("--edge-fallback", "#d97706"),
       back: cssVar("--edge-back", "#7c3aed"),
       retry: cssVar("--edge-retry", "#b45309"),
-      hub: cssVar("--edge-hub", "#e11d48"),
+      hub: cssVar("--edge-hub", "#6366f1"),
       path: cssVar("--edge-path", "#7c3aed"),
     };
 
@@ -679,7 +679,7 @@ window.createOverview = ({
     if (hubBtn) {
       hubBtn.setAttribute("aria-pressed", String(showHubs));
       if (layout.hubs.length) {
-        hubBtn.textContent = showHubs ? "隐藏终止连线" : "终止连线";
+        hubBtn.textContent = showHubs ? "隐藏共享终态连线" : "共享终态连线";
       }
     }
     const foldBtn = $("foldSats");
@@ -902,7 +902,7 @@ window.createOverview = ({
         }
         ${
           stopTargets.length
-            ? markup`<div class="inspector-section"><div class="sec-title"><span>异常终止路径</span><span>${
+            ? markup`<div class="inspector-section"><div class="sec-title"><span>共享终态路径</span><span>${
                 stopTargets.length
               }</span></div>${stopTargets.map(renderGroup)}</div>`
             : ""
@@ -1019,17 +1019,19 @@ window.createOverview = ({
     transform();
   }
 
-  function centerOn(s, minScale = 0) {
+  function center(cx, cy) {
     const box = $("viewport");
-    const b = nodeBoxes[s];
-    if (!box || !b) return;
     manualZoom = true;
-    if (minScale > 0 && scale < minScale) scale = minScale;
-    const cx = b.x + b.w / 2;
-    const cy = b.y + b.h / 2;
     x = box.clientWidth / 2 - cx * scale;
     y = box.clientHeight / 2 - cy * scale;
     transform();
+  }
+
+  function centerOn(s, minScale = 0) {
+    const b = nodeBoxes[s];
+    if (!b) return;
+    scale = Math.max(scale, minScale);
+    center(b.x + b.w / 2, b.y + b.h / 2);
   }
 
   function zoom(factor, cx, cy) {
@@ -1259,7 +1261,7 @@ window.createOverview = ({
               }
               ${
                 layout.hubs.length
-                  ? markup`<button class="btn" id="allEnds" data-map="hubs" aria-pressed="${showHubs}">终止连线</button>`
+                  ? markup`<button class="btn" id="allEnds" data-map="hubs" aria-pressed="${showHubs}">共享终态连线</button>`
                   : markup`<span id="allEnds" hidden></span>`
               }
               <button class="btn" id="auditToggle" data-map="audit" aria-pressed="${auditMode}" title="高亮包含明确忽略、待确认或疑似遗漏的状态">审计关注 (${auditHotspots})</button>
@@ -1285,7 +1287,7 @@ window.createOverview = ({
               }
               ${
                 layout.hubs.length
-                  ? markup`<span class="legend-item"><span class="legend-swatch hub"></span>异常终止</span>`
+                  ? markup`<span class="legend-item"><span class="legend-swatch hub"></span>共享终态</span>`
                   : ""
               }
             </div>
@@ -1398,14 +1400,15 @@ window.createOverview = ({
     const mm = $("minimap");
     let mmDrag = false;
     const panFromMinimap = (e) => {
-      const r = mm.getBoundingClientRect();
-      if (!r.width || !r.height) return;
-      const gx = ((e.clientX - r.left) / r.width) * width;
-      const gy = ((e.clientY - r.top) / r.height) * height;
-      manualZoom = true;
-      x = box.clientWidth / 2 - gx * scale;
-      y = box.clientHeight / 2 - gy * scale;
-      transform();
+      const matrix = mm.getScreenCTM();
+      if (!matrix) return;
+      const p = new window.DOMPoint(e.clientX, e.clientY).matrixTransform(
+        matrix.inverse()
+      );
+      center(
+        Math.max(0, Math.min(width, p.x)),
+        Math.max(0, Math.min(height, p.y))
+      );
     };
     mm.onpointerdown = (e) => {
       e.stopPropagation();
@@ -1421,8 +1424,8 @@ window.createOverview = ({
       mmDrag = false;
     };
 
-    refresh();
-    fit(true);
+    refresh(!!selected);
+    if (!selected) fit(true);
     observer?.disconnect();
     if (window.ResizeObserver) {
       observer = new window.ResizeObserver(() => {

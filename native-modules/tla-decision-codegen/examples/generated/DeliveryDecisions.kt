@@ -218,12 +218,22 @@ object DeliveryDecisions {
     fun destination(state: State, event: Event): State = requireNotNull(decide(state, event)).nextState
 
     private fun accepts(effect: Effect, value: Event?): Boolean = when (effect) {
-        Effect.CheckDownload -> value == Event.BundleFound || value == Event.BundleMissing
-        Effect.CheckFallback -> value == Event.Persisted || value == Event.WriteFailed
+        Effect.CheckDownload -> accepts0(value)
+        Effect.CheckFallback -> accepts1(value)
         Effect.DownloadFull -> value == Event.DownloadFinished
         Effect.None -> value == null
-        Effect.PersistFallback -> value == Event.Persisted || value == Event.WriteFailed
+        Effect.PersistFallback -> accepts1(value)
         Effect.Verify -> value == null
+    }
+
+    private fun accepts0(value: Event?) = when (value) {
+        Event.BundleFound, Event.BundleMissing -> true
+        else -> false
+    }
+
+    private fun accepts1(value: Event?) = when (value) {
+        Event.Persisted, Event.WriteFailed -> true
+        else -> false
     }
 
     private suspend fun execute(effect: Effect, actions: Actions, step: Int): Event? = when (effect) {

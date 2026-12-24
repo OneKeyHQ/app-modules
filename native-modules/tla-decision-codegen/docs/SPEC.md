@@ -46,7 +46,10 @@ and do not load their runtime templates, inspect them for drift, or require
 their compilers. The TypeScript target needs Node and tsc for replay.
 Every verification still requires the pinned TLC toolchain, the policy's
 Runtime fault schedules and lifecycle witnesses. Name the selected
-targets in verification output and the HTML report only after replay succeeds.
+generation targets in the CLI summary. Only after successful verification,
+list all actual transition replay targets in the HTML badge, including the
+temporary Swift and Kotlin runners requested by `--replay-native`. Owner
+execution and finite fact replay remain TypeScript-only.
 
 | Command | Input | Contract |
 | --- | --- | --- |
@@ -94,7 +97,12 @@ Keep the runtime table and checkpoint identity independent of review evidence.
   state committed on success. Show the evaluated Decide tuple. For each
   allowed result, resolve the next decision in the committed state and
   allow following it. Distinguish no action, no result, interrupted recovery
-  and default waits. Separate contract choices from observed TLC paths.
+  and default waits. A recovery link retains the original Decide tuple and
+  shows the selected Resume handler and its results in the rule chain,
+  including after following a result and going back. Explain interruptions
+  per caller. An interrupted inspection repeats under the original pending
+  action, even when that inspection has no independent retry permission.
+  Separate contract choices from observed TLC paths.
   Do not infer host predicates or require additional author annotations.
 - Reports are named `<Module>.html`. The CLI prints the path and counts.
   Check and verify never overwrite the generated decision artifacts.
@@ -129,7 +137,12 @@ and colliding on shared segments. The standalone offline HTML embeds the
 precomputed layout with no external scripts, fonts or CDN requests, and
 supports zoom, pan, fit, fullscreen, search, MiniMap, semantic zoom,
 progressive disclosure (such as folding local satellites or toggling hub
-termination lines), and focused upstream/downstream inspection. The overview
+termination lines), and focused upstream/downstream inspection. Fold only
+single-host satellites without another incoming state or initial entry.
+Resolve state names against the layout's own entries. Fan-in alone never
+indicates failure. Map links center the selected state in the visible
+viewport. MiniMap clicks and drags use the rendered SVG transformation
+and stay within the graph bounds. The overview
 labels each state card and marks grouped transitions with the distinct
 actions they dispatch. Include same-state actions, omit None from action
 counts, and expose all triggers on a selected edge, including any branches
@@ -165,9 +178,11 @@ outside that scope in strict verification. HTML distinguishes explicit waits,
 rejections, separate entries (with their destination) and unconfirmed inputs.
 Changes to classification and entry targets must be reviewable with a baseline.
 
-Command declarations are recognized outside TLA+ strings and nested block or
-line comments. The two boundary kinds have distinct tags, even when an
-entry is malformed. Both destination names are required for an independent
+Scan the entire root module for command boundaries, MachineRules and lifecycle
+monitors. Ignore declarations in nested modules, strings, line comments and
+nested block comments. Resume scanning after each nested module ends.
+The two boundary kinds have distinct tags, even when an entry is malformed.
+Both destination names are required for an independent
 entry. Names such as Event and constructor must work across generation,
 sparse lookup and compiled probes. Lifecycle replay applies the 512 step
 budget per send or resume and explicitly resumes the remaining witness.
@@ -262,7 +277,10 @@ Identifiers are 1–64 ASCII letters, digits or underscores starting with a
 letter. Support at most 512 states, events and effects each, 8192 pairs and
 1024 transitions other than the implicit identity with None. This limit
 bounds the number of distinct branches independently of the 512-step
-default per command. Wide policies still use the existing step budget.
+default per command. Kotlin outcome dispatch must fit a JVM method even
+for dense outcome sets. Check membership against the declared event domain
+independently of the handler result conversion.
+Wide policies still use the existing step budget.
 
 Declare a total Resume(effect) mapping every effect to an ordinary action
 from Effects or the reserved None (blocked). None must map to None. A
@@ -644,8 +662,10 @@ Export these as optional canonical JSON rules with sorted axes and a dense
 row-major result vector. Validate structure and completeness on build,
 compare against the TLC oracle on check and replay every vector through the
 compiled TypeScript on verify. Display fact inputs and results in the HTML.
-Rules require --targets ts for language generation. Other policies keep
-their existing API, artifacts and verification on all targets.
+Canonical JSON and inspection preserve distinct typed results, including
+`false` and `"false"`. Reject colliding JS action keys only when generating
+TypeScript dispatch. Rules require --targets ts for language generation.
+Other policies keep their existing API, artifacts and verification on all targets.
 
 Machine.rules exposes typed pure decision functions. Reject missing, extra
 or out-of-domain facts with InvalidInput before dispatch. Machine.act selects
@@ -751,14 +771,19 @@ sessions. Never reconstruct a result from damaged data. A return for damaged
 state fails closed. The caller reconciles effects using the live target.
 Optional client retry resends a lost return once without rerunning the action.
 Keep up to 128 active sessions, expire abandoned sessions after 24 hours
-and retain the 32 newest completion receipts. The existing 512-step budget
+and retain the 32 newest completion receipts. Apply these limits after isolating damaged
+IDs, even when duplicates enlarge the stored array. The 512-step budget
 applies. New policies retire incompatible sessions on the next open. The
 caller must never reuse IDs. A lost UI cannot be restored from result names.
 It must reconcile live storage through a fresh command. Never use the bridge
 to automatically repeat a native effect after process loss. Recovery of an
-operation already joined by start preserves the joined request ID.
+operation already joined by start preserves the original and joined request
+IDs across retries of either ID. Reject a third ID with Busy until completion
+or cancellation. Save the join before invoking a recovery action.
 The owner also rejects checkpoints unreachable at the recorded step from
-its declared entry, including invalid pending flags. Verification accepts
+its declared entry, including invalid pending flags. Owner checkpoints use the
+cumulative Machine step domain through 2147483647. Each resume gets a fresh
+512-step budget. Verification accepts
 implicit sparse no-op continuations. A logged external wait counts for a
 command only when that command has no productive initial entry.
 
@@ -769,6 +794,8 @@ binds the initial action to its exact result union. Validate the state, command
 and every own continuation before starting I/O. Select the continuation for
 the actual result with the successor state and action supplied by the table.
 This ends at that boundary. It cannot implicitly execute a second action.
+For a first action with no result, pass empty exits. Execute the action once,
+validate its null result, and return null without invoking a continuation.
 Verify the bounded phase trace separately and credit only its executed action.
 
 A connected client can bind read-only probes to an interrupted return. After
@@ -776,7 +803,11 @@ transport failure ask the durable owner whether the exact step was committed.
 A matching committed reply wins. Otherwise the owner must atomically replace
 the pending method with its declared, distinct Resume method before returning
 the probe request. Fence stale or unsolicited replies and validate the probe
-result against its own contract. Replaying symbolic history never repeats I/O.
+result against its own contract. An exact probe retry after a lost response
+returns the same pending inspection. Retry each probe exchange once on
+transport failure. Never accept self-replay or a null inspection result as
+durable command receipt evidence. Ordinary Machine recovery still permits
+declared self-replay. Replaying symbolic history never repeats I/O.
 Clients without probes retain the retransmit-once contract. A lost UI still
 requires a fresh flow against current business receipts.
 

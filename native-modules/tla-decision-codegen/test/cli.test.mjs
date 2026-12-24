@@ -47,6 +47,104 @@ function invoke(cmd, out, file = "examples/Delivery.tla", ...args) {
   );
 }
 
+test("Kotlin compiles dense outcome sets within the JVM method limit", (t) => {
+  const dir = scratch(t);
+  const names = (prefix) =>
+    Array.from({ length: 128 }, (_, i) => prefix + i).sort();
+  const effects = names("A"),
+    results = names("E"),
+    events = [...results, "Go"];
+  const all = (value) => Object.fromEntries(effects.map((a) => [a, value]));
+  const { json } = fromPolicy({
+    start: "S",
+    initialStates: ["S"],
+    states: ["S"],
+    events,
+    effects,
+    outcomes: all(results),
+    resume: all("None"),
+    rows: events.map((e, i) => ["S", e, "S", effects[i % effects.length]]),
+  });
+  const file = join(dir, "DenseDecisions.json");
+  writeFileSync(file, json);
+  invoke("build", dir, file, "--targets", "kotlin");
+  run(dir, "kotlinc", ["-J-Xmx1g", "DenseDecisions.kt", "-d", "dense.jar"]);
+});
+
+test("JSON preserves typed results even when action keys would collide", (t) => {
+  const dir = scratch(t),
+    file = join(dir, "Delivery.tla"),
+    out = join(dir, "DeliveryDecisions.json");
+  const source = readFileSync("examples/Delivery.tla", "utf8");
+  writeFileSync(
+    file,
+    source.replace(
+      "INSTANCE DecisionGraph",
+      String.raw`MachineRules == [Mixed |-> [f \in [ok: BOOLEAN] |-> IF f.ok THEN "false" ELSE FALSE]]
+INSTANCE DecisionGraph`
+    )
+  );
+  invoke("export", dir, file);
+  assert.deepEqual(readTable(readFileSync(out, "utf8")).rules.Mixed.results, [
+    false,
+    "false",
+  ]);
+  assert.throws(
+    () => invoke("build", dir, out, "--targets", "ts"),
+    /Ambiguous action keys/
+  );
+  assert.throws(
+    () => invoke("generate", dir, file, "--targets", "ts"),
+    /Ambiguous action keys/
+  );
+});
+
+test("verify checks the root policy after nested modules", (t) => {
+  const dir = scratch(t),
+    file = join(dir, "Delivery.tla");
+  const source = readFileSync("examples/Delivery.tla", "utf8");
+  const write = (operators) =>
+    writeFileSync(
+      file,
+      source.replace(
+        "INSTANCE DecisionGraph",
+        String.raw`---- MODULE Helper ----
+---- MODULE Child ----
+Text == "===="
+(* ---- MODULE Fake ---- *)
+====
+====
+INSTANCE DecisionGraph
+${operators}`
+      )
+    );
+  const verify = (...flags) =>
+    invoke("verify", dir, file, "--targets", "ts", ...flags);
+  write("");
+  invoke("generate", dir, file, "--targets", "ts");
+  write("CommandBoundaries == {}");
+  assert.throws(() => verify(), /Unclassified command/);
+  assert.throws(() => verify("--strict-commands"), /Unclassified command/);
+  write(`InitialFacts == FALSE
+Possible(f,a,o) == FALSE
+AdvanceFacts(f,s,e,a,o) == f
+Terminal(s) == FALSE`);
+  assert.throws(() => verify(), /No possible result/);
+  writeFileSync(
+    file,
+    source.replace(
+      "INSTANCE DecisionGraph",
+      `---- MODULE Other ----
+MachineRules == 0
+CommandBoundaries == 0
+InitialFacts == 0
+====
+INSTANCE DecisionGraph`
+    )
+  );
+  assert.throws(() => verify("--strict-commands"), /Missing CommandBoundaries/);
+});
+
 function runDemo(dir) {
   const output = run(dir, "bash", ["examples/registration/run.sh"]);
   assert.deepEqual(
@@ -192,7 +290,7 @@ test("TS-only verification keeps the full TLC replay and names the verified targ
   assert.deepEqual(JSON.parse(find("#model").textContent).verifiedTargets, [
     "ts",
   ]);
-  assert.match(find("#meta").textContent, /TypeScript 回放通过/);
+  assert.match(find("#meta").textContent, /TypeScript 状态流转回放通过/);
   assert.doesNotMatch(find("#meta").textContent, /Swift|Kotlin|三端/);
   appendFileSync(join(dir, "DeliveryDecisions.ts"), "// stale");
   assert.throws(() => run("check"), /Generated source drift/);
@@ -860,7 +958,16 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
   assert.throws(() => invoke("generate", dir, file), /--targets ts/);
   invoke("generate", dir, file, "--targets", "ts");
   assert.match(
-    invoke("verify", dir, file, "--targets", "ts", "--report", dir),
+    invoke(
+      "verify",
+      dir,
+      file,
+      "--targets",
+      "ts",
+      "--replay-native",
+      "--report",
+      dir
+    ),
     /4 combinations/
   );
   const { window } = new JSDOM(
@@ -871,6 +978,14 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
   window.scrollTo = () => {};
   window.eval(
     window.document.querySelector('script[type="module"]').textContent
+  );
+  assert.match(
+    window.document.querySelector("#meta").textContent,
+    /TypeScript、Swift、Kotlin 状态流转回放通过/
+  );
+  assert.equal(
+    readdirSync(dir).some((f) => /\.(kt|swift)$/.test(f)),
+    false
   );
   window.document.querySelector('[data-tab="facts"]').click();
   assert.equal(
@@ -952,7 +1067,7 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
   );
 });
 
-function compileBindings(copy, type) {
+function compileBindings(copy, type, ...fixtures) {
   writeFileSync(join(copy, "package.json"), JSON.stringify({ type }));
   run(copy, "tsc", [
     "--strict",
@@ -967,6 +1082,7 @@ function compileBindings(copy, type) {
     "--types",
     "node",
     "DeliveryDecisions.ts",
+    ...fixtures,
   ]);
 }
 
@@ -1052,7 +1168,15 @@ test("ESM binding verification rejects caught action errors despite full coverag
   const copy = resolve(scratch(t, "."), "host");
   const json = "examples/generated/DeliveryDecisions.json";
   invoke("instrument", copy, json, "--owner");
-  compileBindings(copy, "module");
+  writeFileSync(
+    join(copy, "phase.ts"),
+    `
+    import { State, Event, runPhase } from "./DeliveryDecisions.js";
+    export const verify = (): Promise<null> =>
+      runPhase(State.Reconstruct, Event.Built, async () => null, {});
+  `
+  );
+  compileBindings(copy, "module", "phase.ts");
   const {
     Machine,
     Event,
@@ -1113,6 +1237,8 @@ test("ESM binding verification rejects caught action errors despite full coverag
   };
   for (const event of [Event.Built, Event.SignatureRejected, command])
     await new Machine(actions).send(event);
+  const { verify } = await import(join(copy, "phase.js"));
+  assert.equal(await verify(), null);
   assert.equal(await phase(Event.WriteFailed), "stop");
   for (const outcome of [Event.Persisted, Event.WriteFailed])
     await durable(Event.Persisted, async () => outcome);
@@ -1121,6 +1247,18 @@ test("ESM binding verification rejects caught action errors despite full coverag
   const verifyHost = () => verifyBindings(data, file, undefined, true);
   assert.deepEqual(verifyHost().unobserved, []);
   const valid = readFileSync(file, "utf8");
+  assert.match(
+    valid,
+    /"Verify",null,"Verifying",false.*"phase","Verifying",null/
+  );
+  const resume = [["Reconstruct", "Built", "Verify", null, "Verifying", true]];
+  appendFileSync(file, JSON.stringify(["ordinary", resume, true]) + "\n");
+  assert.deepEqual(verifyHost().unobserved, []);
+  appendFileSync(
+    file,
+    JSON.stringify(["receipt", resume, false, ["receipt"]]) + "\n"
+  );
+  assert.throws(verifyHost, /Invalid recovery/);
   for (const invalid of [
     () =>
       new Machine({ ...actions, onVerify: async () => Event.Built }).send(
@@ -1582,4 +1720,219 @@ test("durable bridge continues a live client after BG loss without repeating eff
   assert.equal(disk, "{");
   assert.equal((await exchange({ ...start, id: "fresh" })).kind, "action");
   await assert.rejects(exchange(ret), /Conflict/);
+});
+
+test("owner recovery survives interruption at command and transport boundaries", async (t) => {
+  const dir = scratch(t);
+  invoke(
+    "build",
+    dir,
+    "examples/generated/DeliveryDecisions.json",
+    "--targets",
+    "ts",
+    "--owner"
+  );
+  compileTypeScript(dir, "DeliveryDecisions.ts");
+  const {
+    createOwner,
+    createCommandHost,
+    connectCommands,
+    Event,
+    State,
+    operationPolicy,
+    pendingAction,
+    runPhase,
+  } = await import(join(dir, "DeliveryDecisions.js"));
+  const seed = State.Reconstruct;
+  const command = Event.BaseMissing;
+  let disk = null;
+  const storage = {
+    async load() {
+      return globalThis.structuredClone(disk);
+    },
+    async compareAndSet(expected, next) {
+      assert.deepEqual(expected, disk);
+      disk = globalThis.structuredClone(next);
+      return true;
+    },
+  };
+  const owner = (handlers) =>
+    createOwner(seed, command, storage, () => ({
+      onPersistFallback: async () => Event.Persisted,
+      onCheckFallback: async () => Event.Persisted,
+      onDownloadFull: async () => Event.DownloadFinished,
+      onCheckDownload: async () => Event.BundleFound,
+      onVerify: async () => null,
+      ...handlers,
+    }));
+  await t.test(
+    "step budget resets without invalidating cumulative checkpoints",
+    async () => {
+      const retry = owner({ onCheckDownload: async () => Event.BundleMissing });
+      await assert.rejects(retry.send("long", null), /StepLimit/);
+      assert.equal(disk.checkpoint.step, 512);
+      await assert.rejects(
+        owner({
+          onCheckDownload: async () => {
+            throw Error("lost");
+          },
+        }).resume(),
+        /lost/
+      );
+      assert.equal(disk.checkpoint.step, 513);
+      assert.equal(pendingAction(disk), "CheckDownload");
+      const pending = globalThis.structuredClone(disk);
+      assert.equal((await owner().resume()).checkpoint.step, 514);
+      assert.equal((await owner().snapshot()).status, "completed");
+      disk = pending;
+      disk.checkpoint.step = 2147483647;
+      assert.equal(pendingAction(disk), "CheckDownload");
+      assert.equal(await owner().cancel("long"), true);
+      disk.checkpoint.step = 2147483648;
+      await assert.rejects(owner().snapshot(), /InvalidCheckpoint/);
+    }
+  );
+  await t.test(
+    "an original retry retains its joined request across a second crash",
+    async () => {
+      disk = null;
+      const crash = async () => {
+        throw Error("offline");
+      };
+      await assert.rejects(
+        owner({ onPersistFallback: crash }).start("A", null),
+        /offline/
+      );
+      await assert.rejects(
+        owner({ onDownloadFull: crash }).start("B", null),
+        /offline/
+      );
+      assert.equal(disk.joined, "B");
+      await assert.rejects(owner().start("C", null), /Busy/);
+      const done = await owner().start("A", null);
+      assert.equal(done.joined, "B");
+      assert.deepEqual(
+        await owner({ onPersistFallback: crash }).start("B", null),
+        done
+      );
+    }
+  );
+  const host = (message) => createCommandHost(storage)(message);
+  const open = {
+    id: "open",
+    kind: "open",
+    state: seed,
+    command,
+    policy: operationPolicy,
+  };
+  await t.test(
+    "a duplicate at capacity isolates only its own session",
+    async () => {
+      disk = null;
+      const request = await host(open);
+      const pending = JSON.parse(disk).records[0];
+      const ret = {
+        ...open,
+        kind: "return",
+        method: request.method,
+        step: request.step,
+        result: Event.WriteFailed,
+      };
+      const done = await host(ret);
+      const completed = JSON.parse(disk).records[0];
+      disk = JSON.stringify({
+        policy: operationPolicy,
+        records: [
+          ...Array.from({ length: 128 }, (_, i) => ({
+            ...pending,
+            id: "active" + i,
+          })),
+          ...Array.from({ length: 32 }, (_, i) => ({
+            ...completed,
+            id: "done" + i,
+          })),
+          { ...pending, id: "active0" },
+        ],
+      });
+      await assert.rejects(
+        host({ ...ret, id: "active0" }),
+        /InvalidCheckpoint/
+      );
+      assert.deepEqual(await host(open), request);
+      assert.equal(JSON.parse(disk).records.length, 160);
+      assert.deepEqual(await host({ ...ret, id: "done0" }), done);
+      assert.deepEqual(await host({ ...ret, id: "active1" }), done);
+    }
+  );
+  await t.test(
+    "lost probe reply returns the persisted inspection exactly once",
+    async () => {
+      disk = null;
+      let probes = 0;
+      const calls = [];
+      const client = connectCommands(
+        async (msg) => {
+          if (msg.kind === "return" && msg.method === "onPersistFallback")
+            throw Error("lost return");
+          const reply = await host(msg);
+          if (msg.kind === "probe" && ++probes === 1) {
+            await assert.rejects(
+              host({ ...msg, result: Event.WriteFailed }),
+              /Conflict/
+            );
+            throw Error("lost probe");
+          }
+          return reply;
+        },
+        () => "retry",
+        true
+      );
+      const fail = async () => assert.fail("unexpected action");
+      const result = await client.runCommand(
+        command,
+        {
+          onPersistFallback: async () => {
+            calls.push("write");
+            return Event.Persisted;
+          },
+          onDownloadFull: fail,
+          onCheckDownload: fail,
+          onVerify: fail,
+        },
+        undefined,
+        {
+          onCheckFallback: async () => {
+            calls.push("inspect");
+            return Event.WriteFailed;
+          },
+        }
+      );
+      assert.equal(result, State.Stopped);
+      assert.equal(probes, 2);
+      assert.deepEqual(calls, ["write", "inspect"]);
+    }
+  );
+  await t.test(
+    "a no-result phase invokes its action without a continuation",
+    async () => {
+      const steps = [];
+      assert.equal(
+        await runPhase(
+          seed,
+          Event.Built,
+          async (step) => {
+            steps.push(step);
+            return null;
+          },
+          {}
+        ),
+        null
+      );
+      assert.deepEqual(steps, [1]);
+      await assert.rejects(
+        runPhase(seed, Event.Built, async () => undefined, {}),
+        /InvalidInput/
+      );
+    }
+  );
 });

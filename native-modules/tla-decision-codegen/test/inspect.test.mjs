@@ -253,6 +253,124 @@ test("the policy API derives the map, questions and recovery from one TLA file",
   find('.decision[data-line="0"]').click();
   find("[data-interrupt]").click();
   assert.match(find("#fork h2").textContent, /CheckFallback/);
+  find('.decision[data-line="0"]').click();
+  find("#fork [data-rule]").click();
+  assert.match(find(".rule-chain .role-action").textContent, /CheckFallback/);
+  assert.match(
+    find(".rule-page section").textContent,
+    /Resume\("PersistFallback"\)/
+  );
+  find('.return-row[data-rule="Saving:Persisted"]').click();
+  find("#ruleBack").click();
+  assert.match(find(".rule-chain .role-action").textContent, /CheckFallback/);
+  find('[data-tab="branches"]').click();
+  find(
+    '[data-dispatch="CheckDownload"] [data-input="Saving:Persisted"] [data-rule]'
+  ).click();
+  assert.match(find(".rule-chain .role-action").textContent, /CheckDownload/);
+  assert.ok(find('.return-row[data-rule="Full:BundleMissing"]'));
+  assert.equal(find('.return-row[data-rule="Full:DownloadFinished"]'), null);
+  find('[data-tab="actions"]').click();
+  find('#list [data-action="CheckFallback"]').click();
+  assert.match(
+    find(".actions").textContent,
+    /恢复 PersistFallback.*再次中断.*CheckFallback/
+  );
+  assert.doesNotMatch(find(".actions").textContent, /阻止自动重放/);
+  find('#list [data-action="CheckDownload"]').click();
+  assert.match(find(".actions").textContent, /直接调用.*原动作重试/);
+  assert.match(
+    find(".actions").textContent,
+    /恢复 DownloadFull.*再次中断.*CheckDownload/
+  );
+});
+
+test("the map preserves independent entries, terminal labels and graph coordinates", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "map-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "Network.tla");
+  writeFileSync(
+    file,
+    `-------------------------- MODULE Network --------------------------
+Start == "Start"
+InitialStates == {Start, "Seed"}
+Rules == {
+  [at |-> Start, from |-> {}, on |-> [Go |-> <<"A","None">>, Finish |-> <<"Done","None">>]],
+  [at |-> "A", from |-> {}, on |-> [Go |-> <<"toString","None">>, Finish |-> <<"Done","None">>, Retry |-> <<"Pause","None">>, Extra |-> <<"Shared","None">>]],
+  [at |-> "Pause", from |-> {}, on |-> [Again |-> <<"A","None">>]],
+  [at |-> "toString", from |-> {}, on |-> [Go |-> <<"B","None">>, Finish |-> <<"Done","None">>]],
+  [at |-> "B", from |-> {}, on |-> [Go |-> <<"C","None">>, Finish |-> <<"Done","None">>, Extra |-> <<"Shared","None">>]],
+  [at |-> "Shared", from |-> {}, on |-> [Again |-> <<"B","None">>]],
+  [at |-> "C", from |-> {}, on |-> [Go |-> <<"End","None">>, Finish |-> <<"Done","None">>, Retry |-> <<"Seed","None">>]],
+  [at |-> "Seed", from |-> {}, on |-> [Again |-> <<"C","None">>]],
+  [at |-> "End", from |-> {}, on |-> [Finish |-> <<"Done","None">>]]
+}
+Recovery == <<>>
+NoResult == {}
+INSTANCE DecisionGraph
+InitialFacts == FALSE
+Possible(f,a,o) == TRUE
+AdvanceFacts(f,s,e,a,o) == f
+Terminal(s) == s = "Done"
+ValidDecision(s,e,r) == TRUE
+==================================================================
+`
+  );
+  const { window } = new JSDOM(
+    readFileSync(generatePolicyReport(file, { outDir: dir }), "utf8"),
+    { runScripts: "outside-only" }
+  );
+  t.after(() => window.close());
+  const find = (s) => window.document.querySelector(s);
+  const { layout } = JSON.parse(find("#model").textContent);
+  assert.deepEqual(layout.satellites, { Pause: "A" });
+  assert.deepEqual(layout.hubs, ["Done"]);
+  window.scrollTo = () => {};
+  Object.defineProperties(window.HTMLElement.prototype, {
+    clientWidth: { value: 1000 },
+    clientHeight: { value: 600 },
+  });
+  window.eval(find('script[type="module"]').textContent);
+  find('[data-mapstate="End"]').click();
+  const center = () => {
+    const [x, y, k] = find("#board")
+      .style.transform.match(/-?[\d.]+/g)
+      .map(Number);
+    return [(500 - x) / k, (300 - y) / k].map(Math.round);
+  };
+  const end = layout.nodes.End;
+  assert.deepEqual(
+    center(),
+    [end.x + end.w / 2, end.y + end.h / 2].map(Math.round)
+  );
+  assert.match(find("#atlasDetail").textContent, /共享终态/);
+  assert.doesNotMatch(find("#app").textContent, /异常终止/);
+  find('.vertex[data-vertex="toString"]').click();
+  find("#foldSats").click();
+  assert.equal(find(".vertex.folded").dataset.vertex, "Pause");
+  assert.equal(find(".vertex[aria-pressed=true]").dataset.vertex, "toString");
+  assert.ok(
+    !find('.vertex[data-vertex="Shared"]').classList.contains("folded")
+  );
+  const mm = find("#minimap");
+  mm.setPointerCapture = () => {};
+  mm.getScreenCTM = () => ({
+    inverse: () => ({ a: 10, d: 10, e: -250, f: -400 }),
+  });
+  window.DOMPoint = class {
+    constructor(x, y) {
+      this.x = x;
+      this.y = y;
+    }
+    matrixTransform({ a, d, e, f }) {
+      return { x: a * this.x + e, y: d * this.y + f };
+    }
+  };
+  mm.onpointerdown({ stopPropagation() {}, clientX: 35, clientY: 50 });
+  assert.deepEqual(center(), [100, 100]);
+  mm.onpointermove({ clientX: 0, clientY: 5000 });
+  assert.deepEqual(center(), [0, layout.height]);
+  mm.onpointerup();
 });
 
 test("layered layout avoids node overlaps, pass-throughs and collinear edge overlaps", async () => {

@@ -48,7 +48,7 @@
         --edge-fallback: #d97706;
         --edge-back: #7c3aed;
         --edge-retry: #b45309;
-        --edge-hub: #e11d48;
+        --edge-hub: var(--indigo);
         --edge-path: #7c3aed;
         --cluster-fill: rgba(241, 245, 249, 0.65);
         --cluster-stroke: #cbd5e1;
@@ -105,7 +105,7 @@
         --edge-fallback: #f59e0b;
         --edge-back: #a78bfa;
         --edge-retry: #fbbf24;
-        --edge-hub: #fb7185;
+        --edge-hub: var(--indigo);
         --edge-path: #c084fc;
         --cluster-fill: rgba(30, 41, 59, 0.55);
         --cluster-stroke: #334155;
@@ -819,15 +819,15 @@
         color: var(--accent-ink);
       }
       .vertex.hub {
-        background: var(--rose-soft);
-        border: 2.5px double var(--rose-bright);
-        color: var(--rose);
+        background: var(--indigo-soft);
+        border: 2.5px double var(--edge-hub);
+        color: var(--indigo);
       }
       .vertex.hub .v-title {
-        color: var(--rose);
+        color: var(--indigo);
       }
       .vertex.hub .v-sub {
-        color: var(--rose);
+        color: var(--indigo);
         opacity: 0.8;
       }
       .vertex.unused {
@@ -1025,8 +1025,8 @@
       }
       .edge-label-pill.hub {
         border-color: var(--edge-hub);
-        color: var(--rose);
-        background: var(--rose-soft);
+        color: var(--indigo);
+        background: var(--indigo-soft);
       }
 
       /* Right Contextual Inspector Drawer */
@@ -1094,8 +1094,8 @@
         margin-bottom: 8px;
       }
       .dest-group.is-stop {
-        background: var(--rose-soft);
-        border-color: var(--rose-border);
+        background: var(--indigo-soft);
+        border-color: var(--indigo-border);
       }
       .dest-group.is-fallback {
         background: var(--amber-soft);
@@ -1134,8 +1134,8 @@
         background: var(--violet-soft);
       }
       .edge-pill.hub {
-        color: var(--rose);
-        border-color: var(--rose-border);
+        color: var(--indigo);
+        border-color: var(--indigo-border);
       }
       .branchRow {
         display: flex;

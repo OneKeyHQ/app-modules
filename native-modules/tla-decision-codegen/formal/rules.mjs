@@ -45,16 +45,20 @@ window.createRuleView = ({
   }
 
   const first = (s) => byState.get(s)[0];
-  let current =
-    first(model.start) ??
-    model.cells.find((c) => c.reachable) ??
-    model.cells[0];
+  let current = {
+    cell:
+      first(model.start) ??
+      model.cells.find((c) => c.reachable) ??
+      model.cells[0],
+    recovering: false,
+  };
   const history = [];
-  function choose(id, follow) {
+  function choose(id, follow, recovering = false) {
     if (!all.has(id)) return;
     if (!follow) history.length = 0;
-    else if (id !== key(current)) history.push(current);
-    current = all.get(id);
+    else if (id !== key(current.cell) || recovering !== current.recovering)
+      history.push(current);
+    current = { cell: all.get(id), recovering };
   }
   function strip(s, branches) {
     const c = branches?.[0] ?? first(s);
@@ -131,7 +135,8 @@ window.createRuleView = ({
     }</div>`;
   }
   function rules() {
-    const c = current;
+    const { cell: c, recovering } = current;
+    const dispatched = recovering ? resume[c.action] : c.action;
     const qi = questions.get(key(c));
     const origins = [...(producers.get(key(c)) ?? [])];
     const local = byState.get(c.state);
@@ -212,9 +217,9 @@ window.createRuleView = ({
             <div class="role-event"><b>${trigger} · Event</b>${event(
       c.event
     )}</div>→
-            <div class="role-action"><b>执行动作 · Action</b>${action(
-              c.action
-            )}</div>→
+            <div class="role-action"><b>${
+              recovering ? "恢复动作 · Resume" : "执行动作 · Action"
+            }</b>${action(dispatched)}</div>→
             <div class="role-state"><b>提交状态 · Next</b>${state(c.next)}</div>
           </div>
           ${
@@ -233,8 +238,17 @@ window.createRuleView = ({
             boundaryLabel[c.status] ??
             (c.action === "None" ? "直接流转" : "返回值与后续流转")
           }</h2>
-          ${returns(c, c.action)}
-          ${recovery(c)}
+          ${
+            recovering
+              ? markup`<p><code>Resume("${
+                  c.action
+                }") = "${dispatched}"</code> · 再次中断后仍执行 ${actionName(
+                  dispatched
+                )}</p>`
+              : ""
+          }
+          ${returns(c, dispatched)}
+          ${recovering ? "" : recovery(c)}
         </div>
       </section>
     </div>`);
@@ -258,7 +272,7 @@ window.createRuleView = ({
     rules,
     choose,
     strip,
-    selectedRule: () => current,
+    selectedRule: () => current.cell,
     seen: (c, a, e) => observed.get(pair(key(c), a))?.has(e) ?? false,
   };
 };

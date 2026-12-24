@@ -95,10 +95,6 @@ export function validateRules(rules: Rules) {
       "Expected complete finite fact table"
     );
     rule.results.forEach(scalar);
-    assert(
-      new Set(rule.results.map(String)).size === new Set(rule.results).size,
-      "Ambiguous action keys"
-    );
   }
   return count;
 }
@@ -166,6 +162,10 @@ export function renderRules(rules: Rules, routes: string, sync = false) {
         return [key, ids.get(k)!] as const;
       });
       const values = [...new Set(results)];
+      assert(
+        new Set(values.map(String)).size === values.length,
+        "Ambiguous action keys"
+      );
       const positions = new Map(values.map((v, i) => [v, i]));
       const width = (values.length - 1).toString(36).length;
       const vector = results

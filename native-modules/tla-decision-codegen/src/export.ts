@@ -216,7 +216,6 @@ function declarations(file: string) {
   let code = "";
   for (let i = 0; i < input.length; i++) {
     const c = input[i];
-    if (!depth && input.startsWith("====", i)) break;
     if (input.startsWith("(*", i)) {
       depth++;
       i++;
@@ -234,7 +233,17 @@ function declarations(file: string) {
       code += '"';
     } else code += c;
   }
-  return code;
+  // MODULE is reserved. A nested terminator closes only that module.
+  let level = 0;
+  const root: string[] = [];
+  for (const token of code.split(/(\bMODULE\b|={4,})/)) {
+    if (token === "MODULE") level++;
+    else if (token.startsWith("====")) {
+      if (!level) break;
+      level--;
+    } else if (!level) root.push(token);
+  }
+  return root.join("\n");
 }
 
 export function evaluate(

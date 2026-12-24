@@ -154,7 +154,7 @@ $("meta").replaceChildren(
     model.verified
       ? "TLC 与 " +
         model.verifiedTargets.map((target) => targetNames[target]).join("、") +
-        " 回放通过"
+        " 状态流转回放通过"
       : "TLC 模型分析"
   }</span>`
 );
@@ -548,18 +548,26 @@ function actions() {
       }">${a}</button>`
   )}</div></div>
  <div class="panel"><div class="row split tool"><h2 class="mono">${action}</h2><button class="btn" data-source="${action}">查阅源码</button></div>
- <div class="pad"><div class="row">中断后&ensp;${resume(
-   action
- )}</div><div class="divider"></div><h3>调用位置</h3><div class="stack" style="margin:12px 0">${
-    !callers.length
-      ? "未调用"
-      : callers.map(
-          (c) =>
-            markup`<button data-cell="${pair(c.state, c.event)}">${c.state} × ${
-              c.event
-            }${c.action === action ? "" : " · 恢复 " + c.action}</button>`
-        )
-  }</div>
+ <div class="pad"><h3>调用位置与中断恢复</h3><div class="stack" style="margin:12px 0">${
+   !callers.length
+     ? "未调用"
+     : callers.map(
+         (c) =>
+           markup`<div class="row"><button data-cell="${pair(
+             c.state,
+             c.event
+           )}">${c.state} × ${c.event}</button>${
+             c.action === action
+               ? markup`直接调用 · 中断后${resume(c.action)}`
+               : markup`<button class="link" data-rule="${pair(
+                   c.state,
+                   c.event
+                 )}" data-recovery="true">恢复 ${
+                   c.action
+                 } · 再次中断后仍执行 ${action} ↗</button>`
+           }</div>`
+       )
+ }</div>
  <div class="divider"></div><h3>允许返回的结果 · ${
    model.outcomes[action].length
  }</h3>
@@ -701,7 +709,11 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (d.rule) {
-    choose(d.rule, tab === "rules" && b.classList.contains("return-row"));
+    choose(
+      d.rule,
+      tab === "rules" && b.classList.contains("return-row"),
+      d.recovery === "true"
+    );
     tab = "rules";
   } else if (d.tab) {
     if (d.tab === "rules" && tab === "overview")
@@ -964,7 +976,7 @@ function fork(row) {
       ? markup`<button class="link" data-rule="${pair(
           n.state,
           row.event
-        )}">查看规则 ↗</button>`
+        )}" data-recovery="${!!row.recovery}">查看规则 ↗</button>`
       : ""
   }</div>
  <h2>${heading}，${n.pending ? "可能有什么结果" : "可以做什么"}？</h2>
