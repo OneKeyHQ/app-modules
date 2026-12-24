@@ -145,48 +145,68 @@ function union(values: Value[]) {
     .join(" | ");
 }
 export function renderRules(rules: Rules, routes: string) {
+  // Reuse axes and encode results by ordinal. The canonical
+  // oracle stays dense, so verification is independent of this representation.
+  const axes: Value[][] = [];
+  const ids = new Map<string, number>();
+  const entries = Object.entries(rules).map(
+    ([name, { axes: fields, results }]) => {
+      const columns = Object.entries(fields).map(([key, axis]) => {
+        const k = JSON.stringify(axis);
+        if (!ids.has(k)) ids.set(k, axes.push(axis) - 1);
+        return [key, ids.get(k)!] as const;
+      });
+      const values = [...new Set(results)];
+      const positions = new Map(values.map((v, i) => [v, i]));
+      const width = (values.length - 1).toString(36).length;
+      const vector = results
+        .map((v) => positions.get(v)!.toString(36).padStart(width, "0"))
+        .join("");
+      return [name, columns, values, width, vector] as const;
+    }
+  );
   const methods = Object.entries(rules).map(([name, { axes, results }]) => {
     const fields = Object.entries(axes)
       .map(([k, a]) => k + ": " + union(a))
       .join("; ");
-    return `    ${name}: (facts: { ${fields} }) => readFacts(ruleTables.${name}, facts) as ${union(
-      results
-    )},`;
+    return `    ${name}: (facts: { ${fields} }) => ${union(results)};`;
   });
   return `type CommandRoutes = {
   ${routes}
 };
 type FactValue = string | number | boolean;
-type RuleBook = typeof Machine.rules;
+type RuleBook = {
+${methods.join("\n")}
+};
 type FlowKey<N extends keyof RuleBook> = \`\${ReturnType<RuleBook[N]>}\`;
-const ruleTables = ${JSON.stringify(rules)};
-const flowKeys = new Map(Object.entries(ruleTables).map(([name, table]) =>
-  [name, [...new Set(table.results.map(String))]] as const));
-function readFacts(table: { axes: Record<string, FactValue[]>; results: FactValue[] }, facts: Record<string, FactValue>): FactValue {
-  const keys = Object.keys(table.axes);
-  if (!facts || typeof facts !== "object" || Reflect.ownKeys(facts).length !== keys.length)
+const axes: FactValue[][] = ${JSON.stringify(axes)};
+type Table = [string, [string,number][], FactValue[], number, string];
+const ruleTables: Table[] = ${JSON.stringify(entries)};
+const byName = new Map(ruleTables.map(t => [t[0], t]));
+function readFacts([,columns,values,width,vector]: Table, facts: Record<string, FactValue>): FactValue {
+  if (!facts || typeof facts !== "object" || Reflect.ownKeys(facts).length !== columns.length)
     throw new MachineError(MachineFailure.InvalidInput);
   let index = 0;
-  for (const key of keys) {
-    const axis = table.axes[key]!;
+  for (const [key,id] of columns) {
+    const axis = axes[id]!;
     const value = Object.prototype.hasOwnProperty.call(facts,key) ? axis.indexOf(facts[key]!) : -1;
     if (value < 0) throw new MachineError(MachineFailure.InvalidInput);
     index = index * axis.length + value;
   }
-  return table.results[index]!;
+  return values[parseInt(vector.slice(index * width, (index + 1) * width),36)]!;
 }
 export class Machine {
-  static readonly rules = Object.freeze({
-${methods.join("\n")}
-  });
+  static readonly rules = Object.freeze(Object.fromEntries(ruleTables.map(t =>
+    [t[0], (facts: Record<string, FactValue>) => readFacts(t,facts)])) as unknown as RuleBook);
   static flow<N extends keyof RuleBook, A extends Record<FlowKey<NoInfer<N>>, () => unknown>>(
     name: N, facts: Parameters<RuleBook[NoInfer<N>]>[0], actions: A
   ): ReturnType<A[FlowKey<N>]> {
-    const keys = flowKeys.get(name);
-    if (!keys || !actions) throw new MachineError(MachineFailure.InvalidInput);
-    const next = String(readFacts(ruleTables[name], facts));
+    const table = byName.get(name);
+    if (!table || !actions) throw new MachineError(MachineFailure.InvalidInput);
+    const next = String(readFacts(table, facts));
     let selected: (() => unknown) | undefined;
-    for (const key of keys) {
+    for (const value of table[2]) {
+      const key = String(value);
       const fn = Object.getOwnPropertyDescriptor(actions, key)?.value;
       if (typeof fn !== "function") throw new MachineError(MachineFailure.InvalidInput);
       if (key === next) selected = fn;

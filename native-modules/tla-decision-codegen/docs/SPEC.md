@@ -165,6 +165,15 @@ outside that scope in strict verification. HTML distinguishes explicit waits,
 rejections, separate entries (with their destination) and unconfirmed inputs.
 Changes to classification and entry targets must be reviewable with a baseline.
 
+Command declarations are recognized outside TLA+ strings and nested block or
+line comments. The two boundary kinds have distinct tags, even when an
+entry is malformed. Both destination names are required for an independent
+entry. Names such as Event and constructor must work across generation,
+sparse lookup and compiled probes. Lifecycle replay applies the 512 step
+budget per send or resume and explicitly resumes the remaining witness.
+Finite rules may use compact projections in TS. Their values, input checks,
+exhaustive dispatch and canonical policy identity are unchanged.
+
 ## Output limits
 
 Only export, build and generate overwrite their named policy outputs. Failed evaluation or validation
@@ -387,7 +396,11 @@ events. Only a no-result handler can end a chain directly.
   external effects before retrying. A later send can reuse the instance.
 - Without storage, a new instance starts at its selected seed. The consumer owns external
   facts, error classification, cleanup and rejection of stale callbacks.
-  Only durable execution retains a follow-up across StepLimit.
+  A committed internal result stays queued on this instance across StepLimit,
+  cancellation or failure of the next handler. New commands fail with
+  RecoveryRequired until explicit resume drains it. Reconcile external effects
+  before resuming a failed handler. Only durable mode survives instance loss
+  and uses Resume mappings for pending writes.
 
 | Target | Explicit machine cancellation | Host cancellation |
 | --- | --- | --- |

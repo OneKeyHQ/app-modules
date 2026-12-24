@@ -78,7 +78,11 @@ __METHODS__
             } catch Cut.interrupted { log += "!"; restart = true }
               catch P.Machine.Failure.cancelled { log += "~"; restart = true }
               catch P.Machine.Failure.invalidInput { return log + "/Invalid:" + (await m.state).rawValue }
-              catch P.Machine.Failure.stepLimit { return log + "/StepLimit:" + (await m.state).rawValue }
+              catch P.Machine.Failure.stepLimit {
+                  log += "/StepLimit:" + (await m.state).rawValue
+                  if mode != "N" && mode != "F" { return log }
+                  restart = true
+              }
               catch P.Machine.Failure.recoveryRequired { return log + "/Blocked:" + (await m.state).rawValue }
         }
         preconditionFailure()

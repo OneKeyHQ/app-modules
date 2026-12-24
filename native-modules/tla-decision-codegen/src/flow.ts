@@ -42,15 +42,24 @@ function script(path: Edge[], memory: boolean) {
   const inputs: string[] = [],
     results: string[] = [];
   let schedule = "";
+  let remaining = 512;
   for (const [i, { from, event, normal, action, to }] of path.entries()) {
     const [state, queued] = from.split(":", 2);
     const [next, outcome] = to.split(":", 2);
     const step = i + 1;
     if (!queued) {
+      remaining = 512;
       inputs.push(event);
       if (!memory)
         trace += "/L" + i + ":" + state + ":" + (i === 0 ? event : "");
     }
+    if (!remaining) {
+      // A maximal edge witness can span multiple sends and explicit resumes.
+      trace += "/StepLimit:" + state;
+      if (!memory) trace += "/L" + i + ":" + state + ":" + queued;
+      remaining = 512;
+    }
+    remaining--;
     if (action !== "None") {
       if (!memory) {
         const intent = step + ":" + state + ":" + event;
@@ -58,6 +67,7 @@ function script(path: Edge[], memory: boolean) {
         if (action !== normal) {
           trace += "!/L" + intent;
           schedule += "!";
+          remaining = 511;
         } else schedule += ".";
       }
       trace += "/A" + step + ":" + action + ":Busy";

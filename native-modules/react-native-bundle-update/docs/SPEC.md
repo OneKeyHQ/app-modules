@@ -578,6 +578,10 @@ persistence never authorize a full download. A downloaded full archive
 still needs verification. The host classifies the failure, rechecks identity
 and coordinates filesystem writes under its existing guard.
 
+Failure to store the initial diff descriptor stops this invocation with the
+archive retained. It does not authorize a full download. A full archive may
+also fail content validation after signature verification and must stop.
+
 This is a reference contract. CI generates temporary TypeScript, Swift and
 Kotlin machines, verifies TLC transitions and replays them. It does not
 replace or instrument the shipping downloaders. No bridge API or on-disk

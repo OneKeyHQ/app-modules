@@ -47,6 +47,12 @@ export function render(
     .map((e) => "Event." + symbol(e))
     .join(", ");
   const seeds = initialStates.map((s) => "State." + symbol(s)).join(", ");
+  function lookup(state: string, event: string) {
+    const row = table[state];
+    return Object.hasOwn(row, event)
+      ? row[event]
+      : { nextState: state, effect: "None" };
+  }
   const policyId = fingerprint(name, canonical);
   const effects = declared.includes("None") ? declared : [...declared, "None"];
   const restart = (print: (effect: string, target: string) => string) =>
@@ -58,13 +64,14 @@ export function render(
     const source = readFileSync(file, "utf8")
       .replace(/\r\n?/g, "\n")
       .trim()
-      .replaceAll("__POLICY__", name)
-      .replaceAll("__ID__", policyId);
+      .replace(/__POLICY__|__ID__/g, (key) =>
+        key === "__ID__" ? policyId : name
+      );
     if (rules && language === "ts")
       return source.replace("export class Machine {", () => {
         const routes = commands({ events, outcomes }).map((command) => {
           const entries = states.flatMap((state) => {
-            const action = table[state][command]?.effect;
+            const action = lookup(state, command)?.effect;
             return !action || action === "None"
               ? []
               : [JSON.stringify(state) + ": " + JSON.stringify(action)];
@@ -168,7 +175,7 @@ export function render(
     const pending = new Set([seed + ":" + command]);
     for (const pair of pending) {
       const [state, event] = pair.split(":");
-      const row = table[state][event];
+      const row = lookup(state, event);
       const action = row?.effect ?? "None";
       if (action !== "None") selected.add(action);
       if (!results(action).length) {
@@ -209,7 +216,7 @@ export function render(
     const inputs = commands({ events, outcomes });
     const entries = initialStates.flatMap((seed) =>
       inputs.flatMap((command) => {
-        const row = table[seed][command];
+        const row = lookup(seed, command);
         if (!row || (row.nextState === seed && row.effect === "None"))
           return [];
         return [scope(command, seed)];
@@ -417,8 +424,10 @@ ${enums(
 
 ${resultEnums(
   (a, values) =>
-    `    enum class ${a}Result(val event: Event) { ${values
-      .map((e) => symbol(e) + "(Event." + symbol(e) + ")")
+    `    enum class ${a}Result(val event: ${pkg}.${name}.Event) { ${values
+      .map(
+        (e) => symbol(e) + "(" + pkg + "." + name + ".Event." + symbol(e) + ")"
+      )
       .join(", ")} }`
 )}
 

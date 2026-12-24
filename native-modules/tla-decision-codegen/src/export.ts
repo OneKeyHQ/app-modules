@@ -187,11 +187,11 @@ const boundaryExport = String.raw`
 ASSUME Assert(Cardinality(P!CommandBoundaries) <= Cardinality(P!States) * Cardinality(P!Commands),
               "Too many command boundaries")
 ASSUME \A b \in P!CommandBoundaries :
-  LET source == b[1] input == b[2] seed == b[3] cmd == b[4] IN
-  /\ Assert(Len(b) = 4 /\ source \in P!States /\ input \in P!Commands, <<"Invalid command boundary", b>>)
+  LET source == b[1] input == b[2] kind == b[3] seed == b[4] cmd == b[5] IN
+  /\ Assert(Len(b) = 5 /\ source \in P!States /\ input \in P!Commands, <<"Invalid command boundary", b>>)
   /\ Assert(~(\E r \in P!Rules : r.at = source /\ input \in DOMAIN r.on), <<"Already declared command",source,input>>)
-  /\ Assert((seed = "" /\ cmd = "") \/
-            (seed \in P!InitialStates /\ cmd \in P!Commands /\ P!Decide(seed,cmd)[2] # "None"),
+  /\ Assert((kind = "reject" /\ seed = "" /\ cmd = "") \/
+            (kind = "separate" /\ seed \in P!InitialStates /\ cmd \in P!Commands /\ P!Decide(seed,cmd)[2] # "None"),
             <<"Invalid separate command entry",b>>)
   /\ PrintT("boundary|" \o source \o "|" \o input \o "|" \o seed \o "|" \o cmd)
 `;
@@ -204,6 +204,38 @@ Classified == UNION {{<<r.at,e>> : e \in DOMAIN r.on} : r \in P!Rules}
 Covered == queued # "" \/ Terminal(state) \/
            (\A e \in Commands : Assert(<<state,e>> \in Classified, <<"Unclassified command",state,e>>))
 `;
+
+// Preserve line boundaries while ignoring strings, line comments and nested
+// block comments. TLC still parses and evaluates the operators themselves.
+function declarations(file: string) {
+  // A TLA+ file may include arbitrary prose outside its module.
+  const text = readFileSync(file, "utf8");
+  const header = /^[ \t]*-{4,}\s*MODULE\s+\w+\s*-{4,}/m.exec(text);
+  const input = header ? text.slice(header.index + header[0].length) : text;
+  let depth = 0;
+  let code = "";
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (!depth && input.startsWith("====", i)) break;
+    if (input.startsWith("(*", i)) {
+      depth++;
+      i++;
+      code += " ";
+    } else if (depth && input.startsWith("*)", i)) {
+      depth--;
+      i++;
+    } else if (c === "\n" || c === "\r") code += c;
+    else if (depth) continue;
+    else if (input.startsWith("\\*", i)) {
+      while (i + 1 < input.length && !/[\r\n]/.test(input[i + 1])) i++;
+    } else if (c === '"') {
+      code += '"';
+      while (++i < input.length && input[i] !== '"') if (input[i] === "\\") i++;
+      code += '"';
+    } else code += c;
+  }
+  return code;
+}
 
 export function evaluate(
   file: string,
@@ -219,12 +251,8 @@ export function evaluate(
   // Capture membership before sparsification. Never infer intent from
   // identifiers, constraints or comments in the source.
   let model = wrapper.replace("INSTANCE InputPolicy", "INSTANCE " + moduleName);
-  if (
-    evidence &&
-    /^[ \t]*INSTANCE[ \t]+DecisionGraph[ \t]*(?:\\\*.*)?$/m.test(
-      readFileSync(file, "utf8")
-    )
-  ) {
+  const source = declarations(file);
+  if (evidence && /^[ \t]*INSTANCE\s+DecisionGraph[ \t]*$/m.test(source)) {
     evidence.declared = new Set();
     model = model.replace(
       "VARIABLES s, e, domains, result",
@@ -233,10 +261,7 @@ ASSUME \A rule \in P!Rules : \A input \in DOMAIN rule.on :
   PrintT("declared|" \o rule.at \o "|" \o input)`
     );
   }
-  if (
-    evidence &&
-    /^[ \t]*CommandBoundaries\s*==/m.test(readFileSync(file, "utf8"))
-  ) {
+  if (evidence && /^[ \t]*CommandBoundaries\s*==/m.test(source)) {
     if (!evidence.declared)
       throw new Error("CommandBoundaries requires INSTANCE DecisionGraph");
     evidence.boundaries = new Map();
@@ -245,7 +270,7 @@ ASSUME \A rule \in P!Rules : \A input \in DOMAIN rule.on :
       "VARIABLES s, e, domains, result\n" + boundaryExport
     );
   }
-  if (/^[ \t]*MachineRules\s*==/m.test(readFileSync(file, "utf8")))
+  if (/^[ \t]*MachineRules\s*==/m.test(source))
     model = model.replace(
       "VARIABLES s, e, domains, result",
       "VARIABLES s, e, domains, result\n" + factExport
@@ -357,7 +382,7 @@ export function flowModel(
     join(dir, "DecisionGraph.tla")
   );
   const monitored = /^\s*(?:InitialFacts|AdvanceFacts)\b/m.test(
-    readFileSync(file, "utf8")
+    declarations(file)
   );
   const monitor = monitored
     ? `Initial == P!InitialFacts

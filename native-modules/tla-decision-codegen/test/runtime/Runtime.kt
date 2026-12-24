@@ -68,7 +68,10 @@ suspend fun main() {
     check(limited.state == Policy.State.Saving && actions.downloads == 1)
     expectFailure(Policy.Machine.Failure.InvalidInput) { limited.send(Policy.Event.Persisted) }
     check(limited.state == Policy.State.Saving)
-    check(actions.downloads == 1)
+    expectFailure(Policy.Machine.Failure.RecoveryRequired) { limited.send(Policy.Event.Built) }
+    expectFailure(Policy.Machine.Failure.StepLimit) { limited.resume() }
+    check(limited.state == Policy.State.Full)
+    check(actions.downloads == 2)
     durable()
     boundaries()
     val terminal = Policy.Machine(Actions())

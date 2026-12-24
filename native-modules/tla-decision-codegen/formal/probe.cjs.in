@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const {Machine, State, Event, destination, actionFor} = require("./__POLICY__.js");
-const member = (domain, label) => domain[label] ?? domain["_" + label];
+const member = (domain, label) => Object.hasOwn(domain,label) ? domain[label] : domain["_" + label];
 const label = state => State[state].replace(/^_/, "");
 
 async function replay(line) {
@@ -58,7 +58,10 @@ __METHODS__
       if (e.reason===Machine.Failure.InvalidInput) return log+"/Invalid:"+label(machine.state);
       if (e===cut) log+="!";
       else if (e.reason===Machine.Failure.Cancelled) log+="~";
-      else if (e.reason===Machine.Failure.StepLimit) return log+"/StepLimit:"+label(machine.state);
+      else if (e.reason===Machine.Failure.StepLimit) {
+        log+="/StepLimit:"+label(machine.state);
+        if(mode!=="N" && mode!=="F") return log;
+      }
       else if (e.reason===Machine.Failure.RecoveryRequired) return log+"/Blocked:"+label(machine.state);
       else throw e;
     }

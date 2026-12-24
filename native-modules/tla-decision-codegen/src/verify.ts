@@ -124,17 +124,19 @@ export function verify(
       .map((a) => print(a, outcomes[a].length > 0))
       .join("\n");
   function probe(file: string, methods: string) {
+    const replacements: Record<string, string> = {
+      __LIMIT__: String(limit),
+      __POLICY__: name,
+      __PKG__: pkg,
+      __ID__: id,
+      __SEED__: symbol(start),
+      __EFFECTS__: JSON.stringify(rows.map((row) => row[3])),
+      __METHODS__: methods,
+    };
     const code = readFileSync(
       new URL("../formal/" + file + ".in", import.meta.url),
       "utf8"
-    )
-      .replaceAll("__LIMIT__", String(limit))
-      .replaceAll("__POLICY__", name)
-      .replaceAll("__PKG__", pkg)
-      .replaceAll("__ID__", id)
-      .replaceAll("__SEED__", symbol(start))
-      .replace("__EFFECTS__", () => JSON.stringify(rows.map((row) => row[3])))
-      .replace("__METHODS__", methods);
+    ).replace(/__[A-Z]+__/g, (key) => replacements[key] ?? key);
     writeFileSync(join(dir, file), code);
   }
   function compare(platform: string, execute: (input: string) => string) {

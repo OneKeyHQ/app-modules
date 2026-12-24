@@ -417,7 +417,9 @@ CommandBoundaries ==
     /Missing CommandBoundaries/
   );
   // Adding review evidence must leave the already generated machine intact.
-  write(closed);
+  write(
+    'Prose with an open " and (* marker.\n' + closed + "\nInitialFacts == 123\n"
+  );
   assert.match(
     run("verify", ...target, "--strict-commands", "--report", cwd),
     /3 rejected, 1 separate entries, 0 unclassified/
@@ -442,6 +444,31 @@ CommandBoundaries ==
   assert.match(find(".rule-page section").textContent, /Ping/);
 
   const incomplete = closed.replace('"Go","Ignore"', '"Go"');
+  write(closed.replace('Start,"Open")', '"","")'));
+  assert.throws(
+    () => run("verify", ...target),
+    /Invalid separate command entry/
+  );
+  write(
+    incomplete.replace(
+      "CommandBoundaries ==",
+      "CommandBoundaries (* reviewed (* nested *) *) =="
+    )
+  );
+  assert.throws(
+    () => run("verify", ...target),
+    /Unclassified command.*Done.*Ignore/
+  );
+  write(
+    policy.replace(
+      "INSTANCE DecisionGraph",
+      "INSTANCE DecisionGraph\n(*\nCommandBoundaries == {}\nMachineRules == {}\nInitialFacts == 0\n*)"
+    )
+  );
+  assert.throws(
+    () => run("verify", ...target, "--strict-commands"),
+    /Missing CommandBoundaries/
+  );
   write(incomplete);
   assert.match(run("inspect"), /1 unconfirmed/);
   assert.throws(

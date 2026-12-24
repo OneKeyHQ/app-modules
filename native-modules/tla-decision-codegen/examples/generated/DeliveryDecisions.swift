@@ -96,6 +96,7 @@ public enum DeliveryDecisions {
         private let storage: (any Storage)?
         private let maxSteps: Int
         private var busy = false
+        private var followUp: Event?
         private var cancelled = false
 
         public init(actions: any Actions, storage: (any Storage)? = nil) {
@@ -143,7 +144,8 @@ public enum DeliveryDecisions {
             try check()
             var saved = try await storage?.load()
             try check()
-            var event = input
+            if followUp != nil && input != nil { throw Failure.recoveryRequired }
+            var event = followUp ?? input
             if let record = saved {
                 guard record.state.unicodeScalars.allSatisfy(\.isASCII),
                       record.event.unicodeScalars.allSatisfy(\.isASCII)
@@ -200,6 +202,7 @@ public enum DeliveryDecisions {
                 }
                 lastStep = step
                 state = row.nextState
+                if storage == nil { followUp = next }
                 if storage != nil || next != nil { try check() }
                 event = next
             }

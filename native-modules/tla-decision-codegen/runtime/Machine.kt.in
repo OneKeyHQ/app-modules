@@ -33,6 +33,7 @@ class Machine(
     private var lastStep = 0
     private val gate = Any()
     private var busy = false
+    private var followUp: Event? = null
     private var cancelled = false
 
     fun cancel() = synchronized(gate) {
@@ -57,7 +58,8 @@ class Machine(
         try {
             var saved = storage?.load()
             checkActive()
-            var event = input
+            if (followUp != null && input != null) throw MachineError(Failure.RecoveryRequired)
+            var event = followUp ?: input
             if (saved != null) {
                 val record = saved
                 val queued = Event.entries.find { it.label == record.event }
@@ -111,6 +113,7 @@ class Machine(
                     if (storage == null) checkActive()
                     lastStep = step
                     state = row.nextState
+                    if (storage == null) followUp = next
                 }
                 if (storage != null || next != null) checkActive()
                 event = next

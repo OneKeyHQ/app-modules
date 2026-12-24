@@ -128,6 +128,7 @@ export class Machine {
   #state: State = DeliveryDecisions.start;
   #step = 0;
   #busy = false;
+  #queued: Event | null = null;
   #cancelled = false;
   readonly #actions: Actions;
   readonly #maxSteps: number;
@@ -174,7 +175,8 @@ export class Machine {
       const storage = this.#storage;
       let saved = storage ? await storage.load() : null;
       this.#check();
-      let event = input;
+      if (this.#queued !== null && input !== null) throw new MachineError(MachineFailure.RecoveryRequired);
+      let event = this.#queued ?? input;
       if (saved !== null) {
         const restored = decode(saved);
         this.#state = restored.state;
@@ -213,6 +215,7 @@ export class Machine {
         }
         this.#step = step;
         this.#state = row.nextState;
+        if (!storage) this.#queued = next;
         this.#check();
         event = next;
       }

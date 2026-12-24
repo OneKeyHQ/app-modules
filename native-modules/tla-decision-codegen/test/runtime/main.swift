@@ -74,6 +74,7 @@ let saved = await limited.state
 let beforeResume = await actions.downloads
 precondition(saved == .Saving && beforeResume == 1)
 try await expectFailure(.invalidInput) { try await limited.send(.Persisted) }
+try await expectFailure(.recoveryRequired) { try await limited.send(.Built) }
 let resumed = await limited.state
 let finalCount = await actions.downloads
 precondition(resumed == .Saving && finalCount == 1)

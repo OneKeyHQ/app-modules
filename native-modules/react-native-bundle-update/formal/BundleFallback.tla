@@ -10,7 +10,7 @@ Rules == {
   [at |-> Start, from |-> {"ProcessDiff"}, on |-> [
     TransportUnavailable |-> <<"Session","MarkSession">>,
     ReconstructionUnavailable |-> <<"Descriptor","PersistFallback">>,
-    Transient |-> Retry, Cancelled |-> Stop, SignatureRejected |-> Stop,
+    Transient |-> Retry, Cancelled |-> Stop, SignatureRejected |-> Stop, StorageFailed |-> Stop,
     Superseded |-> Stop, Reconstructed |-> <<"VerifiedDiff","None">>]],
   [at |-> "Session", from |-> {"MarkSession"}, on |-> [
     SessionOnly |-> Full, Persisted |-> Full, Superseded |-> Stop, Cancelled |-> Stop]],
@@ -20,7 +20,7 @@ Rules == {
     Downloaded |-> <<"Verify","VerifyFull">>, Transient |-> Retry,
     Rejected |-> Stop, Cancelled |-> Stop, Superseded |-> Stop]],
   [at |-> "Verify", from |-> {"VerifyFull"}, on |-> [
-    Verified |-> <<"VerifiedFull","None">>, SignatureRejected |-> Stop,
+    Verified |-> <<"VerifiedFull","None">>, SignatureRejected |-> Stop, Rejected |-> Stop,
     Superseded |-> Stop, Cancelled |-> Stop, Transient |-> Retry]]
 }
 Recovery == [ProcessDiff |-> "ProcessDiff", MarkSession |-> "MarkSession", PersistFallback |-> "InspectDescriptor",
@@ -33,6 +33,8 @@ ValidDecision(s,e,r) ==
                   \/ (s = "Descriptor" /\ e = "Persisted"))
   /\ (s = "Diff" /\ e = "ReconstructionUnavailable" =>
         r = <<"Descriptor","PersistFallback">>)
+  /\ (s = "Diff" /\ e = "StorageFailed" => r = Stop)
+  /\ (s = "Verify" /\ e = "Rejected" => r = Stop)
   /\ (s = "Descriptor" /\ e = "WriteFailed" => r = Stop)
   /\ (r[1] = "VerifiedFull" /\ ~Terminal(s) => s = "Verify" /\ e = "Verified")
   /\ (Terminal(s) => r = <<s,"None">>)
@@ -42,7 +44,7 @@ AdvanceFacts(f,s,e,a,o) ==
   LET op == Decide(s,e)[2] IN
   IF /\ Assert(op # "DownloadFull" \/ f = "allowed", "Missing fallback evidence")
      /\ Assert(op # "VerifyFull" \/ f = "downloaded", "Missing archive")
-     /\ Assert(e \notin {"SignatureRejected","Cancelled","Superseded","Rejected","WriteFailed"}
+     /\ Assert(e \notin {"SignatureRejected","Cancelled","Superseded","Rejected","WriteFailed","StorageFailed"}
                \/ Decide(s,e) = Stop, "Failure must stop")
      /\ Assert(e # "Transient" \/ Decide(s,e) = Retry, "Interrupted transfer must yield")
      /\ Assert(op # "PersistFallback" \/ Resume(op) = "InspectDescriptor", "Inspect before recovery")
@@ -68,7 +70,7 @@ AdvanceFacts(f,s,e,a,o) ==
 \* @event Cancelled 已取消
 \* @event SignatureRejected 签名被拒绝
 \* @event Rejected 校验失败
-\* @event WriteFailed 写入失败
+\* @event WriteFailed 写入失败\n\* @event StorageFailed 写入初始增量描述文件失败
 \* @event SessionOnly 仅会话内记录成功
 \* @event Persisted 已持久化
 \* @event Downloaded 下载完成

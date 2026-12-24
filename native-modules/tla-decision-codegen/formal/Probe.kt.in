@@ -66,7 +66,11 @@ __METHODS__
                 when(e.reason) {
                     P.Machine.Failure.Cancelled -> { log += "~"; restart = true }
                     P.Machine.Failure.InvalidInput -> return "$log/Invalid:$state"
-                    P.Machine.Failure.StepLimit -> return "$log/StepLimit:$state"
+                    P.Machine.Failure.StepLimit -> {
+                        log += "/StepLimit:$state"
+                        if (mode != "N" && mode != "F") return log
+                        restart = true
+                    }
                     P.Machine.Failure.RecoveryRequired -> return "$log/Blocked:$state"
                     else -> throw e
                 }

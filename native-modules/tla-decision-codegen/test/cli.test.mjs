@@ -397,6 +397,29 @@ test("compiled probes detect a wrong decision and a wrong external action", (t) 
   assert.ok(traces.some((line) => line.includes("/StepLimit:Full")));
   assert.ok(traces.some((line) => line.includes(":CheckFallback:Busy")));
 
+  // Retry a real Delivery download beyond the 512-step send budget.
+  for (const [file, code] of Object.entries(sources))
+    writeFileSync(join(dir, file), code);
+  const lines = ["seed|Reconstruct::0"];
+  let node = "Reconstruct::0";
+  const outcomes = [
+    "Persisted",
+    ...Array.from({ length: 256 }, (_, i) => [
+      "DownloadFinished",
+      i === 255 ? "BundleFound" : "BundleMissing",
+    ]).flat(),
+    "",
+  ];
+  for (const [i, result] of outcomes.entries()) {
+    const [s, queued] = node.split(":");
+    const event = queued || "BaseMissing";
+    const row = table[s][event];
+    const to = [row.nextState, result, String(i + 1)].join(":");
+    lines.push([node, event, row.effect, row.effect, to].join("\t"));
+    node = to;
+  }
+  lines.push("end|" + node);
+  verify(dir, name, "example", policy, traces, { lines, monitored: true });
   for (const [from, to] of [
     ["row(State.Full, Effect.DownloadFull)", "row(State.Full, Effect.Verify)"],
     ["actions.onDownloadFull(step)", "actions.onVerify(step)"],
@@ -609,19 +632,42 @@ test("escaped enum members round-trip the original TLC checkpoint names on all t
   writeFileSync(
     input,
     `------------------- MODULE Escape ------------------
-Start == "Type"
+Start == "A__METHODS__"
 InitialStates == {Start}
 States == {Start, "init", "Protocol", "Any"}
-Events == {"Self", "default", "RawValue", "AllCases"}
+Events == {"constructor", "default", "Event", "AllCases","RawValue","Self"}
 Effects == {"Act", "None"}
-Outcomes(a) == IF a = "Act" THEN {"RawValue"} ELSE {""}
+Outcomes(a) == IF a = "Act" THEN {"Event"} ELSE {""}
 Resume(a) == a
 Decide(s,e) == <<"init", "Act">>
 ValidDecision(s,e,r) == r = <<"init", "Act">>
 ====================================================`
   );
   invoke("generate", dir, input);
-  assert.match(invoke("verify", dir, input), /16 decisions/);
+  assert.match(invoke("verify", dir, input), /24 decisions/);
+});
+
+test("sparse tables ignore inherited names in scopes and Node probes", (t) => {
+  const dir = scratch(t);
+  const input = join(dir, "Sparse.tla");
+  const domain = (prefix) =>
+    Array.from({ length: 22 }, (_, i) => JSON.stringify(prefix + i)).join(",");
+  writeFileSync(
+    input,
+    `------------------- MODULE Sparse ------------------
+Start == "Idle"
+InitialStates == {Start}
+States == {Start, ${domain("S")}}
+Events == {"constructor", "toString", ${domain("E")}}
+Effects == {"Act", "None"}
+Outcomes(a) == {""}
+Resume(a) == a
+Decide(s,e) == IF s = Start /\\ e = "toString" THEN <<"S0","Act">> ELSE <<s,"None">>
+ValidDecision(s,e,r) == r = Decide(s,e)
+====================================================`
+  );
+  invoke("generate", dir, input);
+  assert.match(invoke("verify", dir, input), /552 decisions/);
 });
 
 test("a blocked restart route is enforced through Machine on all targets", (t) => {

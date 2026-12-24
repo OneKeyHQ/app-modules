@@ -6,10 +6,10 @@ object DeliveryDecisions {
     enum class Event { BaseMissing, Built, BundleFound, BundleMissing, DownloadFinished, Persisted, SignatureRejected, WriteFailed }
     private enum class Effect { CheckDownload, CheckFallback, DownloadFull, None, PersistFallback, Verify }
 
-    enum class CheckDownloadResult(val event: Event) { BundleFound(Event.BundleFound), BundleMissing(Event.BundleMissing) }
-    enum class CheckFallbackResult(val event: Event) { Persisted(Event.Persisted), WriteFailed(Event.WriteFailed) }
-    enum class DownloadFullResult(val event: Event) { DownloadFinished(Event.DownloadFinished) }
-    enum class PersistFallbackResult(val event: Event) { Persisted(Event.Persisted), WriteFailed(Event.WriteFailed) }
+    enum class CheckDownloadResult(val event: generated.decisions.DeliveryDecisions.Event) { BundleFound(generated.decisions.DeliveryDecisions.Event.BundleFound), BundleMissing(generated.decisions.DeliveryDecisions.Event.BundleMissing) }
+    enum class CheckFallbackResult(val event: generated.decisions.DeliveryDecisions.Event) { Persisted(generated.decisions.DeliveryDecisions.Event.Persisted), WriteFailed(generated.decisions.DeliveryDecisions.Event.WriteFailed) }
+    enum class DownloadFullResult(val event: generated.decisions.DeliveryDecisions.Event) { DownloadFinished(generated.decisions.DeliveryDecisions.Event.DownloadFinished) }
+    enum class PersistFallbackResult(val event: generated.decisions.DeliveryDecisions.Event) { Persisted(generated.decisions.DeliveryDecisions.Event.Persisted), WriteFailed(generated.decisions.DeliveryDecisions.Event.WriteFailed) }
 
     interface Actions {
         suspend fun onCheckDownload(step: Int): CheckDownloadResult
@@ -67,6 +67,7 @@ object DeliveryDecisions {
         private var lastStep = 0
         private val gate = Any()
         private var busy = false
+        private var followUp: Event? = null
         private var cancelled = false
 
         fun cancel() = synchronized(gate) {
@@ -91,7 +92,8 @@ object DeliveryDecisions {
             try {
                 var saved = storage?.load()
                 checkActive()
-                var event = input
+                if (followUp != null && input != null) throw MachineError(Failure.RecoveryRequired)
+                var event = followUp ?: input
                 if (saved != null) {
                     val record = saved
                     val queued = Event.entries.find { it.label == record.event }
@@ -145,6 +147,7 @@ object DeliveryDecisions {
                         if (storage == null) checkActive()
                         lastStep = step
                         state = row.nextState
+                        if (storage == null) followUp = next
                     }
                     if (storage != null || next != null) checkActive()
                     event = next

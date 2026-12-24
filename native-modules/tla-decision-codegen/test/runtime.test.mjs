@@ -334,6 +334,15 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
   );
   assert.equal(limited.state, State.Saving);
   assert.equal(downloads, 1);
+  await assert.rejects(
+    limited.send(Event.Built),
+    failed(Machine.Failure.RecoveryRequired)
+  );
+  await assert.rejects(limited.resume(), failed(Machine.Failure.StepLimit));
+  assert.equal(limited.state, State.Full);
+  await assert.rejects(limited.resume(), failed(Machine.Failure.StepLimit));
+  assert.equal(await limited.resume(), State.Verifying);
+  assert.equal(downloads, 2);
 });
 
 // Inject cancellation immediately after publishing the terminal state, before
@@ -341,14 +350,19 @@ test("send owns state, rejects overlap and drops cancelled results", async () =>
 function instrumentNative(dir, ext, trigger) {
   const source = readFileSync(policy + ext, "utf8");
   const anchor =
-    ext === ".kt" ? /state = row\.nextState\n +}/ : /state = row\.nextState/;
+    ext === ".kt"
+      ? /state = row\.nextState\n +if \(storage == null\) followUp = next\n +}/
+      : /state = row\.nextState/;
   assert.match(source, anchor);
   const file = join(dir, "DeliveryDecisions" + ext);
   // Simulate a bad native conversion after the typed result has been returned.
   // Only the first recovery probe returns WriteFailed.
   const [correct, wrong] =
     ext === ".kt"
-      ? ["WriteFailed(Event.WriteFailed)", "WriteFailed(Event.BundleFound)"]
+      ? [
+          "WriteFailed(generated.decisions.DeliveryDecisions.Event.WriteFailed)",
+          "WriteFailed(generated.decisions.DeliveryDecisions.Event.BundleFound)",
+        ]
       : [
           "case .WriteFailed: return .WriteFailed",
           "case .WriteFailed: return .BundleFound",
