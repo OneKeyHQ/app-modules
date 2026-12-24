@@ -1,3 +1,4 @@
+import { commands } from "../lib/table.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
@@ -20,6 +21,7 @@ function setup(t) {
     "DeliveryRuntime.tla",
     "DeliveryRuntime.cfg",
     "Runtime.tla",
+    "DecisionGraph.tla",
     "main.swift",
     "Replay.kt",
     "replay.cjs",
@@ -108,13 +110,17 @@ test("TLC traces match generated Node, Swift and Kotlin machines", async (t) => 
     .split(/\r?\n/)
     .map((line) => JSON.parse(line))
     .sort();
-  const { initialStates, events } = JSON.parse(
+  const policy = JSON.parse(
     readFileSync("examples/generated/DeliveryDecisions.json", "utf8")
   );
   const origins = new Set(traces.map((trace) => trace.split("/")[0]));
   assert.deepEqual(
     origins,
-    new Set(initialStates.flatMap((s) => events.map((e) => s + ":" + e)))
+    new Set(
+      policy.initialStates.flatMap((s) =>
+        commands(policy).map((e) => s + ":" + e)
+      )
+    )
   );
   const cases = traces.map(schedule);
   assert.equal(

@@ -15,21 +15,21 @@ actor MemoryStorage: Policy.Storage {
 enum Failure: Error { case interrupted }
 
 actor Handlers: Policy.Actions {
-    let fallback: Policy.Event
+    let fallback: Bool
     private(set) var downloads = 0
-    init(_ fallback: Policy.Event) { self.fallback = fallback }
+    init(_ fallback: Bool) { self.fallback = fallback }
 
-    func onPersistFallback(_ step: Int) -> Policy.Event? { fallback }
-    func onCheckFallback(_ step: Int) -> Policy.Event? { fallback }
-    func onDownloadFull(_ step: Int) throws -> Policy.Event? {
+    func onPersistFallback(_ step: Int) -> Policy.PersistFallbackResult { fallback ? .Persisted : .WriteFailed }
+    func onCheckFallback(_ step: Int) -> Policy.CheckFallbackResult { fallback ? .Persisted : .WriteFailed }
+    func onDownloadFull(_ step: Int) throws -> Policy.DownloadFullResult {
         downloads += 1
         throw Failure.interrupted // The download finished but its acknowledgement was lost.
     }
-    func onCheckDownload(_ step: Int) -> Policy.Event? { downloads > 0 ? .BundleFound : .BundleMissing }
-    func onVerify(_ step: Int) -> Policy.Event? { nil }
+    func onCheckDownload(_ step: Int) -> Policy.CheckDownloadResult { downloads > 0 ? .BundleFound : .BundleMissing }
+    func onVerify(_ step: Int) {}
 }
 
-for fallback in [Policy.Event.Persisted, .WriteFailed] {
+for fallback in [true, false] {
     let storage = MemoryStorage()
     let actions = Handlers(fallback)
     func start() -> Policy.Machine { Policy.Machine(actions: actions, storage: storage) }

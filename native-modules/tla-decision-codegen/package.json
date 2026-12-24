@@ -3,6 +3,10 @@
   "version": "6.9.0-1",
   "description": "Generate embedded TypeScript, Swift and Kotlin decision tables from canonical JSON and check them against TLA+",
   "type": "module",
+  "exports": {
+    "./policy": "./lib/policy.js",
+    "./*": "./*"
+  },
   "bin": {
     "tla-decisions": "lib/cli.js"
   },
@@ -18,10 +22,11 @@
   ],
   "scripts": {
     "build": "tsc",
+    "inspect:policy": "yarn build && node lib/cli.js inspect",
     "prepack": "yarn build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test formal && prettier --check src test formal/*.mjs formal/*.cjs",
-    "test": "yarn build && yarn verify:example && node --test test/*.test.mjs",
+    "test": "yarn build && yarn verify:example && node --test test/*.test.mjs formal/runtime.test.mjs",
     "release": "yarn build && npm whoami && npm publish --access public",
     "demo": "bash examples/registration/run.sh",
     "verify:runtime": "node --test formal/runtime.test.mjs",
@@ -47,7 +52,11 @@
     "@typescript-eslint/eslint-plugin": "^8.59.2",
     "@typescript-eslint/parser": "^8.59.2",
     "eslint": "^9.35.0",
+    "jsdom": "26.1.0",
     "prettier": "^2.8.8",
     "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "@dagrejs/dagre": "^3.1.5"
   }
 }

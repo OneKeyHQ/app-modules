@@ -550,6 +550,10 @@ retried by the caller. Missing managed ZIPs and extracted bundles are
 `PACKAGE_MISSING`; an existing file with an unreadable hash is a storage
 failure, while a calculated hash mismatch is an integrity failure.
 
+The Node normalizer reads a wrapped download cause only for attempt exhaustion
+(`maxAttempts`), deadline expiry (`deadline`) or a dead URL (`urlDead`).
+Transport fallback has no independent terminal reason.
+
 ## Performance and acceptance
 
 Downloads and hashing run off the UI thread. Native code remains responsible for
@@ -562,3 +566,31 @@ on iOS and Android, plus installed-directory preservation and uninstalled failur
 cleanup. Generated Nitro bindings, native compilation, bridge calls,
 and real-device install behavior are distinct checks; their results must be
 reported separately.
+
+## Fallback decision model
+
+[BundleFallback](../formal/BundleFallback.tla) models the host-local choice
+inside download and verification. Transport fallback can continue with a
+session marker. Reconstruction fallback must record the descriptor first.
+A retryable interruption preserves the diff and yields to the caller.
+Signature rejection, stale ownership, cancellation and failed mandatory
+persistence never authorize a full download. A downloaded full archive
+still needs verification. The host classifies the failure, rechecks identity
+and coordinates filesystem writes under its existing guard.
+
+Failure to store the initial diff descriptor stops this invocation with the
+archive retained. It does not authorize a full download. A full archive may
+also fail content validation after signature verification and must stop.
+
+An existing diff archive with no matching descriptor is an integrity
+failure on all three platforms before reconstruction. An already authorized
+fallback retains precedence. A missing descriptor alone cannot authorize
+a new download. The retryable HTTP distinction in the transport contract
+also applies to the shared classifier tests. Network and timeout failures
+yield on every platform. An initial descriptor write and a fallback marker
+write are distinct failure events in the offline report.
+
+This is a reference contract. CI generates temporary TypeScript, Swift and
+Kotlin machines, verifies TLC transitions and replays them. It does not
+replace or instrument the shipping downloaders. No bridge API or on-disk
+format changes. Product consent, retry scheduling and UI belong to the app.

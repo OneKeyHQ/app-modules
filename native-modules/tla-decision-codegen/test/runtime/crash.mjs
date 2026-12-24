@@ -43,14 +43,17 @@ const machine = new Machine(
     },
     async onDownloadFull(step) {
       once("download", step);
-      return null;
+      return Event.DownloadFinished;
+    },
+    async onCheckDownload() {
+      return Event.BundleFound;
     },
     async onVerify() {
-      assert.fail();
+      return null;
     },
   },
   { storage }
 );
 
 if (phase === "beforeCommit") await machine.send(Event.BaseMissing);
-else assert.equal(await machine.resume(), State.Full);
+else assert.equal(await machine.resume(), State.Verifying);

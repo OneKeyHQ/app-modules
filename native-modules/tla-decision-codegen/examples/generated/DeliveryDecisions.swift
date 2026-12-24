@@ -4,12 +4,48 @@ public enum DeliveryDecisions {
     public enum Event: String, CaseIterable, Sendable { case BaseMissing, Built, BundleFound, BundleMissing, DownloadFinished, Persisted, SignatureRejected, WriteFailed }
     private enum Effect: String, CaseIterable, Sendable { case CheckDownload, CheckFallback, DownloadFull, None, PersistFallback, Verify }
 
+    public enum CheckDownloadResult: String, Sendable {
+        case BundleFound, BundleMissing
+        fileprivate var event: Event {
+            switch self {
+            case .BundleFound: return .BundleFound
+            case .BundleMissing: return .BundleMissing
+            }
+        }
+    }
+    public enum CheckFallbackResult: String, Sendable {
+        case Persisted, WriteFailed
+        fileprivate var event: Event {
+            switch self {
+            case .Persisted: return .Persisted
+            case .WriteFailed: return .WriteFailed
+            }
+        }
+    }
+    public enum DownloadFullResult: String, Sendable {
+        case DownloadFinished
+        fileprivate var event: Event {
+            switch self {
+            case .DownloadFinished: return .DownloadFinished
+            }
+        }
+    }
+    public enum PersistFallbackResult: String, Sendable {
+        case Persisted, WriteFailed
+        fileprivate var event: Event {
+            switch self {
+            case .Persisted: return .Persisted
+            case .WriteFailed: return .WriteFailed
+            }
+        }
+    }
+
     public protocol Actions: Sendable {
-        func onCheckDownload(_ step: Int) async throws -> Event?
-        func onCheckFallback(_ step: Int) async throws -> Event?
-        func onDownloadFull(_ step: Int) async throws -> Event?
-        func onPersistFallback(_ step: Int) async throws -> Event?
-        func onVerify(_ step: Int) async throws -> Event?
+        func onCheckDownload(_ step: Int) async throws -> CheckDownloadResult
+        func onCheckFallback(_ step: Int) async throws -> CheckFallbackResult
+        func onDownloadFull(_ step: Int) async throws -> DownloadFullResult
+        func onPersistFallback(_ step: Int) async throws -> PersistFallbackResult
+        func onVerify(_ step: Int) async throws
     }
 
     private struct Decision: Sendable {
@@ -22,6 +58,7 @@ public enum DeliveryDecisions {
         }
     }
 
+    private static let commands: Set<Event> = [Event.BaseMissing, Event.Built, Event.SignatureRejected]
     private static let initialStates: Set<State> = [State.Reconstruct, State.Verifying]
     private static let restart: [Effect: Effect] = [
         .CheckDownload: .CheckDownload,
@@ -32,7 +69,7 @@ public enum DeliveryDecisions {
         .Verify: .Verify
     ]
 
-    private static let policyId = "de99592e0e3ac2d9dcd4ba483df80b1c4af78557c64767f45ef58c92f09b4018"
+    private static let policyId = "40152e37ebab2faf8dc41391e613f2b4416097af3030c4e39ab02f4336cad2ac"
     private static let noEvent = ""
 
     public protocol Storage: Sendable {
@@ -59,6 +96,7 @@ public enum DeliveryDecisions {
         private let storage: (any Storage)?
         private let maxSteps: Int
         private var busy = false
+        private var followUp: Event?
         private var cancelled = false
 
         public init(actions: any Actions, storage: (any Storage)? = nil) {
@@ -98,6 +136,7 @@ public enum DeliveryDecisions {
 
         private func run(_ input: Event?) async throws -> State {
             guard !busy else { throw Failure.busy }
+            if let input, !commands.contains(input) { throw Failure.invalidInput }
             busy = true
             cancelled = false
             defer { busy = false }
@@ -105,7 +144,8 @@ public enum DeliveryDecisions {
             try check()
             var saved = try await storage?.load()
             try check()
-            var event = input
+            if followUp != nil && input != nil { throw Failure.recoveryRequired }
+            var event = followUp ?? input
             if let record = saved {
                 guard record.state.unicodeScalars.allSatisfy(\.isASCII),
                       record.event.unicodeScalars.allSatisfy(\.isASCII)
@@ -153,6 +193,7 @@ public enum DeliveryDecisions {
                 let next = try await DeliveryDecisions.execute(effect, using: actions, step: step)
                 try check()
                 if effect != row.effect && next == nil { throw Failure.recoveryRequired }
+                guard DeliveryDecisions.accepts(effect, next) else { throw Failure.invalidInput }
                 if let storage {
                     let commit = Checkpoint(policy: policyId, step: step, state: row.nextState.rawValue,
                                             event: next?.rawValue ?? noEvent, pending: false)
@@ -161,6 +202,7 @@ public enum DeliveryDecisions {
                 }
                 lastStep = step
                 state = row.nextState
+                if storage == nil { followUp = next }
                 if storage != nil || next != nil { try check() }
                 event = next
             }
@@ -226,14 +268,30 @@ public enum DeliveryDecisions {
         table[state]?[event]
     }
 
+    public static func destination(_ state: State, _ event: Event) -> State {
+        guard let decision = decide(state, event) else { preconditionFailure() }
+        return decision.nextState
+    }
+
+    private static func accepts(_ effect: Effect, _ value: Event?) -> Bool {
+        switch effect {
+        case .CheckDownload: return value == Event.BundleFound || value == Event.BundleMissing
+        case .CheckFallback: return value == Event.Persisted || value == Event.WriteFailed
+        case .DownloadFull: return value == Event.DownloadFinished
+        case .None: return value == nil
+        case .PersistFallback: return value == Event.Persisted || value == Event.WriteFailed
+        case .Verify: return value == nil
+        }
+    }
+
     private static func execute(_ effect: Effect, using actions: any Actions, step: Int) async throws -> Event? {
         switch effect {
-        case .CheckDownload: return try await actions.onCheckDownload(step)
-        case .CheckFallback: return try await actions.onCheckFallback(step)
-        case .DownloadFull: return try await actions.onDownloadFull(step)
+        case .CheckDownload: return try await actions.onCheckDownload(step).event
+        case .CheckFallback: return try await actions.onCheckFallback(step).event
+        case .DownloadFull: return try await actions.onDownloadFull(step).event
         case .None: return nil
-        case .PersistFallback: return try await actions.onPersistFallback(step)
-        case .Verify: return try await actions.onVerify(step)
+        case .PersistFallback: return try await actions.onPersistFallback(step).event
+        case .Verify: try await actions.onVerify(step); return nil
         }
     }
 }

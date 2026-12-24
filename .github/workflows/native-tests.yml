@@ -567,9 +567,12 @@ jobs:
         shell: bash
         run: |
           gson="$RUNNER_TEMP/gson.jar"
+          artifact="com/google/code/gson/gson/2.13.2/gson-2.13.2.jar"
+          # Maven Central can rate-limit hosted runners. Pin the same bytes on both routes.
           curl --fail --silent --show-error --location --retry 3 \
-            https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.13.2/gson-2.13.2.jar \
-            -o "$gson"
+            "https://repo.maven.apache.org/maven2/$artifact" -o "$gson" ||
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://maven-central.storage-download.googleapis.com/maven2/$artifact" -o "$gson"
           echo "dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0  $gson" | shasum -a 256 -c -
           "$RUNNER_TEMP/kotlin-compiler/kotlinc/bin/kotlinc" -cp "$gson" \
             android/src/main/java/com/margelo/nitro/reactnativebundleupdate/BundleBsPatch.kt \

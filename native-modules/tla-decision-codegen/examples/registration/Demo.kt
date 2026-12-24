@@ -14,21 +14,23 @@ private class MemoryStorage : Policy.Storage {
 
 private class Interrupted : Exception()
 
-private class Handlers(private val fallback: Policy.Event) : Policy.Actions {
+private class Handlers(private val fallback: Boolean) : Policy.Actions {
     var downloads = 0
-    override suspend fun onPersistFallback(step: Int) = fallback
-    override suspend fun onCheckFallback(step: Int) = fallback
-    override suspend fun onDownloadFull(step: Int): Policy.Event? {
+    override suspend fun onPersistFallback(step: Int) =
+        if (fallback) Policy.PersistFallbackResult.Persisted else Policy.PersistFallbackResult.WriteFailed
+    override suspend fun onCheckFallback(step: Int) =
+        if (fallback) Policy.CheckFallbackResult.Persisted else Policy.CheckFallbackResult.WriteFailed
+    override suspend fun onDownloadFull(step: Int): Policy.DownloadFullResult {
         downloads++
         throw Interrupted() // The download finished but its acknowledgement was lost.
     }
     override suspend fun onCheckDownload(step: Int) =
-        if (downloads > 0) Policy.Event.BundleFound else Policy.Event.BundleMissing
-    override suspend fun onVerify(step: Int): Policy.Event? = null
+        if (downloads > 0) Policy.CheckDownloadResult.BundleFound else Policy.CheckDownloadResult.BundleMissing
+    override suspend fun onVerify(step: Int) {}
 }
 
 suspend fun main() {
-    for (fallback in listOf(Policy.Event.Persisted, Policy.Event.WriteFailed)) {
+    for (fallback in listOf(true, false)) {
         val storage = MemoryStorage()
         val actions = Handlers(fallback)
         fun start() = Policy.Machine(actions, storage = storage)

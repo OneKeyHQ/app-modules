@@ -8,7 +8,7 @@ import {
 
 // Demonstration only. A production adapter must commit durably and atomically.
 async function demo() {
-  for (const fallback of [Event.Persisted, Event.WriteFailed]) {
+  for (const fallback of [Event.Persisted, Event.WriteFailed] as const) {
     let record: Awaited<ReturnType<Storage["load"]>> = null;
     const storage: Storage = {
       load: async () => record,

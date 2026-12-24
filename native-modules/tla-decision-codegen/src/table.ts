@@ -1,3 +1,4 @@
+import { validateRules } from "./facts.js";
 import assert from "node:assert/strict";
 import type { Policy, Row } from "./export.js";
 
@@ -13,13 +14,28 @@ export function fromPolicy({
   events,
   effects,
   resume,
+  outcomes,
   rows,
+  rules,
 }: Policy) {
   const table: Table["table"] = Object.create(null);
   for (const s of states) table[s] = Object.create(null);
-  for (const [s, e, nextState, effect] of rows)
+  for (const [s, e, nextState, effect] of rows) {
+    if (rows.length > domainLimit && s === nextState && effect === "None")
+      continue;
     table[s][e] = { nextState, effect };
-  const data = { start, initialStates, states, events, effects, resume, table };
+  }
+  const data = {
+    start,
+    initialStates,
+    states,
+    events,
+    effects,
+    resume,
+    outcomes,
+    ...(rules ? { rules } : {}),
+    table,
+  };
   return { data, json: JSON.stringify(data, null, 2) + "\n" };
 }
 
@@ -28,6 +44,23 @@ export function serialize(policy: Policy) {
 }
 
 export const domainLimit = 512;
+export const productLimit = 8192;
+export function commands({
+  events,
+  outcomes,
+}: Pick<Policy, "events" | "outcomes">) {
+  const results = new Set(Object.values(outcomes).flat());
+  return events.filter((e) => !results.has(e));
+}
+
+const activeLimit = 1024;
+export function validateSize(rows: Row[]) {
+  assert(
+    rows.filter(([s, , n, a]) => s !== n || a !== "None").length <= activeLimit,
+    "Expected at most 1024 active transitions"
+  );
+}
+
 export const identifier = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 function domain(items: unknown): asserts items is string[] {
@@ -46,6 +79,38 @@ function domain(items: unknown): asserts items is string[] {
   );
 }
 
+export function validateOutcomes(
+  outcomes: Policy["outcomes"],
+  effects: string[],
+  events: string[],
+  resume: Policy["resume"]
+) {
+  assert(
+    outcomes && Object.keys(outcomes).join(":") === effects.join(":"),
+    "Invalid outcomes"
+  );
+  for (const action of effects) {
+    const allowed = outcomes[action];
+    assert(Array.isArray(allowed), "Invalid outcomes");
+    if (allowed.length) {
+      domain(allowed);
+      assert(
+        action !== "None" && allowed.every((e) => events.includes(e)),
+        "Invalid outcome event"
+      );
+    }
+  }
+  assert(
+    commands({ events, outcomes }).length,
+    "Expected at least one external command"
+  );
+  for (const action of effects) {
+    const target = resume[action];
+    if (target !== "None" && target !== action)
+      assert(outcomes[target].length, "Recovery check requires an event");
+  }
+}
+
 // Reconstruct the input/output vectors independently of the source templates.
 export function readTable(text: string, oracle?: Policy): Table {
   const data = JSON.parse(text);
@@ -53,7 +118,16 @@ export function readTable(text: string, oracle?: Policy): Table {
     data && typeof data === "object" && !Array.isArray(data),
     "Invalid decision table"
   );
-  const { states, events, effects, resume, start, initialStates, table } = data;
+  const {
+    states,
+    events,
+    effects,
+    resume,
+    outcomes,
+    start,
+    initialStates,
+    table,
+  } = data;
   domain(states);
   domain(initialStates);
   assert(
@@ -73,19 +147,26 @@ export function readTable(text: string, oracle?: Policy): Table {
     "Invalid resume mapping"
   );
   assert(
-    states.length * events.length <= domainLimit && states.includes(start),
+    states.length * events.length <= productLimit && states.includes(start),
     "Invalid start or domain size"
   );
+  validateOutcomes(outcomes, effects, events, resume);
   const rows: Row[] = [];
   for (const s of states)
     for (const e of events) {
-      const r = table?.[s]?.[e];
+      const r =
+        (Object.hasOwn(table?.[s] ?? {}, e) ? table[s][e] : undefined) ??
+        (states.length * events.length > domainLimit && effects.includes("None")
+          ? { nextState: s, effect: "None" }
+          : undefined);
       assert(
         states.includes(r?.nextState) && effects.includes(r?.effect),
         `Missing or invalid decision at ${s}:${e}`
       );
       rows.push([s, e, r.nextState, r.effect]);
     }
+  validateSize(rows);
+  if (data.rules !== undefined) validateRules(data.rules);
   const actual = {
     start,
     initialStates,
@@ -93,6 +174,8 @@ export function readTable(text: string, oracle?: Policy): Table {
     events,
     effects,
     resume,
+    outcomes,
+    ...(data.rules ? { rules: data.rules } : {}),
     rows,
   };
   if (oracle)

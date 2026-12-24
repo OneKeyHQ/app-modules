@@ -1,0 +1,968 @@
+// Only storage transactions enter this queue. Never await an external action here.
+export function createWriter() {
+  let tail = Promise.resolve();
+  return function write<T>(commit: () => T | Promise<T>): Promise<T> {
+    const result = tail.then(commit);
+    tail = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  };
+}
+
+export const operationPolicy = policyId;
+export type Operation<D> = Readonly<{
+  policy: string;
+  id: string;
+  seed: string;
+  command: string;
+  joined?: string;
+  status: "active" | "completed" | "cancelled";
+  data: D;
+  checkpoint: Checkpoint | null;
+}>;
+export interface OperationStorage<D> {
+  load(): Promise<Operation<D> | null>;
+  compareAndSet(
+    previous: Operation<D> | null,
+    next: Operation<D>
+  ): Promise<boolean>;
+}
+export interface OperationContext<D> {
+  readonly id: string;
+  readonly data: D;
+  stage(step: number, next: D): void;
+}
+
+// One slot and one exclusive host per owner. A new owner can recover the slot
+// after process loss. Each admitted command gets a new Machine and step domain.
+export function createOwner<D, S extends State, C extends AtSeed<S>>(
+  seed: S,
+  command: C,
+  storage: OperationStorage<D>,
+  actions: (
+    context: OperationContext<D>
+  ) => Pick<Actions, Extract<OwnerScope, { state: S; command: C }>["method"]>
+) {
+  const write = createWriter();
+  const scope = ownerScopes.find(
+    (x) => x.state === seed && x.command === command
+  );
+  if (!scope || !commands.has(command) || !initialStates.has(seed))
+    throw new MachineError(MachineFailure.InvalidInput);
+  type Record = Operation<D>;
+  type Lease = {
+    current: Record;
+    machine: Machine;
+    done?: Promise<Record>;
+  };
+  let active: Lease | undefined;
+  async function load() {
+    const saved = await storage.load();
+    if (saved !== null) {
+      if (
+        !saved ||
+        saved.policy !== policyId ||
+        saved.seed !== stateNames[seed] ||
+        saved.command !== eventNames[command] ||
+        !saved.id ||
+        typeof saved.id !== "string" ||
+        (saved.joined !== undefined &&
+          (!saved.joined || typeof saved.joined !== "string")) ||
+        !["active", "completed", "cancelled"].includes(saved.status) ||
+        !("data" in saved)
+      )
+        throw new MachineError(MachineFailure.InvalidCheckpoint);
+      const checkpoint = saved.checkpoint;
+      if (checkpoint !== null) validateOwnerPath(seed, command, checkpoint);
+      if (
+        (saved.status === "completed" &&
+          (!checkpoint || checkpoint.event !== "")) ||
+        (saved.status === "active" && checkpoint?.event === "")
+      )
+        throw new MachineError(MachineFailure.InvalidCheckpoint);
+    }
+    return saved;
+  }
+  async function save(previous: Record | null, next: Record) {
+    if (!(await storage.compareAndSet(previous, next)))
+      throw new MachineError(MachineFailure.Conflict);
+  }
+  async function launch(current: Record, admission?: Record | null) {
+    let data = current.data;
+    let executing: number | undefined;
+    const handlers: Partial<Actions> = actions({
+      id: current.id,
+      get data() {
+        return data;
+      },
+      stage(step, next) {
+        if (
+          executing !== step ||
+          active !== lease ||
+          !lease.current.checkpoint?.pending ||
+          lease.current.checkpoint.step !== step
+        )
+          throw new MachineError(MachineFailure.Cancelled);
+        data = next;
+      },
+    });
+    const scoped: Partial<Actions> = {};
+    for (const method of scope!.methods) {
+      const handler: ((step: number) => Promise<Event | null>) | undefined =
+        handlers?.[method];
+      if (typeof handler !== "function")
+        throw new MachineError(MachineFailure.InvalidInput);
+      Object.defineProperty(scoped, method, {
+        value: async (step: number) => {
+          executing = step;
+          try {
+            return await handler.call(handlers, step);
+          } finally {
+            executing = undefined;
+          }
+        },
+      });
+    }
+    if (admission !== undefined) await save(admission, current);
+    const journal: Storage = {
+      async load() {
+        return current.checkpoint;
+      },
+      compareAndSet: (previous, checkpoint) =>
+        write(async () => {
+          if (active !== lease || previous !== lease.current.checkpoint)
+            throw new MachineError(MachineFailure.Cancelled);
+          const next: Record = {
+            ...lease.current,
+            data,
+            checkpoint,
+            status: checkpoint.event === "" ? "completed" : "active",
+          };
+          await save(lease.current, next);
+          lease.current = next;
+          return true;
+        }),
+    };
+    const machine = new Machine(scoped as Actions, {
+      initialState: seed,
+      storage: journal,
+    });
+    const lease: Lease = { current, machine };
+    active = lease;
+    const done = (current.checkpoint ? machine.resume() : machine.send(command))
+      .then(() => lease.current)
+      .finally(() => {
+        if (active === lease) active = undefined;
+      });
+    // Do not assimilate this promise into the storage queue.
+    lease.done = done;
+    return { done };
+  }
+  async function admit(id: string, data: D, recover: boolean) {
+    const ticket = await write(async () => {
+      if (!id || typeof id !== "string")
+        throw new MachineError(MachineFailure.InvalidInput);
+      if (
+        recover &&
+        active?.done &&
+        (active.current.id === id || active.current.joined === id)
+      )
+        return { done: active.done };
+      if (active) throw new MachineError(MachineFailure.Busy);
+      const prior = await load();
+      if (prior?.status === "active") {
+        if (!recover) throw new MachineError(MachineFailure.RecoveryRequired);
+        if (prior.id === id || prior.joined === id) return launch(prior);
+        // Older records also stamped joined with the original request ID.
+        if (prior.joined !== undefined && prior.joined !== prior.id)
+          throw new MachineError(MachineFailure.Busy);
+        return launch({ ...prior, joined: id }, prior);
+      }
+      if (prior?.id === id || prior?.joined === id)
+        return { done: Promise.resolve(prior) };
+      const next: Record = {
+        policy: policyId,
+        id,
+        seed: stateNames[seed]!,
+        command: eventNames[command]!,
+        status: "active",
+        data,
+        checkpoint: null,
+      };
+      return launch(next, prior);
+    });
+    return ticket.done;
+  }
+  return {
+    snapshot: () => write(load),
+    send: (id: string, data: D) => admit(id, data, false),
+    start: (id: string, data: D) => admit(id, data, true),
+    async resume() {
+      const ticket = await write(async () => {
+        if (active) throw new MachineError(MachineFailure.Busy);
+        const prior = await load();
+        return prior?.status === "active"
+          ? launch(prior)
+          : { done: Promise.resolve(prior) };
+      });
+      return ticket.done;
+    },
+    cancel(id: string) {
+      return write(async () => {
+        const prior = await load();
+        if (
+          !id ||
+          typeof id !== "string" ||
+          !prior ||
+          (prior.id !== id && prior.joined !== id) ||
+          prior.status !== "active"
+        )
+          return false;
+        await save(prior, { ...prior, status: "cancelled" });
+        active?.machine.cancel();
+        active = undefined;
+        return true;
+      });
+    },
+  };
+}
+
+// The host advances the Machine. UI closures and action payloads stay local.
+export type CommandMessage = { policy: string; id: string } & (
+  | { kind: "open"; state: State; command: Command }
+  | {
+      kind: "return" | "probe";
+      step: number;
+      method: keyof Actions;
+      result: Event | null;
+    }
+  | { kind: "close" }
+);
+export type CommandReply =
+  | { kind: "action"; step: number; method: keyof Actions }
+  | { kind: "done"; state: State; event: Event }
+  | { kind: "closed" };
+
+export interface CommandStorage {
+  load(): Promise<string | null>;
+  compareAndSet(previous: string | null, next: string): Promise<boolean>;
+}
+type ActionRequest = Extract<CommandReply, { kind: "action" }>;
+type RecordedResult = {
+  recovery?: boolean;
+  step: number;
+  method: keyof Actions;
+  result: string | null;
+};
+type CommandReceipt = {
+  // Older ledgers used true without retaining the original probe request.
+  probing?: boolean | Pick<RecordedResult, "method" | "result">;
+  id: string;
+  updated: number;
+  seed: string;
+  command: string;
+  results: RecordedResult[];
+  pending: ActionRequest | null;
+};
+
+function invalidHistory(): never {
+  throw new MachineError(MachineFailure.InvalidCheckpoint);
+}
+
+function recordedEvent(result: string | null) {
+  return result === null ? null : eventNames.findIndex((e) => e === result);
+}
+
+// Rebuild only the pure Machine prefix. Never invoke a user action here.
+async function projectCommand(record: CommandReceipt): Promise<CommandReply> {
+  const state = stateNames.findIndex((s) => s === record.seed);
+  const command = eventNames.findIndex((e) => e === record.command) as Command;
+  const scope = snapshotScopes.find(
+    (s) => s.state === state && s.command === command
+  );
+  if (!scope || !Array.isArray(record.results) || record.results.length > 512)
+    return invalidHistory();
+  let cursor: State = state;
+  let event: Event = command;
+  for (let step = 1; step <= 512; step++) {
+    const prior = record.results[step - 1];
+    const pending = step === record.results.length + 1;
+    if (!pending && !prior) return invalidHistory();
+    const effect = table[cursor]?.[event]?.effect ?? Effect.None;
+    const probe = pending ? record.probing : undefined;
+    if (
+      probe !== undefined &&
+      typeof probe !== "boolean" &&
+      (!probe ||
+        probe.method !== "on" + actionNames[effect] ||
+        !accepts(effect, recordedEvent(probe.result)))
+    )
+      return invalidHistory();
+    const recovery = pending ? !!probe : prior?.recovery;
+    if (recovery !== undefined && typeof recovery !== "boolean")
+      return invalidHistory();
+    const dispatched = recovery ? restart[effect] : effect;
+    if (recovery && (dispatched === Effect.None || dispatched === effect))
+      return invalidHistory();
+    const to = destination(cursor, event);
+    let next: Event | null = null;
+    if (dispatched !== Effect.None) {
+      const method = ("on" + actionNames[dispatched]) as keyof Actions;
+      if (pending) return { kind: "action", method, step };
+      if (!prior || prior.method !== method || prior.step !== step)
+        return invalidHistory();
+      next = recordedEvent(prior.result);
+      if (!accepts(dispatched, next) || (recovery && next === null))
+        return invalidHistory();
+    } else if (!pending) return invalidHistory();
+    if (next === null) {
+      if (
+        record.results.length !== step - Number(dispatched === Effect.None) ||
+        record.probing
+      )
+        return invalidHistory();
+      return { kind: "done", state: to, event };
+    }
+    cursor = to;
+    event = next;
+  }
+  throw new MachineError(MachineFailure.StepLimit);
+}
+
+function durableHost(storage: CommandStorage) {
+  const write = createWriter();
+  return (message: CommandMessage): Promise<CommandReply> =>
+    write(async () => {
+      if (
+        !message ||
+        message.policy !== policyId ||
+        !message.id ||
+        typeof message.id !== "string" ||
+        message.id.length > 256
+      )
+        throw new MachineError(MachineFailure.InvalidInput);
+      const previous = await storage.load();
+      const now = Date.now();
+      let records: CommandReceipt[] = [];
+      if (previous !== null) {
+        let saved: { policy: string; records: CommandReceipt[] } | undefined;
+        try {
+          saved = JSON.parse(previous);
+        } catch {
+          if (message.kind !== "open") return invalidHistory();
+        }
+        if (
+          !saved ||
+          !Array.isArray(saved.records) ||
+          typeof saved.policy !== "string"
+        ) {
+          if (message.kind !== "open") return invalidHistory();
+        } else if (saved.policy === policyId) {
+          const ids = new Set<string>();
+          const damaged = new Set<string>();
+          for (const item of saved.records) {
+            if (!item || typeof item.id !== "string" || !item.id) continue;
+            if (
+              ids.has(item.id) ||
+              !Number.isFinite(item.updated) ||
+              !Array.isArray(item.results) ||
+              item.results.length > 512 ||
+              (item.pending !== null && item.pending?.kind !== "action")
+            ) {
+              damaged.add(item.id);
+            }
+            ids.add(item.id);
+          }
+          if (damaged.has(message.id)) return invalidHistory();
+          records = saved.records.filter(
+            (item) =>
+              item &&
+              ids.has(item.id) &&
+              !damaged.has(item.id) &&
+              now - item.updated < 86400000
+          );
+        }
+      }
+      const existing = records.find((s) => s.id === message.id);
+      const persist = async () => {
+        const active = records.filter((s) => s.pending);
+        if (active.length > 128) throw new MachineError(MachineFailure.Busy);
+        const done = records.filter((s) => !s.pending).slice(-32);
+        const encoded = JSON.stringify({
+          policy: policyId,
+          records: [...active, ...done],
+        });
+        if (!(await storage.compareAndSet(previous, encoded)))
+          throw new MachineError(MachineFailure.Conflict);
+      };
+      if (message.kind === "close") {
+        if (existing?.pending) {
+          records = records.filter((s) => s !== existing);
+          await persist();
+        }
+        return { kind: "closed" } as const;
+      }
+      let current: CommandReceipt;
+      if (message.kind === "open") {
+        if (existing) throw new MachineError(MachineFailure.Conflict);
+        if (
+          !snapshotScopes.some(
+            (s) => s.state === message.state && s.command === message.command
+          )
+        )
+          throw new MachineError(MachineFailure.InvalidInput);
+        current = {
+          id: message.id,
+          seed: stateNames[message.state]!,
+          command: eventNames[message.command]!,
+          updated: now,
+          results: [],
+          pending: null,
+        };
+      } else {
+        if (
+          (message.kind !== "return" && message.kind !== "probe") ||
+          !existing
+        )
+          throw new MachineError(MachineFailure.Conflict);
+        if (
+          message.result !== null &&
+          (!Number.isInteger(message.result) ||
+            eventNames[message.result] === undefined)
+        )
+          throw new MachineError(MachineFailure.InvalidInput);
+        const result =
+          message.result === null ? null : eventNames[message.result]!;
+        const { method, step } = message;
+        const last = existing.results[existing.results.length - 1];
+        const prior = await projectCommand(existing);
+        if (
+          prior.kind === "action"
+            ? prior.method !== existing.pending?.method ||
+              prior.step !== existing.pending.step
+            : existing.pending !== null
+        )
+          return invalidHistory();
+        if (
+          last &&
+          step === last.step &&
+          method === last.method &&
+          result === last.result
+        )
+          return prior;
+        const probe = existing.probing;
+        if (
+          message.kind === "probe" &&
+          probe &&
+          typeof probe === "object" &&
+          prior.kind === "action" &&
+          prior.step === step &&
+          probe.method === method &&
+          probe.result === result
+        )
+          return prior;
+        if (
+          prior.kind !== "action" ||
+          prior.step !== step ||
+          prior.method !== method
+        )
+          throw new MachineError(MachineFailure.Conflict);
+        if (!accepts(effectOf(method), message.result))
+          throw new MachineError(MachineFailure.InvalidInput);
+        if (message.kind === "probe") {
+          if (existing.probing)
+            throw new MachineError(MachineFailure.InvalidInput);
+          current = { ...existing, updated: now, probing: { method, result } };
+        } else {
+          current = {
+            ...existing,
+            probing: false,
+            updated: now,
+            results: [
+              ...existing.results,
+              { method, step, result, recovery: !!existing.probing },
+            ],
+          };
+        }
+      }
+      const reply = await projectCommand(current);
+      current.pending = reply.kind === "action" ? reply : null;
+      records = records.filter((s) => s !== existing);
+      records.push(current);
+      await persist();
+      return reply;
+    });
+}
+
+export function createCommandHost(storage?: CommandStorage) {
+  if (storage) return durableHost(storage);
+  type Session = {
+    last: number;
+    resolve: (reply: CommandReply) => void;
+    reject: (error: unknown) => void;
+    pending?: {
+      step: number;
+      method: keyof Actions;
+      resolve: (result: Event | null) => void;
+      reject: (error: unknown) => void;
+    };
+  };
+  const live = new Map<string, Session>();
+  function close(id: string, session: Session) {
+    live.delete(id);
+    const error = new MachineError(MachineFailure.Cancelled);
+    session.pending?.reject(error);
+    session.reject(error);
+  }
+  return async (msg: CommandMessage): Promise<CommandReply> => {
+    if (
+      !msg ||
+      msg.policy !== policyId ||
+      typeof msg.id !== "string" ||
+      !msg.id
+    )
+      throw new MachineError(MachineFailure.InvalidInput);
+    if (msg.kind === "probe") throw new MachineError(MachineFailure.Conflict);
+    const id = msg.id;
+    const session = live.get(id);
+    if (msg.kind === "close") {
+      if (session) close(id, session);
+      return { kind: "closed" };
+    }
+    if (msg.kind === "return") {
+      const awaiting = session?.pending;
+      if (
+        !session ||
+        !awaiting ||
+        awaiting.step !== msg.step ||
+        awaiting.method !== msg.method
+      )
+        throw new MachineError(MachineFailure.Conflict);
+      delete session.pending;
+      session.last = Date.now();
+      return new Promise<CommandReply>((resolve, reject) => {
+        session.resolve = resolve;
+        session.reject = reject;
+        awaiting.resolve(msg.result);
+      });
+    }
+    if (msg.kind !== "open" || session)
+      throw new MachineError(MachineFailure.Conflict);
+    const scope = snapshotScopes.find(
+      (s) => s.state === msg.state && s.command === msg.command
+    );
+    if (!scope) throw new MachineError(MachineFailure.InvalidInput);
+    // Bound disconnected clients without installing timers on the startup path.
+    if (live.size >= 128) {
+      for (const [key, item] of live)
+        if (Date.now() - item.last > 3600000) close(key, item);
+      if (live.size >= 128) throw new MachineError(MachineFailure.Busy);
+    }
+    return new Promise<CommandReply>((resolve, reject) => {
+      const current: Session = { last: Date.now(), resolve, reject };
+      live.set(id, current);
+      const bindings: Partial<Actions> = {};
+      for (const method of scope.methods)
+        Object.defineProperty(bindings, method, {
+          value: (step: number) =>
+            new Promise<Event | null>((accept, fail) => {
+              if (live.get(id) !== current)
+                return fail(new MachineError(MachineFailure.Cancelled));
+              current.pending = { step, method, resolve: accept, reject: fail };
+              current.resolve({ kind: "action", step, method });
+            }),
+        });
+      const finish = () => {
+        if (live.get(id) === current) live.delete(id);
+      };
+      void bind<State, Command>(msg.state, msg.command, bindings as Actions)
+        .run()
+        .then(
+          (result) => {
+            finish();
+            current.resolve({ kind: "done", ...result });
+          },
+          (error) => {
+            finish();
+            current.reject(error);
+          }
+        );
+    });
+  };
+}
+
+function effectOf(method: keyof Actions): Effect {
+  const effect = actionNames.findIndex(
+    (name) => name !== null && "on" + name === method
+  );
+  if (effect < 0) throw new MachineError(MachineFailure.InvalidInput);
+  return effect;
+}
+
+type OwnerMatch<S extends State, C extends Command> = Extract<
+  OwnerScope,
+  { state: S; command: C }
+>;
+export type RecoveryActions<S extends State, C extends Command> = Pick<
+  Actions,
+  Exclude<OwnerMatch<S, C>["method"], Method<S, C>>
+>;
+type BridgeResult<S extends State, C extends Command, P> = P extends undefined
+  ? SnapshotResult<S, C>
+  : OwnerMatch<S, C>["result"];
+
+export function connectCommands(
+  exchange: (msg: CommandMessage) => Promise<CommandReply>,
+  uniqueId: () => string,
+  retryReplies = false
+) {
+  // Both halves of a durable inspection are idempotent by step and method.
+  async function exchangeProbe(message: CommandMessage) {
+    try {
+      return await exchange(message);
+    } catch (error) {
+      if (error instanceof MachineError) throw error;
+      return exchange(message);
+    }
+  }
+  function capture<A extends Partial<Actions>>(
+    scope: Entry,
+    actions: A,
+    mapError: unknown
+  ): A {
+    if (!actions || (mapError !== undefined && typeof mapError !== "function"))
+      throw new MachineError(MachineFailure.InvalidInput);
+    const bound: Partial<Actions> = {};
+    for (const method of scope.methods) {
+      const handler: ((step: number) => Promise<Event | null>) | undefined =
+        actions[method];
+      if (typeof handler !== "function")
+        throw new MachineError(MachineFailure.InvalidInput);
+      Object.defineProperty(bound, method, { value: handler.bind(actions) });
+    }
+    return bound as A;
+  }
+  async function run<S extends State, C extends Command>(
+    state: S,
+    command: C,
+    actions: SnapshotActions<S, C>,
+    mapError?: ErrorMapper<S, C>,
+    probes?: Partial<Actions>
+  ) {
+    const scope = snapshotScopes.find(
+      (s) => s.state === state && s.command === command
+    );
+    if (!scope) throw new MachineError(MachineFailure.InvalidInput);
+    const bound: Partial<Actions> = capture(scope, actions, mapError);
+    const durable =
+      probes &&
+      ownerScopes.find((s) => s.state === state && s.command === command);
+    if (durable) {
+      for (const method of durable.methods) {
+        if (scope.methods.includes(method)) continue;
+        const handler = probes[method];
+        if (typeof handler !== "function")
+          throw new MachineError(MachineFailure.InvalidInput);
+        Object.defineProperty(bound, method, { value: handler.bind(probes) });
+      }
+    }
+    const header = { policy: policyId, id: uniqueId() };
+    let opened = false;
+    let recovering = false;
+    try {
+      let reply = await exchange({ ...header, kind: "open", state, command });
+      opened = true;
+      let previous = 0;
+      while (reply.kind === "action") {
+        const { step, method } = reply;
+        if (
+          !(recovering && durable ? durable : scope).methods.includes(method) ||
+          !Number.isInteger(step) ||
+          step <= previous
+        )
+          throw new MachineError(MachineFailure.InvalidInput);
+        previous = step;
+        let result: Event | null;
+        try {
+          const handler: ((step: number) => Promise<Event | null>) | undefined =
+            bound[method];
+          if (!handler) throw new MachineError(MachineFailure.InvalidInput);
+          result = await handler(step);
+        } catch (error) {
+          if (
+            !mapError ||
+            error instanceof MachineError ||
+            !scope.methods.includes(method)
+          )
+            throw error;
+          result = mapError(error, method as Method<S, C>);
+          if (result === null || !scope.errors.includes(result))
+            throw new MachineError(MachineFailure.InvalidInput);
+        }
+        const message: CommandMessage = {
+          ...header,
+          kind: "return",
+          method,
+          step,
+          result,
+        };
+        try {
+          reply = await exchange(message);
+        } catch (error) {
+          if (!retryReplies || error instanceof MachineError) throw error;
+          const effect = effectOf(method);
+          const recovery = restart[effect];
+          const inspect = ("on" + actionNames[recovery]) as keyof Actions;
+          const probe: ((step: number) => Promise<Event | null>) | undefined =
+            probes && bound[inspect];
+          if (!probe || effect === recovery || recovery === Effect.None) {
+            reply = await exchange(message);
+            continue;
+          }
+          reply = await exchangeProbe({ ...message, kind: "probe" });
+          // A committed reply advances the cursor without invoking the probe.
+          if (reply.kind === "action" && reply.step === step) {
+            if (reply.method !== inspect)
+              throw new MachineError(MachineFailure.InvalidInput);
+            recovering = true;
+            const observed = await probe(step);
+            if (observed === null || !accepts(recovery, observed))
+              throw new MachineError(MachineFailure.InvalidInput);
+            reply = await exchangeProbe({
+              ...message,
+              method: inspect,
+              result: observed,
+            });
+          }
+        }
+      }
+      if (reply.kind !== "done")
+        throw new MachineError(MachineFailure.Cancelled);
+      return { event: reply.event, state: reply.state };
+    } catch (error) {
+      if (
+        opened ||
+        !(
+          error instanceof MachineError &&
+          error.reason === MachineFailure.Conflict
+        )
+      )
+        await exchange({ ...header, kind: "close" }).catch(() => undefined);
+      throw error;
+    }
+  }
+  async function from<
+    S extends State,
+    C extends AtSeed<S>,
+    P extends RecoveryActions<S, C> | undefined = undefined
+  >(
+    state: S,
+    command: C,
+    actions: SnapshotActions<S, C>,
+    mapError?: ErrorMapper<S, C>,
+    probes?: P
+  ): Promise<BridgeResult<S, C, P>["state"]> {
+    return (await run<S, C>(state, command, actions, mapError, probes))
+      .state as BridgeResult<S, C, P>["state"];
+  }
+  async function snapshot<
+    S extends State,
+    C extends AtSeed<S>,
+    P extends RecoveryActions<S, C> | undefined = undefined
+  >(
+    state: S,
+    command: C,
+    actions: SnapshotActions<S, C>,
+    mapError?: ErrorMapper<S, C>,
+    probes?: P
+  ): Promise<BridgeResult<S, C, P>> {
+    return (await run<S, C>(
+      state,
+      command,
+      actions,
+      mapError,
+      probes
+    )) as BridgeResult<S, C, P>;
+  }
+  async function result<
+    C extends StartCommand,
+    P extends RecoveryActions<StartSeed, C> | undefined = undefined
+  >(
+    command: C,
+    actions: CommandActions<C>,
+    mapError?: ErrorMapper<StartSeed, C>,
+    probes?: P
+  ): Promise<BridgeResult<StartSeed, C, P>> {
+    return (await run<StartSeed, C>(
+      commandStart,
+      command,
+      actions,
+      mapError,
+      probes
+    )) as BridgeResult<StartSeed, C, P>;
+  }
+  async function command<
+    C extends StartCommand,
+    P extends RecoveryActions<StartSeed, C> | undefined = undefined
+  >(
+    event: C,
+    actions: CommandActions<C>,
+    mapError?: ErrorMapper<StartSeed, C>,
+    probes?: P
+  ): Promise<BridgeResult<StartSeed, C, P>["state"]> {
+    return (await result<C, P>(event, actions, mapError, probes))
+      .state as BridgeResult<StartSeed, C, P>["state"];
+  }
+  const child: typeof subcommand = (event, actions, routes, mapError) => {
+    const scope = snapshotScopes.find(
+      (s) => s.state === commandStart && s.command === event
+    );
+    if (
+      !scope ||
+      scope.exits.some(
+        (exit) => !resultEvents.has(routes[exit as keyof typeof routes])
+      )
+    )
+      throw new MachineError(MachineFailure.InvalidInput);
+    const bound = capture(scope, actions, mapError);
+    const outcomes = { ...routes };
+    return async () =>
+      outcomes[
+        (await result(event, bound, mapError)).event as keyof typeof routes
+      ];
+  };
+  return {
+    runFromSnapshot: from,
+    runSnapshotResult: snapshot,
+    runCommand: command,
+    runCommandResult: result,
+    subcommand: child,
+  };
+}
+
+function validateOwnerPath(seed: State, command: Command, saved: Checkpoint) {
+  const goal = decode(saved);
+  // The 512 budget is per invocation. Check exact cumulative distance by
+  // composing powers of two, without iterating up to an untrusted step count.
+  const terminal = eventNames.length;
+  const width = terminal + 1;
+  const key = (state: State, event: Event | null) =>
+    state * width + (event ?? terminal);
+  const cache = new Map<number, Set<number>>();
+  function jump(pair: number, distance: number): Set<number> {
+    const index = distance * width * stateNames.length + pair;
+    const hit = cache.get(index);
+    if (hit) return hit;
+    const next = new Set<number>();
+    if (distance === 1) {
+      const state: State = Math.floor(pair / width);
+      const event = pair % width;
+      if (event === terminal) return next;
+      const effect = table[state]?.[event as Event]?.effect ?? Effect.None;
+      const to = destination(state, event);
+      if (accepts(effect, null)) next.add(key(to, null));
+      for (const result of resultEvents)
+        if (accepts(effect, result) || accepts(restart[effect], result))
+          next.add(key(to, result));
+    } else {
+      const half = distance / 2;
+      for (const via of jump(pair, half))
+        for (const to of jump(via, half)) next.add(to);
+    }
+    cache.set(index, next);
+    return next;
+  }
+  // A pending checkpoint names the input of its step, a commit the output.
+  const steps = saved.step - Number(saved.pending);
+  let frontier = new Set([key(seed, command)]);
+  for (let power = 1; power <= steps && frontier.size; power *= 2) {
+    if (!(steps & power)) continue;
+    const next = new Set<number>();
+    for (const pair of frontier)
+      for (const to of jump(pair, power)) next.add(to);
+    frontier = next;
+  }
+  if (!frontier.has(key(goal.state, goal.event))) return invalidHistory();
+}
+
+type PhaseEvent<S extends State, C extends Command> = Match<S, C>["first"];
+type PhaseResult<T extends (...args: never[]) => unknown> = [T] extends [never]
+  ? null
+  : Awaited<ReturnType<T>>;
+export async function runPhase<
+  S extends State,
+  C extends AtSeed<S>,
+  A extends Record<
+    PhaseEvent<S, C>,
+    (route: { state: State; action: ReturnType<typeof actionFor> }) => unknown
+  >
+>(
+  state: S,
+  command: C,
+  read: (
+    step: number
+  ) => Promise<
+    [PhaseEvent<NoInfer<S>, NoInfer<C>>] extends [never]
+      ? null
+      : PhaseEvent<NoInfer<S>, NoInfer<C>>
+  >,
+  exits: A
+): Promise<PhaseResult<A[PhaseEvent<S, C> & keyof A]>> {
+  const effect = table[state]?.[command]?.effect;
+  if (
+    !snapshotScopes.some((s) => s.state === state && s.command === command) ||
+    effect === undefined ||
+    effect === Effect.None ||
+    typeof read !== "function" ||
+    !exits
+  )
+    throw new MachineError(MachineFailure.InvalidInput);
+  const routes = new Map<Event | null, A[PhaseEvent<S, C> & keyof A]>();
+  for (const outcome of resultEvents) {
+    if (!accepts(effect, outcome)) continue;
+    const route = Object.getOwnPropertyDescriptor(exits, outcome)?.value;
+    if (typeof route !== "function")
+      throw new MachineError(MachineFailure.InvalidInput);
+    routes.set(outcome, route);
+  }
+  const result = await read(1);
+  const route = routes.get(result);
+  if (!route && (result !== null || !accepts(effect, null)))
+    throw new MachineError(MachineFailure.InvalidInput);
+  const nextState = destination(state, command);
+  const successor =
+    result === null ? nextState : destination(nextState, result);
+  const action = result === null ? null : actionFor(nextState, result);
+  const phaseResult = route ? await route({ state: successor, action }) : null;
+  return phaseResult as PhaseResult<A[PhaseEvent<S, C> & keyof A]>;
+}
+
+// Storage adapters can retire corrupt or obsolete intents without executing
+// any handler. I/O errors must be handled separately by the storage layer.
+export function pendingAction(record: Operation<unknown> | null) {
+  if (
+    !record ||
+    record.status !== "active" ||
+    record.policy !== policyId ||
+    !record.checkpoint?.pending ||
+    !record.id ||
+    typeof record.id !== "string"
+  )
+    return null;
+  const state = stateNames.findIndex((s) => s === record.seed);
+  const command = eventNames.findIndex((e) => e === record.command) as Command;
+  if (!ownerScopes.some((s) => s.state === state && s.command === command))
+    return null;
+  try {
+    validateOwnerPath(state, command, record.checkpoint);
+    const restored = decode(record.checkpoint);
+    return restored.event === null
+      ? null
+      : actionFor(restored.state, restored.event);
+  } catch (error) {
+    if (error instanceof MachineError) return null;
+    throw error;
+  }
+}

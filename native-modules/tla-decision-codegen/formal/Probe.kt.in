@@ -1,0 +1,95 @@
+import __PKG__.__POLICY__ as P
+import __PKG__.__POLICY__.Machine.Checkpoint
+
+private class Cut : Exception()
+private class Probe(parts: List<String>) : P.Storage, P.Actions {
+    val mode = parts[0]
+    val seed = parts[1]
+    val commands = parts[2].split(",").toMutableList()
+    val input = commands.first()
+    val schedule = parts[3]
+    val results = parts.drop(4).iterator()
+    val restored = mode == "P" || mode == "Q"
+    var log = "$seed:$input"
+    var saved = if (restored) Checkpoint("__ID__", 1, seed, input, mode == "P") else null
+    lateinit var machine: P.Machine
+    var pos = 0
+    val event get() = P.Event.entries.first { it.name.removePrefix("_") == commands.first() }
+    val state get() = machine.state.name.removePrefix("_")
+
+    fun record(value: String) {
+        log += "/$value"
+        when (schedule[pos++]) {
+            '!' -> throw Cut()
+            '~' -> machine.cancel()
+        }
+    }
+    override suspend fun load(): Checkpoint? {
+        val r = saved
+        log += if (r == null) "/L0:$state:$input" else "/L${r.step}:${r.state}:${r.event}"
+        return r
+    }
+    override suspend fun compareAndSet(previous: Checkpoint?, next: Checkpoint): Boolean {
+        check(saved == previous)
+        saved = next
+        record((if (next.pending) "I" else "C") + "${next.step}:${next.state}:${next.event}")
+        return true
+    }
+    suspend fun action(name: String, step: Int): String {
+        saved?.let { check(it.pending && it.step == step && it.state == state) }
+        try { machine.send(event); error("overlapping send") }
+        catch (e: P.Machine.MachineError) { check(e.reason == P.Machine.Failure.Busy) }
+        try { machine.resume(); error("overlapping resume") }
+        catch (e: P.Machine.MachineError) { check(e.reason == P.Machine.Failure.Busy) }
+        val result = results.next()
+        record("A$step:$name:Busy")
+        return result
+    }
+__METHODS__
+    suspend fun replay(): String {
+        val memory = mode == "M" || mode == "N"
+        var restart = restored
+        for (n in 0..schedule.length) {
+            if (!memory || n == 0) machine = P.Machine(this,
+                maxSteps = if (restored) 1 else if (mode == "N" || mode == "F") 512 else __LIMIT__,
+                storage = if (memory) null else this,
+                initialState = if (restart || n > 0) P.State.__SEED__ else P.State.entries.first { it.name.removePrefix("_") == seed })
+            try {
+                val end = if (restart) machine.resume() else machine.send(event)
+                check(machine.state == end)
+                log += "/D:$state"
+                commands.removeAt(0)
+                if (commands.isEmpty()) return log
+                restart = false
+            } catch (_: Cut) { log += "!"; restart = true }
+              catch (e: P.Machine.MachineError) {
+                when(e.reason) {
+                    P.Machine.Failure.Cancelled -> { log += "~"; restart = true }
+                    P.Machine.Failure.InvalidInput -> return "$log/Invalid:$state"
+                    P.Machine.Failure.StepLimit -> {
+                        log += "/StepLimit:$state"
+                        if (mode != "N" && mode != "F") return log
+                        restart = true
+                    }
+                    P.Machine.Failure.RecoveryRequired -> return "$log/Blocked:$state"
+                    else -> throw e
+                }
+            }
+        }
+        error("did not terminate")
+    }
+}
+suspend fun main() {
+    val actions = Probe(listOf("M", "", "", ""))
+    println(P.Machine(actions).state.name.removePrefix("_"))
+    for (seed in P.State.entries) {
+        try { println(P.Machine(actions, initialState = seed).state.name.removePrefix("_")) }
+        catch (e: P.Machine.MachineError) {
+            check(e.reason == P.Machine.Failure.InvalidInput)
+            println("rejected")
+        }
+    }
+    for (state in P.State.entries) for (event in P.Event.entries)
+        println(P.destination(state, event).name.removePrefix("_"))
+    while (true) println(Probe(readlnOrNull()?.split(" ") ?: break).replay())
+}

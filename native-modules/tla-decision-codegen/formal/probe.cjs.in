@@ -1,0 +1,85 @@
+const assert = require("node:assert/strict");
+const {Machine, State, Event, destination, actionFor} = require("./__POLICY__.js");
+const member = (domain, label) => Object.hasOwn(domain,label) ? domain[label] : domain["_" + label];
+const label = state => State[state].replace(/^_/, "");
+
+async function replay(line) {
+  const [mode, seed, inputs, schedule, ...results] = line.split(" ");
+  const commands = inputs.split(",");
+  const input = commands[0];
+  const memory = mode === "M" || mode === "N";
+  const restored = mode === "P" || mode === "Q";
+  let saved = restored ? {policy: "__ID__", state: seed, event: input, step: 1, pending: mode === "P"} : null;
+  let machine, pos = 0, log = seed + ":" + input;
+  const cut = new Error("interrupted");
+  function record(item) {
+    log += "/" + item;
+    const marker = schedule[pos++];
+    if (marker === "!") throw cut;
+    if (marker === "~") machine.cancel();
+  }
+  const storage = {
+    async load() {
+      log += saved ? "/L"+saved.step+":"+saved.state+":"+saved.event : "/L0:"+label(machine.state)+":"+input;
+      return saved;
+    },
+    async compareAndSet(previous, next) {
+      assert.deepEqual(previous, saved);
+      saved = next;
+      record((next.pending ? "I" : "C")+next.step+":"+next.state+":"+next.event);
+      return true;
+    },
+  };
+  async function action(name, step) {
+    if (saved) assert(saved.pending && saved.step === step && saved.state === label(machine.state));
+    await assert.rejects(machine.send(member(Event,input)), {reason:Machine.Failure.Busy});
+    await assert.rejects(machine.resume(), {reason:Machine.Failure.Busy});
+    const value = results.shift();
+    assert(value);
+    record("A"+step+":"+name+":Busy");
+    return value === "-" ? null : member(Event,value);
+  }
+  const actions = {
+__METHODS__
+  };
+  let restart = restored;
+  for(let n=0;n<=schedule.length;n++) {
+    if (!memory || !machine) machine = new Machine(actions, {initialState: restart || n > 0 ? State.__SEED__ : member(State,seed),
+      maxSteps: restored ? 1 : mode === "N" || mode === "F" ? 512 : __LIMIT__, storage: memory ? undefined : storage});
+    try {
+      const end = restart ? await machine.resume() : await machine.send(member(Event,commands[0]));
+      assert.equal(end, machine.state);
+      log+="/D:"+label(end);
+      commands.shift();
+      if (!commands.length) return log;
+      restart = false;
+    } catch(e) {
+      restart = true;
+      if (e.reason===Machine.Failure.InvalidInput) return log+"/Invalid:"+label(machine.state);
+      if (e===cut) log+="!";
+      else if (e.reason===Machine.Failure.Cancelled) log+="~";
+      else if (e.reason===Machine.Failure.StepLimit) {
+        log+="/StepLimit:"+label(machine.state);
+        if(mode!=="N" && mode!=="F") return log;
+      }
+      else if (e.reason===Machine.Failure.RecoveryRequired) return log+"/Blocked:"+label(machine.state);
+      else throw e;
+    }
+  }
+  assert.fail("did not terminate");
+}
+(async () => {
+  console.log(label(new Machine({}).state));
+  for(const state of Object.values(State).filter(s=>typeof s==="number")) {
+    try { console.log(label(new Machine({}, {initialState:state}).state)); }
+    catch(e) { assert.equal(e.reason, Machine.Failure.InvalidInput); console.log("rejected"); }
+  }
+  const actions = __EFFECTS__;
+  let index = 0;
+  for(const state of Object.values(State).filter(s=>typeof s==="number"))
+    for(const event of Object.values(Event).filter(e=>typeof e==="number")) {
+      assert.equal(actionFor(state,event) ?? "None", actions[index++], "TypeScript mismatch in action projection");
+      console.log(label(destination(state,event)));
+    }
+  for(const line of require("node:fs").readFileSync(0,"utf8").trim().split("\n")) console.log(await replay(line));
+})();

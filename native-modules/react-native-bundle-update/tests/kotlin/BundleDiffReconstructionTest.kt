@@ -333,6 +333,14 @@ fun main() {
         expect(BundleDiffReconstruction.isRetryableDiffDownloadError("TIMEOUT"), "TIMEOUT is retryable")
         expect(!BundleDiffReconstruction.isRetryableDiffDownloadError("HTTP_ERROR"), "HTTP_ERROR is not retryable")
 
+        val transport = File("tests/fixtures/diff-transport.tsv").readLines().drop(1)
+        expect(transport.size == 13, "shared transport cases")
+        for (row in transport) {
+            val fields = row.split('\t')
+            val retry = BundleDiffReconstruction.isRetryableDiffDownloadError(fields[0])
+            expect((if (retry) "Transient" else "TransportUnavailable") == fields[2], row)
+        }
+
         // 8. Cumulative entry count and byte limits across changedFiles + reusedFiles
         val entryLimitErr = runCatching {
             BundleDiffReconstruction.reconstruct(
@@ -484,6 +492,12 @@ fun main() {
         )
         BundleDiffReconstruction.writeDescriptor(desc, metaFile, JvmBundleFileSystem)
         val loadedDesc = BundleDiffReconstruction.readDescriptor(metaFile, "6.8.0", "20260103")
+        expect(BundleDiffReconstruction.matchForReconstruction(fullSha, diffSha, null) == null,
+            "missing descriptor cannot authorize fallback")
+        expect(BundleDiffReconstruction.matchForReconstruction(fullSha, wrongSha, loadedDesc) == null,
+            "changed diff cannot authorize fallback")
+        expect(BundleDiffReconstruction.matchForReconstruction(fullSha, diffSha, loadedDesc) == loadedDesc,
+            "matching descriptor permits reconstruction")
         expect(loadedDesc != null && loadedDesc.diffSha256 == diffSha && !loadedDesc.fallbackRequired, "descriptor persisted and normalized")
 
         expect(

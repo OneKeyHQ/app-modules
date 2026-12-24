@@ -4,16 +4,18 @@ export enum Event { BaseMissing, Built, BundleFound, BundleMissing, DownloadFini
 enum Effect { CheckDownload, CheckFallback, DownloadFull, None, PersistFallback, Verify }
 
 export interface Actions {
-  onCheckDownload(step: number): Promise<Event | null>;
-  onCheckFallback(step: number): Promise<Event | null>;
-  onDownloadFull(step: number): Promise<Event | null>;
-  onPersistFallback(step: number): Promise<Event | null>;
-  onVerify(step: number): Promise<Event | null>;
+  onCheckDownload(step: number): Promise<Event.BundleFound | Event.BundleMissing>;
+  onCheckFallback(step: number): Promise<Event.Persisted | Event.WriteFailed>;
+  onDownloadFull(step: number): Promise<Event.DownloadFinished>;
+  onPersistFallback(step: number): Promise<Event.Persisted | Event.WriteFailed>;
+  onVerify(step: number): Promise<null>;
 }
 
 // Indexed in declaration order, independently of source identifier escaping.
 const stateNames = ["Full","Reconstruct","Saving","Stopped","Verifying"] as const;
 const eventNames = ["BaseMissing","Built","BundleFound","BundleMissing","DownloadFinished","Persisted","SignatureRejected","WriteFailed"] as const;
+export type Command = Event.BaseMissing | Event.Built | Event.SignatureRejected;
+const commands = new Set<Event>([Event.BaseMissing, Event.Built, Event.SignatureRejected]);
 const initialStates = new Set<State>([State.Reconstruct, State.Verifying]);
 type Decision = Readonly<{ nextState: State; effect: Effect }>;
 const row = (nextState: State, effect: Effect) => Object.freeze({ nextState, effect });
@@ -70,6 +72,18 @@ const table: Record<State, Record<Event, Decision>> = {
   }
 };
 
+type StartSeed = State.Reconstruct;
+type Scope =
+  { state: State.Reconstruct, command: Event.BaseMissing, method: "onCheckDownload" | "onDownloadFull" | "onPersistFallback" | "onVerify", error: never, result: { readonly state: State.Stopped; readonly event: Event.WriteFailed } | { readonly state: State.Verifying; readonly event: Event.BundleFound } } |
+  { state: State.Reconstruct, command: Event.Built, method: "onVerify", error: never, result: { readonly state: State.Verifying; readonly event: Event.Built } } |
+  { state: State.Reconstruct, command: Event.SignatureRejected, method: never, error: never, result: { readonly state: State.Stopped; readonly event: Event.SignatureRejected } };
+const snapshotScopes: readonly Entry[] = [
+  { state: State.Reconstruct, command: Event.BaseMissing, methods: ["onCheckDownload", "onDownloadFull", "onPersistFallback", "onVerify"], errors: [], exits: [Event.WriteFailed, Event.BundleFound] },
+  { state: State.Reconstruct, command: Event.Built, methods: ["onVerify"], errors: [], exits: [Event.Built] },
+  { state: State.Reconstruct, command: Event.SignatureRejected, methods: [], errors: [], exits: [Event.SignatureRejected] },
+];
+const resultEvents = new Set<Event>([Event.BundleFound, Event.BundleMissing, Event.Persisted, Event.WriteFailed, Event.DownloadFinished]);
+
 enum MachineFailure {
   Busy, Cancelled, InvalidInput, StepLimit, InvalidCheckpoint, Conflict, RecoveryRequired
 }
@@ -80,10 +94,10 @@ class MachineError extends Error {
   }
 }
 
-const policyId = "de99592e0e3ac2d9dcd4ba483df80b1c4af78557c64767f45ef58c92f09b4018";
+const policyId = "40152e37ebab2faf8dc41391e613f2b4416097af3030c4e39ab02f4336cad2ac";
 const noEvent = "";
 
-type Checkpoint = Readonly<{
+export type Checkpoint = Readonly<{
   policy: string; step: number; state: string; event: string; pending: boolean;
 }>;
 
@@ -114,6 +128,7 @@ export class Machine {
   #state: State = DeliveryDecisions.start;
   #step = 0;
   #busy = false;
+  #queued: Event | null = null;
   #cancelled = false;
   readonly #actions: Actions;
   readonly #maxSteps: number;
@@ -138,11 +153,11 @@ export class Machine {
     if (this.#busy) this.#cancelled = true;
   }
 
-  #check() {
+  readonly #check = () => {
     if (this.#cancelled) throw new MachineError(MachineFailure.Cancelled);
-  }
+  };
 
-  send(event: Event): Promise<State> {
+  send(event: Command): Promise<State> {
     if (!Number.isInteger(event)) return Promise.reject(new MachineError(MachineFailure.InvalidInput));
     return this.#run(event);
   }
@@ -151,15 +166,17 @@ export class Machine {
     return this.#run(null);
   }
 
-  async #run(input: Event | null): Promise<State> {
+  readonly #run = async (input: Event | null): Promise<State> => {
     if (this.#busy) throw new MachineError(MachineFailure.Busy);
+    if (input !== null && !commands.has(input)) throw new MachineError(MachineFailure.InvalidInput);
     this.#busy = true;
     this.#cancelled = false;
     try {
       const storage = this.#storage;
       let saved = storage ? await storage.load() : null;
       this.#check();
-      let event = input;
+      if (this.#queued !== null && input !== null) throw new MachineError(MachineFailure.RecoveryRequired);
+      let event = this.#queued ?? input;
       if (saved !== null) {
         const restored = decode(saved);
         this.#state = restored.state;
@@ -190,7 +207,7 @@ export class Machine {
         const next = await DeliveryDecisions.execute(effect, this.#actions, step);
         this.#check();
         if (effect !== row.effect && next === null) throw new MachineError(MachineFailure.RecoveryRequired);
-        if (next !== null && !DeliveryDecisions.decide(row.nextState, next)) throw new MachineError(MachineFailure.InvalidInput);
+        if (!accepts(effect, next)) throw new MachineError(MachineFailure.InvalidInput);
         if (storage) {
           const commit = { policy: policyId, step, state: stateNames[row.nextState], event: next === null ? noEvent : eventNames[next], pending: false };
           if (!(await storage.compareAndSet(saved, commit))) throw new MachineError(MachineFailure.Conflict);
@@ -198,6 +215,7 @@ export class Machine {
         }
         this.#step = step;
         this.#state = row.nextState;
+        if (!storage) this.#queued = next;
         this.#check();
         event = next;
       }
@@ -205,7 +223,107 @@ export class Machine {
     } finally {
       this.#busy = false;
     }
+  };
+}
+
+type Entry = {
+  state: State; command: Command; methods: readonly (keyof Actions)[];
+  errors: readonly Event[]; exits: readonly Event[];
+};
+type AtSeed<S extends State> = Extract<Scope, { state: S }>["command"];
+type Match<S extends State, C extends Command> = Extract<Scope, { state: S; command: C }>;
+type Method<S extends State, C extends Command> = Match<S, C>["method"];
+type ErrorOutcome<M extends keyof Actions> = [M] extends [never]
+  ? never
+  : (M extends keyof Actions
+      ? (box: { readonly error: Exclude<Awaited<ReturnType<Actions[M]>>, null> }) => void
+      : never) extends (box: infer B extends { readonly error: Event }) => void
+    ? B["error"]
+    : never;
+type ErrorMapper<S extends State, C extends Command> =
+  (error: unknown, method: Method<S, C>) => ErrorOutcome<Method<S, C>>;
+type StartCommand = AtSeed<StartSeed>;
+export type SnapshotActions<S extends State, C extends Command> = Pick<Actions, Method<S, C>>;
+export type CommandActions<C extends StartCommand> = SnapshotActions<StartSeed, C>;
+export type SnapshotResult<S extends State, C extends Command> = Match<S, C>["result"];
+export type CommandResult<C extends StartCommand> = SnapshotResult<StartSeed, C>;
+
+export async function runCommand<C extends StartCommand>(
+  command: C, actions: CommandActions<C>, mapError?: ErrorMapper<StartSeed, C>,
+): Promise<CommandResult<C>["state"]> {
+  return (await bind<StartSeed, C>(DeliveryDecisions.start, command, actions, mapError).run()).state as CommandResult<C>["state"];
+}
+
+export async function runCommandResult<C extends StartCommand>(
+  command: C, actions: CommandActions<C>, mapError?: ErrorMapper<StartSeed, C>,
+): Promise<CommandResult<C>> {
+  return await bind<StartSeed, C>(DeliveryDecisions.start, command, actions, mapError).run() as CommandResult<C>;
+}
+
+export async function runFromSnapshot<S extends State, C extends AtSeed<S>>(
+  state: S, command: C, actions: SnapshotActions<S, C>, mapError?: ErrorMapper<S, C>,
+): Promise<SnapshotResult<S, C>["state"]> {
+  return (await bind<S, C>(state, command, actions, mapError).run()).state as SnapshotResult<S, C>["state"];
+}
+
+export async function runSnapshotResult<S extends State, C extends AtSeed<S>>(
+  state: S, command: C, actions: SnapshotActions<S, C>, mapError?: ErrorMapper<S, C>,
+): Promise<SnapshotResult<S, C>> {
+  return await bind<S, C>(state, command, actions, mapError).run() as SnapshotResult<S, C>;
+}
+
+export function subcommand<C extends StartCommand, const R extends Event>(
+  command: C, actions: CommandActions<C>, routes: Record<CommandResult<C>["event"], R>,
+  mapError?: ErrorMapper<StartSeed, C>,
+): () => Promise<R> {
+  const child = bind<StartSeed, C>(DeliveryDecisions.start, command, actions, mapError);
+  const captured = new Map<Event, R>();
+  for (const event of child.exits) {
+    const outcome = routes?.[event as CommandResult<C>["event"]];
+    if (!resultEvents.has(outcome)) throw new MachineError(MachineFailure.InvalidInput);
+    captured.set(event, outcome);
   }
+  return async () => {
+    const exit = await child.run();
+    const result = captured.get(exit.event);
+    if (result === undefined) throw new MachineError(MachineFailure.InvalidInput);
+    return result;
+  };
+}
+
+function bind<S extends State, C extends Command>(
+  state: S, command: C, actions: SnapshotActions<S, C>, mapError?: ErrorMapper<S, C>,
+) {
+  const scope = snapshotScopes.find(item => item.state === state && item.command === command);
+  if (!scope || !actions || (mapError !== undefined && typeof mapError !== "function"))
+    throw new MachineError(MachineFailure.InvalidInput);
+  const handlers = (scope.methods as readonly Method<S, C>[]).map(name => {
+    const handler: (step: number) => Promise<Event | null> = actions[name];
+    if (typeof handler !== "function") throw new MachineError(MachineFailure.InvalidInput);
+    return { name, handler };
+  });
+  return { exits: scope.exits, async run(): Promise<{state: State; event: Event}> {
+    let event: Event = command;
+    const bindings: Partial<Actions> = {};
+    for (const { name, handler } of handlers) {
+      Object.defineProperty(bindings, name, { value: async (step: number) => {
+        let value: Event | null;
+        try {
+          value = await handler.call(actions, step);
+        } catch (error) {
+          if (!mapError || error instanceof MachineError) throw error;
+          value = mapError(error, name);
+          if (value === null || !scope.errors.includes(value)) throw new MachineError(MachineFailure.InvalidInput);
+        }
+        if (value !== null) event = value;
+        return value;
+      } });
+    }
+    // The last non-null event is consumed even if its transition has no effect.
+    const machine = new Machine(bindings as Actions, { initialState: state });
+    const committed = await machine.send(command);
+    return { state: committed, event };
+  } };
 }
 
 const restart: Record<Effect, Effect> = {
@@ -216,6 +334,17 @@ const restart: Record<Effect, Effect> = {
   [Effect.PersistFallback]: Effect.CheckFallback,
   [Effect.Verify]: Effect.Verify
 };
+
+function accepts(effect: Effect, value: Event | null): boolean {
+  switch (effect) {
+    case Effect.CheckDownload: return value === Event.BundleFound || value === Event.BundleMissing;
+    case Effect.CheckFallback: return value === Event.Persisted || value === Event.WriteFailed;
+    case Effect.DownloadFull: return value === Event.DownloadFinished;
+    case Effect.None: return value === null;
+    case Effect.PersistFallback: return value === Event.Persisted || value === Event.WriteFailed;
+    case Effect.Verify: return value === null;
+  }
+}
 
 const DeliveryDecisions = {
   start: State.Reconstruct,
@@ -235,3 +364,16 @@ const DeliveryDecisions = {
     }
   },
 } as const;
+
+const actionNames = ["CheckDownload","CheckFallback","DownloadFull",null,"PersistFallback","Verify"] as const;
+export function actionFor(state: State, event: Event) {
+  const result = DeliveryDecisions.decide(state, event);
+  if (!result) throw new MachineError(MachineFailure.InvalidInput);
+  return actionNames[result.effect];
+}
+
+export function destination(state: State, event: Event): State {
+  const result = DeliveryDecisions.decide(state, event);
+  if (!result) throw new MachineError(MachineFailure.InvalidInput);
+  return result.nextState;
+}
