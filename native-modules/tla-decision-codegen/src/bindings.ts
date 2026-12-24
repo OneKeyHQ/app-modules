@@ -14,16 +14,26 @@ export function instrument(source: string, path: string) {
   );
   add("let event = this.#queued", "const binding:unknown[]=[];\n      ");
   add(
+    "let effect = row.effect;",
+    "const inspecting = !!saved?.pending;\n        "
+  );
+  add(
+    "if (effect !== row.effect && next === null) throw",
+    `if ((effect !== row.effect && next === null) || !accepts(effect,next)) require("node:fs").appendFileSync(${JSON.stringify(
+      path
+    )},'["invalid",[]]\\n');\n        `
+  );
+  add(
     "this.#step = step;",
     `binding.push([stateNames[this.#state], eventNames[event], actionNames[effect],
-          next === null ? null : eventNames[next], stateNames[row.nextState], !!saved?.pending]);
+          next === null ? null : eventNames[next], stateNames[row.nextState], inspecting]);
         `
   );
   add(
     "return this.#state;\n    } finally",
-    `if (input !== null && binding.length) require("node:fs").appendFileSync(${JSON.stringify(
+    `if (binding.length) require("node:fs").appendFileSync(${JSON.stringify(
       path
-    )},JSON.stringify([this.#traceId,binding])+"\\n");
+    )},JSON.stringify([this.#traceId,binding,input===null])+"\\n");
       `
   );
   return (
@@ -33,6 +43,9 @@ export function instrument(source: string, path: string) {
 }
 
 export function verifyBindings(data: Table, path: string, baseline?: string) {
+  const prior = baseline
+    ? JSON.parse(readFileSync(baseline, "utf8"))
+    : undefined;
   const instances = new Map<string, string>();
   const inputs = commands(data);
   const missing = new Set(inputs);
@@ -46,7 +59,7 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
         )
   );
   for (const line of readFileSync(path, "utf8").trim().split("\n")) {
-    const [id, trace] = JSON.parse(line);
+    const [id, trace, resumed = false] = JSON.parse(line);
     assert(typeof id === "string", "Invalid binding identity");
     assert(Array.isArray(trace) && trace.length > 0, "Empty binding trace");
     let prevState, prevEvent;
@@ -59,7 +72,9 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
           typeof recovery === "boolean",
         "Unknown binding input"
       );
-      if (prevState === undefined) {
+      if (prevState === undefined && resumed === true) {
+        assert(Object.hasOwn(data.table[state], event), "Invalid resumed step");
+      } else if (prevState === undefined) {
         assert(
           instances.has(id)
             ? instances.get(id) === state
@@ -96,6 +111,7 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
       );
       if (
         inputs.includes(event) &&
+        !resumed &&
         !recovery &&
         (action || state !== destination)
       ) {
@@ -128,7 +144,6 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
   );
   assert(!missing.size, "Missing host commands: " + [...missing].join(", "));
   if (baseline) {
-    const prior = JSON.parse(readFileSync(baseline, "utf8"));
     const lost = prior.entries.filter((entry: string) => !entries.has(entry));
     const gaps = report.unobserved.filter(
       (pair) => !prior.unobserved.includes(pair)

@@ -679,3 +679,50 @@ dispatch as well as the pure result on each TLC vector. This stateless
 operation works within an existing command or between externally owned
 transactions. It never authorizes snapshot restoration or substitutes for
 the command runner's result, storage or recovery checks.
+
+## Optional TS execution owners and synchronous projection
+
+The opt-in --owner flag adds a command owner to TS generation, check, verify
+and instrument. The ordinary Machine API and its Busy semantics are unchanged.
+createWriter serializes storage operations in FIFO order in one JS heap.
+createOwner keeps one durable command slot per storage key. The host must
+exclude other writers for that key and never reuse operation IDs. Storage
+compares the entire previous immutable record and persists its replacement
+atomically. An admitted operation carries its symbolic seed and input, opaque
+application data and the generated machine checkpoint. No enum ordinals on
+disk. Admission and each checkpoint run through the writer. Action I/O runs
+outside it. Actions stage immutable replacement data for the next successful
+checkpoint. Reject stale operations, invalid results, storage conflicts and
+overlapping commands. Explicit cancellation by operation ID durably fences
+a running command before admitting a replacement. This is only safe for
+revocable work. It cannot reverse external effects. An interrupted active
+command must resume using its saved entry and Resume mappings. Never retry
+a non-idempotent operation without checking external evidence. start(id,data) joins the same live request and resumes unfinished work before a new admission. A finished
+operation retains its last receipt until the next admission. No cross-process
+locking, unbounded history, or guarantee of exactly-once external I/O.
+
+--sync emits a separate lightweight TS facts module for a policy with
+MachineRules. It exposes synchronous exhaustive flow dispatch independent
+of the command engine. Verify replays every exported fact vector against
+this module too. --replay-native on TS verify compiles temporary Swift and
+Kotlin transition graphs against the same TLC oracle without TS-only rules.
+It does not ship native business rules or verify the TS owner on native.
+
+Owner bindings include every reachable inspection and its successors. Missing
+bindings fail before effect execution. stage(step, data) accepts data only for
+the active operation's current pending step. operationPolicy identifies the
+compatible journal. An adapter with authoritative external evidence may
+reconcile incompatible journals separately, never reinterpret them as current.
+Instrumented recovery records the restored input and checks the actual
+inspection route separately from external command coverage. An invalid
+outcome fails binding verification even when caught. Read the baseline
+before writing the current report.
+
+For transient UI actions --owner also exposes createCommandHost and
+connectCommands. The background host owns command execution. Only a session
+ID, fingerprint, state, command, action method, step and outcome cross the
+transport. The client owns its action closures. Clients must allocate a fresh
+unique ID per call. Each result must match the current request. Abandoning a
+call releases its session. A disconnected UI must reconcile from storage on
+restart. Sessions do not confer write authority, persist across process loss
+or replace authorization and concurrency controls for external effects.

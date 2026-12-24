@@ -38,7 +38,8 @@ export function render(
     rules,
   }: Table,
   canonical: string,
-  targets: readonly Target[] = allTargets
+  targets: readonly Target[] = allTargets,
+  owner = false
 ) {
   if (rules && (targets.length !== 1 || targets[0] !== "ts"))
     throw new Error("MachineRules requires --targets ts");
@@ -168,7 +169,7 @@ export function render(
 
   // Follow one send, never a later command or a storage restart. A shared
   // effect can commit different states, so visit state/event pairs.
-  function scope(command: string, seed: string) {
+  function scope(command: string, seed: string, durable = false) {
     const selected = new Set<string>();
     const exits = new Set<string>();
     const terminal = new Set<string>();
@@ -178,6 +179,12 @@ export function render(
       const row = lookup(state, event);
       const action = row?.effect ?? "None";
       if (action !== "None") selected.add(action);
+      const check = resume[action];
+      if (durable && check && check !== "None") {
+        selected.add(check);
+        for (const result of results(check))
+          pending.add(row.nextState + ":" + result);
+      }
       if (!results(action).length) {
         const end = symbol(row?.nextState ?? state);
         exits.add(
@@ -212,16 +219,23 @@ export function render(
       }, result: ${[...exits].join(" | ") || "never"} }`,
     };
   }
-  function scopes() {
+  function scopes(durable = false) {
     const inputs = commands({ events, outcomes });
     const entries = initialStates.flatMap((seed) =>
       inputs.flatMap((command) => {
         const row = lookup(seed, command);
         if (!row || (row.nextState === seed && row.effect === "None"))
           return [];
-        return [scope(command, seed)];
+        return [scope(command, seed, durable)];
       })
     );
+    if (durable)
+      return `const commandStart: StartSeed = State.${symbol(start)};
+type OwnerScope =
+${entries.map((e) => e.type).join(" |\n") || "never"};
+const ownerScopes: readonly Entry[] = [
+${entries.map((e) => e.data).join("\n")}
+];`;
     return `type StartSeed = State.${symbol(start)};
 type Scope =
 ${entries.map((e) => e.type).join(" |\n") || "never"};
@@ -264,7 +278,7 @@ const table: Record<State, ${
 ${entries("ts")}
 };
 
-${scopes()}
+${scopes()}${owner ? "\n" + scopes(true) : ""}
 
 ${runtime("ts")}
 

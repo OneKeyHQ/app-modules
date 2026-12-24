@@ -1,0 +1,478 @@
+// Only storage transactions enter this queue. Never await an external action here.
+export function createWriter() {
+  let tail = Promise.resolve();
+  return function write<T>(commit: () => T | Promise<T>): Promise<T> {
+    const result = tail.then(commit);
+    tail = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  };
+}
+
+export const operationPolicy = policyId;
+export type Operation<D> = Readonly<{
+  policy: string;
+  id: string;
+  seed: string;
+  command: string;
+  joined?: string;
+  status: "active" | "completed" | "cancelled";
+  data: D;
+  checkpoint: Checkpoint | null;
+}>;
+export interface OperationStorage<D> {
+  load(): Promise<Operation<D> | null>;
+  compareAndSet(
+    previous: Operation<D> | null,
+    next: Operation<D>
+  ): Promise<boolean>;
+}
+export interface OperationContext<D> {
+  readonly id: string;
+  readonly data: D;
+  stage(step: number, next: D): void;
+}
+
+// One slot and one exclusive host per owner. A new owner can recover the slot
+// after process loss. Each admitted command gets a new Machine and step domain.
+export function createOwner<D, S extends State, C extends AtSeed<S>>(
+  seed: S,
+  command: C,
+  storage: OperationStorage<D>,
+  actions: (
+    context: OperationContext<D>
+  ) => Pick<Actions, Extract<OwnerScope, { state: S; command: C }>["method"]>
+) {
+  const write = createWriter();
+  const scope = ownerScopes.find(
+    (x) => x.state === seed && x.command === command
+  );
+  if (!scope || !commands.has(command) || !initialStates.has(seed))
+    throw new MachineError(MachineFailure.InvalidInput);
+  type Record = Operation<D>;
+  type Lease = {
+    request: string;
+    current: Record;
+    machine: Machine;
+    done?: Promise<Record>;
+  };
+  let active: Lease | undefined;
+  async function load() {
+    const saved = await storage.load();
+    if (saved !== null) {
+      if (
+        !saved ||
+        saved.policy !== policyId ||
+        saved.seed !== stateNames[seed] ||
+        saved.command !== eventNames[command] ||
+        !saved.id ||
+        typeof saved.id !== "string" ||
+        !["active", "completed", "cancelled"].includes(saved.status) ||
+        !("data" in saved)
+      )
+        throw new MachineError(MachineFailure.InvalidCheckpoint);
+      const checkpoint = saved.checkpoint;
+      if (checkpoint !== null) decode(checkpoint);
+      if (
+        (saved.status === "completed" &&
+          (!checkpoint || checkpoint.event !== "")) ||
+        (saved.status === "active" && checkpoint?.event === "")
+      )
+        throw new MachineError(MachineFailure.InvalidCheckpoint);
+    }
+    return saved;
+  }
+  async function save(previous: Record | null, next: Record) {
+    if (!(await storage.compareAndSet(previous, next)))
+      throw new MachineError(MachineFailure.Conflict);
+  }
+  async function launch(
+    current: Record,
+    request = current.id,
+    admission?: Record | null
+  ) {
+    let data = current.data;
+    let executing: number | undefined;
+    const handlers: Partial<Actions> = actions({
+      id: current.id,
+      get data() {
+        return data;
+      },
+      stage(step, next) {
+        if (
+          executing !== step ||
+          active !== lease ||
+          !lease.current.checkpoint?.pending ||
+          lease.current.checkpoint.step !== step
+        )
+          throw new MachineError(MachineFailure.Cancelled);
+        data = next;
+      },
+    });
+    const scoped: Partial<Actions> = {};
+    for (const method of scope!.methods) {
+      const handler: ((step: number) => Promise<Event | null>) | undefined =
+        handlers?.[method];
+      if (typeof handler !== "function")
+        throw new MachineError(MachineFailure.InvalidInput);
+      Object.defineProperty(scoped, method, {
+        value: async (step: number) => {
+          executing = step;
+          try {
+            return await handler.call(handlers, step);
+          } finally {
+            executing = undefined;
+          }
+        },
+      });
+    }
+    if (admission !== undefined) await save(admission, current);
+    const journal: Storage = {
+      async load() {
+        return current.checkpoint;
+      },
+      compareAndSet: (previous, checkpoint) =>
+        write(async () => {
+          if (active !== lease || previous !== lease.current.checkpoint)
+            throw new MachineError(MachineFailure.Cancelled);
+          const next: Record = {
+            ...lease.current,
+            joined: request,
+            data,
+            checkpoint,
+            status: checkpoint.event === "" ? "completed" : "active",
+          };
+          await save(lease.current, next);
+          lease.current = next;
+          return true;
+        }),
+    };
+    const machine = new Machine(scoped as Actions, {
+      initialState: seed,
+      storage: journal,
+    });
+    const lease: Lease = { current, machine, request };
+    active = lease;
+    const done = (current.checkpoint ? machine.resume() : machine.send(command))
+      .then(() => lease.current)
+      .finally(() => {
+        if (active === lease) active = undefined;
+      });
+    // Do not assimilate this promise into the storage queue.
+    lease.done = done;
+    return { done };
+  }
+  async function admit(id: string, data: D, recover: boolean) {
+    const ticket = await write(async () => {
+      if (!id || typeof id !== "string")
+        throw new MachineError(MachineFailure.InvalidInput);
+      if (recover && active?.request === id && active.done)
+        return { done: active.done };
+      if (active) throw new MachineError(MachineFailure.Busy);
+      const prior = await load();
+      if (recover && prior?.status === "active") return launch(prior, id);
+      if (prior?.status === "active")
+        throw new MachineError(MachineFailure.RecoveryRequired);
+      if (prior?.id === id || prior?.joined === id)
+        return { done: Promise.resolve(prior) };
+      const next: Record = {
+        policy: policyId,
+        id,
+        seed: stateNames[seed]!,
+        command: eventNames[command]!,
+        status: "active",
+        data,
+        checkpoint: null,
+      };
+      return launch(next, id, prior);
+    });
+    return ticket.done;
+  }
+  return {
+    snapshot: () => write(load),
+    send: (id: string, data: D) => admit(id, data, false),
+    start: (id: string, data: D) => admit(id, data, true),
+    async resume() {
+      const ticket = await write(async () => {
+        if (active) throw new MachineError(MachineFailure.Busy);
+        const prior = await load();
+        return prior?.status === "active"
+          ? launch(prior)
+          : { done: Promise.resolve(prior) };
+      });
+      return ticket.done;
+    },
+    cancel(id: string) {
+      return write(async () => {
+        const prior = await load();
+        if (!prior || prior.id !== id || prior.status !== "active")
+          return false;
+        await save(prior, { ...prior, status: "cancelled" });
+        active?.machine.cancel();
+        active = undefined;
+        return true;
+      });
+    },
+  };
+}
+
+// The host advances the Machine. UI closures and action payloads stay local.
+export type CommandMessage = { policy: string; id: string } & (
+  | { kind: "open"; state: State; command: Command }
+  | {
+      kind: "return";
+      step: number;
+      method: keyof Actions;
+      result: Event | null;
+    }
+  | { kind: "close" }
+);
+export type CommandReply =
+  | { kind: "action"; step: number; method: keyof Actions }
+  | { kind: "done"; state: State; event: Event }
+  | { kind: "closed" };
+
+export function createCommandHost() {
+  type Session = {
+    last: number;
+    resolve: (reply: CommandReply) => void;
+    reject: (error: unknown) => void;
+    pending?: {
+      step: number;
+      method: keyof Actions;
+      resolve: (result: Event | null) => void;
+      reject: (error: unknown) => void;
+    };
+  };
+  const live = new Map<string, Session>();
+  function close(id: string, session: Session) {
+    live.delete(id);
+    const error = new MachineError(MachineFailure.Cancelled);
+    session.pending?.reject(error);
+    session.reject(error);
+  }
+  return async (msg: CommandMessage): Promise<CommandReply> => {
+    if (
+      !msg ||
+      msg.policy !== policyId ||
+      typeof msg.id !== "string" ||
+      !msg.id
+    )
+      throw new MachineError(MachineFailure.InvalidInput);
+    const id = msg.id;
+    const session = live.get(id);
+    if (msg.kind === "close") {
+      if (session) close(id, session);
+      return { kind: "closed" };
+    }
+    if (msg.kind === "return") {
+      const awaiting = session?.pending;
+      if (
+        !session ||
+        !awaiting ||
+        awaiting.step !== msg.step ||
+        awaiting.method !== msg.method
+      )
+        throw new MachineError(MachineFailure.Conflict);
+      delete session.pending;
+      session.last = Date.now();
+      return new Promise<CommandReply>((resolve, reject) => {
+        session.resolve = resolve;
+        session.reject = reject;
+        awaiting.resolve(msg.result);
+      });
+    }
+    if (msg.kind !== "open" || session)
+      throw new MachineError(MachineFailure.Conflict);
+    const scope = snapshotScopes.find(
+      (s) => s.state === msg.state && s.command === msg.command
+    );
+    if (!scope) throw new MachineError(MachineFailure.InvalidInput);
+    // Bound disconnected clients without installing timers on the startup path.
+    if (live.size >= 128) {
+      for (const [key, item] of live)
+        if (Date.now() - item.last > 3600000) close(key, item);
+      if (live.size >= 128) throw new MachineError(MachineFailure.Busy);
+    }
+    return new Promise<CommandReply>((resolve, reject) => {
+      const current: Session = { last: Date.now(), resolve, reject };
+      live.set(id, current);
+      const bindings: Partial<Actions> = {};
+      for (const method of scope.methods)
+        Object.defineProperty(bindings, method, {
+          value: (step: number) =>
+            new Promise<Event | null>((accept, fail) => {
+              if (live.get(id) !== current)
+                return fail(new MachineError(MachineFailure.Cancelled));
+              current.pending = { step, method, resolve: accept, reject: fail };
+              current.resolve({ kind: "action", step, method });
+            }),
+        });
+      const finish = () => {
+        if (live.get(id) === current) live.delete(id);
+      };
+      void bind<State, Command>(msg.state, msg.command, bindings as Actions)
+        .run()
+        .then(
+          (result) => {
+            finish();
+            current.resolve({ kind: "done", ...result });
+          },
+          (error) => {
+            finish();
+            current.reject(error);
+          }
+        );
+    });
+  };
+}
+
+export function connectCommands(
+  exchange: (msg: CommandMessage) => Promise<CommandReply>,
+  uniqueId: () => string
+) {
+  function capture<A extends Partial<Actions>>(
+    scope: Entry,
+    actions: A,
+    mapError: unknown
+  ): A {
+    if (!actions || (mapError !== undefined && typeof mapError !== "function"))
+      throw new MachineError(MachineFailure.InvalidInput);
+    const bound: Partial<Actions> = {};
+    for (const method of scope.methods) {
+      const handler: ((step: number) => Promise<Event | null>) | undefined =
+        actions[method];
+      if (typeof handler !== "function")
+        throw new MachineError(MachineFailure.InvalidInput);
+      Object.defineProperty(bound, method, { value: handler.bind(actions) });
+    }
+    return bound as A;
+  }
+  async function run<S extends State, C extends Command>(
+    state: S,
+    command: C,
+    actions: SnapshotActions<S, C>,
+    mapError?: ErrorMapper<S, C>
+  ) {
+    const scope = snapshotScopes.find(
+      (s) => s.state === state && s.command === command
+    );
+    if (!scope) throw new MachineError(MachineFailure.InvalidInput);
+    const bound = capture(scope, actions, mapError);
+    const header = { policy: policyId, id: uniqueId() };
+    let opened = false;
+    try {
+      let reply = await exchange({ ...header, kind: "open", state, command });
+      opened = true;
+      let previous = 0;
+      while (reply.kind === "action") {
+        const { step, method } = reply;
+        if (
+          !scope.methods.includes(method) ||
+          !Number.isInteger(step) ||
+          step <= previous
+        )
+          throw new MachineError(MachineFailure.InvalidInput);
+        previous = step;
+        let result: Event | null;
+        try {
+          result = await bound[method as Method<S, C>](step);
+        } catch (error) {
+          if (!mapError || error instanceof MachineError) throw error;
+          result = mapError(error, method as Method<S, C>);
+          if (result === null || !scope.errors.includes(result))
+            throw new MachineError(MachineFailure.InvalidInput);
+        }
+        reply = await exchange({
+          ...header,
+          kind: "return",
+          method,
+          step,
+          result,
+        });
+      }
+      if (reply.kind !== "done")
+        throw new MachineError(MachineFailure.Cancelled);
+      return { event: reply.event, state: reply.state };
+    } catch (error) {
+      if (
+        opened ||
+        !(
+          error instanceof MachineError &&
+          error.reason === MachineFailure.Conflict
+        )
+      )
+        await exchange({ ...header, kind: "close" }).catch(() => undefined);
+      throw error;
+    }
+  }
+  async function from<S extends State, C extends AtSeed<S>>(
+    state: S,
+    command: C,
+    actions: SnapshotActions<S, C>,
+    mapError?: ErrorMapper<S, C>
+  ): Promise<SnapshotResult<S, C>["state"]> {
+    return (await run<S, C>(state, command, actions, mapError))
+      .state as SnapshotResult<S, C>["state"];
+  }
+  async function snapshot<S extends State, C extends AtSeed<S>>(
+    state: S,
+    command: C,
+    actions: SnapshotActions<S, C>,
+    mapError?: ErrorMapper<S, C>
+  ): Promise<SnapshotResult<S, C>> {
+    return (await run<S, C>(
+      state,
+      command,
+      actions,
+      mapError
+    )) as SnapshotResult<S, C>;
+  }
+  async function result<C extends StartCommand>(
+    command: C,
+    actions: CommandActions<C>,
+    mapError?: ErrorMapper<StartSeed, C>
+  ): Promise<CommandResult<C>> {
+    return (await run<StartSeed, C>(
+      commandStart,
+      command,
+      actions,
+      mapError
+    )) as CommandResult<C>;
+  }
+  async function command<C extends StartCommand>(
+    event: C,
+    actions: CommandActions<C>,
+    mapError?: ErrorMapper<StartSeed, C>
+  ): Promise<CommandResult<C>["state"]> {
+    return (await result<C>(event, actions, mapError))
+      .state as CommandResult<C>["state"];
+  }
+  const child: typeof subcommand = (event, actions, routes, mapError) => {
+    const scope = snapshotScopes.find(
+      (s) => s.state === commandStart && s.command === event
+    );
+    if (
+      !scope ||
+      scope.exits.some(
+        (exit) => !resultEvents.has(routes[exit as keyof typeof routes])
+      )
+    )
+      throw new MachineError(MachineFailure.InvalidInput);
+    const bound = capture(scope, actions, mapError);
+    const outcomes = { ...routes };
+    return async () =>
+      outcomes[
+        (await result(event, bound, mapError)).event as keyof typeof routes
+      ];
+  };
+  return {
+    runFromSnapshot: from,
+    runSnapshotResult: snapshot,
+    runCommand: command,
+    runCommandResult: result,
+    subcommand: child,
+  };
+}

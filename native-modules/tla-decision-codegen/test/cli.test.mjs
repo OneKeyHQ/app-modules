@@ -1016,3 +1016,208 @@ test("host verification checks actual entry, action result and successor", (t) =
     /Mismatched/
   );
 });
+
+test("durable command owner fences late results and recovers an interrupted action", async (t) => {
+  const dir = scratch(t);
+  invoke("generate", dir, undefined, "--targets", "ts", "--owner");
+  compileTypeScript(dir, "DeliveryDecisions.ts");
+  const { createOwner, Event, State, createWriter } = await import(
+    join(dir, "DeliveryDecisions.js")
+  );
+  const write = createWriter();
+  const log = [];
+  await Promise.allSettled([
+    write(async () => {
+      await Promise.resolve();
+      log.push(1);
+      throw Error("failed");
+    }),
+    write(() => log.push(2)),
+  ]);
+  assert.deepEqual(log, [1, 2]);
+  let late;
+  let disk = null;
+  let conflict = false;
+  const store = {
+    async load() {
+      return globalThis.structuredClone(disk);
+    },
+    async compareAndSet(old, next) {
+      assert.deepEqual(old, disk);
+      if (next.id === "B" && next.checkpoint?.pending === false) {
+        await Promise.resolve();
+        assert.throws(late, /Cancelled/);
+      }
+      if (conflict) return false;
+      disk = globalThis.structuredClone(next);
+      return true;
+    },
+  };
+  const broken = createOwner(
+    State.Reconstruct,
+    Event.BaseMissing,
+    store,
+    () => ({})
+  );
+  await assert.rejects(broken.send("not-admitted", null), /InvalidInput/);
+  assert.equal(disk, null);
+  let release, started;
+  const waiting = new Promise((r) => (started = r));
+  const calls = [];
+  const make = () =>
+    createOwner(State.Reconstruct, Event.BaseMissing, store, (ctx) => ({
+      async onPersistFallback(step) {
+        calls.push(ctx.id);
+        if (ctx.id === "fail") throw Error("offline");
+        if (ctx.id === "invalid") return Event.BundleFound;
+        if (ctx.id === "A")
+          await new Promise((resolve) => {
+            release = resolve;
+            started();
+          });
+        if (ctx.id === "B") late = () => ctx.stage(step, "late");
+        ctx.stage(step, "written");
+        return Event.WriteFailed;
+      },
+      async onCheckFallback(step) {
+        calls.push("inspect");
+        ctx.stage(step, "checked");
+        return Event.WriteFailed;
+      },
+      async onDownloadFull() {
+        throw Error("unexpected download");
+      },
+      async onCheckDownload() {
+        throw Error("unexpected check");
+      },
+      async onVerify() {
+        throw Error("unexpected verify");
+      },
+    }));
+  const owner = make();
+  const old = owner.send("A", "original");
+  const joined = owner.start("A", "duplicate");
+  await waiting;
+  assert.equal(disk.checkpoint.pending, true);
+  assert.equal(await owner.cancel("other"), false);
+  await assert.rejects(owner.send("B", "new"), /Busy/);
+  assert.equal(await owner.cancel("A"), true);
+  const committed = await owner.send("B", "new");
+  assert.equal(committed.status, "completed");
+  assert.equal(committed.data, "written");
+  assert.equal(committed.checkpoint.state, "Stopped");
+  release();
+  await Promise.all([
+    assert.rejects(old, /Cancelled/),
+    assert.rejects(joined, /Cancelled/),
+  ]);
+  assert.deepEqual(await owner.send("B", "duplicate"), committed);
+  assert.deepEqual(disk, committed);
+  conflict = true;
+  await assert.rejects(owner.send("bad", "x"), /Conflict/);
+  conflict = false;
+  await assert.rejects(owner.send("fail", "original"), /offline/);
+  const restarted = make();
+  await assert.rejects(restarted.send("new", null), /RecoveryRequired/);
+  assert.equal((await restarted.start("C", "pending")).data, "checked");
+  assert.equal((await restarted.start("C", "duplicate")).data, "checked");
+  assert.deepEqual(calls, ["A", "B", "fail", "inspect"]);
+  await assert.rejects(restarted.send("invalid", null), /InvalidInput/);
+  assert.equal(disk.checkpoint.pending, true);
+  disk.policy = "old";
+  await assert.rejects(make().resume(), /InvalidCheckpoint/);
+});
+
+test("command host crosses a JSON boundary and fences stale replies", async (t) => {
+  const dir = scratch(t);
+  invoke("generate", dir, undefined, "--targets", "ts", "--owner");
+  compileTypeScript(dir, "DeliveryDecisions.ts");
+  const { createCommandHost, connectCommands, operationPolicy, Event, State } =
+    await import(join(dir, "DeliveryDecisions.js"));
+  const host = createCommandHost();
+  const ids = [];
+  const client = connectCommands(
+    async (msg) => {
+      ids.push(msg.kind);
+      return JSON.parse(
+        JSON.stringify(await host(JSON.parse(JSON.stringify(msg))))
+      );
+    },
+    () => "call"
+  );
+  const actions = {
+    async onCheckDownload() {
+      throw Error("unexpected");
+    },
+    async onPersistFallback() {
+      return Event.WriteFailed;
+    },
+    async onDownloadFull() {
+      throw Error("unexpected");
+    },
+    async onVerify() {
+      throw Error("unexpected");
+    },
+  };
+  assert.deepEqual(await client.runCommandResult(Event.BaseMissing, actions), {
+    state: State.Stopped,
+    event: Event.WriteFailed,
+  });
+  assert.deepEqual(ids, ["open", "return"]);
+  await assert.rejects(
+    client.runCommand(Event.BaseMissing, {
+      ...actions,
+      async onPersistFallback() {
+        throw Error("cancelled");
+      },
+    }),
+    /cancelled/
+  );
+  assert.equal(ids.at(-1), "close");
+  const mutable = {
+    ...actions,
+    value: Event.WriteFailed,
+    async onPersistFallback() {
+      return this.value;
+    },
+  };
+  const flight = client.runCommand(Event.BaseMissing, mutable);
+  mutable.onPersistFallback = async () => Event.Built;
+  assert.equal(await flight, State.Stopped);
+  await assert.rejects(
+    client.runCommand(Event.BaseMissing, actions, 1),
+    /InvalidInput/
+  );
+  const disconnected = connectCommands(
+    async (message) => {
+      const value = await host(message);
+      if (message.kind === "open") throw Error("offline");
+      return value;
+    },
+    () => "call"
+  );
+  await assert.rejects(
+    disconnected.runCommand(Event.BaseMissing, actions),
+    /offline/
+  );
+  const start = {
+    id: "call",
+    kind: "open",
+    state: State.Reconstruct,
+    command: Event.BaseMissing,
+    policy: operationPolicy,
+  };
+  const reply = await host(start);
+  await assert.rejects(host(start), /Conflict/);
+  const ret = {
+    ...start,
+    kind: "return",
+    method: reply.method,
+    step: reply.step,
+    result: Event.WriteFailed,
+  };
+  await assert.rejects(host({ ...ret, step: 33 }), /Conflict/);
+  await assert.rejects(host({ ...ret, policy: "changed" }), /InvalidInput/);
+  await assert.rejects(host({ ...ret, result: Event.Built }), /InvalidInput/);
+  await assert.rejects(host(ret), /Conflict/);
+});

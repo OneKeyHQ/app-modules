@@ -152,7 +152,7 @@ function union(values: Value[]) {
     .map((x) => JSON.stringify(x))
     .join(" | ");
 }
-export function renderRules(rules: Rules, routes: string) {
+export function renderRules(rules: Rules, routes: string, sync = false) {
   // Reuse axes and encode results by ordinal. The canonical
   // oracle stays dense, so verification is independent of this representation.
   const axes: Value[][] = [];
@@ -179,9 +179,15 @@ export function renderRules(rules: Rules, routes: string) {
       .join("; ");
     return `    ${name}: (facts: { ${fields} }) => ${union(results)};`;
   });
-  return `type CommandRoutes = {
+  const prefix = sync
+    ? `// Generated synchronous TLA+ projection. No runtime or storage imports.
+const MachineError = Error;
+const MachineFailure = {InvalidInput:"InvalidInput"};
+`
+    : `type CommandRoutes = {
   ${routes}
-};
+};`;
+  const core = `${prefix}
 type FactValue = string | number | boolean;
 type RuleBook = {
 ${methods.join("\n")}
@@ -222,7 +228,11 @@ export class Machine {
     if (!selected) throw new MachineError(MachineFailure.InvalidInput);
     return selected() as ReturnType<A[FlowKey<N>]>;
   }
-  static route<C extends keyof CommandRoutes, S extends keyof CommandRoutes[NoInfer<C>] & string>(command: C, state: S): CommandRoutes[C][S] {
+`;
+  if (sync) return core + "}\n";
+  return (
+    core +
+    `  static route<C extends keyof CommandRoutes, S extends keyof CommandRoutes[NoInfer<C>] & string>(command: C, state: S): CommandRoutes[C][S] {
     const s = (stateNames as readonly string[]).indexOf(state);
     const e = (eventNames as readonly string[]).indexOf(command);
     if (s < 0 || !commands.has(e)) throw new MachineError(MachineFailure.InvalidInput);
@@ -234,7 +244,8 @@ export class Machine {
     if (!actions || typeof key !== "string" || !Object.prototype.hasOwnProperty.call(actions,key) || typeof actions[key] !== "function")
       throw new MachineError(MachineFailure.InvalidInput);
     return actions[key]();
-  }`;
+  }`
+  );
 }
 export function verifyRules(
   dir: string,
