@@ -740,6 +740,10 @@ private Machine, supplying only recorded outcomes. Do not invoke UI handlers
 during reconstruction. Only a matching live reply may advance the command.
 An exact retransmission of the last return gets the committed response.
 Reject stale steps, malformed history, duplicate opens and mismatched returns.
+A fresh open can retire an unreadable ledger with the same compare-and-set.
+Isolate malformed or duplicated session IDs without invalidating independent
+sessions. Never reconstruct a result from damaged data. A return for damaged
+state fails closed. The caller reconciles effects using the live target.
 Optional client retry resends a lost return once without rerunning the action.
 Keep up to 128 active sessions, expire abandoned sessions after 24 hours
 and retain the 32 newest completion receipts. The existing 512-step budget

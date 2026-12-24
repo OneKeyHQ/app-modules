@@ -1346,4 +1346,18 @@ test("durable bridge continues a live client after BG loss without repeating eff
   assert.equal(disk, intact);
   await exchange({ ...start, kind: "close" });
   await assert.rejects(exchange(ret), /Conflict/);
+  const mixed = JSON.parse(intact);
+  mixed.records.push({ id: "damaged" });
+  disk = JSON.stringify(mixed);
+  await assert.rejects(
+    exchange({ ...ret, id: "damaged" }),
+    /InvalidCheckpoint/
+  );
+  assert.equal((await exchange(ret)).kind, "action");
+  assert.ok(!JSON.parse(disk).records.some((r) => r.id === "damaged"));
+  disk = "{";
+  await assert.rejects(exchange(ret), /InvalidCheckpoint/);
+  assert.equal(disk, "{");
+  assert.equal((await exchange({ ...start, id: "fresh" })).kind, "action");
+  await assert.rejects(exchange(ret), /Conflict/);
 });

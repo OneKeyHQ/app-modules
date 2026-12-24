@@ -317,36 +317,43 @@ function durableHost(storage: CommandStorage) {
       const now = Date.now();
       let records: CommandReceipt[] = [];
       if (previous !== null) {
-        let saved: { policy: string; records: CommandReceipt[] };
+        let saved: { policy: string; records: CommandReceipt[] } | undefined;
         try {
           saved = JSON.parse(previous);
         } catch {
-          return invalidHistory();
+          if (message.kind !== "open") return invalidHistory();
         }
         if (
           !saved ||
           !Array.isArray(saved.records) ||
           typeof saved.policy !== "string" ||
           saved.records.length > 160
-        )
-          return invalidHistory();
-        if (saved.policy === policyId) {
+        ) {
+          if (message.kind !== "open") return invalidHistory();
+        } else if (saved.policy === policyId) {
           const ids = new Set<string>();
+          const damaged = new Set<string>();
           for (const item of saved.records) {
+            if (!item || typeof item.id !== "string" || !item.id) continue;
             if (
-              !item ||
-              typeof item.id !== "string" ||
-              !item.id ||
               ids.has(item.id) ||
               !Number.isFinite(item.updated) ||
               !Array.isArray(item.results) ||
               item.results.length > 512 ||
               (item.pending !== null && item.pending?.kind !== "action")
-            )
-              return invalidHistory();
+            ) {
+              damaged.add(item.id);
+            }
             ids.add(item.id);
-            if (now - item.updated < 86400000) records.push(item);
           }
+          if (damaged.has(message.id)) return invalidHistory();
+          records = saved.records.filter(
+            (item) =>
+              item &&
+              ids.has(item.id) &&
+              !damaged.has(item.id) &&
+              now - item.updated < 86400000
+          );
         }
       }
       const existing = records.find((s) => s.id === message.id);
