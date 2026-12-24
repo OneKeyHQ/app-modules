@@ -1124,6 +1124,18 @@ test("durable command owner fences late results and recovers an interrupted acti
   assert.deepEqual(calls, ["A", "B", "fail", "inspect"]);
   await assert.rejects(restarted.send("invalid", null), /InvalidInput/);
   assert.equal(disk.checkpoint.pending, true);
+  const saved = globalThis.structuredClone(disk);
+  disk.checkpoint = {
+    ...disk.checkpoint,
+    state: "Verifying",
+    event: "Built",
+    pending: false,
+  };
+  await assert.rejects(make().resume(), /InvalidCheckpoint/);
+  disk = { ...saved, joined: "continued" };
+  await make().resume();
+  assert.equal(disk.joined, "continued");
+  assert.equal((await make().start("continued", null)).id, saved.id);
   disk.policy = "old";
   await assert.rejects(make().resume(), /InvalidCheckpoint/);
 });
@@ -1220,4 +1232,118 @@ test("command host crosses a JSON boundary and fences stale replies", async (t) 
   await assert.rejects(host({ ...ret, policy: "changed" }), /InvalidInput/);
   await assert.rejects(host({ ...ret, result: Event.Built }), /InvalidInput/);
   await assert.rejects(host(ret), /Conflict/);
+});
+
+test("durable bridge continues a live client after BG loss without repeating effects", async (t) => {
+  const dir = scratch(t);
+  invoke("generate", dir, undefined, "--targets", "ts", "--owner");
+  compileTypeScript(dir, "DeliveryDecisions.ts");
+  const { createCommandHost, connectCommands, Event, State, operationPolicy } =
+    await import(join(dir, "DeliveryDecisions.js"));
+  let disk = null,
+    conflict = false;
+  const storage = {
+    async load() {
+      return disk;
+    },
+    async compareAndSet(before, next) {
+      if (before !== disk || conflict) return false;
+      disk = next;
+      return true;
+    },
+  };
+  const exchange = async (message) =>
+    createCommandHost(storage)(JSON.parse(JSON.stringify(message)));
+  let dropped = false;
+  const calls = [];
+  const client = connectCommands(
+    async (msg) => {
+      const reply = await exchange(msg);
+      if (msg.kind === "return" && msg.step === 2 && !dropped) {
+        dropped = true;
+        throw Error("reply lost");
+      }
+      return reply;
+    },
+    () => "transfer",
+    true
+  );
+  const actions = {
+    async onPersistFallback() {
+      calls.push("write");
+      assert.equal(
+        JSON.parse(disk).records[0].pending.method,
+        "onPersistFallback"
+      );
+      return Event.Persisted;
+    },
+    async onDownloadFull() {
+      calls.push("download");
+      return Event.DownloadFinished;
+    },
+    async onCheckDownload() {
+      calls.push("inspect");
+      return Event.BundleFound;
+    },
+    async onVerify() {
+      calls.push("verify");
+      return null;
+    },
+  };
+  const done = await client.runCommandResult(Event.BaseMissing, actions);
+  assert.equal(done.state, State.Verifying);
+  assert.deepEqual(calls, ["write", "download", "inspect", "verify"]);
+  assert.equal(dropped, true);
+  const header = { policy: operationPolicy, id: "transfer" };
+  assert.deepEqual(
+    await exchange({
+      ...header,
+      kind: "return",
+      method: "onVerify",
+      step: 4,
+      result: null,
+    }),
+    { kind: "done", ...done }
+  );
+  await assert.rejects(
+    exchange({
+      ...header,
+      kind: "return",
+      method: "onDownloadFull",
+      step: 2,
+      result: Event.DownloadFinished,
+    }),
+    /Conflict/
+  );
+  const start = {
+    ...header,
+    id: "other",
+    state: State.Reconstruct,
+    command: Event.BaseMissing,
+    kind: "open",
+  };
+  conflict = true;
+  await assert.rejects(exchange(start), /Conflict/);
+  conflict = false;
+  const first = await exchange(start);
+  const ret = {
+    ...start,
+    kind: "return",
+    step: first.step,
+    method: first.method,
+    result: Event.Persisted,
+  };
+  const intact = disk;
+  const corrupted = JSON.parse(disk);
+  corrupted.records.find((r) => r.id === "other").pending.step++;
+  disk = JSON.stringify(corrupted);
+  await assert.rejects(exchange(ret), /InvalidCheckpoint/);
+  disk = intact;
+  await assert.rejects(
+    exchange({ ...ret, result: Event.BundleFound }),
+    /InvalidInput/
+  );
+  assert.equal(disk, intact);
+  await exchange({ ...start, kind: "close" });
+  await assert.rejects(exchange(ret), /Conflict/);
 });

@@ -74,7 +74,7 @@ export function createOwner<D, S extends State, C extends AtSeed<S>>(
       )
         throw new MachineError(MachineFailure.InvalidCheckpoint);
       const checkpoint = saved.checkpoint;
-      if (checkpoint !== null) decode(checkpoint);
+      if (checkpoint !== null) validateOwnerPath(seed, command, checkpoint);
       if (
         (saved.status === "completed" &&
           (!checkpoint || checkpoint.event !== "")) ||
@@ -90,7 +90,7 @@ export function createOwner<D, S extends State, C extends AtSeed<S>>(
   }
   async function launch(
     current: Record,
-    request = current.id,
+    request = current.joined ?? current.id,
     admission?: Record | null
   ) {
     let data = current.data;
@@ -234,7 +234,208 @@ export type CommandReply =
   | { kind: "done"; state: State; event: Event }
   | { kind: "closed" };
 
-export function createCommandHost() {
+export interface CommandStorage {
+  load(): Promise<string | null>;
+  compareAndSet(previous: string | null, next: string): Promise<boolean>;
+}
+type ActionRequest = Extract<CommandReply, { kind: "action" }>;
+type RecordedResult = {
+  step: number;
+  method: keyof Actions;
+  result: string | null;
+};
+type CommandReceipt = {
+  id: string;
+  updated: number;
+  seed: string;
+  command: string;
+  results: RecordedResult[];
+  pending: ActionRequest | null;
+};
+
+function invalidHistory(): never {
+  throw new MachineError(MachineFailure.InvalidCheckpoint);
+}
+
+// Rebuild only the pure Machine prefix. Never invoke a user action here.
+async function projectCommand(record: CommandReceipt): Promise<CommandReply> {
+  const state = stateNames.findIndex((s) => s === record.seed);
+  const command = eventNames.findIndex((e) => e === record.command) as Command;
+  const scope = snapshotScopes.find(
+    (s) => s.state === state && s.command === command
+  );
+  if (!scope || !Array.isArray(record.results) || record.results.length > 512)
+    return invalidHistory();
+  let index = 0;
+  const pause = {};
+  let request: ActionRequest | undefined;
+  const handlers: Partial<Actions> = {};
+  for (const method of scope.methods) {
+    Object.defineProperty(handlers, method, {
+      value: async (step: number) => {
+        if (index === record.results.length) {
+          request = { kind: "action", method, step };
+          throw pause;
+        }
+        const prior = record.results[index++];
+        if (!prior || prior.method !== method || prior.step !== step)
+          return invalidHistory();
+        if (prior.result === null) return null;
+        const code = eventNames.findIndex((value) => value === prior.result);
+        if (code < 0) return invalidHistory();
+        return code;
+      },
+    });
+  }
+  try {
+    const done = await bind<State, Command>(
+      state,
+      command,
+      handlers as Actions
+    ).run();
+    if (index !== record.results.length) return invalidHistory();
+    return { kind: "done", ...done };
+  } catch (error) {
+    if (error === pause && request) return request;
+    throw error;
+  }
+}
+
+function durableHost(storage: CommandStorage) {
+  const write = createWriter();
+  return (message: CommandMessage): Promise<CommandReply> =>
+    write(async () => {
+      if (
+        !message ||
+        message.policy !== policyId ||
+        !message.id ||
+        typeof message.id !== "string" ||
+        message.id.length > 256
+      )
+        throw new MachineError(MachineFailure.InvalidInput);
+      const previous = await storage.load();
+      const now = Date.now();
+      let records: CommandReceipt[] = [];
+      if (previous !== null) {
+        let saved: { policy: string; records: CommandReceipt[] };
+        try {
+          saved = JSON.parse(previous);
+        } catch {
+          return invalidHistory();
+        }
+        if (
+          !saved ||
+          !Array.isArray(saved.records) ||
+          typeof saved.policy !== "string" ||
+          saved.records.length > 160
+        )
+          return invalidHistory();
+        if (saved.policy === policyId) {
+          const ids = new Set<string>();
+          for (const item of saved.records) {
+            if (
+              !item ||
+              typeof item.id !== "string" ||
+              !item.id ||
+              ids.has(item.id) ||
+              !Number.isFinite(item.updated) ||
+              !Array.isArray(item.results) ||
+              item.results.length > 512 ||
+              (item.pending !== null && item.pending?.kind !== "action")
+            )
+              return invalidHistory();
+            ids.add(item.id);
+            if (now - item.updated < 86400000) records.push(item);
+          }
+        }
+      }
+      const existing = records.find((s) => s.id === message.id);
+      const persist = async () => {
+        const active = records.filter((s) => s.pending);
+        if (active.length > 128) throw new MachineError(MachineFailure.Busy);
+        const done = records.filter((s) => !s.pending).slice(-32);
+        const encoded = JSON.stringify({
+          policy: policyId,
+          records: [...active, ...done],
+        });
+        if (!(await storage.compareAndSet(previous, encoded)))
+          throw new MachineError(MachineFailure.Conflict);
+      };
+      if (message.kind === "close") {
+        if (existing?.pending) {
+          records = records.filter((s) => s !== existing);
+          await persist();
+        }
+        return { kind: "closed" } as const;
+      }
+      let current: CommandReceipt;
+      if (message.kind === "open") {
+        if (existing) throw new MachineError(MachineFailure.Conflict);
+        if (
+          !snapshotScopes.some(
+            (s) => s.state === message.state && s.command === message.command
+          )
+        )
+          throw new MachineError(MachineFailure.InvalidInput);
+        current = {
+          id: message.id,
+          seed: stateNames[message.state]!,
+          command: eventNames[message.command]!,
+          updated: now,
+          results: [],
+          pending: null,
+        };
+      } else {
+        if (message.kind !== "return" || !existing)
+          throw new MachineError(MachineFailure.Conflict);
+        if (
+          message.result !== null &&
+          (!Number.isInteger(message.result) ||
+            eventNames[message.result] === undefined)
+        )
+          throw new MachineError(MachineFailure.InvalidInput);
+        const result =
+          message.result === null ? null : eventNames[message.result]!;
+        const { method, step } = message;
+        const last = existing.results[existing.results.length - 1];
+        const prior = await projectCommand(existing);
+        if (
+          prior.kind === "action"
+            ? prior.method !== existing.pending?.method ||
+              prior.step !== existing.pending.step
+            : existing.pending !== null
+        )
+          return invalidHistory();
+        if (
+          last &&
+          step === last.step &&
+          method === last.method &&
+          result === last.result
+        )
+          return prior;
+        if (
+          prior.kind !== "action" ||
+          prior.step !== step ||
+          prior.method !== method
+        )
+          throw new MachineError(MachineFailure.Conflict);
+        current = {
+          ...existing,
+          updated: now,
+          results: [...existing.results, { method, step, result }],
+        };
+      }
+      const reply = await projectCommand(current);
+      current.pending = reply.kind === "action" ? reply : null;
+      records = records.filter((s) => s !== existing);
+      records.push(current);
+      await persist();
+      return reply;
+    });
+}
+
+export function createCommandHost(storage?: CommandStorage) {
+  if (storage) return durableHost(storage);
   type Session = {
     last: number;
     resolve: (reply: CommandReply) => void;
@@ -331,7 +532,8 @@ export function createCommandHost() {
 
 export function connectCommands(
   exchange: (msg: CommandMessage) => Promise<CommandReply>,
-  uniqueId: () => string
+  uniqueId: () => string,
+  retryReplies = false
 ) {
   function capture<A extends Partial<Actions>>(
     scope: Entry,
@@ -385,13 +587,19 @@ export function connectCommands(
           if (result === null || !scope.errors.includes(result))
             throw new MachineError(MachineFailure.InvalidInput);
         }
-        reply = await exchange({
+        const message: CommandMessage = {
           ...header,
           kind: "return",
           method,
           step,
           result,
-        });
+        };
+        try {
+          reply = await exchange(message);
+        } catch (error) {
+          if (!retryReplies || error instanceof MachineError) throw error;
+          reply = await exchange(message);
+        }
       }
       if (reply.kind !== "done")
         throw new MachineError(MachineFailure.Cancelled);
@@ -475,4 +683,41 @@ export function connectCommands(
     runCommandResult: result,
     subcommand: child,
   };
+}
+
+function validateOwnerPath(seed: State, command: Command, saved: Checkpoint) {
+  const goal = decode(saved);
+  if (saved.step > 512) return invalidHistory();
+  let frontier = new Map<string, [State, Event]>([
+    ["initial", [seed, command]],
+  ]);
+  for (let step = 1; step <= saved.step && frontier.size; step++) {
+    const next = new Map<string, [State, Event]>();
+    for (const [state, event] of frontier.values()) {
+      const effect = table[state]?.[event]?.effect ?? Effect.None;
+      if (step === saved.step && saved.pending) {
+        if (
+          state === goal.state &&
+          event === goal.event &&
+          effect !== Effect.None
+        )
+          return;
+        continue;
+      }
+      const to = destination(state, event);
+      const possible = (result: Event | null) =>
+        accepts(effect, result) ||
+        (result !== null &&
+          restart[effect] !== Effect.None &&
+          accepts(restart[effect], result));
+      if (step === saved.step) {
+        if (to === goal.state && possible(goal.event)) return;
+        continue;
+      }
+      for (const result of resultEvents)
+        if (possible(result)) next.set(to + "/" + result, [to, result]);
+    }
+    frontier = next;
+  }
+  return invalidHistory();
 }

@@ -726,3 +726,29 @@ unique ID per call. Each result must match the current request. Abandoning a
 call releases its session. A disconnected UI must reconcile from storage on
 restart. Sessions do not confer write authority, persist across process loss
 or replace authorization and concurrency controls for external effects.
+
+### Durable command replies (TypeScript --owner)
+
+createCommandHost(storage) accepts an optional exclusive BG CommandStorage
+adapter. The adapter atomically compares and replaces an opaque string or
+rejects with a conflict. Without it, the existing in-memory behavior applies.
+Persist each requested action before sending it and its accepted result before
+returning the next step. Store only policy, opaque ID, symbolic entry, method,
+step, symbolic results and time. Never store action data or executable code.
+On BG replacement, reconstruct the command from its validated history in a
+private Machine, supplying only recorded outcomes. Do not invoke UI handlers
+during reconstruction. Only a matching live reply may advance the command.
+An exact retransmission of the last return gets the committed response.
+Reject stale steps, malformed history, duplicate opens and mismatched returns.
+Optional client retry resends a lost return once without rerunning the action.
+Keep up to 128 active sessions, expire abandoned sessions after 24 hours
+and retain the 32 newest completion receipts. The existing 512-step budget
+applies. New policies retire incompatible sessions on the next open. The
+caller must never reuse IDs. A lost UI cannot be restored from result names.
+It must reconcile live storage through a fresh command. Never use the bridge
+to automatically repeat a native effect after process loss. Recovery of an
+operation already joined by start preserves the joined request ID.
+The owner also rejects checkpoints unreachable at the recorded step from
+its declared entry, including invalid pending flags. Verification accepts
+implicit sparse no-op continuations. A logged external wait counts for a
+command only when that command has no productive initial entry.

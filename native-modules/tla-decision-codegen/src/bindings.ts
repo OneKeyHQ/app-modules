@@ -49,6 +49,18 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
   const instances = new Map<string, string>();
   const inputs = commands(data);
   const missing = new Set(inputs);
+  const productive = new Set(
+    inputs.filter((event) =>
+      data.initialStates.some((state) => {
+        const action = Object.hasOwn(data.table[state], event)
+          ? data.table[state][event]
+          : undefined;
+        return (
+          action && (action.nextState !== state || action.effect !== "None")
+        );
+      })
+    )
+  );
   const observed = new Set<string>();
   const entries = new Set<string>();
   const expected = Object.entries(data.outcomes).flatMap(([action, results]) =>
@@ -73,7 +85,10 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
         "Unknown binding input"
       );
       if (prevState === undefined && resumed === true) {
-        assert(Object.hasOwn(data.table[state], event), "Invalid resumed step");
+        assert(
+          !recovery || Object.hasOwn(data.table[state], event),
+          "Invalid resumed step"
+        );
       } else if (prevState === undefined) {
         assert(
           instances.has(id)
@@ -113,7 +128,7 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
         inputs.includes(event) &&
         !resumed &&
         !recovery &&
-        (action || state !== destination)
+        (action || state !== destination || !productive.has(event))
       ) {
         entries.add(state + "." + event);
         missing.delete(event);
