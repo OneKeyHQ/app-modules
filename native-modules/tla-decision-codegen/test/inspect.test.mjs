@@ -323,6 +323,7 @@ Rules == {
 }
 Recovery == <<>>
 NoResult == {}
+MachineRules == [Mixed |-> [f \\in [ok: BOOLEAN] |-> IF f.ok THEN "false" ELSE FALSE]]
 INSTANCE DecisionGraph
 InitialFacts == FALSE
 Possible(f,a,o) == TRUE
@@ -439,6 +440,15 @@ ValidDecision(s,e,r) == TRUE
   assert.match(find(".rule-page section").textContent, /已终止/);
   assert.match(find(".rule-page section").textContent, /当前状态为终态/);
   assert.doesNotMatch(find(".rule-page section").textContent, /TLC 可达/);
+
+  // Fact table preserves distinct typed results (boolean false vs string "false").
+  find('[data-tab="facts"]').click();
+  assert.deepEqual(
+    [...window.document.querySelectorAll("#factTable tbody tr b")].map(
+      (el) => el.textContent
+    ),
+    ["false", '"false"']
+  );
 });
 
 test("layered layout avoids node overlaps, pass-throughs and collinear edge overlaps", async () => {

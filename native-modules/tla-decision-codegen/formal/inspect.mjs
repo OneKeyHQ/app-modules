@@ -518,7 +518,7 @@ function facts() {
         (r, i) =>
           markup`<tr>${r.map(
             (v) => markup`<td>${String(v)}</td>`
-          )}<td><b>${String(results[i])}</b></td></tr>`
+          )}<td><b>${JSON.stringify(results[i])}</b></td></tr>`
       )}</tbody></table>`
     );
   };
