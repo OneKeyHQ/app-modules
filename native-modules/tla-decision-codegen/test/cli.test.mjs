@@ -983,6 +983,11 @@ test("host verification checks actual entry, action result and successor", (t) =
   assert.ok(report.observed.includes("PersistFallback.WriteFailed"));
   const baseline = file + ".coverage.json";
   const prior = join(copy, "prior.json");
+  writeFileSync(prior, JSON.stringify(report));
+  assert.throws(
+    () => verifyBindings(data, file, prior, true),
+    /Unverified outcomes/
+  );
   writeFileSync(prior, JSON.stringify({ ...report, unobserved: [] }));
   assert.throws(() => verifyBindings(data, file, prior), /Unverified outcomes/);
   writeFileSync(prior, JSON.stringify({ ...report, entries: ["Absent.X"] }));
@@ -1290,7 +1295,20 @@ test("durable bridge continues a live client after BG loss without repeating eff
       return null;
     },
   };
-  const done = await client.runCommandResult(Event.BaseMissing, actions);
+  await assert.rejects(
+    client.runCommandResult(Event.BaseMissing, actions, undefined, {}),
+    /InvalidInput/
+  );
+  assert.equal(disk, null);
+  const done = await client.runCommandResult(
+    Event.BaseMissing,
+    actions,
+    undefined,
+    {
+      onCheckFallback: async () => assert.fail("no fallback"),
+      onCheckDownload: async () => assert.fail("already committed"),
+    }
+  );
   assert.equal(done.state, State.Verifying);
   assert.deepEqual(calls, ["write", "download", "inspect", "verify"]);
   assert.equal(dropped, true);
@@ -1346,6 +1364,94 @@ test("durable bridge continues a live client after BG loss without repeating eff
   assert.equal(disk, intact);
   await exchange({ ...start, kind: "close" });
   await assert.rejects(exchange(ret), /Conflict/);
+  const { runPhase } = await import(join(dir, "DeliveryDecisions.js"));
+  let invoked = 0;
+  const write = async () => {
+    invoked++;
+    return Event.Persisted;
+  };
+  await assert.rejects(
+    runPhase(State.Reconstruct, Event.BaseMissing, write, {}),
+    /InvalidInput/
+  );
+  assert.equal(invoked, 0);
+  const routes = {
+    [Event.Persisted]: (route) => route.action,
+    [Event.WriteFailed]: () => null,
+  };
+  assert.equal(
+    await runPhase(State.Reconstruct, Event.BaseMissing, write, routes),
+    "DownloadFull"
+  );
+  await assert.rejects(
+    runPhase(
+      State.Reconstruct,
+      Event.BaseMissing,
+      async () => Event.BundleFound,
+      routes
+    ),
+    /InvalidInput/
+  );
+  calls.length = 0;
+  const recovery = connectCommands(
+    async (msg) => {
+      if (msg.kind === "return" && msg.method === "onDownloadFull")
+        throw Error("disconnected before commit");
+      const reply = await exchange(msg);
+      if (msg.kind === "probe") {
+        assert.equal(reply.method, "onCheckDownload");
+        await assert.rejects(exchange({ ...msg, kind: "return" }), /Conflict/);
+      }
+      return reply;
+    },
+    () => "interrupted",
+    true
+  );
+  assert.deepEqual(
+    await recovery.runCommandResult(Event.BaseMissing, actions, undefined, {
+      onCheckFallback: async () => assert.fail("no fallback"),
+      onCheckDownload: actions.onCheckDownload,
+    }),
+    done
+  );
+  assert.deepEqual(calls, ["write", "download", "inspect", "verify"]);
+  const { pendingAction } = await import(join(dir, "DeliveryDecisions.js"));
+  const intent = {
+    id: "r",
+    policy: operationPolicy,
+    status: "active",
+    seed: "Reconstruct",
+    command: "BaseMissing",
+    data: {},
+    checkpoint: {
+      policy: operationPolicy,
+      step: 1,
+      state: "Reconstruct",
+      event: "BaseMissing",
+      pending: true,
+    },
+  };
+  assert.equal(pendingAction(intent), "PersistFallback");
+  assert.equal(
+    pendingAction({ ...intent, checkpoint: { ...intent.checkpoint, step: 2 } }),
+    null
+  );
+  const restartClient = connectCommands(
+    async (msg) => {
+      if (msg.kind === "return" && msg.method === "onPersistFallback")
+        throw Error("crash before commit");
+      return exchange(msg);
+    },
+    () => "first-step",
+    true
+  );
+  const stopped = await restartClient.runCommandResult(
+    Event.BaseMissing,
+    actions,
+    undefined,
+    { onCheckFallback: async () => Event.WriteFailed }
+  );
+  assert.deepEqual(stopped, { state: State.Stopped, event: Event.WriteFailed });
   const mixed = JSON.parse(intact);
   mixed.records.push({ id: "damaged" });
   disk = JSON.stringify(mixed);

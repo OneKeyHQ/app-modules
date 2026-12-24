@@ -29,7 +29,7 @@ const usage = [
   "Optional for build, generate, check, verify: --targets ts,swift,kotlin (default all)",
   "tla-decisions instrument <ModuleDecisions.json> --out <isolated-dir>",
   "Optional for TS: --owner, --sync (finite rules), verify --replay-native",
-  "Optional for verify: --strict-commands --bindings <bindings.jsonl>",
+  "Optional for verify: --strict-commands --bindings <bindings.jsonl> [--strict-bindings]",
   "Optional for verify: --report <dir> [--baseline <old/Module.tla>]",
   "Optional: --kotlin-package com.example.decisions",
 ].join("\n");
@@ -41,6 +41,7 @@ function main() {
       sync: { type: "boolean" },
       "replay-native": { type: "boolean" },
       out: { type: "string" },
+      "strict-bindings": { type: "boolean" },
       bindings: { type: "string" },
       "binding-baseline": { type: "string" },
       targets: { type: "string", multiple: true },
@@ -62,7 +63,8 @@ function main() {
     (values["replay-native"] && mode !== "verify") ||
     ((values.owner || values.sync) && ["export", "inspect"].includes(mode)) ||
     (values.sync && mode === "instrument") ||
-    (values["binding-baseline"] && !values.bindings) ||
+    ((values["binding-baseline"] || values["strict-bindings"]) &&
+      !values.bindings) ||
     (values.bindings !== undefined &&
       (!values.bindings || mode !== "verify")) ||
     (values["strict-commands"] && mode !== "verify") ||
@@ -219,7 +221,12 @@ function main() {
           "Transition replay passed: TS, Swift and Kotlin (finite facts and optional owner are TS-only)"
         );
       if (values.bindings)
-        verifyBindings(data, values.bindings, values["binding-baseline"]);
+        verifyBindings(
+          data,
+          values.bindings,
+          values["binding-baseline"],
+          values["strict-bindings"]
+        );
       if (report)
         writeReview(
           input,

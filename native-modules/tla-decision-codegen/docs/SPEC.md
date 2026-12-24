@@ -635,7 +635,7 @@ record of finite facts to one scalar. Use identifiers for names and string
 values, booleans for flags and nonnegative 32-bit integers for counts.
 Each input axis uses one scalar type. TLC evaluates every row, including
 unreachable combinations and any policy assertions. Limit the sum to
-8192 combinations, 16 fields per rule, 512 rules and 512 values per axis.
+16384 combinations in total, 8192 per rule, 16 fields per rule, 512 rules and 512 values per axis.
 Export these as optional canonical JSON rules with sorted axes and a dense
 row-major result vector. Validate structure and completeness on build,
 compare against the TLC oracle on check and replay every vector through the
@@ -756,3 +756,32 @@ The owner also rejects checkpoints unreachable at the recorded step from
 its declared entry, including invalid pending flags. Verification accepts
 implicit sparse no-op continuations. A logged external wait counts for a
 command only when that command has no productive initial entry.
+
+### Command phases and interrupted replies (TypeScript --owner)
+
+An entry may be consumed as a single phase via runPhase. The generated type
+binds the initial action to its exact result union. Validate the state, command
+and every own continuation before starting I/O. Select the continuation for
+the actual result with the successor state and action supplied by the table.
+This ends at that boundary. It cannot implicitly execute a second action.
+Verify the bounded phase trace separately and credit only its executed action.
+
+A connected client can bind read-only probes to an interrupted return. After
+transport failure ask the durable owner whether the exact step was committed.
+A matching committed reply wins. Otherwise the owner must atomically replace
+the pending method with its declared, distinct Resume method before returning
+the probe request. Fence stale or unsolicited replies and validate the probe
+result against its own contract. Replaying symbolic history never repeats I/O.
+Clients without probes retain the retransmit-once contract. A lost UI still
+requires a fresh flow against current business receipts.
+
+When --strict-bindings is enabled, verify requires a binding trace and zero
+unobserved action results even when a baseline exists. Count phase and probe
+evidence only after checking the actual route. Limit the aggregate finite
+fact table to 16384 combinations and each rule to 8192 combinations. Keep
+the separate decision-table bound unchanged.
+
+With probes, capture recovery-only continuations before opening the transport
+and include recovery exits in the connected return type. The pendingAction
+helper returns the action only for an active, reachable, same-policy pending
+checkpoint. An invalid receipt is never a reason to execute an effect.

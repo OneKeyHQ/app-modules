@@ -222,7 +222,7 @@ export function createOwner<D, S extends State, C extends AtSeed<S>>(
 export type CommandMessage = { policy: string; id: string } & (
   | { kind: "open"; state: State; command: Command }
   | {
-      kind: "return";
+      kind: "return" | "probe";
       step: number;
       method: keyof Actions;
       result: Event | null;
@@ -240,11 +240,13 @@ export interface CommandStorage {
 }
 type ActionRequest = Extract<CommandReply, { kind: "action" }>;
 type RecordedResult = {
+  recovery?: boolean;
   step: number;
   method: keyof Actions;
   result: string | null;
 };
 type CommandReceipt = {
+  probing?: boolean;
   id: string;
   updated: number;
   seed: string;
@@ -266,39 +268,45 @@ async function projectCommand(record: CommandReceipt): Promise<CommandReply> {
   );
   if (!scope || !Array.isArray(record.results) || record.results.length > 512)
     return invalidHistory();
-  let index = 0;
-  const pause = {};
-  let request: ActionRequest | undefined;
-  const handlers: Partial<Actions> = {};
-  for (const method of scope.methods) {
-    Object.defineProperty(handlers, method, {
-      value: async (step: number) => {
-        if (index === record.results.length) {
-          request = { kind: "action", method, step };
-          throw pause;
-        }
-        const prior = record.results[index++];
-        if (!prior || prior.method !== method || prior.step !== step)
-          return invalidHistory();
-        if (prior.result === null) return null;
-        const code = eventNames.findIndex((value) => value === prior.result);
-        if (code < 0) return invalidHistory();
-        return code;
-      },
-    });
+  let cursor: State = state;
+  let event: Event = command;
+  for (let step = 1; step <= 512; step++) {
+    const prior = record.results[step - 1];
+    const pending = step === record.results.length + 1;
+    if (!pending && !prior) return invalidHistory();
+    const recovery = pending ? record.probing : prior?.recovery;
+    if (recovery !== undefined && typeof recovery !== "boolean")
+      return invalidHistory();
+    const effect = table[cursor]?.[event]?.effect ?? Effect.None;
+    const dispatched = recovery ? restart[effect] : effect;
+    if (recovery && (dispatched === Effect.None || dispatched === effect))
+      return invalidHistory();
+    const to = destination(cursor, event);
+    let next: Event | null = null;
+    if (dispatched !== Effect.None) {
+      const method = ("on" + actionNames[dispatched]) as keyof Actions;
+      if (pending) return { kind: "action", method, step };
+      if (!prior || prior.method !== method || prior.step !== step)
+        return invalidHistory();
+      next =
+        prior.result === null
+          ? null
+          : eventNames.findIndex((e) => e === prior.result);
+      if (!accepts(dispatched, next) || (recovery && next === null))
+        return invalidHistory();
+    } else if (!pending) return invalidHistory();
+    if (next === null) {
+      if (
+        record.results.length !== step - Number(dispatched === Effect.None) ||
+        record.probing
+      )
+        return invalidHistory();
+      return { kind: "done", state: to, event };
+    }
+    cursor = to;
+    event = next;
   }
-  try {
-    const done = await bind<State, Command>(
-      state,
-      command,
-      handlers as Actions
-    ).run();
-    if (index !== record.results.length) return invalidHistory();
-    return { kind: "done", ...done };
-  } catch (error) {
-    if (error === pause && request) return request;
-    throw error;
-  }
+  throw new MachineError(MachineFailure.StepLimit);
 }
 
 function durableHost(storage: CommandStorage) {
@@ -393,7 +401,10 @@ function durableHost(storage: CommandStorage) {
           pending: null,
         };
       } else {
-        if (message.kind !== "return" || !existing)
+        if (
+          (message.kind !== "return" && message.kind !== "probe") ||
+          !existing
+        )
           throw new MachineError(MachineFailure.Conflict);
         if (
           message.result !== null &&
@@ -426,11 +437,23 @@ function durableHost(storage: CommandStorage) {
           prior.method !== method
         )
           throw new MachineError(MachineFailure.Conflict);
-        current = {
-          ...existing,
-          updated: now,
-          results: [...existing.results, { method, step, result }],
-        };
+        if (!accepts(effectOf(method), message.result))
+          throw new MachineError(MachineFailure.InvalidInput);
+        if (message.kind === "probe") {
+          if (existing.probing)
+            throw new MachineError(MachineFailure.InvalidInput);
+          current = { ...existing, updated: now, probing: true };
+        } else {
+          current = {
+            ...existing,
+            probing: false,
+            updated: now,
+            results: [
+              ...existing.results,
+              { method, step, result, recovery: !!existing.probing },
+            ],
+          };
+        }
       }
       const reply = await projectCommand(current);
       current.pending = reply.kind === "action" ? reply : null;
@@ -469,6 +492,7 @@ export function createCommandHost(storage?: CommandStorage) {
       !msg.id
     )
       throw new MachineError(MachineFailure.InvalidInput);
+    if (msg.kind === "probe") throw new MachineError(MachineFailure.Conflict);
     const id = msg.id;
     const session = live.get(id);
     if (msg.kind === "close") {
@@ -537,6 +561,26 @@ export function createCommandHost(storage?: CommandStorage) {
   };
 }
 
+function effectOf(method: keyof Actions): Effect {
+  const effect = actionNames.findIndex(
+    (name) => name !== null && "on" + name === method
+  );
+  if (effect < 0) throw new MachineError(MachineFailure.InvalidInput);
+  return effect;
+}
+
+type OwnerMatch<S extends State, C extends Command> = Extract<
+  OwnerScope,
+  { state: S; command: C }
+>;
+export type RecoveryActions<S extends State, C extends Command> = Pick<
+  Actions,
+  Exclude<OwnerMatch<S, C>["method"], Method<S, C>>
+>;
+type BridgeResult<S extends State, C extends Command, P> = P extends undefined
+  ? SnapshotResult<S, C>
+  : OwnerMatch<S, C>["result"];
+
 export function connectCommands(
   exchange: (msg: CommandMessage) => Promise<CommandReply>,
   uniqueId: () => string,
@@ -563,15 +607,29 @@ export function connectCommands(
     state: S,
     command: C,
     actions: SnapshotActions<S, C>,
-    mapError?: ErrorMapper<S, C>
+    mapError?: ErrorMapper<S, C>,
+    probes?: Partial<Actions>
   ) {
     const scope = snapshotScopes.find(
       (s) => s.state === state && s.command === command
     );
     if (!scope) throw new MachineError(MachineFailure.InvalidInput);
-    const bound = capture(scope, actions, mapError);
+    const bound: Partial<Actions> = capture(scope, actions, mapError);
+    const durable =
+      probes &&
+      ownerScopes.find((s) => s.state === state && s.command === command);
+    if (durable) {
+      for (const method of durable.methods) {
+        if (scope.methods.includes(method)) continue;
+        const handler = probes[method];
+        if (typeof handler !== "function")
+          throw new MachineError(MachineFailure.InvalidInput);
+        Object.defineProperty(bound, method, { value: handler.bind(probes) });
+      }
+    }
     const header = { policy: policyId, id: uniqueId() };
     let opened = false;
+    let recovering = false;
     try {
       let reply = await exchange({ ...header, kind: "open", state, command });
       opened = true;
@@ -579,7 +637,7 @@ export function connectCommands(
       while (reply.kind === "action") {
         const { step, method } = reply;
         if (
-          !scope.methods.includes(method) ||
+          !(recovering && durable ? durable : scope).methods.includes(method) ||
           !Number.isInteger(step) ||
           step <= previous
         )
@@ -587,9 +645,17 @@ export function connectCommands(
         previous = step;
         let result: Event | null;
         try {
-          result = await bound[method as Method<S, C>](step);
+          const handler: ((step: number) => Promise<Event | null>) | undefined =
+            bound[method];
+          if (!handler) throw new MachineError(MachineFailure.InvalidInput);
+          result = await handler(step);
         } catch (error) {
-          if (!mapError || error instanceof MachineError) throw error;
+          if (
+            !mapError ||
+            error instanceof MachineError ||
+            !scope.methods.includes(method)
+          )
+            throw error;
           result = mapError(error, method as Method<S, C>);
           if (result === null || !scope.errors.includes(result))
             throw new MachineError(MachineFailure.InvalidInput);
@@ -605,7 +671,32 @@ export function connectCommands(
           reply = await exchange(message);
         } catch (error) {
           if (!retryReplies || error instanceof MachineError) throw error;
-          reply = await exchange(message);
+          const effect = effectOf(method);
+          const recovery = restart[effect];
+          const inspect = ("on" + actionNames[recovery]) as keyof Actions;
+          const probe: ((step: number) => Promise<Event | null>) | undefined =
+            probes && bound[inspect];
+          if (!probe || effect === recovery || recovery === Effect.None) {
+            reply = await exchange(message);
+            continue;
+          }
+          reply = await exchange({ ...message, kind: "probe" });
+          // A committed reply advances the cursor without invoking the probe.
+          if (reply.kind === "action" && reply.step === step) {
+            if (reply.method !== inspect)
+              throw new MachineError(MachineFailure.InvalidInput);
+            recovering = true;
+            const observed = await probe(step);
+            if (observed === null || !accepts(recovery, observed))
+              throw new MachineError(MachineFailure.InvalidInput);
+            const receipt = { ...message, method: inspect, result: observed };
+            try {
+              reply = await exchange(receipt);
+            } catch (lost) {
+              if (lost instanceof MachineError) throw lost;
+              reply = await exchange(receipt);
+            }
+          }
         }
       }
       if (reply.kind !== "done")
@@ -623,47 +714,67 @@ export function connectCommands(
       throw error;
     }
   }
-  async function from<S extends State, C extends AtSeed<S>>(
+  async function from<
+    S extends State,
+    C extends AtSeed<S>,
+    P extends RecoveryActions<S, C> | undefined = undefined
+  >(
     state: S,
     command: C,
     actions: SnapshotActions<S, C>,
-    mapError?: ErrorMapper<S, C>
-  ): Promise<SnapshotResult<S, C>["state"]> {
-    return (await run<S, C>(state, command, actions, mapError))
-      .state as SnapshotResult<S, C>["state"];
+    mapError?: ErrorMapper<S, C>,
+    probes?: P
+  ): Promise<BridgeResult<S, C, P>["state"]> {
+    return (await run<S, C>(state, command, actions, mapError, probes))
+      .state as BridgeResult<S, C, P>["state"];
   }
-  async function snapshot<S extends State, C extends AtSeed<S>>(
+  async function snapshot<
+    S extends State,
+    C extends AtSeed<S>,
+    P extends RecoveryActions<S, C> | undefined = undefined
+  >(
     state: S,
     command: C,
     actions: SnapshotActions<S, C>,
-    mapError?: ErrorMapper<S, C>
-  ): Promise<SnapshotResult<S, C>> {
+    mapError?: ErrorMapper<S, C>,
+    probes?: P
+  ): Promise<BridgeResult<S, C, P>> {
     return (await run<S, C>(
       state,
       command,
       actions,
-      mapError
-    )) as SnapshotResult<S, C>;
+      mapError,
+      probes
+    )) as BridgeResult<S, C, P>;
   }
-  async function result<C extends StartCommand>(
+  async function result<
+    C extends StartCommand,
+    P extends RecoveryActions<StartSeed, C> | undefined = undefined
+  >(
     command: C,
     actions: CommandActions<C>,
-    mapError?: ErrorMapper<StartSeed, C>
-  ): Promise<CommandResult<C>> {
+    mapError?: ErrorMapper<StartSeed, C>,
+    probes?: P
+  ): Promise<BridgeResult<StartSeed, C, P>> {
     return (await run<StartSeed, C>(
       commandStart,
       command,
       actions,
-      mapError
-    )) as CommandResult<C>;
+      mapError,
+      probes
+    )) as BridgeResult<StartSeed, C, P>;
   }
-  async function command<C extends StartCommand>(
+  async function command<
+    C extends StartCommand,
+    P extends RecoveryActions<StartSeed, C> | undefined = undefined
+  >(
     event: C,
     actions: CommandActions<C>,
-    mapError?: ErrorMapper<StartSeed, C>
-  ): Promise<CommandResult<C>["state"]> {
-    return (await result<C>(event, actions, mapError))
-      .state as CommandResult<C>["state"];
+    mapError?: ErrorMapper<StartSeed, C>,
+    probes?: P
+  ): Promise<BridgeResult<StartSeed, C, P>["state"]> {
+    return (await result<C, P>(event, actions, mapError, probes))
+      .state as BridgeResult<StartSeed, C, P>["state"];
   }
   const child: typeof subcommand = (event, actions, routes, mapError) => {
     const scope = snapshotScopes.find(
@@ -727,4 +838,74 @@ function validateOwnerPath(seed: State, command: Command, saved: Checkpoint) {
     frontier = next;
   }
   return invalidHistory();
+}
+
+type PhaseEvent<S extends State, C extends Command> = Match<S, C>["first"];
+export async function runPhase<
+  S extends State,
+  C extends AtSeed<S>,
+  A extends Record<
+    PhaseEvent<S, C>,
+    (route: { state: State; action: ReturnType<typeof actionFor> }) => unknown
+  >
+>(
+  state: S,
+  command: C,
+  read: (step: number) => Promise<PhaseEvent<NoInfer<S>, NoInfer<C>>>,
+  exits: A
+): Promise<Awaited<ReturnType<A[PhaseEvent<S, C> & keyof A]>>> {
+  const effect = table[state]?.[command]?.effect;
+  if (
+    !snapshotScopes.some((s) => s.state === state && s.command === command) ||
+    effect === undefined ||
+    effect === Effect.None ||
+    typeof read !== "function" ||
+    !exits
+  )
+    throw new MachineError(MachineFailure.InvalidInput);
+  const routes = new Map<Event, A[PhaseEvent<S, C> & keyof A]>();
+  for (const outcome of resultEvents) {
+    if (!accepts(effect, outcome)) continue;
+    const route = Object.getOwnPropertyDescriptor(exits, outcome)?.value;
+    if (typeof route !== "function")
+      throw new MachineError(MachineFailure.InvalidInput);
+    routes.set(outcome, route);
+  }
+  if (!routes.size) throw new MachineError(MachineFailure.InvalidInput);
+  const result = await read(1);
+  const route = routes.get(result);
+  if (!route) throw new MachineError(MachineFailure.InvalidInput);
+  const nextState = destination(state, command);
+  const successor = destination(nextState, result);
+  const action = actionFor(nextState, result);
+  const phaseResult = await route({ state: successor, action });
+  return phaseResult as Awaited<ReturnType<A[PhaseEvent<S, C> & keyof A]>>;
+}
+
+// Storage adapters can retire corrupt or obsolete intents without executing
+// any handler. I/O errors must be handled separately by the storage layer.
+export function pendingAction(record: Operation<unknown> | null) {
+  if (
+    !record ||
+    record.status !== "active" ||
+    record.policy !== policyId ||
+    !record.checkpoint?.pending ||
+    !record.id ||
+    typeof record.id !== "string"
+  )
+    return null;
+  const state = stateNames.findIndex((s) => s === record.seed);
+  const command = eventNames.findIndex((e) => e === record.command) as Command;
+  if (!ownerScopes.some((s) => s.state === state && s.command === command))
+    return null;
+  try {
+    validateOwnerPath(state, command, record.checkpoint);
+    const restored = decode(record.checkpoint);
+    return restored.event === null
+      ? null
+      : actionFor(restored.state, restored.event);
+  } catch (error) {
+    if (error instanceof MachineError) return null;
+    throw error;
+  }
 }

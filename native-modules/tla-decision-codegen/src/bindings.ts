@@ -36,13 +36,49 @@ export function instrument(source: string, path: string) {
     )},JSON.stringify([this.#traceId,binding,input===null])+"\\n");
       `
   );
+  if (source.includes("export async function runPhase")) {
+    const emit = (trace: string, metadata: string) =>
+      `require("node:fs").appendFileSync(${JSON.stringify(
+        path
+      )},JSON.stringify([require("node:crypto").randomUUID(),${trace},false,${metadata}])+"\\n");\n`;
+    add(
+      "return phaseResult as",
+      emit(
+        "[[stateNames[state],eventNames[command],actionNames[effect],eventNames[result],stateNames[nextState],false]]",
+        '["phase",stateNames[successor],action]'
+      )
+    );
+    add("async function projectCommand(record: CommandReceipt)", "");
+    source = source.replace(
+      "projectCommand(record: CommandReceipt)",
+      "projectCommand(record: CommandReceipt, committed = false)"
+    );
+    add("let cursor: State = state;", "const projection:unknown[]=[];\n");
+    add(
+      "if (next === null) {\n      if (\n        record.results.length",
+      "projection.push([stateNames[cursor],eventNames[event],actionNames[dispatched],next===null?null:eventNames[next],stateNames[to],!!recovery]);\n"
+    );
+    add(
+      'return { kind: "done", state: to, event };',
+      "if(committed)" + emit("projection", '["receipt"]')
+    );
+    add(
+      "return reply;\n    });",
+      'if(reply.kind==="done") await projectCommand(current,true);\n'
+    );
+  }
   return (
     "declare const require: (id:string) => {randomUUID():string;appendFileSync(path:string,data:string):void};\n" +
     source
   );
 }
 
-export function verifyBindings(data: Table, path: string, baseline?: string) {
+export function verifyBindings(
+  data: Table,
+  path: string,
+  baseline?: string,
+  strict = false
+) {
   const prior = baseline
     ? JSON.parse(readFileSync(baseline, "utf8"))
     : undefined;
@@ -71,7 +107,7 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
         )
   );
   for (const line of readFileSync(path, "utf8").trim().split("\n")) {
-    const [id, trace, resumed = false] = JSON.parse(line);
+    const [id, trace, resumed = false, metadata] = JSON.parse(line);
     assert(typeof id === "string", "Invalid binding identity");
     assert(Array.isArray(trace) && trace.length > 0, "Empty binding trace");
     let prevState, prevEvent;
@@ -97,7 +133,7 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
           "Invalid binding seed"
         );
         assert(
-          inputs.includes(event) && !recovery,
+          inputs.includes(event) && (!recovery || metadata?.[0] === "receipt"),
           "Expected external command"
         );
       } else {
@@ -127,7 +163,7 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
       if (
         inputs.includes(event) &&
         !resumed &&
-        !recovery &&
+        (!recovery || metadata?.[0] === "receipt") &&
         (action || state !== destination || !productive.has(event))
       ) {
         entries.add(state + "." + event);
@@ -136,7 +172,21 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
       if (action) observed.add(action + "." + (result ?? "-"));
     }
     instances.set(id, prevState);
-    assert(prevEvent === null, "Incomplete binding sequence");
+    if (metadata?.[0] === "phase") {
+      assert(
+        !resumed && trace.length === 1 && !trace[0][5] && prevEvent !== null,
+        "Invalid phase boundary"
+      );
+      const route = Object.hasOwn(data.table[prevState], prevEvent)
+        ? data.table[prevState][prevEvent]
+        : undefined;
+      assert(
+        metadata[1] === (route?.nextState ?? prevState) &&
+          metadata[2] ===
+            (route && route.effect !== "None" ? route.effect : null),
+        "Invalid phase successor"
+      );
+    } else assert(prevEvent === null, "Incomplete binding sequence");
   }
   const report = {
     entries: [...entries].sort(),
@@ -158,6 +208,11 @@ export function verifyBindings(data: Table, path: string, baseline?: string) {
       " observed action results (including no-result)"
   );
   assert(!missing.size, "Missing host commands: " + [...missing].join(", "));
+  if (strict)
+    assert(
+      !report.unobserved.length,
+      "Unverified outcomes: " + report.unobserved.join(", ")
+    );
   if (baseline) {
     const lost = prior.entries.filter((entry: string) => !entries.has(entry));
     const gaps = report.unobserved.filter(

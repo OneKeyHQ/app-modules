@@ -214,7 +214,15 @@ export function render(
       data: `  { ${key}, methods: [${methods.join(
         ", "
       )}], errors: [${errors.join(", ")}], exits: [${events.join(", ")}] },`,
-      type: `  { ${key}, method: ${methods.join(" | ") || "never"}, error: ${
+      type: `  { ${key}, ${
+        owner
+          ? "first: " +
+            (results(lookup(seed, command)?.effect ?? "None")
+              .map((e) => "Event." + symbol(e))
+              .join(" | ") || "never") +
+            ", "
+          : ""
+      }method: ${methods.join(" | ") || "never"}, error: ${
         errors.join(" | ") || "never"
       }, result: ${[...exits].join(" | ") || "never"} }`,
     };

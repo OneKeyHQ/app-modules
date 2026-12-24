@@ -88,7 +88,8 @@ export function validateRules(rules: Rules) {
     }
     count += size;
     assert(
-      count <= 8192 &&
+      size <= 8192 &&
+        count <= 16384 &&
         Array.isArray(rule.results) &&
         rule.results.length === size,
       "Expected complete finite fact table"
@@ -103,7 +104,7 @@ export function validateRules(rules: Rules) {
 }
 export function readRules(lines: string[][]): Rules {
   const groups = new Map<string, Sample[]>();
-  assert(lines.length <= 8192, "Too many fact vectors");
+  assert(lines.length <= 16384, "Too many fact vectors");
   for (const [name, result, ...pairs] of lines) {
     assert(pairs.length > 0 && pairs.length % 2 === 0, "Invalid fact record");
     const facts: Sample["facts"] = Object.create(null);
