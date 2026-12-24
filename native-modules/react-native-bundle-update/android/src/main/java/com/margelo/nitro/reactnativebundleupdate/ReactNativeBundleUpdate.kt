@@ -2658,14 +2658,13 @@ class ReactNativeBundleUpdate : HybridReactNativeBundleUpdateSpec() {
                 }
 
                 val diffAvailable = File(resolvedDiffPath).isFile
-                if (diffAvailable && normalizedDiffSha != null && (skipGPG || !params.diffSignature.isNullOrEmpty())) {
-                    val matchingDescriptor = descriptor?.takeIf {
-                        BundleDiffReconstruction.resolveExpectedDiffSha256ForPackageVerify(sha256, normalizedDiffSha, it) != null
+                if (diffAvailable) {
+                    if (normalizedDiffSha == null || (!skipGPG && params.diffSignature.isNullOrEmpty())) {
+                        throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
                     }
-                    if (matchingDescriptor == null) {
-                        downloadAndVerifyFullFallback()
-                        return@updatePromise
-                    }
+                    val matchingDescriptor = BundleDiffReconstruction.matchForReconstruction(
+                        sha256, normalizedDiffSha, descriptor,
+                    ) ?: throw BundleUpdateError("INTEGRITY_FAILED", "verifyASC")
                     val diffTelemetry = BundleDiffPerfTelemetry()
                     var perfOutcome = "error"
                     var perfFallback = false

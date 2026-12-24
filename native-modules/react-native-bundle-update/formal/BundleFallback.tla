@@ -11,6 +11,7 @@ Rules == {
     TransportUnavailable |-> <<"Session","MarkSession">>,
     ReconstructionUnavailable |-> <<"Descriptor","PersistFallback">>,
     Transient |-> Retry, Cancelled |-> Stop, SignatureRejected |-> Stop, StorageFailed |-> Stop,
+    InvalidDescriptor |-> Stop, Missing |-> Stop, Rejected |-> Stop,
     Superseded |-> Stop, Reconstructed |-> <<"VerifiedDiff","None">>]],
   [at |-> "Session", from |-> {"MarkSession"}, on |-> [
     SessionOnly |-> Full, Persisted |-> Full, Superseded |-> Stop, Cancelled |-> Stop]],
@@ -33,7 +34,7 @@ ValidDecision(s,e,r) ==
                   \/ (s = "Descriptor" /\ e = "Persisted"))
   /\ (s = "Diff" /\ e = "ReconstructionUnavailable" =>
         r = <<"Descriptor","PersistFallback">>)
-  /\ (s = "Diff" /\ e = "StorageFailed" => r = Stop)
+  /\ (s = "Diff" /\ e \in {"StorageFailed","InvalidDescriptor","Missing","Rejected"} => r = Stop)
   /\ (s = "Verify" /\ e = "Rejected" => r = Stop)
   /\ (s = "Descriptor" /\ e = "WriteFailed" => r = Stop)
   /\ (r[1] = "VerifiedFull" /\ ~Terminal(s) => s = "Verify" /\ e = "Verified")
@@ -44,7 +45,7 @@ AdvanceFacts(f,s,e,a,o) ==
   LET op == Decide(s,e)[2] IN
   IF /\ Assert(op # "DownloadFull" \/ f = "allowed", "Missing fallback evidence")
      /\ Assert(op # "VerifyFull" \/ f = "downloaded", "Missing archive")
-     /\ Assert(e \notin {"SignatureRejected","Cancelled","Superseded","Rejected","WriteFailed","StorageFailed"}
+     /\ Assert(e \notin {"SignatureRejected","Cancelled","Superseded","Rejected","WriteFailed","StorageFailed","InvalidDescriptor","Missing"}
                \/ Decide(s,e) = Stop, "Failure must stop")
      /\ Assert(e # "Transient" \/ Decide(s,e) = Retry, "Interrupted transfer must yield")
      /\ Assert(op # "PersistFallback" \/ Resume(op) = "InspectDescriptor", "Inspect before recovery")
@@ -64,13 +65,16 @@ AdvanceFacts(f,s,e,a,o) ==
 \* @state Stopped 停止本次操作
 \* @event TransportUnavailable 增量下载确定不可用
 \* @event ReconstructionUnavailable 确认无法重建
+\* @event InvalidDescriptor 增量描述文件缺失或不匹配
+\* @event Missing 未找到待校验的包
 \* @event Reconstructed 已验证并合成
 \* @event Transient 暂时中断
 \* @event Superseded 目标已变更
 \* @event Cancelled 已取消
 \* @event SignatureRejected 签名被拒绝
 \* @event Rejected 校验失败
-\* @event WriteFailed 写入失败\n\* @event StorageFailed 写入初始增量描述文件失败
+\* @event WriteFailed 写入失败
+\* @event StorageFailed 写入初始增量描述文件失败
 \* @event SessionOnly 仅会话内记录成功
 \* @event Persisted 已持久化
 \* @event Downloaded 下载完成

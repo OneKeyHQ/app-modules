@@ -12,18 +12,25 @@ type Sample = { facts: Record<string, Value>; result: Value };
 export const factExport = String.raw`
 RECURSIVE ExportFields(_,_)
 ExportFields(row, keys) == IF keys = {} THEN "" ELSE
-  LET k == CHOOSE i \in keys : TRUE IN "|" \o k \o "|" \o ToString(row[k]) \o ExportFields(row, keys \ {k})
+  LET k == CHOOSE i \in keys : TRUE IN "|" \o ToString(k) \o "|" \o ToString(row[k]) \o ExportFields(row, keys \ {k})
 ASSUME Assert(Cardinality(DOMAIN P!MachineRules) \in 1..512,"Invalid MachineRules")
 ASSUME \A name \in DOMAIN P!MachineRules :
   LET fn == P!MachineRules[name] IN
   /\ Assert(Cardinality(DOMAIN fn) \in 1..8192,"Invalid fact domain")
   /\ \A row \in DOMAIN fn :
       /\ Assert(Cardinality(DOMAIN row) \in 1..16,"Invalid fields")
-      /\ PrintT("fact|" \o name \o "|" \o ToString(fn[row]) \o ExportFields(row, DOMAIN row))
+      /\ PrintT("fact|" \o ToString(name) \o "|" \o ToString(fn[row]) \o ExportFields(row, DOMAIN row))
 `;
 function label(key: string) {
   assert(/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key), "Invalid fact identifier");
   return key;
+}
+function field(token: string) {
+  // An embedded delimiter splits a quoted key. Never interpret its fragments
+  // as extra axes, even when each fragment is a valid scalar.
+  const match = /^"([A-Za-z][A-Za-z0-9_]{0,63})"$/.exec(token);
+  assert(match, "Invalid fact identifier");
+  return match[1];
 }
 function scalar(v: unknown): asserts v is Value {
   if (typeof v === "string") label(v);
@@ -101,13 +108,14 @@ export function readRules(lines: string[][]): Rules {
     assert(pairs.length > 0 && pairs.length % 2 === 0, "Invalid fact record");
     const facts: Sample["facts"] = Object.create(null);
     for (let i = 0; i < pairs.length; i += 2) {
-      const key = label(pairs[i]);
+      const key = field(pairs[i]);
       assert(!Object.hasOwn(facts, key), "Duplicate fact");
       facts[key] = decode(pairs[i + 1]);
     }
-    const list = groups.get(name) ?? [];
+    const key = field(name);
+    const list = groups.get(key) ?? [];
     list.push({ facts, result: decode(result) });
-    groups.set(label(name), list);
+    groups.set(key, list);
   }
   const rules: Rules = {};
   for (const name of [...groups.keys()].sort()) {

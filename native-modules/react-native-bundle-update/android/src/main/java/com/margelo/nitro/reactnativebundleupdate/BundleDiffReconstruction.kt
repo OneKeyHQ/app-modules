@@ -697,6 +697,14 @@ internal object BundleDiffReconstruction {
         )
     }
 
+    fun matchForReconstruction(
+        fullSha: String,
+        diffSha: String,
+        descriptor: DiffArchiveDescriptor?,
+    ): DiffArchiveDescriptor? = descriptor?.takeIf {
+        resolveExpectedDiffSha256ForPackageVerify(fullSha, diffSha, it) != null
+    }
+
     fun resolveExpectedDiffSha256ForPackageVerify(
         suppliedFullSha256: String,
         suppliedDiffSha256: String?,

@@ -17,6 +17,7 @@ import { policyName, verifyBoundaries, writeReview } from "./inspect.js";
 import { generatePolicyReport } from "./policy.js";
 import type { Evidence } from "./export.js";
 import { parseTargets } from "./targets.js";
+import { instrument, verifyBindings } from "./bindings.js";
 import { verify } from "./verify.js";
 
 const usage = [
@@ -24,7 +25,8 @@ const usage = [
   "tla-decisions build <ModuleDecisions.json> --out <dir>",
   "tla-decisions inspect <Module.tla> [--out <dir>] [--baseline <old/Module.tla>]",
   "Optional for build, generate, check, verify: --targets ts,swift,kotlin (default all)",
-  "Optional for verify: --strict-commands",
+  "tla-decisions instrument <ModuleDecisions.json> --out <isolated-dir>",
+  "Optional for verify: --strict-commands --bindings <bindings.jsonl>",
   "Optional for verify: --report <dir> [--baseline <old/Module.tla>]",
   "Optional: --kotlin-package com.example.decisions",
 ].join("\n");
@@ -33,6 +35,8 @@ function main() {
     allowPositionals: true,
     options: {
       out: { type: "string" },
+      bindings: { type: "string" },
+      "binding-baseline": { type: "string" },
       targets: { type: "string", multiple: true },
       "strict-commands": { type: "boolean" },
       report: { type: "string" },
@@ -49,6 +53,9 @@ function main() {
   const out = values.out ?? (mode === "inspect" ? "." : undefined);
   const report = mode === "inspect" ? out : values.report;
   if (
+    (values["binding-baseline"] && !values.bindings) ||
+    (values.bindings !== undefined &&
+      (!values.bindings || mode !== "verify")) ||
     (values["strict-commands"] && mode !== "verify") ||
     (values.targets && (mode === "export" || mode === "inspect")) ||
     (values.report !== undefined && (mode !== "verify" || !values.report)) ||
@@ -57,12 +64,31 @@ function main() {
         !values.baseline ||
         basename(values.baseline) !== basename(input ?? ""))) ||
     positionals.length !== 2 ||
-    !["generate", "export", "build", "check", "verify", "inspect"].includes(
-      mode
-    ) ||
+    ![
+      "generate",
+      "export",
+      "build",
+      "instrument",
+      "check",
+      "verify",
+      "inspect",
+    ].includes(mode) ||
     !out
   )
     throw new Error(usage);
+  if (mode === "instrument") {
+    const name = policyName(input, "Decisions.json") + "Decisions";
+    const json = readFileSync(input, "utf8");
+    const source = render(name, "generated.decisions", readTable(json), json, [
+      "ts",
+    ])[name + ".ts"];
+    mkdirSync(out);
+    writeFileSync(
+      join(out, name + ".ts"),
+      instrument(source, resolve(out, "bindings.jsonl"))
+    );
+    return;
+  }
   const targets = parseTargets(values.targets);
   const pkg = values["kotlin-package"];
   if (
@@ -146,6 +172,8 @@ function main() {
         limit,
         targets
       );
+      if (values.bindings)
+        verifyBindings(data, values.bindings, values["binding-baseline"]);
       if (report)
         writeReview(
           input,

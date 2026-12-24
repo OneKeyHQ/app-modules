@@ -1210,6 +1210,26 @@ test('diff reconstruction discovers a cached source with a hyphenated bundle ver
   assert.equal(f.calls.includes(downloadUrl), false);
 });
 
+test('diff transport errors follow the shared fallback contract', () => {
+  const { isRetryableUpdateError } = createRequire(import.meta.url)(
+    '../../lib/commonjs/node/errors.js'
+  );
+  const rows = readFileSync(
+    new URL('../fixtures/diff-transport.tsv', import.meta.url),
+    'utf8'
+  ).trim().split(/\r?\n/).slice(1);
+  assert.equal(rows.length, 13);
+  for (const row of rows) {
+    const [code, status, , expected] = row.split('\t');
+    assert.equal(
+      isRetryableUpdateError({ code, httpStatus: Number(status) })
+        ? 'Transient' : 'TransportUnavailable',
+      expected,
+      row
+    );
+  }
+});
+
 test('retryable HTTP errors preserve the partial diff for the next download', async (t) => {
   let interrupted = false;
   let recovered = false;
@@ -1893,6 +1913,18 @@ test('diff ASC keeps the staged bundle private when the verified descriptor cann
     result.signature
   );
   assert.equal(readFileSync(f.metadataPath, 'utf8'), f.metadata);
+});
+
+test('a staged diff without its descriptor is rejected before fallback', async (t) => {
+  const f = await fixture(t);
+  const client = f.makeClient();
+  const result = await client.downloadBundle(f.params);
+  rmSync(join(f.diffDir, `${outputName}.diff.zip.meta.json`));
+  await assert.rejects(
+    client.verifyBundleASC(result),
+    hasCode('INTEGRITY_FAILED', 'verifyASC')
+  );
+  assert.equal(f.calls.includes(downloadUrl), false);
 });
 
 test('a diff download requires its descriptor and retains the archive on write failure', async (t) => {

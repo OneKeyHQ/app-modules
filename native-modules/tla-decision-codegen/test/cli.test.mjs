@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseOutput, replayModel } from "../lib/export.js";
+import { verifyBindings } from "../lib/bindings.js";
 import { verify } from "../lib/verify.js";
 import { fromPolicy, readTable, validateSize } from "../lib/table.js";
 import { fingerprint, render, symbol } from "../lib/render.js";
@@ -932,11 +933,86 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
  for(const pair of [["Persisted","Saving"],["BaseMissing","Saving"],["SignatureRejected","Reconstruct"],["unknown","Reconstruct"],["BaseMissing","toString"]])
    assert.throws(()=>Machine.route(...pair),/InvalidInput/);`,
   ]);
+  for (const invalid of [
+    'MachineRules == [Retry |-> [f \\in {[k \\in {"x|1|y"} |-> TRUE]} |-> "stop"]]',
+    'MachineRules == [k \\in {"A|1|B"} |-> [f \\in [ok: BOOLEAN] |-> TRUE]]',
+  ]) {
+    write(invalid);
+    assert.throws(
+      () => invoke("generate", dir, file, "--targets", "ts"),
+      /Invalid fact identifier/
+    );
+  }
   write(
     String.raw`MachineRules == [Retry |-> [f \in {[a |-> TRUE,b |-> TRUE],[a |-> FALSE,b |-> FALSE]} |-> "stop"]]`
   );
   assert.throws(
     () => invoke("generate", dir, file, "--targets", "ts"),
     /complete/
+  );
+});
+
+test("host verification checks actual entry, action result and successor", (t) => {
+  const dir = scratch(t),
+    copy = join(dir, "host");
+  const json = "examples/generated/DeliveryDecisions.json";
+  invoke("instrument", copy, json);
+  const source = readFileSync(join(copy, "DeliveryDecisions.ts"), "utf8");
+  assert.match(source, /appendFileSync/);
+  assert.doesNotMatch(
+    readFileSync("examples/generated/DeliveryDecisions.ts", "utf8"),
+    /appendFileSync/
+  );
+  const data = readTable(readFileSync(json, "utf8"));
+  const file = join(copy, "bindings.jsonl");
+  compileTypeScript(copy, "DeliveryDecisions.ts");
+  run(copy, process.execPath, [
+    "-e",
+    `
+   const {Machine,Event}=require("./DeliveryDecisions.js");
+   (async()=>{
+    for(const e of [Event.Built,Event.SignatureRejected,Event.BaseMissing]){
+      const m=new Machine({onVerify:async()=>null,onPersistFallback:async()=>Event.WriteFailed});
+      await m.send(e);
+      await m.send(e);
+    }
+   })();`,
+  ]);
+  const report = verifyBindings(data, file);
+  assert.equal(report.entries.length, 3);
+  assert.ok(report.observed.includes("PersistFallback.WriteFailed"));
+  const baseline = file + ".coverage.json";
+  const prior = join(copy, "prior.json");
+  writeFileSync(prior, JSON.stringify({ ...report, unobserved: [] }));
+  assert.throws(() => verifyBindings(data, file, prior), /Unverified outcomes/);
+  writeFileSync(prior, JSON.stringify({ ...report, entries: ["Absent.X"] }));
+  assert.throws(
+    () => verifyBindings(data, file, prior),
+    /Lost command bindings/
+  );
+  assert.ok(readFileSync(baseline, "utf8"));
+  const check = (trace) => {
+    writeFileSync(file, JSON.stringify(["test", trace]));
+    return verifyBindings(data, file);
+  };
+  const first = [
+    "Reconstruct",
+    "BaseMissing",
+    "PersistFallback",
+    "WriteFailed",
+    "Saving",
+    false,
+  ];
+  const stop = ["Saving", "WriteFailed", null, null, "Stopped", false];
+  assert.throws(() => check([first]), /Incomplete/);
+  assert.throws(() => check([first, first]), /Broken/);
+  assert.throws(() => check([first, stop]), /Missing host commands/);
+  assert.throws(
+    () => check([[...first.slice(0, 3), "Built", "Saving", false]]),
+    /Invalid outcome/
+  );
+  assert.throws(
+    () => check([[...first.slice(0, 4), "Full", false]]),
+    /Mismatched/
   );
 });

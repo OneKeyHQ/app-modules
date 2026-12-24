@@ -599,6 +599,21 @@ final class BundleDiffReconstructionTests: XCTestCase {
         }
     }
 
+    func testSharedTransportContract() throws {
+        let file = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("fixtures/diff-transport.tsv")
+        let rows = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").dropFirst()
+        XCTAssertEqual(rows.count, 13)
+        for row in rows {
+            let fields = row.split(separator: "\t")
+            let retry = BundleDiffReconstruction.isRetryableDiffDownloadError(
+                code: String(fields[0]), httpStatus: Int(fields[1])
+            )
+            XCTAssertEqual(retry ? "Transient" : "TransportUnavailable", String(fields[3]), String(row))
+        }
+    }
+
     func testRetryableHTTPDiffFailuresPreserveDiffAfterRangeBudgetExhaustion() {
         for status in [408, 416, 429, 500, 503, 599] {
             XCTAssertTrue(BundleDiffReconstruction.shouldContinueAfterRangeError(

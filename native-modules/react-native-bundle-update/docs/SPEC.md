@@ -582,6 +582,14 @@ Failure to store the initial diff descriptor stops this invocation with the
 archive retained. It does not authorize a full download. A full archive may
 also fail content validation after signature verification and must stop.
 
+An existing diff archive with no matching descriptor is an integrity
+failure on all three platforms before reconstruction. An already authorized
+fallback retains precedence. A missing descriptor alone cannot authorize
+a new download. The retryable HTTP distinction in the transport contract
+also applies to the shared classifier tests. Network and timeout failures
+yield on every platform. An initial descriptor write and a fallback marker
+write are distinct failure events in the offline report.
+
 This is a reference contract. CI generates temporary TypeScript, Swift and
 Kotlin machines, verifies TLC transitions and replays them. It does not
 replace or instrument the shipping downloaders. No bridge API or on-disk

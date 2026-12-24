@@ -223,6 +223,31 @@ or publishing state. Reject invalid results including undefined with
 InvalidInput. A missing separate recovery result retains RecoveryRequired.
 A prior intent is retained on failure.
 
+## Production binding checks
+
+For TS use instrument with a checked JSON table and a fresh output directory
+to build a Node test copy. It writes only state, event, action, result and
+destination labels to bindings.jsonl. Pass that file to verify --bindings.
+Verify every observed transition against the independently evaluated policy.
+Reject unobserved external commands, invalid entries and incorrect results.
+The report distinguishes observed outcomes from declared but unobserved ones.
+A binding baseline (--binding-baseline) requires every previously observed
+entry and blocks any additional uncovered result. Check the constructor seed
+once per instance, and chain every subsequent send to its prior destination.
+Use fresh in-memory instances for these traces. Durable faults and resume
+are verified separately by TLC replay.
+Exercise shipping adapters with mocked I/O separately from generated probes.
+Never ship the test copy. No recorder is added to the shipping runtime.
+
+In TS, a host may bind one external command at an observed idle state
+and handle its actions until the next idle boundary. Validate the action
+return before dispatching a successor, including null for no-result actions.
+An absent binding, wrong command, invalid outcome or step overflow fails
+closed. This operation owns no storage and cannot resume a pending intent.
+Keep independent checks of the actual host bindings alongside synthetic
+TLC replay. Encode each rule name and field name separately before parsing
+the fact stream. Reject malformed names even in computed domains.
+
 ## Data and identity
 
 Export finite nonempty string sets States, Events, Effects, Start in States,
