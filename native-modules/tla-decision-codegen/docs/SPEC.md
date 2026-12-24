@@ -226,8 +226,12 @@ A prior intent is retained on failure.
 ## Production binding checks
 
 For TS use instrument with a checked JSON table and a fresh output directory
-to build a Node test copy. It writes only state, event, action, result and
-destination labels to bindings.jsonl. Pass that file to verify --bindings.
+to build a Node test copy. Compile with Node typings for CommonJS or ESM.
+The recorder writes symbolic steps and trace metadata to bindings.jsonl.
+Rejected action results in Machine, a phase, a recovery probe or a durable
+reply leave a failure marker without the rejected payload. Verification
+must fail even when the host catches the error and other calls cover every
+declared result. Pass the file to verify --bindings.
 Verify every observed transition against the independently evaluated policy.
 Reject unobserved external commands, invalid entries and incorrect results.
 The report distinguishes observed outcomes from declared but unobserved ones.

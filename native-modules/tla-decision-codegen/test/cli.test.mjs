@@ -952,8 +952,26 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
   );
 });
 
+function compileBindings(copy, type) {
+  writeFileSync(join(copy, "package.json"), JSON.stringify({ type }));
+  run(copy, "tsc", [
+    "--strict",
+    "--noEmitOnError",
+    "--exactOptionalPropertyTypes",
+    "--noUncheckedIndexedAccess",
+    "--skipLibCheck",
+    "--target",
+    "ES2022",
+    "--module",
+    "NodeNext",
+    "--types",
+    "node",
+    "DeliveryDecisions.ts",
+  ]);
+}
+
 test("host verification checks actual entry, action result and successor", (t) => {
-  const dir = scratch(t),
+  const dir = scratch(t, "."),
     copy = join(dir, "host");
   const json = "examples/generated/DeliveryDecisions.json";
   invoke("instrument", copy, json);
@@ -965,7 +983,7 @@ test("host verification checks actual entry, action result and successor", (t) =
   );
   const data = readTable(readFileSync(json, "utf8"));
   const file = join(copy, "bindings.jsonl");
-  compileTypeScript(copy, "DeliveryDecisions.ts");
+  compileBindings(copy, "commonjs");
   run(copy, process.execPath, [
     "-e",
     `
@@ -996,6 +1014,11 @@ test("host verification checks actual entry, action result and successor", (t) =
     /Lost command bindings/
   );
   assert.ok(readFileSync(baseline, "utf8"));
+  writeFileSync(baseline, JSON.stringify({ ...report, entries: ["Absent.X"] }));
+  assert.throws(
+    () => verifyBindings(data, file, baseline),
+    /Lost command bindings/
+  );
   const check = (trace) => {
     writeFileSync(file, JSON.stringify(["test", trace]));
     return verifyBindings(data, file);
@@ -1020,6 +1043,96 @@ test("host verification checks actual entry, action result and successor", (t) =
     () => check([[...first.slice(0, 4), "Full", false]]),
     /Mismatched/
   );
+});
+
+test("ESM binding verification rejects caught action errors despite full coverage", async (t) => {
+  const copy = resolve(scratch(t, "."), "host");
+  const json = "examples/generated/DeliveryDecisions.json";
+  invoke("instrument", copy, json, "--owner");
+  compileBindings(copy, "module");
+  const {
+    Machine,
+    Event,
+    State,
+    createCommandHost,
+    connectCommands,
+    runPhase,
+  } = await import(join(copy, "DeliveryDecisions.js"));
+  const command = Event.BaseMissing;
+  let first = true;
+  const actions = {
+    onPersistFallback: async () => Event.Persisted,
+    onDownloadFull: async () => Event.DownloadFinished,
+    onCheckDownload: async () => {
+      if (!first) return Event.BundleFound;
+      first = false;
+      return Event.BundleMissing;
+    },
+    onVerify: async () => null,
+  };
+  const phase = (result) =>
+    runPhase(State.Reconstruct, command, async () => result, {
+      [Event.Persisted]: () => "download",
+      [Event.WriteFailed]: () => "stop",
+    });
+  const durable = (result, probe) => {
+    let disk = null;
+    const host = createCommandHost({
+      load: async () => disk,
+      async compareAndSet(prev, next) {
+        if (disk !== prev) return false;
+        disk = next;
+        return true;
+      },
+    });
+    const client = connectCommands(
+      async (msg) => {
+        if (
+          probe &&
+          msg.kind === "return" &&
+          msg.method === "onPersistFallback"
+        )
+          throw Error("interrupted before commit");
+        return host(msg);
+      },
+      () => "session",
+      true
+    );
+    return client.runCommand(
+      command,
+      {
+        ...actions,
+        onPersistFallback: async () => result,
+      },
+      undefined,
+      probe && { onCheckFallback: probe }
+    );
+  };
+  for (const event of [Event.Built, Event.SignatureRejected, command])
+    await new Machine(actions).send(event);
+  assert.equal(await phase(Event.WriteFailed), "stop");
+  for (const outcome of [Event.Persisted, Event.WriteFailed])
+    await durable(Event.Persisted, async () => outcome);
+  const file = join(copy, "bindings.jsonl");
+  const data = readTable(readFileSync(json, "utf8"));
+  const verifyHost = () => verifyBindings(data, file, undefined, true);
+  assert.deepEqual(verifyHost().unobserved, []);
+  const valid = readFileSync(file, "utf8");
+  for (const invalid of [
+    () =>
+      new Machine({ ...actions, onVerify: async () => Event.Built }).send(
+        Event.Built
+      ),
+    () => phase(Event.BundleFound),
+    () => durable(Event.BundleFound),
+    () => durable("private-value"),
+    () => durable(Event.Persisted, async () => Event.BundleFound),
+  ]) {
+    writeFileSync(file, valid);
+    await assert.rejects(invalid(), /InvalidInput/);
+    assert.doesNotMatch(readFileSync(file, "utf8"), /private-value/);
+    assert.throws(verifyHost, /Invalid binding result/);
+  }
 });
 
 test("durable command owner fences late results and recovers an interrupted action", async (t) => {

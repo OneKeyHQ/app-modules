@@ -4,25 +4,35 @@ import { commands, type Table } from "./table.js";
 
 // Only the isolated Node test copy carries a recorder. Do not log payloads.
 export function instrument(source: string, path: string) {
-  const add = (marker: string, extra: string) => {
-    assert(source.split(marker).length === 2, "Missing binding marker");
-    source = source.replace(marker, () => extra + marker);
+  const replace = (marker: string, code: string) => {
+    assert(
+      source.split(marker).length === 2,
+      "Missing binding marker: " + marker
+    );
+    source = source.replace(marker, () => code);
   };
-  add(
-    "  #busy = false;",
-    'readonly #traceId = require("node:crypto").randomUUID();\n  '
-  );
+  const add = (marker: string, extra: string) =>
+    replace(marker, extra + marker);
+  // Record the runtime's rejection, without duplicating its validation rules.
+  const rejection = (guard: string) => {
+    const failure = source
+      .split(guard)[1]
+      ?.match(/^\s*throw new MachineError\(MachineFailure\.\w+\);/)?.[0];
+    assert(failure, "Missing binding failure: " + guard);
+    replace(
+      guard + failure,
+      guard + " { recordBinding(null);" + failure + " }"
+    );
+  };
+  add("  #busy = false;", "readonly #traceId = randomUUID();\n  ");
   add("let event = this.#queued", "const binding:unknown[]=[];\n      ");
   add(
     "let effect = row.effect;",
     "const inspecting = !!saved?.pending;\n        "
   );
-  add(
-    "if (effect !== row.effect && next === null) throw",
-    `if ((effect !== row.effect && next === null) || !accepts(effect,next)) require("node:fs").appendFileSync(${JSON.stringify(
-      path
-    )},'["invalid",[]]\\n');\n        `
-  );
+  rejection("if (effect !== row.effect && next === null)");
+  rejection("if (!accepts(effect, next))");
+  rejection("if (value === null || !scope.errors.includes(value))");
   add(
     "this.#step = step;",
     `binding.push([stateNames[this.#state], eventNames[event], actionNames[effect],
@@ -31,46 +41,44 @@ export function instrument(source: string, path: string) {
   );
   add(
     "return this.#state;\n    } finally",
-    `if (binding.length) require("node:fs").appendFileSync(${JSON.stringify(
-      path
-    )},JSON.stringify([this.#traceId,binding,input===null])+"\\n");
-      `
+    "if (binding.length) recordBinding(binding,undefined,this.#traceId,input===null);\n      "
   );
   if (source.includes("export async function runPhase")) {
-    const emit = (trace: string, metadata: string) =>
-      `require("node:fs").appendFileSync(${JSON.stringify(
-        path
-      )},JSON.stringify([require("node:crypto").randomUUID(),${trace},false,${metadata}])+"\\n");\n`;
+    rejection("if (!route)");
+    rejection("if (observed === null || !accepts(recovery, observed))");
+    rejection("if (result === null || !scope.errors.includes(result))");
+    rejection("eventNames[message.result] === undefined)\n        )");
+    rejection("if (!accepts(effectOf(method), message.result))");
     add(
       "return phaseResult as",
-      emit(
-        "[[stateNames[state],eventNames[command],actionNames[effect],eventNames[result],stateNames[nextState],false]]",
-        '["phase",stateNames[successor],action]'
-      )
+      `recordBinding([[stateNames[state],eventNames[command],actionNames[effect],eventNames[result],stateNames[nextState],false]],
+        ["phase",stateNames[successor],action]);\n`
     );
-    add("async function projectCommand(record: CommandReceipt)", "");
-    source = source.replace(
+    replace(
       "projectCommand(record: CommandReceipt)",
-      "projectCommand(record: CommandReceipt, committed = false)"
+      "projectCommand(record: CommandReceipt, projection?: unknown[])"
     );
-    add("let cursor: State = state;", "const projection:unknown[]=[];\n");
     add(
       "if (next === null) {\n      if (\n        record.results.length",
-      "projection.push([stateNames[cursor],eventNames[event],actionNames[dispatched],next===null?null:eventNames[next],stateNames[to],!!recovery]);\n"
+      "projection?.push([stateNames[cursor],eventNames[event],actionNames[dispatched],next===null?null:eventNames[next],stateNames[to],!!recovery]);\n"
     );
-    add(
-      'return { kind: "done", state: to, event };',
-      "if(committed)" + emit("projection", '["receipt"]')
+    replace(
+      "const reply = await projectCommand(current);",
+      "const projection:unknown[]=[];\nconst reply = await projectCommand(current,projection);"
     );
     add(
       "return reply;\n    });",
-      'if(reply.kind==="done") await projectCommand(current,true);\n'
+      'if(reply.kind==="done") recordBinding(projection,["receipt"]);\n'
     );
   }
-  return (
-    "declare const require: (id:string) => {randomUUID():string;appendFileSync(path:string,data:string):void};\n" +
-    source
-  );
+  return `import { randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
+function recordBinding(steps: unknown[] | null, metadata?: unknown[], id = randomUUID(), resumed = false) {
+  appendFileSync(${JSON.stringify(
+    path
+  )}, JSON.stringify([id,steps,resumed,metadata])+"\\n");
+}
+${source}`;
 }
 
 export function verifyBindings(
@@ -109,6 +117,7 @@ export function verifyBindings(
   for (const line of readFileSync(path, "utf8").trim().split("\n")) {
     const [id, trace, resumed = false, metadata] = JSON.parse(line);
     assert(typeof id === "string", "Invalid binding identity");
+    assert(trace !== null, "Invalid binding result");
     assert(Array.isArray(trace) && trace.length > 0, "Empty binding trace");
     let prevState, prevEvent;
     for (const step of trace) {
