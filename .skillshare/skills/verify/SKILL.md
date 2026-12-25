@@ -122,25 +122,36 @@ under test>`, never merge the throwaway branch, and delete it afterwards.
 
 Watch each pair of runs: the branch run and the run it starts. Then check npm
 for every published package: the version exists, `_npmUser.trustedPublisher.id`
-is `github`, `dist.attestations` exists, `gitHead` is the commit of the branch it
-was built from and `latest` does not point at this version. Install one package of each workflow in
-an empty directory: `npm install --ignore-scripts <package>@<version>`. Record
-the run URLs and the `npm view <package>@<version> --json` output.
+is `github`, `dist.attestations.provenance` exists, `gitHead` is the commit of
+the branch it was built from and `latest` does not point at this version. Query
+the fields one by one, because `npm view <package>@<version> --json` turns
+`_npmUser` into a string:
+
+```sh
+npm view "<package>@<version>" _npmUser.trustedPublisher.id gitHead dist.attestations.provenance dist-tags --json
+```
+
+A field missing from the output is missing on npm. Install one package of each
+workflow in an empty directory: `npm install --ignore-scripts
+<package>@<version>`. Record the run URLs and the `npm view` output.
 
 ## 4. Simulate a stolen account (pushes a branch; ask first)
 
-Only after step 3 succeeded. Push a throwaway branch that replaces the content
-of the three publishing workflows, keeping their file names, because npm trusts
-those files. Each file only asks npm for a publish credential for its own
-packages from step 3, in three jobs: no environment, an existing environment
-other than `npm` (list them with
-`gh api repos/OneKeyHQ/app-modules/environments`), and environment `npm`. Each
-job requests a GitHub OIDC token with audience `npm:registry.npmjs.org` and
-POSTs it to `https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/<name>`
-for each package, because npm configures each package on its own. Print only
-the package name, the HTTP status and npm's `message`, never the response token.
+Only after step 3 succeeded. Push a throwaway branch with a new name, never one
+that environment `npm` still allows. It replaces the content of the three
+publishing workflows, keeping their file names, because npm trusts those files.
+Each file only asks npm for a publish credential for its own packages from
+step 3, in three jobs: no environment, an existing environment other than `npm`
+(list them with `gh api repos/OneKeyHQ/app-modules/environments`), and
+environment `npm`. Each job has `id-token: write`, checks out the branch and
+calls `checkTrustedPublishing(names)` exported by
+`scripts/npm-publish/publish.mjs` with Node, for every package, because npm
+configures each package on its own. It encodes the package names, returns each
+refused package with the HTTP status and npm's reason in `errors`, and discards
+any credential npm hands out. Print only `errors`.
 
-Expected: npm refuses every package in the first two jobs, and GitHub refuses
-the third job before it starts (branch not allowed). A rate limit or network
+Expected: in the first two jobs every package appears in `errors`; one missing
+package is a FAIL. GitHub refuses the third job before it starts (branch not
+allowed). A rate limit or network
 error is not a refusal: retry it. Nothing is published. Delete the branch
 afterwards, and record the run URL and each package's result.

@@ -233,7 +233,7 @@ async function main() {
     missing.map(
       ({ name, workflow }) =>
         // trust.mjs needs npm 11.19; npx runs it without installing npm globally.
-        `${name} is not on npm; ask the npm owner (Leon) to run on main: ` +
+        `${name} is not on npm; ask the npm owner (Leon) to run on ${config.defaultBranch}: ` +
         `npx -y -p npm@11.19.0 -c 'node scripts/npm-publish/trust.mjs create ${name} --workflow ${workflow} --execute'`
     ),
   ]);

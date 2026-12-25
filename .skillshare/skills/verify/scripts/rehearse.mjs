@@ -166,9 +166,9 @@ function compareOne({ name, manifestPath, manifest }, ours, theirs, workspaceNam
     .filter((dependency) => workspaces.has(dependency))
     .map((dependency) => workspaces.get(dependency));
   const inputs = [...new Set([dirname(manifestPath), ...dependencies, ...BUILD_INPUTS])];
-  const diff = spawnSync("git", ["diff", "--name-only", theirs.gitHead, head, "--", ...inputs], { cwd: repo, encoding: "utf8" });
+  const diff = spawnSync("git", ["diff", "--name-only", "-z", theirs.gitHead, head, "--", ...inputs], { cwd: repo, encoding: "utf8" });
   if (diff.status !== 0) return `FAIL    ${name}: commit ${theirs.gitHead} is not in this clone; run git fetch origin`;
-  const files = diff.stdout.split("\n").filter(Boolean);
+  const files = diff.stdout.split("\0").filter(Boolean);
   const changed = inputs.filter((input) => files.some((file) => file === input || file.startsWith(input.replace(/\/?$/, "/"))));
   if (!changed.length) return `FAIL    ${name}: nothing it is built from changed since ${since}, but differs: ${found.join(", ")}`;
   return `CHANGED ${name} since ${since}: ${changed.join(", ")} changed; differs: ${found.join(", ")}`;

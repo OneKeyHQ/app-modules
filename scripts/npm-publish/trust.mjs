@@ -173,7 +173,7 @@ async function main() {
     registry = spawnSync(process.execPath, [npm.cli, "config", "get", "registry"], { encoding: "utf8" }).stdout.trim();
     const user = spawnSync(process.execPath, [npm.cli, "whoami"], { encoding: "utf8" });
     if (user.status !== 0) {
-      throw new Error(`Not logged in to ${registry}. Log in as the npm owner, then run this again:\n  npm login`);
+      throw new Error(`Not logged in to ${registry}. Log in as the npm owner, then run this again:\n  npx -y npm@${MIN_NPM} login`);
     }
     console.log(`Logged in to ${registry} as ${user.stdout.trim()}`);
   } else {
