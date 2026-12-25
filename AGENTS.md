@@ -57,6 +57,8 @@ Keep privileged CI steps isolated from candidate code.
 - Reproduce the failure, test boundaries and state the pass condition.
   Separate unit tests, native builds, simulator/device and consumer evidence.
   Report failures and untested targets. Never claim device coverage from mocks.
+- When a change touches a public package, a `package.json` or the publishing
+  flow, follow [verify](.skillshare/skills/verify/SKILL.md) before handing off.
 - Use [PR review](.skillshare/skills/1k-code-review-pr/SKILL.md) for explicit
   review requests and [review triage](.skillshare/skills/1k-address-pr-review/SKILL.md)
   to address feedback. Review is read-only by default. Verify prior decisions

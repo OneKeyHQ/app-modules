@@ -173,8 +173,8 @@ All publishable packages share one version tied to the target App baseline:
   `package-publish` workflow is run manually.
 
 The current stable release is **6.7.0-46** (2026-11-11). The full process —
-version commands, revision selection, dist-tag validation and single-workspace
-recovery — lives in [docs/RELEASE.md](docs/RELEASE.md); per-release notes live in
+version commands, revision selection, dist-tag validation, Trusted Publishing
+and recovery — lives in [docs/RELEASE.md](docs/RELEASE.md); per-release notes live in
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

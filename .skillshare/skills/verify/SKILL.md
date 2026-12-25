@@ -13,8 +13,8 @@ local changes) and pick a row:
 
 | Change | Steps |
 | --- | --- |
-| Nothing publish-related (docs, example app, tests, native code reviewed by its own suites) | Not this skill: run the checks in [AGENTS.md](../../../AGENTS.md) for the touched packages |
-| Code of a published package | 2; add 3 to try it in the App |
+| Nothing that ships in a package: docs, the example app, tests, tooling | Not this skill: run the checks in [AGENTS.md](../../../AGENTS.md) for the touched packages |
+| Code of a published package, including its `ios/`, `android/` and `cpp/` code, which ships in the tarball | 2; add 3 to try it in the App |
 | New package | 1 and 2; 3 once the package exists on npm |
 | `scripts/npm-publish/`, a publishing workflow, `package.json` publishing fields | 1 to 4 |
 | Nothing changed (scheduled) | 1 |
@@ -26,27 +26,23 @@ Publishing workflows are `npm-publish.yml`, `package-publish.yml`,
 Report every step as PASS, FAIL or NOT RUN with the evidence path, run URL or
 npm response. A step that was not run is never PASS. Steps 3 and 4 change
 GitHub or npm: ask the user first and name the branch, workflow and package.
-
-Keep evidence in a git-ignored directory and keep it when cleaning up:
-
-```sh
-EVIDENCE=.tmp/verify/$(date +%Y%m%d-%H%M%S); mkdir -p "$EVIDENCE"
-```
+Keep evidence in `.tmp/verify/` (git-ignored) and keep it when cleaning up.
 
 ## 1. Check the settings (read-only)
 
 ```sh
-node scripts/npm-publish/check.mjs | tee "$EVIDENCE/step1-check.txt"
+mkdir -p .tmp/verify && node scripts/npm-publish/check.mjs > .tmp/verify/step1-check.txt; echo "exit $?"
 ```
 
 It checks the workflow files (only `npm-publish.yml` job `publish` uses
 environment `npm`, that job runs only the publish script with pinned GitHub
 actions, publishing workflows build the run's own commit and keep inputs out of
-`run`), no npm token or `whoami` in tracked files, package manifests, that every
-package exists on npm, GitHub environment `npm` (only `main`, no reviewers), the
-`main` approval rule (approval of the most recent push by someone else) and that
-the newest version of every package came from Trusted Publishing. GitHub is
-read with `gh` unless `GITHUB_TOKEN` is set.
+`run`), no npm token or `whoami` in tracked files, the package manifests (rules
+4 and 5), that every package exists on npm, GitHub environment `npm` (only
+`main`, no reviewers), the `main` approval rule (approval of the most recent
+push by someone else) and that from each package's first Trusted Publishing
+version on, every version of the last 7 days came from Trusted Publishing. It
+needs `yarn install`; GitHub is read with `gh` unless `GITHUB_TOKEN` is set.
 
 Until environment `npm`, the approval rule and the npm configurations exist, the
 GitHub and npm history checks fail. Report that as FAIL; it is the correct result.
@@ -54,100 +50,78 @@ For a missing package, the output names the command for the npm owner.
 
 ## 2. Rehearse locally (no external changes)
 
-Use the npm of CI (Node 24.21.0 ships npm 11.19.0) from a temporary directory
-and build in a temporary worktree of `HEAD`:
+Commit first: the rehearsal builds `HEAD` and refuses to run with uncommitted
+changes. It needs `gh` logged in and Yarn through corepack.
 
 ```sh
-T=$(mktemp -d); npm install --prefix "$T/npm" --no-audit --no-fund npm@11.19.0
-export PATH="$T/npm/node_modules/.bin:$PATH"; npm --version
-git worktree add --detach "$T/build" HEAD
-HELPER=$PWD/.skillshare/skills/verify/scripts/local-release.mjs
-LATEST=$(npm view @onekeyfe/react-native-native-list dist-tags.latest)
+node .skillshare/skills/verify/scripts/rehearse.mjs
 ```
 
-Replay the `build` job of `package-publish.yml` in `$T/build`; read that job and
-run its steps in order (set `PREVIEW_NUMBER` to any number, the tag to `latest`):
+One command, about 15 minutes. With npm 11.19.0 (the npm of CI) in a temporary
+worktree of `HEAD` it:
+
+- replays the `package-publish` build job: `yarn install`, the release tooling
+  tests, `prepare-preview.mjs` for `latest`, and `scripts/build-npm-tarballs.sh`,
+  which CI runs too; then packs an alpha the same way;
+- compares each main package with its npm `latest`, downloading in parallel.
+  `SAME`: the package directory has not changed since that version's `gitHead`
+  and every file matches apart from `version`, `gitHead` and workspace
+  dependency versions. `CHANGED`: the directory changed; the differing files are
+  listed for you to explain from `git diff <gitHead> HEAD`. `NEW`: not on npm
+  yet, or only the placeholder `0.0.0`. An unchanged package that differs, a
+  missing or extra package, a failed download or an empty comparison fails;
+- dry-runs `publish.mjs` in parallel on a normal release, a relayed alpha and the
+  published runtime and desktop packages (expected to be skipped), and on one bad
+  example per refusal rule. A bad example passes only when the publish script
+  refuses it for that rule; a network error is a FAIL to rerun. Rule 8 is also
+  covered by the unit test: without a GitHub OIDC token a real run is refused
+  before it publishes and a dry run skips the check.
+
+It prints a PASS / FAIL / NOT RUN table, saves it with every log under
+`.tmp/verify/<timestamp>/` and exits 1 on any FAIL. When piping its output, use
+`set -o pipefail` so the exit code is kept.
+
+## 3. Publish real alphas (changes npm; ask first)
+
+Trigger the workflows from the branch under test as a developer would, with
+`relay_ref` set to that branch until it merges:
 
 ```sh
-cd "$T/build" && yarn --version   # 4.1.0; CI runs corepack enable first
-yarn install --immutable
-node --test scripts/*.test.mjs scripts/npm-publish/*.test.mjs
-node scripts/prepare-preview.mjs 1 latest "$(git rev-parse HEAD)"
-YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
+gh workflow run package-publish.yml --ref <branch> -f npm_dist_tag=next -f relay_ref=<branch>
 ```
 
-Then run the job's "Build packages" and "Pack packages" steps as written, with
-`$T/latest` in place of `$RUNNER_TEMP/npm-tarballs`, and return with `cd -`.
-Save the output as `$EVIDENCE/step2-build.log`.
+When the shared publishing changed, all three publishing workflows publish, in
+four runs: `package-publish.yml` (main packages), `publish-runtime-packages.yml`
+(zcash and monero), and `desktop-win-release.yml` once for Windows Hello and once
+with `-f qr_scanner_preview=true` for the QR scanner. The versions of these five
+packages are already on npm and would be skipped, so publish them from a
+throwaway branch based on the branch under test that only sets unused alpha
+versions: `[workspace.package] version` in `chain-runtimes/zcash/Cargo.toml` and
+`chain-runtimes/monero/Cargo.toml` (refresh `Cargo.lock` with
+`cargo update --workspace --offline`), `version` in `desktop/release.json` and
+`version` in `desktop/scripts/release-qr-scanner.mjs`. Run those three workflows
+with `--ref <throwaway branch> -f relay_ref=<branch under test>`, never merge the
+throwaway branch, and delete it afterwards.
 
-Compare with npm `$LATEST` file by file. Only `version`, `gitHead` and the
-workspace dependency versions may differ (the helper ignores them).
-Explain each other difference from `git diff <gitHead of $LATEST> HEAD`; a
-publishing-only change must show none apart from what it changed on purpose:
-
-```sh
-node "$HELPER" fetch-like "$T/latest" "$LATEST" "$T/published"
-node "$HELPER" compare "$T/latest" "$T/published" | tee "$EVIDENCE/step2-compare.txt"
-```
-
-Pack an alpha the same way (`prepare-preview.mjs 1 next <commit>`, then
-`npm pack` into `$T/alpha`; no new build is needed). Then run the dry runs. They
-describe the run with `GITHUB_*` variables and read GitHub runs with `gh`:
-
-```sh
-node "$HELPER" bad "$T/latest" "$T/bad" "$LATEST"
-export GITHUB_REPOSITORY=OneKeyHQ/app-modules GITHUB_RUN_ID=1 GITHUB_EVENT_NAME=workflow_dispatch
-DEV=$(gh api 'repos/OneKeyHQ/app-modules/actions/runs?event=workflow_dispatch&per_page=50' --jq '.workflow_runs[] | select(.head_branch != "main") | .id' | head -1)
-FORK=$(gh api --paginate 'repos/OneKeyHQ/app-modules/actions/runs?event=pull_request&per_page=100' --jq '.workflow_runs[] | select(.head_repository.full_name != "OneKeyHQ/app-modules") | .id' | head -1)
-echo "DEV=$DEV FORK=$FORK"   # both must be set, or rules 1 and 3 test nothing
-dry() { node scripts/npm-publish/publish.mjs "$@" --workflow package-publish.yml --dry-run; }
-```
-
-| Case | Command | Expected |
-| --- | --- | --- |
-| Normal latest | `dry "$T/latest" --tag latest` | passes |
-| Normal alpha relayed from a branch run | `dry "$T/alpha" --tag next --source-run $DEV` | passes |
-| Rule 1 | `dry "$T/latest" --tag latest --source-run $DEV` | refused |
-| Rule 2 | `dry "$T/latest" --tag next` and `dry "$T/alpha" --tag latest` | refused |
-| Rule 3 | `dry "$T/alpha" --tag next --source-run $FORK` | refused |
-| Rules 4 to 7 | `dry "$T/bad/<case>" --tag latest` for each directory | refused |
-| Rule 8 | unit test only: `node --test scripts/npm-publish/publish.test.mjs` | passes |
-
-Without a GitHub OIDC token the script reports the Trusted Publishing check as
-not run; record rule 8 as covered by the unit test only. Save each output as
-`$EVIDENCE/step2-<case>.txt`. A refusal counts only when its message names the
-rule; a network or usage error is a rerun, not a PASS.
-
-For the runtime and desktop packages, do not build locally. Fetch their published
-tarballs with `fetch` and dry-run them with `--workflow publish-runtime-packages.yml`
-or `--workflow desktop-win-release.yml` and the dist-tag they were published
-with; already published versions are expected to be skipped.
-
-Clean up with `git worktree remove --force "$T/build"`; keep `$EVIDENCE`.
-
-## 3. Publish a real alpha (changes npm; ask first)
-
-From the branch under test, as a developer would:
-
-```sh
-gh workflow run package-publish.yml --ref <branch> -f npm_dist_tag=next   # add -f relay_ref=<branch> before merge
-```
-
-Watch both runs: the branch run and the run it starts. Then check npm for one
-package: the version exists, `_npmUser.trustedPublisher.id` is `github`,
-`dist.attestations` exists, `gitHead` is the branch commit and `latest` did not
-move. Install it in an empty directory:
-`npm install --ignore-scripts <package>@<version>`. Record the run URLs and the
-`npm view <package>@<version> --json` output.
+Watch each pair of runs: the branch run and the run it starts. Then check npm
+for every published package: the version exists, `_npmUser.trustedPublisher.id`
+is `github`, `dist.attestations` exists, `gitHead` is the commit of the branch it
+was built from and `latest` did not move. Install one package of each workflow in
+an empty directory: `npm install --ignore-scripts <package>@<version>`. Record
+the run URLs and the `npm view <package>@<version> --json` output.
 
 ## 4. Simulate a stolen account (pushes a branch; ask first)
 
-Push a throwaway branch whose workflow only asks npm for a publish credential
-for one existing package, in three jobs: no environment, a newly named
+Only after step 3 succeeded. Push a throwaway branch whose workflow only asks
+npm for a publish credential, in three jobs: no environment, a newly named
 environment, and environment `npm`. Each job requests a GitHub OIDC token with
 audience `npm:registry.npmjs.org` and POSTs it to
-`https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/<name>`,
-printing only the HTTP status, never the response body. Expected: npm refuses the
-first two, GitHub refuses the third before it starts (branch not allowed). Nothing
-is published. Delete the branch and the new environment afterwards, and record
-the run URL and each job's result.
+`https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/<name>` for
+every package step 3 published, because npm configures each package on its own.
+Print only the package name, the HTTP status and npm's `message`, never the
+response token.
+
+Expected: npm refuses every package in the first two jobs, and GitHub refuses
+the third job before it starts (branch not allowed). A rate limit or network
+error is not a refusal: retry it. Nothing is published. Delete the branch and
+the new environment afterwards, and record the run URL and each package's result.

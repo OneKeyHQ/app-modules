@@ -87,25 +87,32 @@ run's commit: no installs, builds or package scripts. The repository settings
 in [`scripts/npm-publish/config.mjs`](../scripts/npm-publish/config.mjs) list the
 packages, the release formats and the allowed dist-tags.
 
-Before publishing anything, the script refuses the whole release, naming the
-package and the reason, when:
+Before publishing anything, the script reads every tarball with the `pacote` of
+the npm that publishes it, so it checks exactly what npm sends. It refuses the
+whole release, naming the package and the rule, when:
 
 1. the tarballs come from another run and the tag is `latest`;
-2. the tag does not match the version: `latest` takes only release versions,
-   other tags only test versions (`X.Y.Z-` followed by a letter);
+2. the version is not valid SemVer or does not match the tag: `latest` takes only
+   release versions, other tags only test versions (`X.Y.Z-` followed by a letter);
 3. the run that built them was not started manually in this repository, or for
    tarballs of the same run, is not a merged same-repository PR to `main`;
-4. `publishConfig` sets `tag` or a registry other than npmjs, or the tarball
-   holds a duplicate `package.json`;
+4. `package.json` tries to steer npm: a top-level `tag`, `private`, or anything in
+   `publishConfig` besides `access: public` and `registry:
+   https://registry.npmjs.org/`;
 5. `repository.url` is not this repository;
 6. npm has the same version with different content (identical versions are
    skipped, so a failed run can be re-run);
-7. a `latest` version is lower than the current `latest`;
-8. npm refuses a Trusted Publishing credential for a package.
+7. the tag would move back: it points at a higher version than the tarball, for
+   every tag and also for versions that are already published;
+8. npm refuses a Trusted Publishing credential for a package, or there is no
+   GitHub OIDC token to ask with (only `--dry-run` skips this check);
+9. `gitHead` is not the commit that built the tarball: the `head_sha` of the
+   source run, or this run's `GITHUB_SHA` (`merge_commit_sha` after a merge).
 
-After publishing it waits up to 10 minutes until npm lists every version with
-the tarball's content, Trusted Publishing as publisher, provenance and the
-right dist-tag. Test releases must leave `latest` unchanged.
+After publishing it checks npm right away and then every 15 seconds, 41 times in
+all (10 minutes), until every version has the tarball's content, Trusted
+Publishing as publisher, provenance and the right dist-tag. A test release must
+not have taken `latest`.
 
 Each tarball's `package.json` carries the source commit as `gitHead`, which npm
 shows for the version. Relayed alphas carry the development branch commit even
@@ -154,16 +161,26 @@ That run is only allowed while an administrator lists the branch in environment
 promotes the code through a newly numbered stable release.
 
 `publish-runtime-packages` and `desktop-win-release` relay the same way. The
-runtime workflow publishes only versions that are not on npm yet, and one run
-publishes either releases or previews, not both.
+runtime workflow publishes only versions that are not on npm yet, with one tag
+per run: on `main` releases go first, and the run summary lists the previews
+that need another run.
 
 ## Recovering a failed release
 
 Use **Re-run failed jobs**. The publish job takes the same tarballs again and
-skips versions npm already has with the same content. A relayed alpha recovers by
-re-running the failed jobs of either run. If npm burned a version (for example
-"409 Cannot publish over previously staged version"), start a new run, which
-takes the next number.
+skips versions npm already has with the same content. For a relayed alpha,
+re-run the failed jobs of the branch run, not the run on `main`: its relay job
+starts a new run on `main` and reports the result, so the branch run ends green.
+Re-run the run on `main` only when the branch run can no longer be re-run, and
+expect the branch run to stay red.
+
+npm can refuse a version that was never published, for example "409 Cannot
+publish over previously staged version". An alpha recovers with a new run,
+whose number is at least the new run number. A release counts from the source
+version and the published `latest`, so when no package got that version a new
+run computes it again: raise the source to the refused version with
+`yarn version:set <refused version>` in a PR, and its merge publishes the next
+number.
 
 ## New packages
 
@@ -172,23 +189,33 @@ needs 2FA:
 
 1. The PR check fails for a package name that is not on npm and prints the
    command for the npm owner (Leon).
-2. The npm owner runs `node scripts/npm-publish/trust.mjs create <package> --execute`. It
-   publishes the `0.0.0-stage` placeholder with the `stage` tag and creates the
-   Trusted Publishing configuration.
+2. The npm owner runs the command the check prints, on `main` and with
+   npm 11.19 or later:
+
+   ```sh
+   npx -y -p npm@11.19.0 -c 'node scripts/npm-publish/trust.mjs create <package> --workflow package-publish.yml --execute'
+   ```
+
+   It publishes the placeholder `0.0.0`, which becomes `latest` until the first
+   release, and creates the Trusted Publishing configuration. Re-running it
+   skips the placeholder and finishes the configuration.
 3. The developer publishes an alpha from the PR branch within 2 days, which
    activates the configuration.
 
-`trust.mjs configure` creates missing configurations for every package, and
-`trust.mjs lock` makes npm require 2FA and refuse tokens. Without `--execute` it
-only prints the npm commands.
+`trust.mjs configure` creates missing configurations for every package and
+reports existing ones that do not match; `trust.mjs lock` makes npm require 2FA
+and refuse tokens. Without `--execute` it prints the npm commands and the npm it
+would use. npm asks for 2FA in the terminal: tick the option to skip 2FA for 5
+minutes; when the 5 minutes run out it asks again. It lists every package at the
+end and exits non-zero when anything failed or did not match.
 
 ## Checks
 
-`npm-publish-check` runs [`check.mjs`](../scripts/npm-publish/check.mjs) daily and
-on PRs that change workflows, `scripts/npm-publish/` or a `package.json`. It
-checks the workflow and package files, that every package exists on npm, the
-`npm` environment and `main` approval rule on GitHub, and that the newest version
-of every package came from Trusted Publishing. Run
-`node scripts/npm-publish/check.mjs --files-only` locally for the file checks.
-Use the [`/verify`](../.skillshare/skills/verify/SKILL.md) skill to verify a
-change to packages or publishing.
+`npm-publish-check` runs [`check.mjs`](../scripts/npm-publish/check.mjs) daily.
+It checks the workflow and package files, that every package exists on npm, the
+`npm` environment and `main` approval rule on GitHub, and that from each
+package's first Trusted Publishing version on, every version of the last 7 days
+came from Trusted Publishing. Every PR runs the file checks in `test-integrity`:
+`node scripts/npm-publish/check.mjs --files-only`. Use the
+[`/verify`](../.skillshare/skills/verify/SKILL.md) skill to verify a change to
+packages or publishing.

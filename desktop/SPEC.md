@@ -153,7 +153,7 @@ Provenance establishes origin, not the absence of malicious source, dependency
 code, or a compromised compiler/runner. Independent reproducibility has not
 been established. Protect main and workflow changes with review.
 No consumer-repository GitHub App credentials are required. npm publishing
-requires the existing CI credential to have access to the desktop package.
+uses Trusted Publishing for `desktop-win-release.yml`; no npm credential is stored.
 
 Automated tests cover version/schema validation, package boundaries,
 registry errors, tampering and attestation policy arguments.
