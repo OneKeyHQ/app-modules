@@ -65,7 +65,7 @@ const settings = {
   defaultBranch: "main",
   registry: "https://registry.npmjs.org/",
   packageName: /^@onekeyfe\/[a-z0-9][a-z0-9._-]*$/,
-  testVersion: /^\d+\.\d+\.\d+-[A-Za-z][0-9A-Za-z.-]*$/,
+  testVersion: /^\d+\.\d+\.\d+-alpha\.[1-9]\d*$/,
   workflows: { "package-publish.yml": { stableVersion: /^\d+\.\d+\.\d+-[1-9]\d*$/, testTags: ["next", "pr-145"] } },
 };
 const json = (manifest) => JSON.stringify({ name, repository, gitHead: thisSha, ...manifest });
@@ -114,6 +114,7 @@ test("rejects every release that breaks the publishing rules", async () => {
     ["1: latest from another run", { run: devRun }, /rule 1: .*latest only takes tarballs built in the same run/],
     ["2: alpha on latest", { manifest: { version: "6.9.0-alpha.1" } }, /rule 2: latest needs a release version/],
     ["2: release on next", { tag: "next" }, /rule 2: next needs a test version/],
+    ["2: beta on next", { tag: "next", run: devRun, manifest: { version: "6.9.0-beta.1", gitHead: devSha } }, /rule 2: next needs a test version matching/],
     ["2: unknown tag", { manifest: { version: "6.9.0-alpha.1" }, tag: "beta" }, /rule 2: dist-tag beta is not allowed/],
     [
       "3: fork pull request",
@@ -181,6 +182,40 @@ test("rejects every release that breaks the publishing rules", async () => {
   // and prints a command with the name of a package that is not on npm yet.
   const shellName = { name: "@onekeyfe/x$(touch pwned)", repository };
   assert.match(manifestProblems(shellName, settings).join("\n"), /rule 5: the name must match/);
+});
+
+test("publishes dependencies of the same release first and keeps every package of a cycle", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
+  directories.push(directory);
+  const packages = [
+    ["a-bundle-update", { dependencies: { "@onekeyfe/z-range-downloader": "6.9.0-33", react: "19.0.0" } }],
+    ["b-independent", {}],
+    ["c-cycle", { peerDependencies: { "@onekeyfe/d-cycle": "6.9.0-33" } }],
+    ["d-cycle", { optionalDependencies: { "@onekeyfe/c-cycle": "6.9.0-33" } }],
+    ["z-range-downloader", {}],
+  ];
+  for (const [file, fields] of packages) {
+    const manifest = json({ name: `@onekeyfe/${file}`, version: "6.9.0-33", ...fields });
+    writeFileSync(join(directory, `${file}.tgz`), tarball([["package/package.json", manifest]]));
+  }
+  const { errors, plan } = checkRelease({
+    tarballs: await readTarballs(directory, npm),
+    tag: "latest",
+    workflow: "package-publish.yml",
+    run: thisRun,
+    packuments: new Map(),
+    ancestry: new Map(),
+    semver: npm.semver,
+    settings,
+  });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(plan.map(({ name }) => name.slice("@onekeyfe/".length)), [
+    "z-range-downloader",
+    "a-bundle-update",
+    "b-independent",
+    "d-cycle",
+    "c-cycle",
+  ]);
 });
 
 test("rule 6: an identical published version is skipped so a failed run can be re-run", async () => {

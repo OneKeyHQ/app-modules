@@ -98,7 +98,7 @@ whole release, naming the package and the rule, when:
 
 1. the tarballs come from another run and the tag is `latest`;
 2. the version is not valid SemVer or does not match the tag: `latest` takes only
-   release versions, other tags only test versions (`X.Y.Z-` followed by a letter);
+   release versions, other tags only test versions `X.Y.Z-alpha.N` (N from 1);
 3. the run that built them was not started manually in this repository, or for
    tarballs of the same run, is not a merged same-repository PR to `main`;
 4. `package.json` tries to steer npm: a top-level `tag`, `private`, or anything in
@@ -119,6 +119,9 @@ whole release, naming the package and the rule, when:
 9. `gitHead` is not the commit that built the tarball: the `head_sha` of the
    source run, or this run's `GITHUB_SHA` (`merge_commit_sha` after a merge),
    for every tarball, including versions that are already published.
+
+It publishes each package after the packages of the same release it depends
+on, so no version on npm waits for a dependency that is not there yet.
 
 After publishing it checks npm right away and then every 15 seconds, 41 times in
 all (10 minutes), until every version has the tarball's content, Trusted

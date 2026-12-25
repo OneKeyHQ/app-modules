@@ -46,8 +46,9 @@ export default {
   // trust.mjs publishes this version, with latest, to create a package before
   // its first release. Every later release and preview is higher.
   placeholderVersion: "0.0.0",
-  // Test previews: X.Y.Z- followed by an identifier that starts with a letter.
-  testVersion: new RegExp(`^${release}-[A-Za-z][0-9A-Za-z.-]*$`),
+  // Test previews: X.Y.Z-alpha.N with N from 1. prepare-preview.mjs reads
+  // every package's next and fails on any other format.
+  testVersion: new RegExp(`^${release}-alpha\\.[1-9]\\d*$`),
   // Each caller workflow is the file npm trusts for its packages.
   workflows: {
     "package-publish.yml": {

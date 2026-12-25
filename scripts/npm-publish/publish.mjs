@@ -182,7 +182,7 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
     } else if (!profile.testTags.includes(tag)) {
       fail(`rule 2: dist-tag ${tag} is not allowed; use latest or ${profile.testTags.join(", ")}`);
     } else if (!settings.testVersion.test(version)) {
-      fail(`rule 2: ${tag} needs a test version (X.Y.Z- followed by a letter)`);
+      fail(`rule 2: ${tag} needs a test version matching ${settings.testVersion}`);
     }
     manifestProblems(manifest, settings).forEach(fail);
 
@@ -206,7 +206,28 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestr
     if (errors.length === before) plan.push({ ...tarball, action: existing ? "skip" : "publish" });
   }
   // Any failure stops the whole release.
-  return { errors, plan: errors.length ? [] : plan };
+  return { errors, plan: errors.length ? [] : dependencyOrder(plan) };
+}
+
+// Puts each package after the packages of the same release it depends on, so
+// no version on npm waits for a dependency that is not there yet. Other
+// packages keep their order; a cycle is broken where it is first entered.
+function dependencyOrder(items) {
+  const byName = new Map(items.map((item) => [item.name, item]));
+  const seen = new Set();
+  const ordered = [];
+  const visit = (item) => {
+    if (seen.has(item.name)) return;
+    seen.add(item.name);
+    for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+      for (const dependency of Object.keys(item.manifest?.[field] ?? {})) {
+        if (byName.has(dependency)) visit(byName.get(dependency));
+      }
+    }
+    ordered.push(item);
+  };
+  items.forEach(visit);
+  return ordered;
 }
 
 // Rule 8: npm must hand this job a publish credential for every package.
