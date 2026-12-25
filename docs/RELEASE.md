@@ -16,7 +16,7 @@ only the short version.
 Counters are positive integers without leading zeroes. Plain versions, four-part
 versions, other suffixes, mixed workspace versions and incorrect dist-tags fail
 validation. Every package in the repository is publishable except the private
-example app; a full release publishes all 45 packages.
+example app; a full release publishes every public workspace package.
 
 Both formats are prereleases to npm/SemVer, even though numeric revisions are
 official releases by this repository's convention. SemVer sorts
@@ -67,49 +67,175 @@ local. App consumers keep exact dependency pins. App baselines and counters with
 each channel cannot move backwards. Choose the baseline for the intended
 app-monorepo release; it is not inferred from a moving remote branch.
 
+## How publishing works
+
+npm Trusted Publishing publishes every package; there is no npm token. Each
+package on npm trusts exactly one identity: this repository, one workflow file
+and the GitHub environment `npm`, for `npm publish`. npm always allows that
+identity `npm stage publish` as well, which publishes nothing until a person
+approves it with 2FA.
+
+| Packages | Workflow file npm trusts |
+| --- | --- |
+| `native-modules/*`, `native-views/*` | `package-publish.yml` |
+| `@onekeyfe/zcash-keys`, `@onekeyfe/zcash-runtime`, `@onekeyfe/monero-runtime` | `publish-runtime-packages.yml` |
+| `@onekeyfe/electron-windows-hello`, `@onekeyfe/electron-qr-scanner` | `desktop-win-release.yml` |
+
+Each of these workflows builds and packs its tarballs in a job that cannot
+publish: read-only access, except that the desktop packing jobs also write
+GitHub attestations. It then calls the shared `npm-publish.yml`. Only its
+`publish` job uses environment `npm`, which allows only `main`. Publish jobs
+of the whole repository wait in one queue (concurrency group `npm-publish`)
+and run one at a time. That job runs nothing but
+[`scripts/npm-publish/publish.mjs`](../scripts/npm-publish/publish.mjs) from the
+run's commit: no installs, builds or package scripts. The repository settings
+in [`scripts/npm-publish/config.mjs`](../scripts/npm-publish/config.mjs) list the
+packages, the release formats and the allowed dist-tags.
+
+Before publishing anything, the script reads every tarball with the `pacote` of
+the npm that publishes it, so it checks exactly what npm sends. It refuses the
+whole release, naming the package and the rule, when:
+
+1. the tarballs come from another run and the tag is `latest`;
+2. the version is not valid SemVer or does not match the tag: `latest` takes only
+   release versions, other tags only test versions `X.Y.Z-alpha.N` (N from 1);
+3. the run that built them was not started manually in this repository, or for
+   tarballs of the same run, is not a push to `main`;
+4. `package.json` tries to steer npm: a top-level `tag`, `private`, or anything in
+   `publishConfig` besides `access: public` and `registry:
+   https://registry.npmjs.org/`;
+5. `repository.url` is not this repository, or the name is not `@onekeyfe/`
+   followed by lowercase letters, digits, `.`, `_` and `-`, starting with a
+   letter or digit;
+6. npm has the same version with different content (identical versions are
+   skipped, so a failed run can be re-run);
+7. the tag would move back: it points at a higher version than the tarball, for
+   every tag and also for versions that are already published. For `latest`,
+   this run's commit must also contain the commit (`gitHead`) of every current
+   `latest`, by GitHub's comparison (`ahead` or `identical`), so older code
+   cannot replace it; a dry run without `GITHUB_TOKEN` skips this part;
+8. npm refuses a Trusted Publishing credential for a package, or there is no
+   GitHub OIDC token to ask with (only `--dry-run` skips this check);
+9. `gitHead` is not the commit that built the tarball: the `head_sha` of the
+   source run, or this run's `GITHUB_SHA`, for every tarball, including
+   versions that are already published.
+
+It publishes each package after the packages of the same release it depends
+on, so no version on npm waits for a dependency that is not there yet.
+
+After publishing it checks npm right away and then every 15 seconds, 41 times in
+all (10 minutes), until every version has the tarball's content, Trusted
+Publishing as publisher, provenance and the right dist-tag. A test release must
+not have taken `latest`.
+
+Each tarball's `package.json` carries the source commit as `gitHead`, which npm
+shows for the version. Relayed alphas carry the development branch commit even
+though their provenance names `main`.
+
+CI cannot change dist-tags: the npm owner (Leon) fixes a wrong `latest` with 2FA.
+
 ## Publishing on merge
 
-Every merged same-repository PR targeting `main` automatically publishes a stable
-release with `latest`, whether or not the PR changes package versions. CI preserves
+Every push to `main`, which is how a merged PR arrives, fork PRs included,
+automatically publishes a stable release with `latest`, whether or not the PR
+changes package versions. The workflow runs on `push` and not on `pull_request`:
+GitHub checks environment branch rules for `pull_request` runs against
+`refs/pull/<n>/merge`, so environment `npm` would refuse them, and
+`check.mjs` rejects any other trigger. CI preserves
 the checked-out App baseline and chooses a numeric revision greater than the source
 numeric revision and every package's published `latest` revision on that baseline
 (for example, `6.7.0-26` becomes `6.7.0-27`). Alpha counters do not affect stable
 revision numbers. An alpha source with no existing stable revision starts at `-1`.
-A rerun chooses a new revision above any already published packages, including a
-partially published release. Registry errors abort before manifests are changed;
-missing packages (HTTP 404) have no published counter.
+Registry errors abort before manifests are changed; missing packages (HTTP 404)
+have no published counter.
 
-CI prepares synchronized versions and refreshes the Yarn lockfile for all-package
-runs; generated versions are not committed back to the branch. Releases finish
-after npm registry verification, allowing 10 minutes for versions and dist-tags to
-become visible. Consumer dependency updates are managed separately. Source PR
-approval is also stable release approval.
-
-Merged fork PRs are intentionally skipped with a workflow summary notice. Run
-`package-publish` manually on `main` with `latest` when ready. The manual action
-remains available for development previews and single-workspace recovery.
-
-Retain the existing `NPM_TOKEN` secret for npm publishing.
+CI prepares synchronized versions and refreshes the Yarn lockfile; generated
+versions are not committed back to the branch. The build job uses no caches.
+`latest` is published only from tarballs built in the same run. Consumer
+dependency updates are managed separately. Source PR approval is also stable
+release approval: merging needs approval from someone other than the last pusher.
 
 ## Alpha previews
 
-Development branches publish alpha previews only when `package-publish` is run
+Development branches publish alpha previews when `package-publish` is run
 manually with `next` (or the existing isolated `pr-145` tag). Select the
 development branch in **Run workflow**. The alpha counter is at least the workflow
 run number and greater than the source and every package's published
 same-baseline `next` counter. Isolated `pr-145` previews also check that tag.
-Merging development work into `main` promotes the code through a newly numbered
-stable release.
 
-## Single-workspace recovery
+The branch run builds and packs the tarballs. Its `relay` job then starts the
+same workflow on `main` with the run ID and tag, waits for it and copies the
+result into the branch run's summary; the branch run fails if publishing fails.
+The run on `main` downloads those tarballs and publishes them. The branch run
+keeps the workflow's concurrency group while it waits, so versions stay serial;
+the relayed run uses its own group.
 
-For single-workspace recovery, provide `only_workspace`, `recovery_version` and
-the full `recovery_commit` from the failed release's summary. CI checks out that
-exact source commit, verifies it belongs to the selected branch and matches any
-packages already published at that version, and prepares the same synchronized
-version without incrementing it. It publishes only the selected package, safely
-skipping an existing version or restoring its dist-tag. Recovery refuses to move
-newer tags backwards.
+To test publishing changes before they merge, set `relay_ref` to the PR branch.
+That run is only allowed while an administrator lists the branch in environment
+`npm`; remove it again after testing. Merging development work into `main`
+promotes the code through a newly numbered stable release.
 
-Manual `latest` runs are restricted to `main`; alpha runs require a development
-branch.
+`publish-runtime-packages` and `desktop-win-release` relay the same way. The
+runtime workflow publishes only versions that are not on npm yet, with one tag
+per run: on `main` releases go first, and the run summary lists the previews
+that need another run.
+
+## Recovering a failed release
+
+Use **Re-run failed jobs**. The publish job takes the same tarballs again and
+skips versions npm already has with the same content. For a relayed alpha,
+re-run the failed jobs of the branch run, not the run on `main`: its relay job
+starts a new run on `main` and reports the result, so the branch run ends green.
+Re-run the run on `main` only when the branch run can no longer be re-run, and
+expect the branch run to stay red.
+
+npm can refuse a version that was never published, for example "409 Cannot
+publish over previously staged version". An alpha recovers with a new run,
+whose number is at least the new run number. A release counts from the source
+version and the published `latest`, so when no package got that version a new
+run computes it again: raise the source to the refused version with
+`yarn version:set <refused version>` in a PR, and its merge publishes the next
+number.
+
+## New packages
+
+npm needs a package to exist before it can trust a workflow, and creating one
+needs 2FA:
+
+1. The PR check fails for a package that is not on npm. It names only the
+   package and the workflow that publishes it.
+2. The npm owner (Leon) checks the package name against the PR's diff, then
+   runs this command on an up-to-date `main`, with `<package>` and the
+   workflow file filled in:
+
+   ```sh
+   npx -y -p npm@11.19.0 -c 'node scripts/npm-publish/trust.mjs create <package> --workflow package-publish.yml --execute'
+   ```
+
+   A pull request can change the check and its output, so never copy a command
+   from a PR's logs, comments or branch, and never run `trust.mjs` on a PR
+   branch.
+
+   It publishes the placeholder `0.0.0`, which becomes `latest` until the first
+   release, and creates the Trusted Publishing configuration. Re-running it
+   skips the placeholder and finishes the configuration.
+3. The developer publishes an alpha from the PR branch within 2 days, which
+   activates the configuration.
+
+`trust.mjs configure` creates missing configurations for every package and
+reports existing ones that do not match; `trust.mjs lock` makes npm require 2FA
+and refuse tokens. Without `--execute` it prints the npm commands and the npm it
+would use. npm asks for 2FA in the terminal: tick the option to skip 2FA for 5
+minutes; when the 5 minutes run out it asks again. It lists every package at the
+end and exits non-zero when anything failed or did not match.
+
+## Checks
+
+`npm-publish-check` runs [`check.mjs`](../scripts/npm-publish/check.mjs) daily.
+It checks the workflow and package files, that every package exists on npm, the
+`npm` environment and `main` approval rule on GitHub, and that from each
+package's first Trusted Publishing version on, every version of the last 7 days
+came from Trusted Publishing. Every PR runs the file checks in `test-integrity`:
+`node scripts/npm-publish/check.mjs --files-only`. Use the
+[`/verify`](../.skillshare/skills/verify/SKILL.md) skill to verify a change to
+packages or publishing.

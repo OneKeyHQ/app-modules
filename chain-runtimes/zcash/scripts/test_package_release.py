@@ -23,9 +23,10 @@ class PackageReleaseTests(unittest.TestCase):
                 target.mkdir()
                 crate = module.replace("_", "-")
                 (target / "package.json").write_text(json.dumps({"name": crate, "version": "0.1.0-rc.1"}))
-            release.prepare(root)
+            release.prepare(root, "a" * 40)
             package = json.loads((root / "pkg/package.json").read_text())
             self.assertEqual(package["name"], "@onekeyfe/zcash-runtime")
+            self.assertEqual(package["gitHead"], "a" * 40)
             self.assertEqual(package["files"], [
                 "onekey_zcash_runtime.js", "onekey_zcash_runtime.d.ts", "onekey_zcash_runtime_bg.wasm", "LICENSE",
             ])
@@ -35,7 +36,7 @@ class PackageReleaseTests(unittest.TestCase):
             (root / "pkg-keys/package.json").write_text(
                 json.dumps({"name": "onekey-zcash-keys", "version": "0.0.1"}))
             with self.assertRaisesRegex(ValueError, "version mismatch"):
-                release.prepare(root)
+                release.prepare(root, "a" * 40)
 
     def test_prereleases_cannot_update_latest(self):
         release.check_version("0.1.0-alpha.1", "0.1.0-alpha.1", "next")

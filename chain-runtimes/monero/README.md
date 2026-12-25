@@ -25,7 +25,7 @@ read wasm objects.
 Run the **publish-runtime-packages** workflow manually. It builds, tests and
 publishes the package unless its version is already on npm: prereleases to `next`,
 releases to `latest`. Branches other than `main` can publish alpha versions only.
-`python3 scripts/package-release.py --version <v> --tag <next|latest>` packs into
+`python3 scripts/package-release.py --version <v> --tag <next|latest> --revision <commit>` packs into
 `dist/` locally without publishing.
 
 ## API

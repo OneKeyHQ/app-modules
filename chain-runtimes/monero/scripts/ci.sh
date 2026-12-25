@@ -10,7 +10,7 @@ if [[ "$VERSION" =~ - ]]; then TAG=next; fi
 bash scripts/vendor-deps.sh
 cargo test --workspace --locked
 bash scripts/build-wasm.sh release
-python3 scripts/package-release.py --version "$VERSION" --tag "$TAG"
+python3 scripts/package-release.py --version "$VERSION" --tag "$TAG" --revision "$(git rev-parse HEAD)"
 
 # Fixed file names for the publish workflow.
 mv "dist/onekeyfe-monero-runtime-$VERSION.tgz" dist/monero-runtime.tgz

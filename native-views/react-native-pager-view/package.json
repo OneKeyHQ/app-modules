@@ -43,7 +43,7 @@
     "prepare": "rm -rf lib && bob build",
     "typecheck": "tsc -b",
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
-    "release": "yarn prepare && npm whoami && npm publish --access public",
+    "build": "yarn prepare",
     "test": "jest"
   },
   "keywords": [

@@ -28,7 +28,7 @@
   "scripts": {
     "prepare": "bob build",
     "typecheck": "tsc",
-    "release": "yarn prepare && npm whoami && npm publish --access public"
+    "build": "yarn prepare"
   },
   "keywords": [
     "react-native",

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +11,6 @@ import {
   prepareRelease,
   readBaseline,
   runtimeManifest,
-  verifyRegistryPackage,
 } from "./release.mjs";
 import policy from "./verify-desktop-modules.cjs";
 
@@ -123,8 +121,10 @@ test("runtime packaging strips scripts and dev dependencies and rejects runtime 
   const packed = runtimeManifest(
     { name: packageName, scripts: { install: "bad" }, devDependencies: { electron: "1" } },
     baseline.version,
+    sourceCommit,
   );
   assert.equal(packed.version, baseline.version);
+  assert.equal(packed.gitHead, sourceCommit);
   assert.equal(packed.scripts, undefined);
   assert.equal(packed.devDependencies, undefined);
   assert.equal(packed.name, packageName);
@@ -199,34 +199,6 @@ test("packaging rejects a changed source, baseline or staged file after inventor
   writeJson(join(fixture.root, "release.json"), baseline);
   writeFileSync(join(fixture.root, "dist/staging", name, "package/index.cjs"), "replaced");
   assert.throws(() => packRelease(fixture.root, sourceCommit, sourceRef), /digest mismatch/);
-});
-
-test("registry verification requires the exact npm archive, package identity and provenance metadata", () => {
-  const archive = Buffer.from("approved npm archive");
-  const metadata = {
-    ...runtimeManifest({ name: packageName }, baseline.version),
-    dist: {
-      integrity: `sha512-${createHash("sha512").update(archive).digest("base64")}`,
-      attestations: { url: "https://registry.npmjs.org/-/npm/v1/attestations/fixture" },
-    },
-  };
-  verifyRegistryPackage(metadata, archive, packageName, baseline.version);
-  assert.throws(
-    () => verifyRegistryPackage(metadata, Buffer.from("replaced"), packageName, baseline.version),
-    /does not match/,
-  );
-  for (const changes of [
-    { version: "0.1.0" },
-    { name: "unexpected" },
-    { repository: { url: "git+https://github.com/attacker/repo.git" } },
-    { dist: { integrity: metadata.dist.integrity } },
-    { dist: { ...metadata.dist, attestations: { url: "https://attacker/attestations" } } },
-  ])
-    assert.throws(
-      () =>
-        verifyRegistryPackage({ ...metadata, ...changes }, archive, packageName, baseline.version),
-      /does not match/,
-    );
 });
 
 test("runtime verification rejects tampering and extra or missing files without executing code", (context) => {

@@ -1,9 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { appendFileSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyPublished } from "../../scripts/verify-published.mjs";
 import policy from "./verify-desktop-modules.cjs";
 
 export const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -28,7 +26,7 @@ export function checkPe(bytes, arch) {
   }
 }
 
-export function runtimeManifest(source, version) {
+export function runtimeManifest(source, version, sourceCommit) {
   if (source.name !== "@onekeyfe/electron-windows-hello") {
     throw new Error("Unsupported desktop npm package name");
   }
@@ -49,6 +47,8 @@ export function runtimeManifest(source, version) {
       url: `git+https://github.com/${policy.repository}.git`,
       directory: `desktop/win/${source.name.split("/")[1]}`,
     },
+    // npm keeps gitHead from the tarball, so the registry shows the source commit.
+    gitHead: sourceCommit,
   };
 }
 
@@ -83,7 +83,7 @@ export function prepareRelease(root, sourceCommit, sourceRef) {
     if (manifest.name !== `@onekeyfe/${name}`) throw new Error("Module package name mismatch");
     writeFileSync(
       join(destination, "package.json"),
-      `${JSON.stringify(runtimeManifest(manifest, baseline.version), null, 2)}\n`,
+      `${JSON.stringify(runtimeManifest(manifest, baseline.version, sourceCommit), null, 2)}\n`,
     );
     for (const arch of ["x64", "arm64"]) {
       const binary = `${name}.win32-${arch}-msvc.node`;
@@ -151,23 +151,6 @@ export async function checkUnpublished(baseline, request = fetch) {
   }
 }
 
-export function verifyRegistryPackage(metadata, archive, name, version) {
-  const integrity = `sha512-${createHash("sha512").update(archive).digest("base64")}`;
-  if (
-    metadata.name !== name ||
-    metadata.version !== version ||
-    metadata.repository?.url !== `git+https://github.com/${policy.repository}.git` ||
-    metadata.dist?.integrity !== integrity ||
-    !metadata.dist?.attestations?.url?.startsWith(
-      "https://registry.npmjs.org/-/npm/v1/attestations/",
-    )
-  ) {
-    throw new Error(
-      "Published npm package does not match the archive, repository or provenance policy",
-    );
-  }
-}
-
 async function main() {
   const baseline = readBaseline();
   const sourceRef =
@@ -191,35 +174,6 @@ async function main() {
     console.log(`Validated ${baseline.version} from ${sourceRef} for npm ${channel}`);
   } else if (process.argv[2] === "check-version") {
     await checkUnpublished(baseline);
-  } else if (process.argv[2] === "verify-npm") {
-    const packages = baseline.modules.win.map((name) => ({
-      name: `@onekeyfe/${name}`,
-      version: baseline.version,
-    }));
-    const missing = await verifyPublished(
-      packages,
-      policy.releaseChannel(baseline.version, sourceRef),
-    );
-    if (missing.length > 0)
-      throw new Error(`npm publication not available: ${JSON.stringify(missing)}`);
-    for (const { name, version } of packages) {
-      const response = await fetch(
-        `https://registry.npmjs.org/${encodeURIComponent(name)}/${version}?write=true`,
-        {
-          signal: AbortSignal.timeout(30_000),
-        },
-      );
-      if (!response.ok)
-        throw new Error(`Cannot verify published npm metadata: HTTP ${response.status}`);
-      verifyRegistryPackage(
-        await response.json(),
-        readFileSync(
-          join(desktopRoot, "dist", `${name.replace("@", "").replace("/", "-")}-${version}.tgz`),
-        ),
-        name,
-        version,
-      );
-    }
   } else if (process.argv[2] === "verify-native") {
     for (const arch of ["x64", "arm64"]) {
       const directory = join(desktopRoot, "dist", `native-${arch}`);
@@ -278,7 +232,7 @@ async function main() {
     console.log(JSON.stringify(baseline));
   } else {
     throw new Error(
-      "Usage: node desktop/scripts/release.mjs <validate|validate-publish|check-version|prepare|pack|verify-native|verify-release|verify-npm>",
+      "Usage: node desktop/scripts/release.mjs <validate|validate-publish|check-version|prepare|pack|verify-native|verify-release>",
     );
   }
 }

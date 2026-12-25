@@ -60,7 +60,7 @@
     "typecheck": "tsc",
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
     "test": "jest",
-    "release": "yarn nitrogen && yarn prepare && npm whoami && npm publish --access public",
+    "build": "yarn nitrogen && yarn prepare",
     "icons:check": "node scripts/icon-fixtures.test.mjs",
     "icons:test": "node scripts/icon-fixtures.test.mjs"
   },

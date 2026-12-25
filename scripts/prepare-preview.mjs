@@ -8,9 +8,30 @@ import {
   parseReleaseVersion,
   validateNpmDistTag,
 } from "./validate-npm-dist-tag.mjs";
-import { mapConcurrent, packumentUrl } from "./verify-published.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+const REGISTRY_CONCURRENCY = 8;
+
+async function mapConcurrent(items, mapper) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(REGISTRY_CONCURRENCY, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await mapper(items[index]);
+      }
+    })
+  );
+  return results;
+}
+
+// `?write=true` bypasses npm's CDN, which can serve hours-old dist-tags.
+function packumentUrl(name) {
+  return `https://registry.npmjs.org/${encodeURIComponent(name)}?write=true`;
+}
 const dependencySections = [
   "dependencies",
   "devDependencies",
@@ -63,9 +84,14 @@ export function makeStableVersion(currentVersion, publishedVersions = []) {
 
 export function updatePreviewManifest(
   manifest,
-  { currentVersion, previewVersion, workspaceNames }
+  { currentVersion, previewVersion, workspaceNames, gitHead }
 ) {
   const updated = { ...manifest, version: previewVersion };
+  if (gitHead) {
+    // Tarballs are published from another job, often from a run on the default
+    // branch, so npm cannot read the source commit from git.
+    updated.gitHead = gitHead;
+  }
   for (const section of dependencySections) {
     if (!manifest[section]) {
       continue;
@@ -80,7 +106,11 @@ export function updatePreviewManifest(
   return updated;
 }
 
-export async function setWorkspaceVersions(repoRoot, previewVersion) {
+export async function setWorkspaceVersions(
+  repoRoot,
+  previewVersion,
+  { gitHead } = {}
+) {
   parseReleaseVersion(previewVersion);
   const workspaces = await loadReleaseWorkspaces(repoRoot);
   const versions = new Set(workspaces.map(({ version }) => version));
@@ -104,6 +134,7 @@ export async function setWorkspaceVersions(repoRoot, previewVersion) {
       currentVersion,
       previewVersion,
       workspaceNames,
+      gitHead,
     });
     await writeFile(path, `${JSON.stringify(updated, null, 2)}\n`);
   }
@@ -114,34 +145,20 @@ export async function preparePreview(
   repoRoot,
   previewNumber,
   distTag = "next",
-  { recoveryVersion = "", sourceCommit = "" } = {}
+  { gitHead = "" } = {}
 ) {
   if (!["latest", "next", "pr-145"].includes(distTag)) {
     throw new Error(`Unsupported npm dist-tag: ${distTag}`);
+  }
+  if (gitHead && !/^[0-9a-f]{40}$/.test(gitHead)) {
+    throw new Error("The source commit must be a full commit SHA");
   }
   const workspaces = await loadReleaseWorkspaces(repoRoot);
   validateNpmDistTag(
     parseReleaseVersion(workspaces[0]?.version).channel,
     workspaces
   );
-  if (recoveryVersion) {
-    validateNpmDistTag(
-      distTag,
-      workspaces.map((workspace) => ({
-        ...workspace,
-        version: recoveryVersion,
-      }))
-    );
-    if (!/^[0-9a-f]{40}$/.test(sourceCommit)) {
-      throw new Error("Recovery requires the full source commit");
-    }
-    if (
-      parseReleaseVersion(recoveryVersion).appVersion !==
-      parseReleaseVersion(workspaces[0].version).appVersion
-    ) {
-      throw new Error("Recovery version must match the source App baseline");
-    }
-  } else if (distTag !== "latest") {
+  if (distTag !== "latest") {
     makePreviewVersion(workspaces[0].version, previewNumber);
   }
   const tagLists = await mapConcurrent(workspaces, async ({ name }) => {
@@ -155,18 +172,6 @@ export async function preparePreview(
       throw new Error(`Registry returned HTTP ${response.status} for ${name}`);
     }
     const document = await response.json();
-    const recovered = recoveryVersion && document?.versions?.[recoveryVersion];
-    if (recovered && recovered.gitHead !== sourceCommit) {
-      throw new Error(
-        `Recovery source does not match ${name}@${recoveryVersion}`
-      );
-    }
-    const tagged = recoveryVersion && document?.["dist-tags"]?.[distTag];
-    if (tagged && compareReleaseVersions(tagged, recoveryVersion) > 0) {
-      throw new Error(
-        `Refusing to move ${name} ${distTag} backwards from ${tagged} to ${recoveryVersion}`
-      );
-    }
     const versions = [];
     for (const tag of new Set(
       distTag === "latest" ? ["latest"] : ["next", distTag]
@@ -180,32 +185,25 @@ export async function preparePreview(
   });
   const publishedVersions = tagLists.flat();
   const publishVersion =
-    recoveryVersion ||
-    (distTag === "latest"
+    distTag === "latest"
       ? makeStableVersion(workspaces[0].version, publishedVersions)
       : makePreviewVersion(
           workspaces[0].version,
           previewNumber,
           publishedVersions
-        ));
-  const count = await setWorkspaceVersions(repoRoot, publishVersion);
+        );
+  const count = await setWorkspaceVersions(repoRoot, publishVersion, {
+    gitHead,
+  });
   console.error(`Prepared ${count} ${distTag} workspaces at ${publishVersion}`);
   return publishVersion;
 }
 
 async function main() {
-  const [
-    previewNumber,
-    distTag = "next",
-    recoveryVersion = "",
-    sourceCommit = "",
-  ] = process.argv.slice(2);
-  const previewVersion = await preparePreview(
-    repoRoot,
-    previewNumber,
-    distTag,
-    { recoveryVersion, sourceCommit }
-  );
+  const [previewNumber, distTag = "next", gitHead = ""] = process.argv.slice(2);
+  const previewVersion = await preparePreview(repoRoot, previewNumber, distTag, {
+    gitHead,
+  });
   console.log(previewVersion);
 }
 

@@ -18,7 +18,7 @@ jobs:
           node-version: '24.x'
       - name: Check release version rules
         run: |
-          node --test scripts/*.test.mjs
+          node --test scripts/*.test.mjs scripts/npm-publish/*.test.mjs
           node scripts/validate-npm-dist-tag.mjs
       - name: Install dependencies
         run: |
@@ -28,6 +28,8 @@ jobs:
         run: node --test development/lint/test-integrity.node-test.js
       - name: Check repository tests
         run: yarn lint:test-integrity
+      - name: Check npm publishing files
+        run: node scripts/npm-publish/check.mjs --files-only
       - name: Test range downloader and bundle updater Node packages
         run: |
           yarn workspace @onekeyfe/react-native-range-downloader typecheck

@@ -168,13 +168,13 @@ before implementing it, and keep the spec and code in the same change.
 
 All publishable packages share one version tied to the target App baseline:
 
-- A merged PR to `main` publishes a stable `latest` release automatically.
+- A push to `main`, such as a merged PR, publishes a stable `latest` release automatically.
 - Development branches publish `alpha.N` previews with `next` only when the
   `package-publish` workflow is run manually.
 
 The current stable release is **6.7.0-46** (2026-11-11). The full process —
-version commands, revision selection, dist-tag validation and single-workspace
-recovery — lives in [docs/RELEASE.md](docs/RELEASE.md); per-release notes live in
+version commands, revision selection, dist-tag validation, Trusted Publishing
+and recovery — lives in [docs/RELEASE.md](docs/RELEASE.md); per-release notes live in
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

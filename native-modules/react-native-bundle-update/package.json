@@ -58,7 +58,7 @@
     "typecheck": "tsc",
     "lint": "eslint \"**/*.{js,ts,tsx}\"",
     "test": "jest",
-    "release": "yarn prepare && npm whoami && npm publish --access public",
+    "build": "yarn prepare",
     "test:node": "node --test tests/node/*.test.mjs"
   },
   "keywords": [

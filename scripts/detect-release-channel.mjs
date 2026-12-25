@@ -1,16 +1,11 @@
 import { fileURLToPath } from "node:url";
 
-export function detectReleaseChannel({
-  eventName,
-  baseRef,
-  ref,
-  manualDistTag,
-}) {
-  if (eventName === "pull_request" && baseRef === "main") {
+export function detectReleaseChannel({ eventName, ref, manualDistTag }) {
+  if (eventName === "push" && ref === "refs/heads/main") {
     return "latest";
   }
   if (eventName !== "workflow_dispatch") {
-    throw new Error("Automatic releases require a merged PR targeting main");
+    throw new Error("Automatic releases require a push to main");
   }
   if (!["next", "latest", "pr-145"].includes(manualDistTag)) {
     throw new Error(`Unsupported npm dist-tag: ${manualDistTag}`);
@@ -36,7 +31,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.log(
       detectReleaseChannel({
         eventName: process.env.EVENT_NAME,
-        baseRef: process.env.PR_BASE_REF,
         ref: process.env.RELEASE_REF,
         manualDistTag: process.env.MANUAL_DIST_TAG,
       })

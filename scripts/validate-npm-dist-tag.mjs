@@ -1,6 +1,7 @@
-import { readdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import config from "./npm-publish/config.mjs";
 
 const allowedDistTags = new Set(["latest", "next", "pr-145"]);
 
@@ -76,50 +77,12 @@ export function validateNpmDistTag(distTag, releaseWorkspaces) {
 }
 
 export async function loadReleaseWorkspaces(repoRoot) {
-  const rootPackage = JSON.parse(
-    await readFile(join(repoRoot, "package.json"), "utf8")
-  );
-  const releaseWorkspaces = [];
-
-  for (const workspacePattern of rootPackage.workspaces ?? []) {
-    if (!workspacePattern.endsWith("/*")) {
-      throw new Error(`Unsupported workspace pattern: ${workspacePattern}`);
-    }
-    const workspaceRoot = join(repoRoot, workspacePattern.slice(0, -2));
-    const entries = await readdir(workspaceRoot, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      const packagePath = join(workspaceRoot, entry.name, "package.json");
-      let workspacePackage;
-      try {
-        workspacePackage = JSON.parse(await readFile(packagePath, "utf8"));
-      } catch (error) {
-        if (error?.code === "ENOENT") {
-          continue;
-        }
-        throw error;
-      }
-      if (
-        workspacePackage.private !== true &&
-        typeof workspacePackage.scripts?.release === "string"
-      ) {
-        const manifestPath = join(
-          workspacePattern.slice(0, -2),
-          entry.name,
-          "package.json"
-        );
-        releaseWorkspaces.push({
-          name: workspacePackage.name,
-          version: workspacePackage.version,
-          manifestPath,
-        });
-      }
-    }
-  }
-
-  return releaseWorkspaces;
+  const packages = await config.workflows["package-publish.yml"].packages(repoRoot);
+  return packages.map(({ name, manifest, manifestPath }) => ({
+    name,
+    version: manifest.version,
+    manifestPath,
+  }));
 }
 
 async function main() {
