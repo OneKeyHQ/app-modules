@@ -38,7 +38,7 @@ def check_version(value, expected, tag):
         raise ValueError(f"Version {value} requires npm dist-tag {required_tag}")
 
 
-def prepare(root):
+def prepare(root, revision):
     release_version = version(root)
     for directory, (module, name) in PACKAGES.items():
         target = root / directory
@@ -56,6 +56,10 @@ def prepare(root):
             "directory": f"chain-runtimes/zcash/crates/{'zcash-runtime' if directory == 'pkg' else 'zcash-keys-runtime'}",
         }
         package["publishConfig"] = {"access": "public", "registry": "https://registry.npmjs.org/"}
+        # The tarball is published from another job, often on the default
+        # branch, so npm cannot read the source commit from git. Written before
+        # artifact-manifest.py records the file hashes.
+        package["gitHead"] = revision
         shutil.copyfile(root / "LICENSE", target / "LICENSE")
         path.write_text(json.dumps(package, indent=2) + "\n")
 
@@ -93,12 +97,8 @@ def pack(root, expected, tag, revision, allow_dirty=False):
     output = root / "dist"
     output.mkdir(exist_ok=True)
     for directory, (module, name) in PACKAGES.items():
-        # The tarball is published from another job, often on the default
-        # branch, so npm cannot read the source commit from git.
-        path = root / directory / "package.json"
-        package = json.loads(path.read_text())
-        package["gitHead"] = revision
-        path.write_text(json.dumps(package, indent=2) + "\n")
+        if json.loads((root / directory / "package.json").read_text()).get("gitHead") != revision:
+            raise ValueError(f"{directory}/package.json gitHead is not {revision}; run prepare again")
         result = subprocess.check_output([
             "npm", "pack", "--ignore-scripts", "--json", "--pack-destination", str(output.resolve()),
         ], cwd=root / directory, text=True)
@@ -119,7 +119,7 @@ if __name__ == "__main__":
     parser.add_argument("--allow-dirty", action="store_true", help="Local pack checks only; never publish these archives")
     args = parser.parse_args()
     if args.operation == "prepare":
-        prepare(ROOT)
+        prepare(ROOT, args.revision or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
     elif not all((args.version, args.tag, args.revision)):
         parser.error("pack requires --version, --tag and --revision")
     else:

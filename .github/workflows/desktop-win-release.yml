@@ -233,6 +233,5 @@ jobs:
     uses: ./.github/workflows/npm-publish.yml
     with:
       dist_tag: ${{ needs.baseline.outputs.dist_tag || needs.qr-scanner-preview.outputs.dist_tag || inputs.npm_dist_tag }}
-      artifacts: npm-tarballs
       source_run_id: ${{ inputs.source_run_id }}
       relay_ref: ${{ inputs.relay_ref }}

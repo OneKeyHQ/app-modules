@@ -97,19 +97,8 @@ jobs:
           git diff --check
           echo "Publishing $publish_version with the $NPM_DIST_TAG tag" >> "$GITHUB_STEP_SUMMARY"
           echo "Source commit: $source_commit" >> "$GITHUB_STEP_SUMMARY"
-      - name: Build packages
-        run: |
-          # Pager and NativeList need the Image declarations built first.
-          yarn workspaces foreach --all --no-private --topological --parallel --jobs 4 --interlaced \
-            --exclude @onekeyfe/react-native-native-list --exclude @onekeyfe/react-native-pager-view run build
-          yarn workspace @onekeyfe/react-native-pager-view build
-          yarn workspace @onekeyfe/react-native-native-list build
-      - name: Pack packages
-        run: |
-          mkdir "$RUNNER_TEMP/npm-tarballs"
-          # npm pack runs the same prepack, prepare and postpack scripts npm publish ran.
-          yarn workspaces foreach --all --no-private exec npm pack --pack-destination "$RUNNER_TEMP/npm-tarballs"
-          ls "$RUNNER_TEMP/npm-tarballs"
+      - name: Build and pack packages
+        run: bash scripts/build-npm-tarballs.sh "$RUNNER_TEMP/npm-tarballs"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: npm-tarballs
@@ -126,6 +115,5 @@ jobs:
     uses: ./.github/workflows/npm-publish.yml
     with:
       dist_tag: ${{ needs.build.outputs.dist_tag || inputs.npm_dist_tag }}
-      artifacts: npm-tarballs
       source_run_id: ${{ inputs.source_run_id || '' }}
       relay_ref: ${{ inputs.relay_ref || '' }}

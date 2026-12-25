@@ -65,7 +65,8 @@ jobs:
           path: chain-runtimes/${{ matrix.runtime }}/dist/
           if-no-files-found: error
 
-  # Keep only versions that are not on npm yet; one run publishes one dist-tag.
+  # Keep only versions that are not on npm yet. One run publishes one dist-tag:
+  # releases first on the default branch; the previews wait for another run.
   select:
     needs: build
     runs-on: ubuntu-24.04
@@ -82,8 +83,7 @@ jobs:
         env:
           DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
         run: |
-          mkdir "$RUNNER_TEMP/npm-tarballs"
-          tags=()
+          mkdir -p "$RUNNER_TEMP/latest" "$RUNNER_TEMP/next" "$RUNNER_TEMP/npm-tarballs"
           for file in dist/zcash/zcash-keys.tgz dist/zcash/zcash-runtime.tgz dist/monero/monero-runtime.tgz; do
             name=$(tar -xOzf "$file" package/package.json | jq -r .name)
             version=$(tar -xOzf "$file" package/package.json | jq -r .version)
@@ -102,16 +102,21 @@ jobs:
               echo "::error::$name@$version is a release version; releases publish from $DEFAULT_REF"
               exit 1
             fi
-            tags+=("$tag")
-            cp "$file" "$RUNNER_TEMP/npm-tarballs/"
-            echo "$name@$version will be published with $tag" >> "$GITHUB_STEP_SUMMARY"
+            cp "$file" "$RUNNER_TEMP/$tag/"
+            echo "$name@$version" >> "$RUNNER_TEMP/$tag.txt"
           done
-          dist_tags=$(printf '%s\n' "${tags[@]}" | sort -u | paste -sd ' ' -)
-          if [[ "$dist_tags" == *' '* ]]; then
-            echo "::error::Publish releases and previews in separate runs (found $dist_tags)"
-            exit 1
-          fi
-          echo "dist_tag=$dist_tags" >> "$GITHUB_OUTPUT"
+          dist_tag=
+          for tag in latest next; do
+            if [ -s "$RUNNER_TEMP/$tag.txt" ] && [ -z "$dist_tag" ]; then
+              dist_tag=$tag
+              cp "$RUNNER_TEMP/$tag/"*.tgz "$RUNNER_TEMP/npm-tarballs/"
+              sed "s/\$/ will be published with $tag/" "$RUNNER_TEMP/$tag.txt" >> "$GITHUB_STEP_SUMMARY"
+            elif [ -s "$RUNNER_TEMP/$tag.txt" ]; then
+              echo "Run this workflow again after this run to publish with $tag:" >> "$GITHUB_STEP_SUMMARY"
+              sed 's/^/- /' "$RUNNER_TEMP/$tag.txt" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: steps.select.outputs.dist_tag != ''
         with:
@@ -129,6 +134,5 @@ jobs:
     uses: ./.github/workflows/npm-publish.yml
     with:
       dist_tag: ${{ needs.select.outputs.dist_tag || inputs.npm_dist_tag }}
-      artifacts: npm-tarballs
       source_run_id: ${{ inputs.source_run_id }}
       relay_ref: ${{ inputs.relay_ref }}

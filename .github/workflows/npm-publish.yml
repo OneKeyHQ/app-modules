@@ -4,14 +4,11 @@ name: npm-publish
 # calling workflow file and environment npm, which only the default branch may use.
 # A run on another branch relays: it starts the same workflow on the default
 # branch with this run's ID, waits for it and reports the result here.
+# Callers upload their tarballs as the artifact npm-tarballs.
 on:
   workflow_call:
     inputs:
       dist_tag:
-        required: true
-        type: string
-      artifacts:
-        description: Pattern of the artifacts that hold the tarballs
         required: true
         type: string
       source_run_id:
@@ -48,6 +45,8 @@ jobs:
           RELAY_REF: ${{ inputs.relay_ref || github.event.repository.default_branch }}
           DIST_TAG: ${{ inputs.dist_tag }}
           RUN_ID: ${{ github.run_id }}
+        # Re-running this job is safe: runs for the same source share a
+        # concurrency group and identical versions are skipped.
         run: |
           workflow=${WORKFLOW_REF%@*}
           workflow=${workflow##*/}
@@ -55,18 +54,32 @@ jobs:
             -f ref="$RELAY_REF" -F return_run_details=true \
             -f "inputs[npm_dist_tag]=$DIST_TAG" -f "inputs[source_run_id]=$RUN_ID" \
             --jq '"\(.workflow_run_id) \(.html_url)"')
+          if [ -z "$run_id" ]; then
+            echo "::error::GitHub did not start $workflow on $RELAY_REF"
+            exit 1
+          fi
+          echo "### npm $DIST_TAG from $RELAY_REF" >> "$GITHUB_STEP_SUMMARY"
+          echo "[$workflow on $RELAY_REF]($run_url) publishes the tarballs of this run." >> "$GITHUB_STEP_SUMMARY"
           echo "Publishing from $RELAY_REF: $run_url"
-          while :; do
+          status=
+          failures=0
+          until [ "$status" = completed ]; do
             sleep 20
-            read -r status conclusion < <(gh api "repos/$REPOSITORY/actions/runs/$run_id" --jq '"\(.status) \(.conclusion)"')
-            if [ "$status" = completed ]; then break; fi
+            if result=$(gh api "repos/$REPOSITORY/actions/runs/$run_id" --jq '"\(.status) \(.conclusion)"'); then
+              read -r status conclusion <<< "$result"
+              failures=0
+            elif [ $((failures += 1)) -ge 5 ]; then
+              echo "Status unknown: GitHub could not be read; check the link above." >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Could not read $run_url"
+              exit 1
+            fi
           done
-          echo "### npm $DIST_TAG published from $RELAY_REF: $conclusion" >> "$GITHUB_STEP_SUMMARY"
-          echo "[$workflow on $RELAY_REF]($run_url) published the tarballs of this run." >> "$GITHUB_STEP_SUMMARY"
           if [ "$conclusion" != success ]; then
+            echo "Not published: the run ended with $conclusion." >> "$GITHUB_STEP_SUMMARY"
             echo "::error::Publishing from $RELAY_REF ended with $conclusion: $run_url"
             exit 1
           fi
+          echo "Published." >> "$GITHUB_STEP_SUMMARY"
 
   approve:
     if: ${{ inputs.approval_environment && inputs.dist_tag == 'latest' && (inputs.source_run_id || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
@@ -79,7 +92,12 @@ jobs:
 
   publish:
     needs: approve
-    if: ${{ !cancelled() && needs.approve.result != 'failure' && (inputs.source_run_id || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+    # Publish after an approval, or when this release needs none.
+    if: >-
+      !cancelled() &&
+      (inputs.source_run_id || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) &&
+      (needs.approve.result == 'success' ||
+       (needs.approve.result == 'skipped' && !(inputs.approval_environment && inputs.dist_tag == 'latest')))
     runs-on: ubuntu-24.04
     environment: npm
     timeout-minutes: 60
@@ -102,8 +120,7 @@ jobs:
           package-manager-cache: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: ${{ inputs.artifacts }}
-          merge-multiple: true
+          name: npm-tarballs
           path: ${{ runner.temp }}/npm-tarballs
           run-id: ${{ inputs.source_run_id || github.run_id }}
           github-token: ${{ github.token }}
