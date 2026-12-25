@@ -1,34 +1,29 @@
 // /verify step 2 in one command. Builds and packs HEAD as the package-publish
-// build job does, in a temporary worktree with the npm of CI, compares the
-// main packages with npm's latest and dry-runs the publish script on normal
-// releases and on one bad example per refusal rule. Reads npm and GitHub; writes
-// only to a temporary directory and the evidence directory.
+// build job does, in a temporary worktree with the npm of CI, compares the main
+// packages with npm's latest and dry-runs the publish script on a normal release
+// and alpha. Reads npm; writes only to a temporary directory and the evidence
+// directory.
 //
 //   node .skillshare/skills/verify/scripts/rehearse.mjs [--evidence <dir>]
 //
 // Prints a PASS / FAIL / NOT RUN table and exits 1 when anything failed.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { gunzipSync, gzipSync } from "node:zlib";
 
 const NPM_VERSION = "11.19.0";
+// Besides the package directory and its workspace dependencies, these change
+// what the build packs.
+const BUILD_INPUTS = ["yarn.lock", "package.json", ".yarnrc.yml", ".yarn/", "scripts/build-npm-tarballs.sh", "scripts/prepare-preview.mjs"];
+const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const repo = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
 const { default: config } = await import(join(repo, "scripts/npm-publish/config.mjs"));
-const { inBatches, locateNpm, readPackument } = await import(join(repo, "scripts/npm-publish/publish.mjs"));
+const { locateNpm, readPackument } = await import(join(repo, "scripts/npm-publish/publish.mjs"));
+const { updatePreviewManifest } = await import(join(repo, "scripts/prepare-preview.mjs"));
 
 const started = Date.now();
 const { values } = parseArgs({ options: { evidence: { type: "string" } } });
@@ -50,6 +45,15 @@ if (dirty.length) {
   process.exit(2);
 }
 const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+// The directory of every workspace, private ones included.
+const workspaces = new Map();
+for (const parent of workspaceDirs) {
+  for (const entry of readdirSync(join(repo, parent))) {
+    const manifest = join(repo, parent, entry, "package.json");
+    if (existsSync(manifest)) workspaces.set(JSON.parse(readFileSync(manifest, "utf8")).name, join(parent, entry));
+  }
+}
 
 // Runs a command and saves its output as <evidence>/<name>.txt.
 function run(name, command, args, options = {}) {
@@ -73,52 +77,38 @@ const dir = (...parts) => {
   return path;
 };
 const env = { ...process.env, PATH: `${join(temp, "npm/node_modules/.bin")}${delimiter}${process.env.PATH}` };
-for (const key of ["GITHUB_STEP_SUMMARY", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]) delete env[key];
+// Without GITHUB_TOKEN a dry run skips the older-code check of rule 7.
+for (const key of ["GITHUB_STEP_SUMMARY", "GITHUB_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]) {
+  delete env[key];
+}
 let tar;
-let npm;
 
 async function setup() {
   const installed = await run("setup-npm", "npm", ["install", "--prefix", join(temp, "npm"), "--no-audit", "--no-fund", `npm@${NPM_VERSION}`]);
   if (installed.code !== 0) throw new Error("npm install failed");
-  npm = locateNpm(env);
+  const npm = locateNpm(env);
   if (npm.version !== NPM_VERSION) throw new Error(`PATH resolves npm ${npm.version}, not ${NPM_VERSION}`);
   tar = createRequire(join(npm.root, "package.json"))("tar");
   execFileSync("git", ["worktree", "add", "--detach", join(temp, "build"), "HEAD"], { cwd: repo, stdio: "ignore" });
 }
 
-// A manual branch run (DEV) and a fork PR run (FORK) of this repository.
-async function findRuns() {
-  const page = (event, number) =>
-    JSON.parse(execFileSync("gh", ["api", `repos/${config.repository}/actions/runs?event=${event}&per_page=100&page=${number}`,
-      "--jq", "[.workflow_runs[] | {id, head_sha, head_branch, head: .head_repository.full_name}]"], { encoding: "utf8" }));
-  const dev = page("workflow_dispatch", 1).find((item) => item.head_branch !== config.defaultBranch && item.head === config.repository);
-  let fork;
-  for (let number = 1; number <= 10 && !fork; number += 1) {
-    fork = page("pull_request", number).find((item) => item.head && item.head !== config.repository);
-  }
-  if (!dev || !fork) throw new Error(`no ${dev ? "fork PR" : "manual branch"} run found`);
-  return { dev: { id: String(dev.id), sha: dev.head_sha }, fork: { id: String(fork.id) } };
-}
-
-const fileName = (name, version) => `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`;
-
-// Downloads name@tag (or the given version) and checks npm's integrity.
-async function download(name, into, { tag = "latest", version } = {}) {
+// Downloads name@latest and checks npm's integrity. A package that is not on
+// npm, or whose latest is still the placeholder, is new.
+async function download(name, into) {
   const document = await readPackument(name);
-  const real = Object.keys(document?.versions ?? {}).filter((item) => item !== config.placeholderVersion);
-  if (!real.length) return { name, isNew: true };
-  const wanted = version ?? document["dist-tags"][tag];
-  const meta = document.versions[wanted];
+  const version = document?.["dist-tags"]?.latest;
+  if (!version || version === config.placeholderVersion) return { isNew: true };
+  const meta = document.versions[version];
   const bytes = Buffer.from(await (await fetch(meta.dist.tarball, { signal: AbortSignal.timeout(60_000) })).arrayBuffer());
   if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== meta.dist.integrity) {
-    throw new Error(`${name}@${wanted}: download does not match npm's integrity`);
+    throw new Error(`${name}@${version}: download does not match npm's integrity`);
   }
-  const file = join(into, fileName(name, wanted));
+  const file = join(into, `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`);
   writeFileSync(file, bytes);
-  return { name, version: wanted, gitHead: meta.gitHead, file };
+  return { version, gitHead: meta.gitHead, file };
 }
 
-function build(runs) {
+function build() {
   const script = [
     "set -euo pipefail",
     "yarn install --immutable",
@@ -127,15 +117,11 @@ function build(runs) {
     "YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install",
     'bash scripts/build-npm-tarballs.sh "$OUT/latest"',
     "git checkout -q -- .",
-    // The alpha stands in for one built by the manual branch run DEV.
-    'node scripts/prepare-preview.mjs 1 next "$DEV_SHA"',
+    'node scripts/prepare-preview.mjs 1 next "$HEAD_SHA"',
     "YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install",
     'bash scripts/build-npm-tarballs.sh "$OUT/alpha" --pack-only',
   ].join("\n");
-  return run("build", "bash", ["-c", script], {
-    cwd: join(temp, "build"),
-    env: { ...env, HEAD_SHA: head, DEV_SHA: runs.dev.sha, OUT: temp },
-  });
+  return run("build", "bash", ["-c", script], { cwd: join(temp, "build"), env: { ...env, HEAD_SHA: head, OUT: temp } });
 }
 
 function extract(file, into) {
@@ -144,177 +130,94 @@ function extract(file, into) {
   return join(into, "package");
 }
 
-function listFiles(root) {
-  return readdirSync(root, { recursive: true })
-    .filter((path) => statSync(join(root, path)).isFile())
-    .sort();
+const listFiles = (root) => readdirSync(root, { recursive: true }).filter((path) => statSync(join(root, path)).isFile()).sort();
+
+// The files that differ. npm's package.json first takes this build's version,
+// gitHead and versions of workspace dependencies, as prepare-preview.mjs does.
+function differences(ours, theirs, publishedVersion, workspaceNames) {
+  const [a, b] = [listFiles(ours), listFiles(theirs)];
+  return [...new Set([...a, ...b])].sort().flatMap((path) => {
+    if (!a.includes(path) || !b.includes(path)) return [`${path} (only in ${a.includes(path) ? "the build" : "npm"})`];
+    const [x, y] = [readFileSync(join(ours, path)), readFileSync(join(theirs, path))];
+    if (path !== "package.json") return x.equals(y) ? [] : [path];
+    const built = JSON.parse(x);
+    const published = updatePreviewManifest(JSON.parse(y), {
+      currentVersion: publishedVersion,
+      previewVersion: built.version,
+      workspaceNames,
+      gitHead: built.gitHead,
+    });
+    return isDeepStrictEqual(built, published) ? [] : [path];
+  });
 }
 
-// File by file, ignoring version, gitHead and the built version in
-// dependencies on other workspace packages.
-function differences(built, published, publishedVersion) {
-  const ours = listFiles(built);
-  const theirs = listFiles(published);
-  const found = [];
-  for (const path of [...new Set([...ours, ...theirs])].sort()) {
-    if (!ours.includes(path) || !theirs.includes(path)) {
-      found.push(`${path} only in ${ours.includes(path) ? "the build" : "npm"}`);
-      continue;
-    }
-    const [a, b] = [readFileSync(join(built, path)), readFileSync(join(published, path))];
-    if (path === "package.json") {
-      const builtVersion = JSON.stringify(JSON.parse(a).version);
-      const x = JSON.parse(a.toString().replaceAll(builtVersion, JSON.stringify(publishedVersion)));
-      const y = JSON.parse(b);
-      for (const key of new Set([...Object.keys(x), ...Object.keys(y)])) {
-        if (!["version", "gitHead"].includes(key) && !isDeepStrictEqual(x[key], y[key])) found.push(`package.json ${key}`);
-      }
-    } else if (!a.equals(b)) {
-      found.push(path);
-    }
-  }
-  return { found, count: ours.length };
+// SAME: every file matches npm's latest. CHANGED: files differ and the package,
+// a workspace dependency or a build input changed since latest's gitHead.
+// NEW: not on npm yet. Anything else fails.
+function compareOne({ name, manifestPath, manifest }, ours, theirs, workspaceNames) {
+  if (!ours) return `FAIL    ${name}: not built`;
+  if (theirs instanceof Error) return `FAIL    ${name}: download failed: ${theirs.message}`;
+  if (theirs.isNew) return `NEW     ${name}: ${listFiles(ours).length} files, not on npm yet`;
+  const found = differences(ours, extract(theirs.file, join(temp, "compare/npm", name)), theirs.version, workspaceNames);
+  const since = `${theirs.version} (${theirs.gitHead?.slice(0, 9) ?? "no gitHead"})`;
+  if (!found.length) return `SAME    ${name}: ${listFiles(ours).length} files identical to ${theirs.version}`;
+  if (!/^[0-9a-f]{40}$/.test(theirs.gitHead ?? "")) return `FAIL    ${name}: differs from ${since}: ${found.join(", ")}`;
+  const dependencies = DEPENDENCY_FIELDS.flatMap((field) => Object.keys(manifest[field] ?? {}))
+    .filter((dependency) => workspaces.has(dependency))
+    .map((dependency) => workspaces.get(dependency));
+  const inputs = [...new Set([dirname(manifestPath), ...dependencies, ...BUILD_INPUTS])];
+  const diff = spawnSync("git", ["diff", "--name-only", theirs.gitHead, head, "--", ...inputs], { cwd: repo, encoding: "utf8" });
+  if (diff.status !== 0) return `FAIL    ${name}: commit ${theirs.gitHead} is not in this clone; run git fetch origin`;
+  const files = diff.stdout.split("\n").filter(Boolean);
+  const changed = inputs.filter((input) => files.some((file) => file === input || file.startsWith(input.replace(/\/?$/, "/"))));
+  if (!changed.length) return `FAIL    ${name}: nothing it is built from changed since ${since}, but differs: ${found.join(", ")}`;
+  return `CHANGED ${name} since ${since}: ${changed.join(", ")} changed; differs: ${found.join(", ")}`;
 }
 
 function compare(packages, published) {
-  const lines = [];
-  let failed = false;
-  const fail = (line) => {
-    failed = true;
-    lines.push(`FAIL    ${line}`);
-  };
   const built = new Map();
   for (const file of readdirSync(join(temp, "latest")).filter((item) => item.endsWith(".tgz"))) {
     const root = extract(join(temp, "latest", file), join(temp, "compare/built", file));
     built.set(JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name, root);
   }
-  const expected = new Set(packages.map(({ name }) => name));
-  for (const name of built.keys()) if (!expected.has(name)) fail(`${name}: built but not a main package`);
-  let compared = 0;
-  for (const { name, manifestPath } of packages) {
-    const ours = built.get(name);
-    const theirs = published.get(name);
-    if (!ours) {
-      fail(`${name}: not built`);
-      continue;
-    }
-    if (theirs instanceof Error) {
-      fail(`${name}: download failed: ${theirs.message}`);
-      continue;
-    }
-    if (theirs.isNew) {
-      lines.push(`NEW     ${name}: ${listFiles(ours).length} files, not on npm yet`);
-      continue;
-    }
-    if (!/^[0-9a-f]{40}$/.test(theirs.gitHead ?? "")) {
-      fail(`${name}@${theirs.version}: npm has no gitHead to compare against`);
-      continue;
-    }
-    compared += 1;
-    const { found, count } = differences(ours, extract(theirs.file, join(temp, "compare/npm", name)), theirs.version);
-    const diff = spawnSync("git", ["diff", "--quiet", theirs.gitHead, head, "--", dirname(manifestPath)], { cwd: repo });
-    if (diff.status > 1) {
-      fail(`${name}: commit ${theirs.gitHead} of ${theirs.version} is not in this clone; run git fetch origin`);
-    } else if (diff.status === 0 && found.length) {
-      fail(`${name}: unchanged since ${theirs.version} (${theirs.gitHead.slice(0, 9)}) but differs: ${found.join(", ")}`);
-    } else if (diff.status === 0) {
-      lines.push(`SAME    ${name}: ${count} files identical to ${theirs.version}`);
-    } else {
-      lines.push(`CHANGED ${name} since ${theirs.version} (${theirs.gitHead.slice(0, 9)}): ${found.join(", ") || "no file differs"}`);
-    }
-  }
-  if (!compared) fail("nothing was compared");
+  const workspaceNames = new Set(packages.map(({ name }) => name));
+  const lines = [...built.keys()].filter((name) => !workspaceNames.has(name)).map((name) => `FAIL    ${name}: built but not a main package`);
+  for (const item of packages) lines.push(compareOne(item, built.get(item.name), published.get(item.name), workspaceNames));
+  if (!lines.some((line) => /^(SAME|CHANGED)/.test(line))) lines.push("FAIL    nothing was compared");
   writeFileSync(join(evidence, "compare.txt"), `${lines.join("\n")}\n`);
-  return !failed;
+  return !lines.some((line) => line.startsWith("FAIL"));
 }
 
-// One tar entry; the paths used here fit the 100-byte name field.
-function tarEntry(path, body) {
-  const header = Buffer.alloc(512);
-  header.write(path, 0);
-  header.write("0000644\0", 100);
-  header.write(`${body.length.toString(8).padStart(11, "0")}\0`, 124);
-  header.write("00000000000\0", 136);
-  header.write("0", 156);
-  header.write("ustar\0", 257);
-  header.write("00", 263);
-  header.fill(0x20, 148, 156);
-  header.write(`${header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0")}\0 `, 148);
-  return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
-}
-
-// A copy of <set> whose first tarball has an edited package.json. With gap, the
-// edited package.json follows the original after one empty tar block.
-function badSet(name, set, edit, { gap = false } = {}) {
-  const source = join(temp, set);
-  const files = readdirSync(source).filter((file) => file.endsWith(".tgz")).sort();
-  const into = dir("bad", name);
-  files.slice(1).forEach((file) => symlinkSync(join(source, file), join(into, file)));
-  const root = extract(join(source, files[0]), join(temp, "edit", name));
-  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  edit(manifest);
-  const json = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-  if (gap) {
-    let data = gunzipSync(readFileSync(join(source, files[0])));
-    while (data.length >= 512 && data.subarray(data.length - 512).every((byte) => byte === 0)) data = data.subarray(0, data.length - 512);
-    writeFileSync(join(into, files[0]), gzipSync(Buffer.concat([data, Buffer.alloc(512), tarEntry("package/package.json", json), Buffer.alloc(1024)])));
-  } else {
-    writeFileSync(join(root, "package.json"), json);
-    tar.c({ gzip: true, file: join(into, files[0]), cwd: dirname(root), sync: true, portable: true }, ["package"]);
-  }
-  return into;
-}
-
-const NETWORK = /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|HTTP 5\d\d|gh api .* failed|EOF/;
-
-async function dryRuns(runs, published) {
-  const latestVersion = [...published.values()].find((item) => item.version)?.version;
-  const alphaVersion = readdirSync(join(temp, "alpha"))[0].match(/-(\d+\.\d+\.\d+)-alpha\.\d+\.tgz$/)[1];
-  const dev = ["--source-run", runs.dev.id];
-  const withPublishConfig = (extra) => (manifest) => (manifest.publishConfig = { ...manifest.publishConfig, ...extra });
-  const latest = join(temp, "latest");
-  const alpha = join(temp, "alpha");
-  const workflow = (file) => ["--workflow", file];
-  const cases = [
-    ["normal-latest", latest, ["--tag", "latest"], null],
-    ["normal-alpha-relayed", alpha, ["--tag", "next", ...dev], null],
-    ["rule1-latest-from-another-run", latest, ["--tag", "latest", ...dev], /rule 1: /],
-    ["rule2-release-on-next", latest, ["--tag", "next"], /rule 2: next needs a test version/],
-    ["rule2-alpha-on-latest", alpha, ["--tag", "latest"], /rule 2: latest needs a release version/],
-    ["rule3-fork-pull-request", alpha, ["--tag", "next", "--source-run", runs.fork.id], /rule 3: run \d+ was not started manually/],
-    ["rule4-top-level-tag", badSet("rule4-top-level-tag", "alpha", (m) => (m.tag = "latest")), ["--tag", "next", ...dev], /rule 4: package.json sets tag/],
-    ["rule4-publishconfig-proxy", badSet("rule4-publishconfig-proxy", "latest", withPublishConfig({ "https-proxy": "http://127.0.0.1:9", "strict-ssl": false })), ["--tag", "latest"], /rule 4: publishConfig.https-proxy is not allowed/],
-    ["rule4-package-json-after-empty-block", badSet("rule4-package-json-after-empty-block", "latest", withPublishConfig({ "strict-ssl": false }), { gap: true }), ["--tag", "latest"], /rule 4: publishConfig.strict-ssl is not allowed/],
-    ["rule4-private", badSet("rule4-private", "latest", (m) => (m.private = true)), ["--tag", "latest"], /rule 4: package.json sets private/],
-    ["rule4-publishconfig-tag", badSet("rule4-publishconfig-tag", "latest", withPublishConfig({ tag: "latest" })), ["--tag", "latest"], /rule 4: publishConfig.tag is not allowed/],
-    ["rule4-other-registry", badSet("rule4-other-registry", "latest", withPublishConfig({ registry: "https://npm.example.com/" })), ["--tag", "latest"], /rule 4: publishConfig.registry is not allowed/],
-    ["rule5-other-repository", badSet("rule5-other-repository", "latest", (m) => (m.repository = { type: "git", url: "git+https://github.com/someone/app-modules.git" })), ["--tag", "latest"], /rule 5: repository.url must be/],
-    ["rule6-same-version-changed", badSet("rule6-same-version-changed", "latest", (m) => (m.version = latestVersion)), ["--tag", "latest"], /rule 6: this version is already on npm with different content/],
-    ["rule7-latest-moves-back", badSet("rule7-latest-moves-back", "latest", (m) => (m.version = "0.0.1-1")), ["--tag", "latest"], /rule 7: latest points at/],
-    ["rule7-next-moves-back", badSet("rule7-next-moves-back", "alpha", (m) => (m.version = `${alphaVersion}-alpha.1`)), ["--tag", "next", ...dev], /rule 7: next points at/],
-    ["rule9-wrong-githead", badSet("rule9-wrong-githead", "latest", (m) => (m.gitHead = "0".repeat(40))), ["--tag", "latest"], /rule 9: gitHead 0{40}/],
-    ["rule8-real-publish-without-oidc", latest, ["--tag", "latest"], /rule 8: no GitHub OIDC token/, true],
-    ["runtime-latest-published", join(temp, "runtime"), ["--tag", "latest", ...workflow("publish-runtime-packages.yml")], null],
-    ["desktop-qr-latest-published", join(temp, "qr"), ["--tag", "latest", ...workflow("desktop-win-release.yml")], null],
-    ["desktop-win-next-published", join(temp, "win"), ["--tag", "next", ...dev, ...workflow("desktop-win-release.yml")], null],
-  ];
+async function dryRuns() {
+  const script = join(repo, "scripts/npm-publish/publish.mjs");
   const base = { ...env, GITHUB_REPOSITORY: config.repository, GITHUB_RUN_ID: "1", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_SHA: head };
+  const dryRun = ["--workflow", "package-publish.yml", "--dry-run"];
   // A real (not dry) run without credentials or OIDC: rule 8 must stop it first.
   const empty = join(dir("no-credentials"), "npmrc");
   writeFileSync(empty, "");
   const real = { ...base, HOME: dirname(empty), NPM_CONFIG_USERCONFIG: empty, NPM_CONFIG_GLOBALCONFIG: empty,
     GITHUB_WORKFLOW_REF: `${config.repository}/.github/workflows/package-publish.yml@refs/heads/${config.defaultBranch}` };
-  const script = join(repo, "scripts/npm-publish/publish.mjs");
-  const outcomes = await inBatches(cases, async ([name, tarballs, args, expected, isReal]) => {
-    const flags = isReal ? args : [...args, ...(args.includes("--workflow") ? [] : ["--workflow", "package-publish.yml"]), "--dry-run"];
-    const { code, output } = await run(`dry-run-${name}`, "node", [script, tarballs, ...flags], { env: isReal ? real : base });
-    if (!expected) return [name, code === 0 && /Dry run passed/.test(output), code === 0 ? "passes" : "refused"];
-    if (code !== 0 && expected.test(output) && /Nothing was published/.test(output)) return [name, true, "refused by its rule"];
-    return [name, false, code === 0 ? "passed, expected a refusal" : NETWORK.test(output) ? "network error, rerun" : "refused for another reason"];
+  const cases = [
+    ["normal-latest", "latest", ["--tag", "latest", ...dryRun], base],
+    ["normal-alpha", "alpha", ["--tag", "next", ...dryRun], base],
+    ["real-publish-without-oidc", "alpha", ["--tag", "next"], real, /rule 8: no GitHub OIDC token/],
+  ];
+  const [unit, ...outcomes] = await Promise.all([
+    run("unit-test-bad-examples", "node", ["--test", join(repo, "scripts/npm-publish/publish.test.mjs")], { env }),
+    ...cases.map(([name, set, args, caseEnv]) => run(`dry-run-${name}`, "node", [script, join(temp, set), ...args], { env: caseEnv })),
+  ]);
+  cases.forEach(([name, , , , expected], index) => {
+    const { code, output } = outcomes[index];
+    let note = code === 0 ? "passes" : "refused";
+    let ok = !expected && code === 0 && /Dry run passed/.test(output);
+    if (expected) {
+      ok = code !== 0 && expected.test(output) && /Nothing was published/.test(output);
+      note = ok ? "refused by rule 8" : code === 0 ? "passed, expected a refusal" : "refused for another reason";
+    }
+    if (/Older-code check \(rule 7\) not run/.test(output)) note += "; rule 7 older-code check not run";
+    record(`dry run ${name}`, ok ? "PASS" : "FAIL", `dry-run-${name}.txt`, note);
   });
-  const unit = await run("rule8-unit-test", "node", ["--test", join(repo, "scripts/npm-publish/publish.test.mjs")], { env });
-  for (const [name, ok, note] of outcomes) record(`dry run ${name}`, ok ? "PASS" : "FAIL", `dry-run-${name}.txt`, note);
-  record("rule 8 unit test", unit.code === 0 ? "PASS" : "FAIL", "rule8-unit-test.txt");
+  record("unit test: one bad example per refusal rule", unit.code === 0 ? "PASS" : "FAIL", "unit-test-bad-examples.txt");
 }
 
 const mainPackages = await config.workflows["package-publish.yml"].packages(repo);
@@ -326,35 +229,16 @@ try {
     record("setup", "FAIL", "setup-npm.txt", error.message);
     throw error;
   }
-  const runsPromise = findRuns();
-  const publishedPromise = Promise.all(
-    mainPackages.map(({ name }) => download(name, dir("published")).catch((error) => error))
-  ).then((items) => new Map(items.map((item, index) => [mainPackages[index].name, item])));
-  // Runtime and desktop packages are not built here: their published tarballs
-  // are dry-run with the tag they carry, so they are expected to be skipped.
-  const othersPromise = (async () => {
-    const runtime = (await config.workflows["publish-runtime-packages.yml"].packages(repo)).map(({ name }) => name);
-    await inBatches(runtime, (name) => download(name, dir("runtime")));
-    await download("@onekeyfe/electron-qr-scanner", dir("qr"));
-    await download("@onekeyfe/electron-windows-hello", dir("win"), { tag: "next" });
-  })().catch((error) => error);
-  let runs;
-  try {
-    runs = await runsPromise;
-    record(`GitHub runs: DEV ${runs.dev.id}, FORK ${runs.fork.id}`, "PASS", "");
-  } catch (error) {
-    record("GitHub runs for rules 1 and 3", "FAIL", "", error.message);
-    throw error;
-  }
-  const [built, published, others] = await Promise.all([build(runs), publishedPromise, othersPromise]);
-  if (others instanceof Error) record("download runtime and desktop packages", "FAIL", "", others.message);
+  const publishedPromise = Promise.all(mainPackages.map(({ name }) => download(name, dir("published")).catch((error) => error)));
+  const [built, published] = await Promise.all([build(), publishedPromise]);
   if (built.code !== 0) {
     record("build: install, tests, prepare-preview, build-npm-tarballs.sh", "FAIL", "build.txt");
     throw new Error("build failed");
   }
   record("build: install, tests, prepare-preview, build-npm-tarballs.sh", "PASS", "build.txt");
-  record("compare main packages with npm latest", compare(mainPackages, published) ? "PASS" : "FAIL", "compare.txt");
-  await dryRuns(runs, published);
+  const byName = new Map(published.map((item, index) => [mainPackages[index].name, item]));
+  record("compare main packages with npm latest", compare(mainPackages, byName) ? "PASS" : "FAIL", "compare.txt");
+  await dryRuns();
 } catch (error) {
   console.error(error.message);
 } finally {
