@@ -40,6 +40,8 @@ export default {
   // The only GitHub environment npm trusts.
   environment: "npm",
   registry: "https://registry.npmjs.org/",
+  // Rule 5: every published package name starts with this.
+  scope: "@onekeyfe/",
   // trust.mjs publishes this version, with latest, to create a package before
   // its first release. Every later release and preview is higher.
   placeholderVersion: "0.0.0",

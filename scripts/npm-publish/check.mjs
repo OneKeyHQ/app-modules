@@ -19,9 +19,6 @@ import config from "./config.mjs";
 import { githubApi, inBatches, manifestProblems, readPackument } from "./publish.mjs";
 
 const HISTORY_DAYS = 7;
-// trust.mjs needs npm 11.19; this runs it without installing npm globally.
-export const trustCommand = (args) =>
-  `npx -y -p npm@11.19.0 -c 'node scripts/npm-publish/trust.mjs ${args}'`;
 
 const textOf = (value) => (typeof value === "string" ? value : "");
 const allowedCheckoutRefs = new Set([
@@ -235,7 +232,9 @@ async function main() {
     "Every package exists on npm",
     missing.map(
       ({ name, workflow }) =>
-        `${name} is not on npm; ask the npm owner (Leon) to run on main: ${trustCommand(`create ${name} --workflow ${workflow} --execute`)}`
+        // trust.mjs needs npm 11.19; npx runs it without installing npm globally.
+        `${name} is not on npm; ask the npm owner (Leon) to run on main: ` +
+        `npx -y -p npm@11.19.0 -c 'node scripts/npm-publish/trust.mjs create ${name} --workflow ${workflow} --execute'`
     ),
   ]);
 

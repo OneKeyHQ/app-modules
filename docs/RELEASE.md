@@ -71,7 +71,9 @@ app-monorepo release; it is not inferred from a moving remote branch.
 
 npm Trusted Publishing publishes every package; there is no npm token. Each
 package on npm trusts exactly one identity: this repository, one workflow file
-and the GitHub environment `npm`, for `npm publish` only.
+and the GitHub environment `npm`, for `npm publish`. npm always allows that
+identity `npm stage publish` as well, which publishes nothing until a person
+approves it with 2FA.
 
 | Packages | Workflow file npm trusts |
 | --- | --- |
@@ -79,9 +81,12 @@ and the GitHub environment `npm`, for `npm publish` only.
 | `@onekeyfe/zcash-keys`, `@onekeyfe/zcash-runtime`, `@onekeyfe/monero-runtime` | `publish-runtime-packages.yml` |
 | `@onekeyfe/electron-windows-hello`, `@onekeyfe/electron-qr-scanner` | `desktop-win-release.yml` |
 
-Each of these workflows builds and packs its tarballs in a job with read-only
-access, then calls the shared `npm-publish.yml`. Only its `publish` job uses
-environment `npm`, which allows only `main`. That job runs nothing but
+Each of these workflows builds and packs its tarballs in a job that cannot
+publish: read-only access, except that the desktop packing jobs also write
+GitHub attestations. It then calls the shared `npm-publish.yml`. Only its
+`publish` job uses environment `npm`, which allows only `main`. Publish jobs
+of the whole repository wait in one queue (concurrency group `npm-publish`)
+and run one at a time. That job runs nothing but
 [`scripts/npm-publish/publish.mjs`](../scripts/npm-publish/publish.mjs) from the
 run's commit: no installs, builds or package scripts. The repository settings
 in [`scripts/npm-publish/config.mjs`](../scripts/npm-publish/config.mjs) list the
@@ -99,15 +104,19 @@ whole release, naming the package and the rule, when:
 4. `package.json` tries to steer npm: a top-level `tag`, `private`, or anything in
    `publishConfig` besides `access: public` and `registry:
    https://registry.npmjs.org/`;
-5. `repository.url` is not this repository;
+5. `repository.url` is not this repository, or the name is outside `@onekeyfe/`;
 6. npm has the same version with different content (identical versions are
    skipped, so a failed run can be re-run);
 7. the tag would move back: it points at a higher version than the tarball, for
-   every tag and also for versions that are already published;
+   every tag and also for versions that are already published. For `latest`,
+   this run's commit must also contain the commit (`gitHead`) of every current
+   `latest`, by GitHub's comparison (`ahead` or `identical`), so older code
+   cannot replace it; a dry run without `GITHUB_TOKEN` skips this part;
 8. npm refuses a Trusted Publishing credential for a package, or there is no
    GitHub OIDC token to ask with (only `--dry-run` skips this check);
 9. `gitHead` is not the commit that built the tarball: the `head_sha` of the
-   source run, or this run's `GITHUB_SHA` (`merge_commit_sha` after a merge).
+   source run, or this run's `GITHUB_SHA` (`merge_commit_sha` after a merge),
+   for every tarball, including versions that are already published.
 
 After publishing it checks npm right away and then every 15 seconds, 41 times in
 all (10 minutes), until every version has the tarball's content, Trusted

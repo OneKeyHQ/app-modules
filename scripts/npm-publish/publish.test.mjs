@@ -58,6 +58,15 @@ const thisRun = {
   headSha: thisSha,
 };
 const devRun = { ...thisRun, id: "100", otherRun: true, headSha: devSha };
+// Fixed settings, so the tests do not follow edits to config.mjs.
+const settings = {
+  repository: "OneKeyHQ/app-modules",
+  defaultBranch: "main",
+  registry: "https://registry.npmjs.org/",
+  scope: "@onekeyfe/",
+  testVersion: /^\d+\.\d+\.\d+-[A-Za-z][0-9A-Za-z.-]*$/,
+  workflows: { "package-publish.yml": { stableVersion: /^\d+\.\d+\.\d+-[1-9]\d*$/, testTags: ["next", "pr-145"] } },
+};
 const json = (manifest) => JSON.stringify({ name, repository, gitHead: thisSha, ...manifest });
 
 async function check({
@@ -65,7 +74,9 @@ async function check({
   entries = [["package/package.json", json(manifest)]],
   tag = "latest",
   run = thisRun,
-  packument = { "dist-tags": { latest: "6.9.0-32" }, versions: {} },
+  // The current latest was built from devSha, an ancestor of thisSha.
+  packument = { "dist-tags": { latest: "6.9.0-32" }, versions: { "6.9.0-32": { gitHead: devSha } } },
+  ancestry = new Map([[devSha, "ahead"]]),
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
   directories.push(directory);
@@ -77,7 +88,9 @@ async function check({
     workflow: "package-publish.yml",
     run,
     packuments: new Map([[name, packument]]),
+    ancestry,
     semver: npm.semver,
+    settings,
   });
 }
 
@@ -143,6 +156,7 @@ test("rejects every release that breaks the publishing rules", async () => {
       { manifest: { version: "6.9.0-33", repository: { url: "git+https://github.com/someone/app-modules.git" } } },
       /rule 5: repository.url must be/,
     ],
+    ["5: name outside the scope", { manifest: { version: "6.9.0-33", name: "native-list" } }, /native-list@6.9.0-33: rule 5: the name must start with @onekeyfe\//],
     [
       "6: same version, different content",
       { packument: { "dist-tags": { latest: "6.9.0-32" }, versions: { "6.9.0-33": { dist: { integrity: "sha512-other" } } } } },
@@ -154,6 +168,7 @@ test("rejects every release that breaks the publishing rules", async () => {
       { tag: "next", run: devRun, manifest: alpha, packument: { "dist-tags": { latest: "6.9.0-32", next: "6.9.0-alpha.9" }, versions: {} } },
       /rule 7: next points at 6.9.0-alpha.9/,
     ],
+    ["7: latest replaced by older code", { ancestry: new Map([[devSha, "behind"]]) }, /rule 7: latest 6.9.0-32 was built from b{40}; this commit is not newer \(behind\)/],
     ["9: gitHead of another commit", { manifest: { version: "6.9.0-33", gitHead: devSha } }, /rule 9: gitHead b{40}; the run that built it checked out a{40}/],
   ];
   for (const [rule, input, expected] of cases) {

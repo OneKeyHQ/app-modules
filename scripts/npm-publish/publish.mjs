@@ -119,6 +119,7 @@ export function manifestProblems(manifest, settings = config) {
   if (repositoryOf(manifest) !== settings.repository.toLowerCase()) {
     problems.push(`rule 5: repository.url must be https://github.com/${settings.repository}`);
   }
+  if (!String(manifest.name).startsWith(settings.scope)) problems.push(`rule 5: the name must start with ${settings.scope}`);
   return problems;
 }
 
@@ -142,7 +143,9 @@ export function runProblem(run, settings = config) {
 }
 
 // Rules 1 to 7 and 9. Returns every failure and, without failures, the plan.
-export function checkRelease({ tarballs, tag, workflow, run, packuments, semver, settings = config }) {
+// ancestry maps the commits of the current latest versions to the GitHub
+// comparison status of this run's commit; null when it was not read.
+export function checkRelease({ tarballs, tag, workflow, run, packuments, ancestry, semver, settings = config }) {
   const errors = [];
   const plan = [];
   const profile = settings.workflows[workflow];
@@ -190,7 +193,12 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, semver,
     if (current && semver.valid(version) && semver.valid(current) && semver.gt(current, version)) {
       fail(`rule 7: ${tag} points at ${current}, which is higher`);
     }
-    if (!existing && (!/^[0-9a-f]{40}$/.test(run.headSha ?? "") || tarball.gitHead !== run.headSha)) {
+    const head = tag === "latest" && document?.versions?.[current]?.gitHead;
+    const status = head && head !== run.headSha && ancestry?.get(head);
+    if (status && status !== "ahead" && status !== "identical") {
+      fail(`rule 7: latest ${current} was built from ${head}; this commit is not newer (${status})`);
+    }
+    if (!/^[0-9a-f]{40}$/.test(run.headSha ?? "") || tarball.gitHead !== run.headSha) {
       fail(`rule 9: gitHead ${tarball.gitHead ?? "is missing"}; the run that built it checked out ${run.headSha ?? "an unknown commit"}`);
     }
     if (errors.length === before) plan.push({ ...tarball, action: existing ? "skip" : "publish" });
@@ -253,7 +261,7 @@ export function publishedProblem(document, item, tag) {
 
 // `?write=true` skips npm's CDN, which can serve hours-old documents.
 export async function readPackument(name, registry = config.registry) {
-  const response = await fetch(`${registry}${encodeURIComponent(name)}?write=true`, {
+  const response = await fetch(`${registry.replace(/\/?$/, "/")}${encodeURIComponent(name)}?write=true`, {
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(30_000),
   });
@@ -275,11 +283,27 @@ export async function githubApi(path) {
     return response.json();
   }
   try {
-    return JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", stdio: "pipe" }));
+    return JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", stdio: "pipe", maxBuffer: 1 << 26 }));
   } catch (error) {
     if (/HTTP 404/.test(String(error.stderr))) return null;
     throw new Error(`gh api ${path} failed: ${String(error.stderr ?? error.message).trim()}`);
   }
+}
+
+// Rule 7 for latest: how this commit compares with the commit of each current
+// latest version. Only "ahead" and "identical" mean it is not older code.
+export async function latestAncestry(packuments, headSha, repository = config.repository) {
+  const heads = new Set();
+  for (const document of packuments.values()) {
+    const head = document?.versions?.[document["dist-tags"]?.latest]?.gitHead;
+    if (head && head !== headSha) heads.add(head);
+  }
+  const ancestry = new Map();
+  for (const head of heads) {
+    const path = `repos/${repository}/compare/${encodeURIComponent(head)}...${encodeURIComponent(headSha)}?per_page=1`;
+    ancestry.set(head, (await githubApi(path))?.status || "not found");
+  }
+  return ancestry;
 }
 
 async function describeRun(sourceRun, env) {
@@ -360,7 +384,9 @@ async function main() {
   const names = [...new Set(tarballs.map(({ name }) => name).filter(Boolean))];
   const documents = await inBatches(names, (name) => readPackument(name));
   const packuments = new Map(names.map((name, index) => [name, documents[index]]));
-  const checked = checkRelease({ tarballs, tag, workflow, run, packuments, semver: npm.semver });
+  const skipAncestry = tag !== "latest" || (dryRun && !env.GITHUB_TOKEN);
+  const ancestry = skipAncestry ? null : await latestAncestry(packuments, run.headSha);
+  const checked = checkRelease({ tarballs, tag, workflow, run, packuments, ancestry, semver: npm.semver });
   errors.push(...checked.errors);
   const toPublish = checked.plan.filter(({ action }) => action === "publish");
   const trusted = await checkTrustedPublishing(toPublish.map(({ name }) => name), { dryRun });
@@ -376,6 +402,7 @@ async function main() {
     throw new Error(["Nothing was published:", ...errors.map((error) => `  - ${error}`)].join("\n"));
   }
   if (trusted.skipped) console.log(`Trusted Publishing check not run: ${trusted.skipped}`);
+  if (tag === "latest" && !ancestry) console.log("Older-code check (rule 7) not run: dry run without GITHUB_TOKEN");
   if (dryRun) {
     console.log(`Dry run passed for ${checked.plan.length} package(s); nothing was published.`);
     return;

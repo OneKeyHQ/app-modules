@@ -45,20 +45,25 @@ jobs:
           RELAY_REF: ${{ inputs.relay_ref || github.event.repository.default_branch }}
           DIST_TAG: ${{ inputs.dist_tag }}
           RUN_ID: ${{ github.run_id }}
-        # Re-running this job is safe: runs for the same source share a
-        # concurrency group and identical versions are skipped.
+        # Re-running this job is safe: publish jobs of the whole repository run
+        # one at a time and versions already on npm with this content are skipped.
         run: |
-          workflow=${WORKFLOW_REF%@*}
+          workflow=${WORKFLOW_REF%%@*}
           workflow=${workflow##*/}
-          read -r run_id run_url < <(gh api -X POST "repos/$REPOSITORY/actions/workflows/$workflow/dispatches" \
+          echo "### npm $DIST_TAG from $RELAY_REF" >> "$GITHUB_STEP_SUMMARY"
+          if ! response=$(gh api -X POST "repos/$REPOSITORY/actions/workflows/$workflow/dispatches" \
             -f ref="$RELAY_REF" -F return_run_details=true \
             -f "inputs[npm_dist_tag]=$DIST_TAG" -f "inputs[source_run_id]=$RUN_ID" \
-            --jq '"\(.workflow_run_id) \(.html_url)"')
+            --jq '"\(.workflow_run_id // "")|\(.html_url // "")"'); then
+            response=
+          fi
+          IFS='|' read -r run_id run_url <<< "$response"
           if [ -z "$run_id" ]; then
-            echo "::error::GitHub did not start $workflow on $RELAY_REF"
+            runs="$GITHUB_SERVER_URL/$REPOSITORY/actions/workflows/$workflow"
+            echo "Could not confirm whether $workflow started on $RELAY_REF. Check [its runs]($runs) first." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Could not confirm whether $workflow started on $RELAY_REF; check $runs"
             exit 1
           fi
-          echo "### npm $DIST_TAG from $RELAY_REF" >> "$GITHUB_STEP_SUMMARY"
           echo "[$workflow on $RELAY_REF]($run_url) publishes the tarballs of this run." >> "$GITHUB_STEP_SUMMARY"
           echo "Publishing from $RELAY_REF: $run_url"
           status=
@@ -75,7 +80,7 @@ jobs:
             fi
           done
           if [ "$conclusion" != success ]; then
-            echo "Not published: the run ended with $conclusion." >> "$GITHUB_STEP_SUMMARY"
+            echo "The run ended with $conclusion. Some packages may already be on npm; see [its summary]($run_url)." >> "$GITHUB_STEP_SUMMARY"
             echo "::error::Publishing from $RELAY_REF ended with $conclusion: $run_url"
             exit 1
           fi
@@ -101,6 +106,11 @@ jobs:
     runs-on: ubuntu-24.04
     environment: npm
     timeout-minutes: 60
+    # One publish job at a time across the repository; later ones wait in order.
+    concurrency:
+      group: npm-publish
+      queue: max
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
