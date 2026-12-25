@@ -126,22 +126,16 @@ export function manifestProblems(manifest, settings = config) {
 }
 
 // Rule 3: a manual run in this repository, or for tarballs built in this run,
-// a merged same-repository PR to the default branch.
+// a push to the default branch.
 export function runProblem(run, settings = config) {
   if (run.repository !== settings.repository) {
     return `rule 3: the run belongs to ${run.repository}, not ${settings.repository}`;
   }
   if (run.event === "workflow_dispatch" && run.headRepository === settings.repository) return;
-  if (
-    !run.otherRun &&
-    run.event === "pull_request" &&
-    run.merged === true &&
-    run.headRepository === settings.repository &&
-    run.baseRef === settings.defaultBranch
-  ) {
+  if (!run.otherRun && run.event === "push" && run.ref === `refs/heads/${settings.defaultBranch}`) {
     return;
   }
-  return `rule 3: run ${run.id} was not started manually in ${settings.repository} (event ${run.event}, head ${run.headRepository})`;
+  return `rule 3: run ${run.id} was not started manually in ${settings.repository} (event ${run.event}, ref ${run.ref ?? "unknown"})`;
 }
 
 // Rules 1 to 7 and 9. Returns every failure and, without failures, the plan.
@@ -349,18 +343,10 @@ async function describeRun(sourceRun, env) {
     otherRun: false,
     repository,
     event: env.GITHUB_EVENT_NAME,
+    ref: env.GITHUB_REF,
     headSha: env.GITHUB_SHA,
   };
   if (run.event === "workflow_dispatch") run.headRepository = repository;
-  if (run.event === "pull_request") {
-    const { pull_request: pr } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
-    Object.assign(run, {
-      merged: pr?.merged,
-      headRepository: pr?.head?.repo?.full_name,
-      baseRef: pr?.base?.ref,
-      headSha: pr?.merge_commit_sha,
-    });
-  }
   return run;
 }
 

@@ -1,8 +1,10 @@
 name: package-publish
 
 on:
-  pull_request:
-    types: [closed]
+  # A merge publishes through the push to main. pull_request runs, merged ones
+  # included, are checked against environment npm as refs/pull/<n>/merge:
+  # https://github.blog/changelog/2025-11-07-actions-pull_request_target-and-environment-branch-protections-changes/
+  push:
     branches: [main]
   workflow_dispatch:
     inputs:
@@ -37,23 +39,8 @@ concurrency:
   queue: max
 
 jobs:
-  notice-fork-merge:
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
-    steps:
-      - name: Explain manual release requirement
-        run: |
-          echo 'A merged fork PR does not trigger an automatic package release. Run package-publish manually when ready.' >> "$GITHUB_STEP_SUMMARY"
-
   build:
-    if: >-
-      !inputs.source_run_id &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.pull_request.merged == true &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+    if: ${{ !inputs.source_run_id }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -62,7 +49,6 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
       # No caches: release tarballs come from a clean install.
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -74,7 +60,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           MANUAL_DIST_TAG: ${{ inputs.npm_dist_tag || '' }}
-          PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
           RELEASE_REF: ${{ github.ref }}
         run: |
           dist_tag=$(node scripts/detect-release-channel.mjs)

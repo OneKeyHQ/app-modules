@@ -3,9 +3,9 @@ import test from "node:test";
 
 import { detectReleaseChannel } from "./detect-release-channel.mjs";
 
-test("main PR merges always select stable without inspecting version changes or PR heads", () => {
+test("pushes to main, such as merged PRs, always select stable without inspecting version changes", () => {
   assert.equal(
-    detectReleaseChannel({ eventName: "pull_request", baseRef: "main" }),
+    detectReleaseChannel({ eventName: "push", ref: "refs/heads/main" }),
     "latest"
   );
 });
@@ -54,8 +54,8 @@ test("rejects stable publication from development branches and alpha publication
 
 test("rejects unsupported events, non-main targets, tags and invalid channels", () => {
   for (const options of [
-    { eventName: "push", baseRef: "main" },
-    { eventName: "pull_request", baseRef: "dev" },
+    { eventName: "push", ref: "refs/heads/codex/feature" },
+    { eventName: "pull_request", ref: "refs/heads/main" },
     {
       eventName: "workflow_dispatch",
       ref: "refs/tags/v1",

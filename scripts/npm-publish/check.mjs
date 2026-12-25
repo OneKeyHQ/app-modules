@@ -21,10 +21,7 @@ import { githubApi, inBatches, manifestProblems, readPackument } from "./publish
 const HISTORY_DAYS = 7;
 
 const textOf = (value) => (typeof value === "string" ? value : "");
-const allowedCheckoutRefs = new Set([
-  "${{ github.sha }}",
-  "${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}",
-]);
+const allowedCheckoutRefs = new Set(["${{ github.sha }}"]);
 const tokenPattern = /NPM_TOKEN|NODE_AUTH_TOKEN|npm whoami/;
 // History that may name old tokens, and this checker's own pattern.
 const tokenScanExclusions = new Set(["CHANGELOG.md", "scripts/npm-publish/check.mjs"]);
@@ -75,6 +72,24 @@ export function checkWorkflows(workflows, settings = config) {
     rule3.push("npm-publish.yml publish job must not set container, services or env");
   }
   results.push(["The publish job runs only the publish script with pinned GitHub actions (rule 3)", rule3]);
+
+  // GitHub checks environment branch rules for pull_request runs, merged ones
+  // included, against refs/pull/<n>/merge, so environment npm refuses them.
+  const triggers = [];
+  for (const file of Object.keys(settings.workflows)) {
+    if (!workflows[file]) continue;
+    const on = workflows[file].on;
+    const events = typeof on === "string" ? { [on]: null } : Array.isArray(on) ? Object.fromEntries(on.map((event) => [event, null])) : on ?? {};
+    for (const [event, filters] of Object.entries(events)) {
+      if (event === "workflow_dispatch") continue;
+      if (event !== "push") {
+        triggers.push(`${file} runs on ${event}; only push and workflow_dispatch are allowed`);
+      } else if (JSON.stringify(filters) !== JSON.stringify({ branches: [settings.defaultBranch] })) {
+        triggers.push(`${file} push must set only branches: [${settings.defaultBranch}]`);
+      }
+    }
+  }
+  results.push([`Publishing workflows run only on workflow_dispatch or a push to ${settings.defaultBranch}`, triggers]);
 
   // The callers, npm-publish.yml and the local workflows they call.
   const publishing = new Set(["npm-publish.yml", ...Object.keys(settings.workflows)]);

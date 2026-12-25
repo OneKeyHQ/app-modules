@@ -100,7 +100,7 @@ whole release, naming the package and the rule, when:
 2. the version is not valid SemVer or does not match the tag: `latest` takes only
    release versions, other tags only test versions `X.Y.Z-alpha.N` (N from 1);
 3. the run that built them was not started manually in this repository, or for
-   tarballs of the same run, is not a merged same-repository PR to `main`;
+   tarballs of the same run, is not a push to `main`;
 4. `package.json` tries to steer npm: a top-level `tag`, `private`, or anything in
    `publishConfig` besides `access: public` and `registry:
    https://registry.npmjs.org/`;
@@ -117,8 +117,8 @@ whole release, naming the package and the rule, when:
 8. npm refuses a Trusted Publishing credential for a package, or there is no
    GitHub OIDC token to ask with (only `--dry-run` skips this check);
 9. `gitHead` is not the commit that built the tarball: the `head_sha` of the
-   source run, or this run's `GITHUB_SHA` (`merge_commit_sha` after a merge),
-   for every tarball, including versions that are already published.
+   source run, or this run's `GITHUB_SHA`, for every tarball, including
+   versions that are already published.
 
 It publishes each package after the packages of the same release it depends
 on, so no version on npm waits for a dependency that is not there yet.
@@ -136,8 +136,12 @@ CI cannot change dist-tags: the npm owner (Leon) fixes a wrong `latest` with 2FA
 
 ## Publishing on merge
 
-Every merged same-repository PR targeting `main` automatically publishes a stable
-release with `latest`, whether or not the PR changes package versions. CI preserves
+Every push to `main`, which is how a merged PR arrives, fork PRs included,
+automatically publishes a stable release with `latest`, whether or not the PR
+changes package versions. The workflow runs on `push` and not on `pull_request`:
+GitHub checks environment branch rules for `pull_request` runs against
+`refs/pull/<n>/merge`, so environment `npm` would refuse them, and
+`check.mjs` rejects any other trigger. CI preserves
 the checked-out App baseline and chooses a numeric revision greater than the source
 numeric revision and every package's published `latest` revision on that baseline
 (for example, `6.7.0-26` becomes `6.7.0-27`). Alpha counters do not affect stable
@@ -150,9 +154,6 @@ versions are not committed back to the branch. The build job uses no caches.
 `latest` is published only from tarballs built in the same run. Consumer
 dependency updates are managed separately. Source PR approval is also stable
 release approval: merging needs approval from someone other than the last pusher.
-
-Merged fork PRs are intentionally skipped with a workflow summary notice. Run
-`package-publish` manually on `main` with `latest` when ready.
 
 ## Alpha previews
 

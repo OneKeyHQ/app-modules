@@ -117,13 +117,13 @@ test("rejects every release that breaks the publishing rules", async () => {
     ["2: beta on next", { tag: "next", run: devRun, manifest: { version: "6.9.0-beta.1", gitHead: devSha } }, /rule 2: next needs a test version matching/],
     ["2: unknown tag", { manifest: { version: "6.9.0-alpha.1" }, tag: "beta" }, /rule 2: dist-tag beta is not allowed/],
     [
-      "3: fork pull request",
-      { run: { ...thisRun, event: "pull_request", merged: true, baseRef: "main", headRepository: "someone/app-modules" } },
+      "3: push to another branch",
+      { run: { ...thisRun, event: "push", ref: "refs/heads/feature", headRepository: undefined } },
       /rule 3: run 200 was not started manually/,
     ],
     [
-      "3: relayed run from a pull request",
-      { tag: "next", manifest: alpha, run: { ...devRun, event: "pull_request" } },
+      "3: relayed run from a push",
+      { tag: "next", manifest: alpha, run: { ...devRun, event: "push", ref: "refs/heads/main" } },
       /rule 3: run 100 was not started manually/,
     ],
     // npm lets a top-level tag override --tag, so an alpha would take latest.
