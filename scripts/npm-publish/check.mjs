@@ -13,8 +13,6 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { parse } from "yaml";
-
 import config from "./config.mjs";
 import { githubApi, inBatches, manifestProblems, readPackument } from "./publish.mjs";
 
@@ -189,6 +187,8 @@ function trackedFiles(root) {
 }
 
 async function main() {
+  // Imported here so tests of checkWorkflows run before yarn install.
+  const { parse } = await import("yaml");
   const { values } = parseArgs({
     options: {
       "files-only": { type: "boolean", default: false },
