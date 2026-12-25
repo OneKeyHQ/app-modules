@@ -4,164 +4,92 @@
 //   node scripts/npm-publish/publish.mjs <tarball-dir> --tag <dist-tag>
 //     [--source-run <run-id>] [--dry-run [--workflow <file>]]
 //
-// --source-run names the run that built the tarballs when it is not this run.
+// --source-run names another run that built the tarballs.
 // --dry-run runs every check and publishes nothing. Outside GitHub Actions set
-// GITHUB_REPOSITORY, GITHUB_RUN_ID and GITHUB_EVENT_NAME to describe the run and
-// pass --workflow; the Trusted Publishing check needs a GitHub OIDC token and is
-// reported as not run without one.
+// GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_EVENT_NAME and GITHUB_SHA to describe
+// the run and pass --workflow. Without a GitHub OIDC token only a dry run may
+// skip the Trusted Publishing check.
+//
+// Tarballs are read with the pacote and semver of the npm on PATH, the npm that
+// publishes them, so the checks see exactly what npm sends.
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { appendFileSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  appendFileSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { gunzipSync } from "node:zlib";
 
 import config from "./config.mjs";
 
-const MIN_NPM = [11, 5, 1];
+const MIN_NPM = "11.5.1";
 // Check immediately, then every 15 seconds for 10 minutes.
 const VERIFY_ATTEMPTS = 41;
 const VERIFY_INTERVAL_MS = 15_000;
 
-function parsePax(body) {
-  const records = {};
-  for (let offset = 0; offset < body.length; ) {
-    const space = body.indexOf(0x20, offset);
-    const length = Number(body.subarray(offset, space).toString());
-    if (space < 0 || !Number.isSafeInteger(length) || length <= 0) {
-      throw new Error("Corrupt pax header");
-    }
-    const record = body.subarray(space + 1, offset + length - 1).toString("utf8");
-    const equals = record.indexOf("=");
-    records[record.slice(0, equals)] = record.slice(equals + 1);
-    offset += length;
+// The first npm on PATH, with the pacote and semver it bundles.
+export function locateNpm(env = process.env) {
+  for (const directory of (env.PATH ?? "").split(delimiter)) {
+    const bin = directory && join(directory, "npm");
+    if (!bin || !existsSync(bin)) continue;
+    const root = resolve(dirname(realpathSync(bin)), "..");
+    const manifest = join(root, "package.json");
+    const { name, version } = JSON.parse(readFileSync(manifest, "utf8"));
+    if (name !== "npm") throw new Error(`${bin} does not belong to an npm package`);
+    const load = createRequire(manifest);
+    return {
+      bin,
+      root,
+      cli: join(root, "bin/npm-cli.js"),
+      version,
+      pacote: load("pacote"),
+      semver: load("semver"),
+    };
   }
-  return records;
+  throw new Error("npm is not on PATH");
 }
 
-// Lists the entries of a .tgz with the paths npm would extract.
-export function readTarball(bytes) {
-  const data = gunzipSync(bytes);
-  const entries = [];
-  let pax = {};
-  let longName;
-  for (let offset = 0; offset + 512 <= data.length; ) {
-    const header = data.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) break;
-    const field = (start, length) =>
-      header
-        .subarray(start, start + length)
-        .toString("utf8")
-        .replace(/\0[\s\S]*$/, "");
-    let checksum = 0;
-    for (let index = 0; index < 512; index += 1) {
-      checksum += index >= 148 && index < 156 ? 0x20 : header[index];
-    }
-    if (checksum !== parseInt(field(148, 8).trim(), 8)) {
-      throw new Error("Corrupt tar header");
-    }
-    const size = Number(pax.size ?? parseInt(field(124, 12).trim() || "0", 8));
-    if (!Number.isSafeInteger(size) || size < 0) throw new Error("Corrupt tar size");
-    const type = field(156, 1) || "0";
-    const body = data.subarray(offset + 512, offset + 512 + size);
-    offset += 512 + Math.ceil(size / 512) * 512;
-    if (type === "x") {
-      pax = parsePax(body);
-      continue;
-    }
-    if (type === "L") {
-      longName = body.toString("utf8").replace(/\0[\s\S]*$/, "");
-      continue;
-    }
-    const prefix = field(257, 5) === "ustar" ? field(345, 155) : "";
-    const name = field(0, 100);
-    entries.push({
-      path: pax.path ?? longName ?? (prefix ? `${prefix}/${name}` : name),
-      type,
-      body,
-    });
-    pax = {};
-    longName = undefined;
+// Runs fn over items, eight at a time.
+export async function inBatches(items, fn) {
+  const results = [];
+  for (let start = 0; start < items.length; start += 8) {
+    results.push(...(await Promise.all(items.slice(start, start + 8).map(fn))));
   }
-  return entries;
+  return results;
 }
 
-export function inspectTarball(bytes, file) {
-  const problems = [];
-  const seen = new Set();
-  let manifest;
-  let entries = [];
+// Reads every .tgz in directory as npm publish will read it.
+export async function readTarballs(directory, npm) {
+  const cache = mkdtempSync(join(tmpdir(), "npm-publish-cache-"));
   try {
-    entries = readTarball(bytes);
-  } catch (error) {
-    problems.push(`cannot read the tarball: ${error.message}`);
-  }
-  for (const { path, type, body } of entries) {
-    const parts = path.split("/").filter((part) => part && part !== ".");
-    if (path.startsWith("/") || parts[0] !== "package" || parts.includes("..")) {
-      problems.push(`unexpected path ${path}`);
-      continue;
-    }
-    if (type === "5") continue;
-    if (type !== "0") {
-      problems.push(`unsupported tar entry ${path}`);
-      continue;
-    }
-    // npm extracts later duplicates over earlier ones, so a second package.json
-    // could differ from the one checked here.
-    const relative = parts.slice(1).join("/");
-    if (seen.has(relative.toLowerCase())) {
-      problems.push(`duplicate entry ${relative}`);
-    }
-    seen.add(relative.toLowerCase());
-    if (relative === "package.json") {
+    const files = readdirSync(directory).filter((file) => file.endsWith(".tgz")).sort();
+    return await inBatches(files, async (file) => {
+      const path = resolve(directory, file);
+      if (!/^[\w.-]+\.tgz$/.test(file)) return { file, path, problems: ["unexpected file name"] };
       try {
-        manifest = JSON.parse(body.toString("utf8"));
-      } catch {
-        problems.push("package.json is not valid JSON");
+        const manifest = await npm.pacote.manifest(path, {
+          fullMetadata: true,
+          fullReadJson: true,
+          cache,
+        });
+        const { name, version, gitHead, _integrity: integrity } = manifest;
+        return { file, path, manifest, name, version, gitHead, integrity, problems: [] };
+      } catch (error) {
+        return { file, path, problems: [`npm cannot read it: ${error.message}`] };
       }
-    }
+    });
+  } finally {
+    rmSync(cache, { recursive: true, force: true });
   }
-  if (!manifest && entries.length > 0) problems.push("package/package.json is missing");
-  return {
-    file,
-    name: manifest?.name,
-    version: manifest?.version,
-    gitHead: manifest?.gitHead,
-    manifest,
-    integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
-    problems,
-  };
 }
-
-// SemVer precedence: negative when a < b.
-export function compareVersions(a, b) {
-  const parse = (version) => {
-    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(version);
-    if (!match) throw new Error(`Invalid version ${version}`);
-    return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") ?? [] };
-  };
-  const left = parse(a);
-  const right = parse(b);
-  for (let index = 0; index < 3; index += 1) {
-    if (left.core[index] !== right.core[index]) return left.core[index] - right.core[index];
-  }
-  if (!left.pre.length || !right.pre.length) return right.pre.length - left.pre.length;
-  for (let index = 0; index < Math.max(left.pre.length, right.pre.length); index += 1) {
-    const x = left.pre[index];
-    const y = right.pre[index];
-    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
-    if (x === y) continue;
-    const numeric = /^\d+$/;
-    if (numeric.test(x) && numeric.test(y)) return Number(x) - Number(y);
-    if (numeric.test(x) !== numeric.test(y)) return numeric.test(x) ? -1 : 1;
-    return x < y ? -1 : 1;
-  }
-  return 0;
-}
-
-const trimRegistry = (url) => String(url).replace(/\/+$/, "").toLowerCase();
 
 export function repositoryOf(manifest) {
   const url =
@@ -170,11 +98,35 @@ export function repositoryOf(manifest) {
   return match?.[1].toLowerCase();
 }
 
-// The run that built the tarballs must be a manual run in this repository, or
-// for tarballs built in this run, a merged same-repository PR to the default branch.
+// Rules 4 and 5 for one package.json; check.mjs applies them to the repository.
+export function manifestProblems(manifest, settings = config) {
+  const problems = [];
+  if (Object.hasOwn(manifest, "tag")) problems.push("rule 4: package.json sets tag, which overrides --tag");
+  if (manifest.private) problems.push("rule 4: package.json sets private");
+  const publishConfig = manifest.publishConfig ?? {};
+  if (typeof publishConfig !== "object" || Array.isArray(publishConfig)) {
+    problems.push("rule 4: publishConfig must be an object");
+  } else {
+    for (const [key, value] of Object.entries(publishConfig)) {
+      const allowed = key === "access" ? value === "public" : key === "registry" && value === settings.registry;
+      if (!allowed) {
+        problems.push(
+          `rule 4: publishConfig.${key} is not allowed; only access public and registry ${settings.registry}`
+        );
+      }
+    }
+  }
+  if (repositoryOf(manifest) !== settings.repository.toLowerCase()) {
+    problems.push(`rule 5: repository.url must be https://github.com/${settings.repository}`);
+  }
+  return problems;
+}
+
+// Rule 3: a manual run in this repository, or for tarballs built in this run,
+// a merged same-repository PR to the default branch.
 export function runProblem(run, settings = config) {
   if (run.repository !== settings.repository) {
-    return `the run belongs to ${run.repository}, not ${settings.repository}`;
+    return `rule 3: the run belongs to ${run.repository}, not ${settings.repository}`;
   }
   if (run.event === "workflow_dispatch" && run.headRepository === settings.repository) return;
   if (
@@ -186,11 +138,11 @@ export function runProblem(run, settings = config) {
   ) {
     return;
   }
-  return `run ${run.id} was not started manually in ${settings.repository} (event ${run.event}, head ${run.headRepository})`;
+  return `rule 3: run ${run.id} was not started manually in ${settings.repository} (event ${run.event}, head ${run.headRepository})`;
 }
 
-// Rules 1 to 7 of the release contract. Returns every failure and the plan.
-export function checkRelease({ tarballs, tag, workflow, run, packuments, settings = config }) {
+// Rules 1 to 7 and 9. Returns every failure and, without failures, the plan.
+export function checkRelease({ tarballs, tag, workflow, run, packuments, semver, settings = config }) {
   const errors = [];
   const plan = [];
   const profile = settings.workflows[workflow];
@@ -202,52 +154,46 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, setting
   if (problem) errors.push(`all packages: ${problem}`);
   if (run.otherRun && tag === "latest") {
     errors.push(
-      `all packages: the tarballs come from run ${run.id}; latest only takes tarballs built in the same run`
+      `all packages: rule 1: the tarballs come from run ${run.id}; latest only takes tarballs built in the same run`
     );
   }
   const names = new Set();
   for (const tarball of tarballs) {
-    const label = tarball.name ? `${tarball.name}@${tarball.version}` : tarball.file;
+    const { manifest, version } = tarball;
+    const label = manifest ? `${tarball.name}@${version}` : tarball.file;
     const before = errors.length;
     const fail = (reason) => errors.push(`${label}: ${reason}`);
     tarball.problems.forEach(fail);
-    if (!tarball.manifest) continue;
+    if (!manifest) continue;
     if (names.has(tarball.name)) fail("more than one tarball for this package");
     names.add(tarball.name);
 
-    if (tag === "latest") {
-      if (!profile.stableVersion.test(tarball.version)) {
-        fail(`latest needs a release version matching ${profile.stableVersion}`);
+    if (semver.valid(version) !== version) {
+      fail(`rule 2: ${version} is not a valid SemVer version`);
+    } else if (tag === "latest") {
+      if (!profile.stableVersion.test(version)) {
+        fail(`rule 2: latest needs a release version matching ${profile.stableVersion}`);
       }
     } else if (!profile.testTags.includes(tag)) {
-      fail(`dist-tag ${tag} is not allowed; use latest or ${profile.testTags.join(", ")}`);
-    } else if (!settings.testVersion.test(tarball.version)) {
-      fail(`${tag} needs a test version (X.Y.Z- followed by a letter)`);
+      fail(`rule 2: dist-tag ${tag} is not allowed; use latest or ${profile.testTags.join(", ")}`);
+    } else if (!settings.testVersion.test(version)) {
+      fail(`rule 2: ${tag} needs a test version (X.Y.Z- followed by a letter)`);
     }
-
-    const publishConfig = tarball.manifest.publishConfig ?? {};
-    if (Object.hasOwn(publishConfig, "tag")) fail("publishConfig.tag must not be set");
-    for (const [key, value] of Object.entries(publishConfig)) {
-      if (/registry$/i.test(key) && trimRegistry(value) !== trimRegistry(settings.registry)) {
-        fail(`publishConfig.${key} ${value} is not ${settings.registry}`);
-      }
-    }
-    if (repositoryOf(tarball.manifest) !== settings.repository.toLowerCase()) {
-      fail(`repository.url must be https://github.com/${settings.repository}`);
-    }
+    manifestProblems(manifest, settings).forEach(fail);
 
     const document = packuments.get(tarball.name);
-    const existing = document?.versions?.[tarball.version];
+    const existing = document?.versions?.[version];
     if (existing && existing.dist?.integrity !== tarball.integrity) {
-      fail("this version is already on npm with different content");
+      fail("rule 6: this version is already on npm with different content");
     }
-    const latest = document?.["dist-tags"]?.latest;
-    if (!existing && tag === "latest" && latest && compareVersions(tarball.version, latest) < 0) {
-      fail(`version is lower than the current latest ${latest}`);
+    const current = document?.["dist-tags"]?.[tag];
+    if (current && semver.valid(version) && semver.valid(current) && semver.gt(current, version)) {
+      fail(`rule 7: ${tag} points at ${current}, which is higher`);
     }
-    if (errors.length === before) {
-      plan.push({ ...tarball, action: existing ? "skip" : "publish" });
+    if (!existing && (!/^[0-9a-f]{40}$/.test(run.headSha ?? "") || tarball.gitHead !== run.headSha)) {
+      fail(`rule 9: gitHead ${tarball.gitHead ?? "is missing"}; the run that built it checked out ${run.headSha ?? "an unknown commit"}`);
     }
+    if (errors.length === before) plan.push({ ...tarball, action: existing ? "skip" : "publish" });
   }
   // Any failure stops the whole release.
   return { errors, plan: errors.length ? [] : plan };
@@ -257,12 +203,13 @@ export function checkRelease({ tarballs, tag, workflow, run, packuments, setting
 // The credential is discarded unread; npm publish fetches its own.
 export async function checkTrustedPublishing(
   names,
-  { env = process.env, request = fetch, registry = config.registry } = {}
+  { env = process.env, request = fetch, registry = config.registry, dryRun = false } = {}
 ) {
   const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   if (!requestUrl || !requestToken) {
-    return { errors: [], skipped: "no GitHub OIDC token here (needs id-token: write)" };
+    const reason = "no GitHub OIDC token here (needs id-token: write)";
+    return dryRun ? { errors: [], skipped: reason } : { errors: [`all packages: rule 8: ${reason}`] };
   }
   const url = new URL(requestUrl);
   url.searchParams.append("audience", `npm:${new URL(registry).hostname}`);
@@ -271,7 +218,7 @@ export async function checkTrustedPublishing(
   });
   const idToken = response.ok ? (await response.json())?.value : undefined;
   if (!idToken) {
-    return { errors: [`all packages: GitHub did not issue an OIDC token (HTTP ${response.status})`] };
+    return { errors: [`all packages: rule 8: GitHub did not issue an OIDC token (HTTP ${response.status})`] };
   }
   const errors = [];
   for (const name of names) {
@@ -279,16 +226,11 @@ export async function checkTrustedPublishing(
       new URL(`/-/npm/v1/oidc/token/exchange/package/${name.replace("/", "%2f")}`, registry),
       { method: "POST", headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` } }
     );
-    let body;
-    try {
-      body = await exchange.json();
-    } catch {
-      body = undefined;
-    }
+    const body = await exchange.json().catch(() => undefined);
     if (!exchange.ok || typeof body?.token !== "string") {
       const reason = typeof body?.message === "string" ? `: ${body.message}` : "";
       errors.push(
-        `${name}: npm refused Trusted Publishing (HTTP ${exchange.status}${reason}); ` +
+        `${name}: rule 8: npm refused Trusted Publishing (HTTP ${exchange.status}${reason}); ` +
           "configure it with scripts/npm-publish/trust.mjs"
       );
     }
@@ -296,7 +238,7 @@ export async function checkTrustedPublishing(
   return { errors };
 }
 
-export function publishedProblem(document, item, tag, latestBefore) {
+export function publishedProblem(document, item, tag) {
   const published = document?.versions?.[item.version];
   if (!published) return "not visible on npm";
   if (published.dist?.integrity !== item.integrity) return "npm content differs from the tarball";
@@ -306,9 +248,7 @@ export function publishedProblem(document, item, tag, latestBefore) {
   if (!published.dist?.attestations?.provenance) return "npm has no provenance attestation";
   const tags = document["dist-tags"] ?? {};
   if (tags[tag] !== item.version) return `dist-tag ${tag} points at ${tags[tag] ?? "nothing"}`;
-  if (tag !== "latest" && tags.latest !== latestBefore) {
-    return `latest moved from ${latestBefore ?? "nothing"} to ${tags.latest ?? "nothing"}`;
-  }
+  if (tag !== "latest" && tags.latest === item.version) return "latest points at this test version";
 }
 
 // `?write=true` skips npm's CDN, which can serve hours-old documents.
@@ -322,31 +262,48 @@ export async function readPackument(name, registry = config.registry) {
   return response.json();
 }
 
-async function githubApi(path) {
+// Reads the GitHub API with GITHUB_TOKEN, or with the gh CLI. Null for 404.
+export async function githubApi(path) {
   const token = process.env.GITHUB_TOKEN;
-  if (!token) return JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8" }));
-  const response = await fetch(`https://api.github.com/${path}`, {
-    headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status} for ${path}`);
-  return response.json();
+  if (token) {
+    const response = await fetch(`https://api.github.com/${path}`, {
+      headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status} for ${path}`);
+    return response.json();
+  }
+  try {
+    return JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", stdio: "pipe" }));
+  } catch (error) {
+    if (/HTTP 404/.test(String(error.stderr))) return null;
+    throw new Error(`gh api ${path} failed: ${String(error.stderr ?? error.message).trim()}`);
+  }
 }
 
 async function describeRun(sourceRun, env) {
   const repository = env.GITHUB_REPOSITORY;
-  if (sourceRun && sourceRun !== env.GITHUB_RUN_ID) {
+  if (sourceRun) {
     if (!/^\d+$/.test(sourceRun)) throw new Error(`Invalid run ID ${sourceRun}`);
     const run = await githubApi(`repos/${repository}/actions/runs/${sourceRun}`);
+    if (!run) throw new Error(`Run ${sourceRun} does not exist in ${repository}`);
     return {
       id: sourceRun,
       otherRun: true,
       repository: run.repository?.full_name,
       event: run.event,
       headRepository: run.head_repository?.full_name,
+      headSha: run.head_sha,
     };
   }
-  const run = { id: env.GITHUB_RUN_ID, otherRun: false, repository, event: env.GITHUB_EVENT_NAME };
+  const run = {
+    id: env.GITHUB_RUN_ID,
+    otherRun: false,
+    repository,
+    event: env.GITHUB_EVENT_NAME,
+    headSha: env.GITHUB_SHA,
+  };
   if (run.event === "workflow_dispatch") run.headRepository = repository;
   if (run.event === "pull_request") {
     const { pull_request: pr } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
@@ -354,18 +311,10 @@ async function describeRun(sourceRun, env) {
       merged: pr?.merged,
       headRepository: pr?.head?.repo?.full_name,
       baseRef: pr?.base?.ref,
+      headSha: pr?.merge_commit_sha,
     });
   }
   return run;
-}
-
-// Runs fn over items, eight at a time.
-export async function inBatches(items, fn) {
-  const results = [];
-  for (let start = 0; start < items.length; start += 8) {
-    results.push(...(await Promise.all(items.slice(start, start + 8).map(fn))));
-  }
-  return results;
 }
 
 const workflowFile = (ref) => /\/\.github\/workflows\/([^/@]+)@/.exec(ref ?? "")?.[1];
@@ -401,36 +350,30 @@ async function main() {
   const errors = [];
   const tokens = Object.keys(env).filter((key) => /^(node_auth_token|npm_token)$|_authtoken$/i.test(key));
   if (tokens.length) errors.push(`remove npm tokens from this job: ${tokens.join(", ")}`);
-  if (!dryRun) {
-    const npmVersion = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
-    if (compareVersions(npmVersion, MIN_NPM.join(".")) < 0) {
-      errors.push(`npm ${npmVersion} cannot use Trusted Publishing; use Node 24's npm ${MIN_NPM.join(".")}+`);
-    }
+  const npm = locateNpm(env);
+  if (!dryRun && npm.semver.lt(npm.version, MIN_NPM)) {
+    errors.push(`npm ${npm.version} cannot use Trusted Publishing; use Node 24's npm ${MIN_NPM}+`);
   }
 
-  const tarballs = readdirSync(directory)
-    .filter((file) => file.endsWith(".tgz"))
-    .sort()
-    .map((file) => inspectTarball(readFileSync(join(directory, file)), file));
+  const tarballs = await readTarballs(directory, npm);
   const run = await describeRun(values["source-run"], env);
   const names = [...new Set(tarballs.map(({ name }) => name).filter(Boolean))];
   const documents = await inBatches(names, (name) => readPackument(name));
   const packuments = new Map(names.map((name, index) => [name, documents[index]]));
-  const checked = checkRelease({ tarballs, tag, workflow, run, packuments });
+  const checked = checkRelease({ tarballs, tag, workflow, run, packuments, semver: npm.semver });
   errors.push(...checked.errors);
   const toPublish = checked.plan.filter(({ action }) => action === "publish");
-  const trusted = await checkTrustedPublishing(toPublish.map(({ name }) => name));
+  const trusted = await checkTrustedPublishing(toPublish.map(({ name }) => name), { dryRun });
   errors.push(...trusted.errors);
 
   const source = run.otherRun ? `run ${run.id}` : "this run";
-  console.log(`${workflow}: ${tarballs.length} tarball(s) from ${source}, dist-tag ${tag}`);
+  console.log(`${workflow}: ${tarballs.length} tarball(s) from ${source}, dist-tag ${tag}, npm ${npm.version}`);
   for (const item of checked.plan) {
     console.log(`  ${item.action.padEnd(8)} ${item.name}@${item.version} gitHead ${item.gitHead ?? "none"}`);
   }
   if (errors.length) {
-    const message = ["Nothing was published:", ...errors.map((error) => `  - ${error}`)];
     summary(["### npm publish refused", "", ...errors.map((error) => `- ${error}`)]);
-    throw new Error(message.join("\n"));
+    throw new Error(["Nothing was published:", ...errors.map((error) => `  - ${error}`)].join("\n"));
   }
   if (trusted.skipped) console.log(`Trusted Publishing check not run: ${trusted.skipped}`);
   if (dryRun) {
@@ -438,11 +381,10 @@ async function main() {
     return;
   }
 
-  const latestBefore = new Map(names.map((name) => [name, packuments.get(name)?.["dist-tags"]?.latest]));
   for (const item of toPublish) {
     const result = spawnSync(
-      "npm",
-      ["publish", resolve(directory, item.file), "--tag", tag, "--access", "public",
+      process.execPath,
+      [npm.cli, "publish", item.path, "--tag", tag, "--access", "public",
         "--provenance", "--ignore-scripts", "--registry", config.registry],
       { stdio: "inherit" }
     );
@@ -460,7 +402,7 @@ async function main() {
     if (attempt > 1) await sleep(VERIFY_INTERVAL_MS);
     const found = await inBatches(pending, async (item) => {
       try {
-        return publishedProblem(await readPackument(item.name), item, tag, latestBefore.get(item.name));
+        return publishedProblem(await readPackument(item.name), item, tag);
       } catch (error) {
         return error.message;
       }

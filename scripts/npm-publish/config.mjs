@@ -40,9 +40,9 @@ export default {
   // The only GitHub environment npm trusts.
   environment: "npm",
   registry: "https://registry.npmjs.org/",
-  // trust.mjs publishes this version to create a package before its first release.
-  placeholderVersion: "0.0.0-stage",
-  placeholderTag: "stage",
+  // trust.mjs publishes this version, with latest, to create a package before
+  // its first release. Every later release and preview is higher.
+  placeholderVersion: "0.0.0",
   // Test previews: X.Y.Z- followed by an identifier that starts with a letter.
   testVersion: new RegExp(`^${release}-[A-Za-z][0-9A-Za-z.-]*$`),
   // Each caller workflow is the file npm trusts for its packages.

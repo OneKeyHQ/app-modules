@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
 import { gzipSync } from "node:zlib";
 
 import {
   checkRelease,
   checkTrustedPublishing,
-  inspectTarball,
+  locateNpm,
+  readTarballs,
 } from "./publish.mjs";
 
+const npm = locateNpm();
 const repository = { type: "git", url: "git+https://github.com/OneKeyHQ/app-modules.git" };
 const name = "@onekeyfe/react-native-native-list";
+const directories = [];
+after(() => directories.forEach((directory) => rmSync(directory, { recursive: true, force: true })));
 
 function tarHeader(path, size) {
   const header = Buffer.alloc(512);
@@ -26,103 +33,140 @@ function tarHeader(path, size) {
   return header;
 }
 
-function tarball(files) {
+// Entries are [path, content]; null writes one empty 512-byte block.
+function tarball(entries) {
   const blocks = [];
-  for (const [path, content] of files) {
-    const body = Buffer.from(content);
-    blocks.push(tarHeader(path, body.length), body, Buffer.alloc((512 - (body.length % 512)) % 512));
+  for (const entry of entries) {
+    if (entry === null) {
+      blocks.push(Buffer.alloc(512));
+      continue;
+    }
+    const body = Buffer.from(entry[1]);
+    blocks.push(tarHeader(entry[0], body.length), body, Buffer.alloc((512 - (body.length % 512)) % 512));
   }
   return gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
 }
 
-function pack(manifest, extra = []) {
-  const json = JSON.stringify({ name, repository, ...manifest });
-  return inspectTarball(tarball([["package/package.json", json], ...extra]), "package.tgz");
-}
-
+const thisSha = "a".repeat(40);
+const devSha = "b".repeat(40);
 const thisRun = {
   id: "200",
   otherRun: false,
   repository: "OneKeyHQ/app-modules",
   event: "workflow_dispatch",
   headRepository: "OneKeyHQ/app-modules",
+  headSha: thisSha,
 };
-const devRun = { ...thisRun, id: "100", otherRun: true };
+const devRun = { ...thisRun, id: "100", otherRun: true, headSha: devSha };
+const json = (manifest) => JSON.stringify({ name, repository, gitHead: thisSha, ...manifest });
 
-function check({
+async function check({
   manifest = { version: "6.9.0-33" },
+  entries = [["package/package.json", json(manifest)]],
   tag = "latest",
   run = thisRun,
   packument = { "dist-tags": { latest: "6.9.0-32" }, versions: {} },
-  extra,
 } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "publish-test-"));
+  directories.push(directory);
+  writeFileSync(join(directory, "package.tgz"), tarball(entries));
+  const tarballs = await readTarballs(directory, npm);
   return checkRelease({
-    tarballs: [pack(manifest, extra)],
+    tarballs,
     tag,
     workflow: "package-publish.yml",
     run,
     packuments: new Map([[name, packument]]),
+    semver: npm.semver,
   });
 }
 
-test("publishes a release built in this run and an alpha relayed from a development run", () => {
-  const latest = check();
+test("publishes a release built in this run and an alpha relayed from a development run", async () => {
+  const latest = await check();
   assert.deepEqual(latest.errors, []);
   assert.deepEqual(latest.plan.map(({ action }) => action), ["publish"]);
-  const alpha = check({ manifest: { version: "6.9.0-alpha.627" }, tag: "next", run: devRun });
+  const alpha = await check({
+    manifest: { version: "6.9.0-alpha.627", gitHead: devSha },
+    tag: "next",
+    run: devRun,
+  });
   assert.deepEqual(alpha.errors, []);
   assert.deepEqual(alpha.plan.map(({ action }) => action), ["publish"]);
 });
 
-test("rejects every release that breaks the publishing rules", () => {
+test("rejects every release that breaks the publishing rules", async () => {
+  const alpha = { version: "6.9.0-alpha.1", gitHead: devSha };
   const cases = [
-    ["1: latest from another run", { run: devRun }, /latest only takes tarballs built in the same run/],
-    ["2: alpha on latest", { manifest: { version: "6.9.0-alpha.1" } }, /latest needs a release version/],
-    ["2: release on next", { tag: "next" }, /needs a test version/],
-    ["2: unknown tag", { manifest: { version: "6.9.0-alpha.1" }, tag: "beta" }, /dist-tag beta is not allowed/],
+    ["1: latest from another run", { run: devRun }, /rule 1: .*latest only takes tarballs built in the same run/],
+    ["2: alpha on latest", { manifest: { version: "6.9.0-alpha.1" } }, /rule 2: latest needs a release version/],
+    ["2: release on next", { tag: "next" }, /rule 2: next needs a test version/],
+    ["2: unknown tag", { manifest: { version: "6.9.0-alpha.1" }, tag: "beta" }, /rule 2: dist-tag beta is not allowed/],
     [
       "3: fork pull request",
       { run: { ...thisRun, event: "pull_request", merged: true, baseRef: "main", headRepository: "someone/app-modules" } },
-      /was not started manually/,
+      /rule 3: run 200 was not started manually/,
     ],
     [
       "3: relayed run from a pull request",
-      { tag: "next", manifest: { version: "6.9.0-alpha.1" }, run: { ...devRun, event: "pull_request" } },
-      /was not started manually/,
+      { tag: "next", manifest: alpha, run: { ...devRun, event: "pull_request" } },
+      /rule 3: run 100 was not started manually/,
     ],
-    ["4: publishConfig.tag", { manifest: { version: "6.9.0-33", publishConfig: { tag: "latest" } } }, /publishConfig.tag/],
+    // npm lets a top-level tag override --tag, so an alpha would take latest.
+    ["4: top-level tag", { tag: "next", run: devRun, manifest: { ...alpha, tag: "latest" } }, /rule 4: package.json sets tag/],
+    // npm reads publishConfig as npm config: a proxy would see the OIDC exchange.
+    [
+      "4: publishConfig proxy",
+      { manifest: { version: "6.9.0-33", publishConfig: { access: "public", "https-proxy": "http://127.0.0.1:9", "strict-ssl": false } } },
+      /rule 4: publishConfig.https-proxy is not allowed[\s\S]*rule 4: publishConfig.strict-ssl is not allowed/,
+    ],
+    // npm reads past an empty tar block; the second package.json is the one it publishes.
+    [
+      "4: package.json after an empty tar block",
+      {
+        entries: [
+          ["package/package.json", json({ version: "6.9.0-33" })],
+          null,
+          ["package/package.json", json({ version: "6.9.0-34", publishConfig: { "strict-ssl": false } })],
+        ],
+      },
+      /@6\.9\.0-34: rule 4: publishConfig.strict-ssl is not allowed/,
+    ],
+    ["4: private", { manifest: { version: "6.9.0-33", private: true } }, /rule 4: package.json sets private/],
+    ["4: publishConfig.tag", { manifest: { version: "6.9.0-33", publishConfig: { tag: "latest" } } }, /rule 4: publishConfig.tag is not allowed/],
     [
       "4: other registry",
       { manifest: { version: "6.9.0-33", publishConfig: { "@onekeyfe:registry": "https://npm.example.com/" } } },
-      /publishConfig.@onekeyfe:registry/,
-    ],
-    [
-      "4: duplicate package.json",
-      { extra: [["package/package.json", JSON.stringify({ name, version: "6.9.0-33", repository, scripts: {} })]] },
-      /duplicate entry package.json/,
+      /rule 4: publishConfig.@onekeyfe:registry is not allowed/,
     ],
     [
       "5: another repository",
       { manifest: { version: "6.9.0-33", repository: { url: "git+https://github.com/someone/app-modules.git" } } },
-      /repository.url must be/,
+      /rule 5: repository.url must be/,
     ],
     [
       "6: same version, different content",
       { packument: { "dist-tags": { latest: "6.9.0-32" }, versions: { "6.9.0-33": { dist: { integrity: "sha512-other" } } } } },
-      /already on npm with different content/,
+      /rule 6: this version is already on npm with different content/,
     ],
-    ["7: lower than latest", { packument: { "dist-tags": { latest: "6.9.0-40" }, versions: {} } }, /lower than the current latest 6.9.0-40/],
+    ["7: lower than latest", { packument: { "dist-tags": { latest: "6.9.0-40" }, versions: {} } }, /rule 7: latest points at 6.9.0-40/],
+    [
+      "7: next moves back",
+      { tag: "next", run: devRun, manifest: alpha, packument: { "dist-tags": { latest: "6.9.0-32", next: "6.9.0-alpha.9" }, versions: {} } },
+      /rule 7: next points at 6.9.0-alpha.9/,
+    ],
+    ["9: gitHead of another commit", { manifest: { version: "6.9.0-33", gitHead: devSha } }, /rule 9: gitHead b{40}; the run that built it checked out a{40}/],
   ];
   for (const [rule, input, expected] of cases) {
-    const { errors, plan } = check(input);
+    const { errors, plan } = await check(input);
     assert.match(errors.join("\n"), expected, rule);
     assert.equal(plan.length, 0, rule);
   }
 });
 
-test("rule 6: an identical published version is skipped so a failed run can be re-run", () => {
-  const { integrity } = pack({ version: "6.9.0-33" });
-  const { errors, plan } = check({
+test("rule 6: an identical published version is skipped so a failed run can be re-run", async () => {
+  const first = await check();
+  const { integrity } = first.plan[0];
+  const { errors, plan } = await check({
     packument: { "dist-tags": { latest: "6.9.0-33" }, versions: { "6.9.0-33": { dist: { integrity } } } },
   });
   assert.deepEqual(errors, []);
@@ -140,16 +184,20 @@ test("rule 8: a package without Trusted Publishing is refused before anything is
     if (String(url).startsWith("https://token.actions.example/")) {
       return Response.json({ value: "id-token" });
     }
-    return String(url).endsWith("/%40onekeyfe%2fready") || String(url).endsWith("/@onekeyfe%2fready")
+    return String(url).endsWith("/@onekeyfe%2fready")
       ? Response.json({ token: "npm-publish-token" }, { status: 201 })
       : Response.json({ message: "No trusted publisher configured" }, { status: 404 });
   };
   const { errors } = await checkTrustedPublishing(["@onekeyfe/ready", "@onekeyfe/new"], { env, request });
   assert.equal(errors.length, 1);
-  assert.match(errors[0], /^@onekeyfe\/new: npm refused Trusted Publishing \(HTTP 404: No trusted publisher configured\)/);
+  assert.match(errors[0], /^@onekeyfe\/new: rule 8: npm refused Trusted Publishing \(HTTP 404: No trusted publisher configured\)/);
   assert.doesNotMatch(errors[0], /npm-publish-token|id-token/);
   assert.deepEqual(requests.slice(1), [
     "POST https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@onekeyfe%2fready",
     "POST https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@onekeyfe%2fnew",
   ]);
+
+  // Only a dry run may go without a GitHub OIDC token.
+  assert.match((await checkTrustedPublishing(["@onekeyfe/ready"], { env: {} })).errors[0], /rule 8: no GitHub OIDC token/);
+  assert.deepEqual((await checkTrustedPublishing(["@onekeyfe/ready"], { env: {}, dryRun: true })).errors, []);
 });
