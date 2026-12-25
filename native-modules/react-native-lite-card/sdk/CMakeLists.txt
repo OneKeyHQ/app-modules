@@ -59,7 +59,6 @@ set(TREZOR_FILES
   deps/trezor-crypto/src/nem.c
   deps/trezor-crypto/src/cash_addr.c
   deps/trezor-crypto/src/memzero.c
-  deps/trezor-crypto/src/scrypt.c
   deps/trezor-crypto/src/ripple/base58.c
   deps/trezor-crypto/src/nist256p1.c
   deps/trezor-crypto/src/groestl.c

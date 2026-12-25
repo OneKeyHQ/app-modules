@@ -4016,7 +4016,7 @@ SPEC CHECKSUMS:
   ReactNativeGetRandomValues: b9c8d138c1d22e85376479afe30819881f338074
   ReactNativeImageCropPicker: 95f45e49c9788e4ff489646077b7a043b1c862c8
   ReactNativeJpush: 512d6a509009e74fa5fa349a2e265d46a355571a
-  ReactNativeLiteCard: 0b8be79a5e097ef5859f4acea24711a37be05009
+  ReactNativeLiteCard: a83bab9a47e99003ab1d959bfc838e70efd05fec
   ReactNativeNativeLogger: fa3b81d4ae92f414b5eb7386c126dd5e2ed45357
   ReactNativeNetworkThrottle: d70fb77c4cb52a18373a38ba9c492b01ac023081
   ReactNativePerfMemory: e1113c86af64bfa1e6d0f429c61f473a755be8a3

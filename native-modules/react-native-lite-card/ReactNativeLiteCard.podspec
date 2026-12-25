@@ -27,7 +27,7 @@ Pod::Spec.new do |s|
     sodium/keypair monero/base58 monero/serialize monero/xmr monero/range_proof
     blake256 blake2b blake2s chacha20poly1305/chacha20poly1305
     chacha20poly1305/chacha_merged chacha20poly1305/poly1305-donna
-    chacha20poly1305/rfc7539 rc4 nano nem cash_addr memzero scrypt
+    chacha20poly1305/rfc7539 rc4 nano nem cash_addr memzero
     ripple/base58 nist256p1 groestl schnorr cmac
   ].map { |name| "sdk/deps/trezor-crypto/src/#{name}.c" }
 
