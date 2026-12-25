@@ -1,0 +1,501 @@
+// Checks npm tarballs, publishes them with npm Trusted Publishing and verifies
+// the registry afterwards. One failed check publishes nothing.
+//
+//   node scripts/npm-publish/publish.mjs <tarball-dir> --tag <dist-tag>
+//     [--source-run <run-id>] [--dry-run [--workflow <file>]]
+//
+// --source-run names the run that built the tarballs when it is not this run.
+// --dry-run runs every check and publishes nothing. Outside GitHub Actions set
+// GITHUB_REPOSITORY, GITHUB_RUN_ID and GITHUB_EVENT_NAME to describe the run and
+// pass --workflow; the Trusted Publishing check needs a GitHub OIDC token and is
+// reported as not run without one.
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { appendFileSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { gunzipSync } from "node:zlib";
+
+import config from "./config.mjs";
+
+const MIN_NPM = [11, 5, 1];
+// Check immediately, then every 15 seconds for 10 minutes.
+const VERIFY_ATTEMPTS = 41;
+const VERIFY_INTERVAL_MS = 15_000;
+
+function parsePax(body) {
+  const records = {};
+  for (let offset = 0; offset < body.length; ) {
+    const space = body.indexOf(0x20, offset);
+    const length = Number(body.subarray(offset, space).toString());
+    if (space < 0 || !Number.isSafeInteger(length) || length <= 0) {
+      throw new Error("Corrupt pax header");
+    }
+    const record = body.subarray(space + 1, offset + length - 1).toString("utf8");
+    const equals = record.indexOf("=");
+    records[record.slice(0, equals)] = record.slice(equals + 1);
+    offset += length;
+  }
+  return records;
+}
+
+// Lists the entries of a .tgz with the paths npm would extract.
+export function readTarball(bytes) {
+  const data = gunzipSync(bytes);
+  const entries = [];
+  let pax = {};
+  let longName;
+  for (let offset = 0; offset + 512 <= data.length; ) {
+    const header = data.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    const field = (start, length) =>
+      header
+        .subarray(start, start + length)
+        .toString("utf8")
+        .replace(/\0[\s\S]*$/, "");
+    let checksum = 0;
+    for (let index = 0; index < 512; index += 1) {
+      checksum += index >= 148 && index < 156 ? 0x20 : header[index];
+    }
+    if (checksum !== parseInt(field(148, 8).trim(), 8)) {
+      throw new Error("Corrupt tar header");
+    }
+    const size = Number(pax.size ?? parseInt(field(124, 12).trim() || "0", 8));
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error("Corrupt tar size");
+    const type = field(156, 1) || "0";
+    const body = data.subarray(offset + 512, offset + 512 + size);
+    offset += 512 + Math.ceil(size / 512) * 512;
+    if (type === "x") {
+      pax = parsePax(body);
+      continue;
+    }
+    if (type === "L") {
+      longName = body.toString("utf8").replace(/\0[\s\S]*$/, "");
+      continue;
+    }
+    const prefix = field(257, 5) === "ustar" ? field(345, 155) : "";
+    const name = field(0, 100);
+    entries.push({
+      path: pax.path ?? longName ?? (prefix ? `${prefix}/${name}` : name),
+      type,
+      body,
+    });
+    pax = {};
+    longName = undefined;
+  }
+  return entries;
+}
+
+export function inspectTarball(bytes, file) {
+  const problems = [];
+  const seen = new Set();
+  let manifest;
+  let entries = [];
+  try {
+    entries = readTarball(bytes);
+  } catch (error) {
+    problems.push(`cannot read the tarball: ${error.message}`);
+  }
+  for (const { path, type, body } of entries) {
+    const parts = path.split("/").filter((part) => part && part !== ".");
+    if (path.startsWith("/") || parts[0] !== "package" || parts.includes("..")) {
+      problems.push(`unexpected path ${path}`);
+      continue;
+    }
+    if (type === "5") continue;
+    if (type !== "0") {
+      problems.push(`unsupported tar entry ${path}`);
+      continue;
+    }
+    // npm extracts later duplicates over earlier ones, so a second package.json
+    // could differ from the one checked here.
+    const relative = parts.slice(1).join("/");
+    if (seen.has(relative.toLowerCase())) {
+      problems.push(`duplicate entry ${relative}`);
+    }
+    seen.add(relative.toLowerCase());
+    if (relative === "package.json") {
+      try {
+        manifest = JSON.parse(body.toString("utf8"));
+      } catch {
+        problems.push("package.json is not valid JSON");
+      }
+    }
+  }
+  if (!manifest && entries.length > 0) problems.push("package/package.json is missing");
+  return {
+    file,
+    name: manifest?.name,
+    version: manifest?.version,
+    gitHead: manifest?.gitHead,
+    manifest,
+    integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+    problems,
+  };
+}
+
+// SemVer precedence: negative when a < b.
+export function compareVersions(a, b) {
+  const parse = (version) => {
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(version);
+    if (!match) throw new Error(`Invalid version ${version}`);
+    return { core: match.slice(1, 4).map(Number), pre: match[4]?.split(".") ?? [] };
+  };
+  const left = parse(a);
+  const right = parse(b);
+  for (let index = 0; index < 3; index += 1) {
+    if (left.core[index] !== right.core[index]) return left.core[index] - right.core[index];
+  }
+  if (!left.pre.length || !right.pre.length) return right.pre.length - left.pre.length;
+  for (let index = 0; index < Math.max(left.pre.length, right.pre.length); index += 1) {
+    const x = left.pre[index];
+    const y = right.pre[index];
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+    if (x === y) continue;
+    const numeric = /^\d+$/;
+    if (numeric.test(x) && numeric.test(y)) return Number(x) - Number(y);
+    if (numeric.test(x) !== numeric.test(y)) return numeric.test(x) ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+const trimRegistry = (url) => String(url).replace(/\/+$/, "").toLowerCase();
+
+export function repositoryOf(manifest) {
+  const url =
+    typeof manifest.repository === "string" ? manifest.repository : manifest.repository?.url;
+  const match = /^(?:git\+)?https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(url ?? "");
+  return match?.[1].toLowerCase();
+}
+
+// The run that built the tarballs must be a manual run in this repository, or
+// for tarballs built in this run, a merged same-repository PR to the default branch.
+export function runProblem(run, settings = config) {
+  if (run.repository !== settings.repository) {
+    return `the run belongs to ${run.repository}, not ${settings.repository}`;
+  }
+  if (run.event === "workflow_dispatch" && run.headRepository === settings.repository) return;
+  if (
+    !run.otherRun &&
+    run.event === "pull_request" &&
+    run.merged === true &&
+    run.headRepository === settings.repository &&
+    run.baseRef === settings.defaultBranch
+  ) {
+    return;
+  }
+  return `run ${run.id} was not started manually in ${settings.repository} (event ${run.event}, head ${run.headRepository})`;
+}
+
+// Rules 1 to 7 of the release contract. Returns every failure and the plan.
+export function checkRelease({ tarballs, tag, workflow, run, packuments, settings = config }) {
+  const errors = [];
+  const plan = [];
+  const profile = settings.workflows[workflow];
+  if (!profile) {
+    return { errors: [`${workflow} is not a publishing workflow in config.mjs`], plan };
+  }
+  if (tarballs.length === 0) errors.push("no tarballs to publish");
+  const problem = runProblem(run, settings);
+  if (problem) errors.push(`all packages: ${problem}`);
+  if (run.otherRun && tag === "latest") {
+    errors.push(
+      `all packages: the tarballs come from run ${run.id}; latest only takes tarballs built in the same run`
+    );
+  }
+  const names = new Set();
+  for (const tarball of tarballs) {
+    const label = tarball.name ? `${tarball.name}@${tarball.version}` : tarball.file;
+    const before = errors.length;
+    const fail = (reason) => errors.push(`${label}: ${reason}`);
+    tarball.problems.forEach(fail);
+    if (!tarball.manifest) continue;
+    if (names.has(tarball.name)) fail("more than one tarball for this package");
+    names.add(tarball.name);
+
+    if (tag === "latest") {
+      if (!profile.stableVersion.test(tarball.version)) {
+        fail(`latest needs a release version matching ${profile.stableVersion}`);
+      }
+    } else if (!profile.testTags.includes(tag)) {
+      fail(`dist-tag ${tag} is not allowed; use latest or ${profile.testTags.join(", ")}`);
+    } else if (!settings.testVersion.test(tarball.version)) {
+      fail(`${tag} needs a test version (X.Y.Z- followed by a letter)`);
+    }
+
+    const publishConfig = tarball.manifest.publishConfig ?? {};
+    if (Object.hasOwn(publishConfig, "tag")) fail("publishConfig.tag must not be set");
+    for (const [key, value] of Object.entries(publishConfig)) {
+      if (/registry$/i.test(key) && trimRegistry(value) !== trimRegistry(settings.registry)) {
+        fail(`publishConfig.${key} ${value} is not ${settings.registry}`);
+      }
+    }
+    if (repositoryOf(tarball.manifest) !== settings.repository.toLowerCase()) {
+      fail(`repository.url must be https://github.com/${settings.repository}`);
+    }
+
+    const document = packuments.get(tarball.name);
+    const existing = document?.versions?.[tarball.version];
+    if (existing && existing.dist?.integrity !== tarball.integrity) {
+      fail("this version is already on npm with different content");
+    }
+    const latest = document?.["dist-tags"]?.latest;
+    if (!existing && tag === "latest" && latest && compareVersions(tarball.version, latest) < 0) {
+      fail(`version is lower than the current latest ${latest}`);
+    }
+    if (errors.length === before) {
+      plan.push({ ...tarball, action: existing ? "skip" : "publish" });
+    }
+  }
+  // Any failure stops the whole release.
+  return { errors, plan: errors.length ? [] : plan };
+}
+
+// Rule 8: npm must hand this job a publish credential for every package.
+// The credential is discarded unread; npm publish fetches its own.
+export async function checkTrustedPublishing(
+  names,
+  { env = process.env, request = fetch, registry = config.registry } = {}
+) {
+  const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!requestUrl || !requestToken) {
+    return { errors: [], skipped: "no GitHub OIDC token here (needs id-token: write)" };
+  }
+  const url = new URL(requestUrl);
+  url.searchParams.append("audience", `npm:${new URL(registry).hostname}`);
+  const response = await request(url, {
+    headers: { Accept: "application/json", Authorization: `Bearer ${requestToken}` },
+  });
+  const idToken = response.ok ? (await response.json())?.value : undefined;
+  if (!idToken) {
+    return { errors: [`all packages: GitHub did not issue an OIDC token (HTTP ${response.status})`] };
+  }
+  const errors = [];
+  for (const name of names) {
+    const exchange = await request(
+      new URL(`/-/npm/v1/oidc/token/exchange/package/${name.replace("/", "%2f")}`, registry),
+      { method: "POST", headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` } }
+    );
+    let body;
+    try {
+      body = await exchange.json();
+    } catch {
+      body = undefined;
+    }
+    if (!exchange.ok || typeof body?.token !== "string") {
+      const reason = typeof body?.message === "string" ? `: ${body.message}` : "";
+      errors.push(
+        `${name}: npm refused Trusted Publishing (HTTP ${exchange.status}${reason}); ` +
+          "configure it with scripts/npm-publish/trust.mjs"
+      );
+    }
+  }
+  return { errors };
+}
+
+export function publishedProblem(document, item, tag, latestBefore) {
+  const published = document?.versions?.[item.version];
+  if (!published) return "not visible on npm";
+  if (published.dist?.integrity !== item.integrity) return "npm content differs from the tarball";
+  if (published._npmUser?.trustedPublisher?.id !== "github") {
+    return `published by ${published._npmUser?.name ?? "unknown"}, not Trusted Publishing`;
+  }
+  if (!published.dist?.attestations?.provenance) return "npm has no provenance attestation";
+  const tags = document["dist-tags"] ?? {};
+  if (tags[tag] !== item.version) return `dist-tag ${tag} points at ${tags[tag] ?? "nothing"}`;
+  if (tag !== "latest" && tags.latest !== latestBefore) {
+    return `latest moved from ${latestBefore ?? "nothing"} to ${tags.latest ?? "nothing"}`;
+  }
+}
+
+// `?write=true` skips npm's CDN, which can serve hours-old documents.
+export async function readPackument(name, registry = config.registry) {
+  const response = await fetch(`${registry}${encodeURIComponent(name)}?write=true`, {
+    headers: { accept: "application/json" },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`npm returned HTTP ${response.status} for ${name}`);
+  return response.json();
+}
+
+async function githubApi(path) {
+  const token = process.env.GITHUB_TOKEN;
+  if (!token) return JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8" }));
+  const response = await fetch(`https://api.github.com/${path}`, {
+    headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status} for ${path}`);
+  return response.json();
+}
+
+async function describeRun(sourceRun, env) {
+  const repository = env.GITHUB_REPOSITORY;
+  if (sourceRun && sourceRun !== env.GITHUB_RUN_ID) {
+    if (!/^\d+$/.test(sourceRun)) throw new Error(`Invalid run ID ${sourceRun}`);
+    const run = await githubApi(`repos/${repository}/actions/runs/${sourceRun}`);
+    return {
+      id: sourceRun,
+      otherRun: true,
+      repository: run.repository?.full_name,
+      event: run.event,
+      headRepository: run.head_repository?.full_name,
+    };
+  }
+  const run = { id: env.GITHUB_RUN_ID, otherRun: false, repository, event: env.GITHUB_EVENT_NAME };
+  if (run.event === "workflow_dispatch") run.headRepository = repository;
+  if (run.event === "pull_request") {
+    const { pull_request: pr } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+    Object.assign(run, {
+      merged: pr?.merged,
+      headRepository: pr?.head?.repo?.full_name,
+      baseRef: pr?.base?.ref,
+    });
+  }
+  return run;
+}
+
+// Runs fn over items, eight at a time.
+export async function inBatches(items, fn) {
+  const results = [];
+  for (let start = 0; start < items.length; start += 8) {
+    results.push(...(await Promise.all(items.slice(start, start + 8).map(fn))));
+  }
+  return results;
+}
+
+const workflowFile = (ref) => /\/\.github\/workflows\/([^/@]+)@/.exec(ref ?? "")?.[1];
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function summary(lines) {
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join("\n")}\n`);
+  }
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      tag: { type: "string" },
+      "source-run": { type: "string", default: "" },
+      "dry-run": { type: "boolean", default: false },
+      workflow: { type: "string" },
+    },
+  });
+  const [directory] = positionals;
+  const { tag } = values;
+  const dryRun = values["dry-run"];
+  if (!directory || !tag) {
+    throw new Error("Usage: publish.mjs <tarball-dir> --tag <dist-tag> [--source-run <id>] [--dry-run]");
+  }
+  if (values.workflow && !dryRun) {
+    throw new Error("--workflow is only for --dry-run; a real run uses GITHUB_WORKFLOW_REF");
+  }
+  const env = process.env;
+  const workflow = values.workflow ?? workflowFile(env.GITHUB_WORKFLOW_REF);
+  const errors = [];
+  const tokens = Object.keys(env).filter((key) => /^(node_auth_token|npm_token)$|_authtoken$/i.test(key));
+  if (tokens.length) errors.push(`remove npm tokens from this job: ${tokens.join(", ")}`);
+  if (!dryRun) {
+    const npmVersion = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+    if (compareVersions(npmVersion, MIN_NPM.join(".")) < 0) {
+      errors.push(`npm ${npmVersion} cannot use Trusted Publishing; use Node 24's npm ${MIN_NPM.join(".")}+`);
+    }
+  }
+
+  const tarballs = readdirSync(directory)
+    .filter((file) => file.endsWith(".tgz"))
+    .sort()
+    .map((file) => inspectTarball(readFileSync(join(directory, file)), file));
+  const run = await describeRun(values["source-run"], env);
+  const names = [...new Set(tarballs.map(({ name }) => name).filter(Boolean))];
+  const documents = await inBatches(names, (name) => readPackument(name));
+  const packuments = new Map(names.map((name, index) => [name, documents[index]]));
+  const checked = checkRelease({ tarballs, tag, workflow, run, packuments });
+  errors.push(...checked.errors);
+  const toPublish = checked.plan.filter(({ action }) => action === "publish");
+  const trusted = await checkTrustedPublishing(toPublish.map(({ name }) => name));
+  errors.push(...trusted.errors);
+
+  const source = run.otherRun ? `run ${run.id}` : "this run";
+  console.log(`${workflow}: ${tarballs.length} tarball(s) from ${source}, dist-tag ${tag}`);
+  for (const item of checked.plan) {
+    console.log(`  ${item.action.padEnd(8)} ${item.name}@${item.version} gitHead ${item.gitHead ?? "none"}`);
+  }
+  if (errors.length) {
+    const message = ["Nothing was published:", ...errors.map((error) => `  - ${error}`)];
+    summary(["### npm publish refused", "", ...errors.map((error) => `- ${error}`)]);
+    throw new Error(message.join("\n"));
+  }
+  if (trusted.skipped) console.log(`Trusted Publishing check not run: ${trusted.skipped}`);
+  if (dryRun) {
+    console.log(`Dry run passed for ${checked.plan.length} package(s); nothing was published.`);
+    return;
+  }
+
+  const latestBefore = new Map(names.map((name) => [name, packuments.get(name)?.["dist-tags"]?.latest]));
+  for (const item of toPublish) {
+    const result = spawnSync(
+      "npm",
+      ["publish", resolve(directory, item.file), "--tag", tag, "--access", "public",
+        "--provenance", "--ignore-scripts", "--registry", config.registry],
+      { stdio: "inherit" }
+    );
+    if (result.status !== 0) {
+      throw new Error(
+        `npm publish failed for ${item.name}@${item.version}. Re-run the failed job: ` +
+          "versions already on npm with the same content are skipped."
+      );
+    }
+  }
+
+  let pending = checked.plan;
+  const reasons = new Map();
+  for (let attempt = 1; attempt <= VERIFY_ATTEMPTS && pending.length; attempt += 1) {
+    if (attempt > 1) await sleep(VERIFY_INTERVAL_MS);
+    const found = await inBatches(pending, async (item) => {
+      try {
+        return publishedProblem(await readPackument(item.name), item, tag, latestBefore.get(item.name));
+      } catch (error) {
+        return error.message;
+      }
+    });
+    found.forEach((reason, index) => reason && reasons.set(pending[index].name, reason));
+    pending = pending.filter((_, index) => found[index]);
+  }
+  const rows = checked.plan.map(
+    (item) =>
+      `| ${item.name} | ${item.version} | ${tag} | ${item.action === "skip" ? "already published" : "published"} | ${
+        pending.includes(item) ? `failed: ${reasons.get(item.name)}` : "verified"
+      } |`
+  );
+  summary([
+    `### npm ${tag} from ${source}`,
+    "",
+    `Source commit (gitHead): ${[...new Set(checked.plan.map(({ gitHead }) => gitHead ?? "none"))].join(", ")}`,
+    "",
+    "| Package | Version | Tag | Publish | Registry check |",
+    "| --- | --- | --- | --- | --- |",
+    ...rows,
+  ]);
+  if (pending.length) {
+    throw new Error(
+      `Registry check failed after publishing:\n${pending
+        .map((item) => `  - ${item.name}@${item.version}: ${reasons.get(item.name)}`)
+        .join("\n")}`
+    );
+  }
+  console.log(`Published and verified ${checked.plan.length} package(s).`);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

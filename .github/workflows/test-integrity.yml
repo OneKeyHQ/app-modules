@@ -18,7 +18,7 @@ jobs:
           node-version: '24.x'
       - name: Check release version rules
         run: |
-          node --test scripts/*.test.mjs
+          node --test scripts/*.test.mjs scripts/npm-publish/*.test.mjs
           node scripts/validate-npm-dist-tag.mjs
       - name: Install dependencies
         run: |
