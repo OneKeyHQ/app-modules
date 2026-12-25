@@ -1,16 +1,11 @@
 name: npm-publish-check
 
-# Daily, and on changes to publishing: compare the workflows, package
-# manifests, GitHub settings and npm history with the publishing rules.
+# Daily: compare the workflows, package manifests, GitHub settings and npm
+# history with the publishing rules. PRs run the file checks in test-integrity.
 on:
   schedule:
     - cron: "17 2 * * *"
   workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/**"
-      - "scripts/npm-publish/**"
-      - "**/package.json"
 
 permissions:
   contents: read
@@ -27,9 +22,11 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
+      - name: Install dependencies
+        run: |
+          corepack enable
+          yarn install --immutable
       - name: Check publishing rules, GitHub settings and npm
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          node --test scripts/npm-publish/*.test.mjs
-          node scripts/npm-publish/check.mjs
+        run: node scripts/npm-publish/check.mjs
