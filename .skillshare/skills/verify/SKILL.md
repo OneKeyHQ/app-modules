@@ -51,7 +51,8 @@ needs `yarn install`; GitHub is read with `gh` unless `GITHUB_TOKEN` is set.
 
 Until environment `npm`, the approval rule and the npm configurations exist, the
 GitHub and npm history checks fail. Report that as FAIL; it is the correct result.
-For a missing package, the output names the command for the npm owner.
+For a missing package, the output names the package and its workflow; the npm
+owner creates it as [releases](../../../docs/RELEASE.md) (New packages) describes.
 
 ## 2. Rehearse locally (no external changes)
 

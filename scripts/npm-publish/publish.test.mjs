@@ -179,7 +179,7 @@ test("rejects every release that breaks the publishing rules", async () => {
     assert.equal(plan.length, 0, rule);
   }
   // npm cannot read a tarball with this name, but check.mjs reads package.json
-  // and prints a command with the name of a package that is not on npm yet.
+  // and trust.mjs puts the name into npm commands.
   const shellName = { name: "@onekeyfe/x$(touch pwned)", repository };
   assert.match(manifestProblems(shellName, settings).join("\n"), /rule 5: the name must match/);
 });

@@ -201,14 +201,19 @@ number.
 npm needs a package to exist before it can trust a workflow, and creating one
 needs 2FA:
 
-1. The PR check fails for a package name that is not on npm and prints the
-   command for the npm owner (Leon).
-2. The npm owner runs the command the check prints, on `main` and with
-   npm 11.19 or later:
+1. The PR check fails for a package that is not on npm. It names only the
+   package and the workflow that publishes it.
+2. The npm owner (Leon) checks the package name against the PR's diff, then
+   runs this command on an up-to-date `main`, with `<package>` and the
+   workflow file filled in:
 
    ```sh
    npx -y -p npm@11.19.0 -c 'node scripts/npm-publish/trust.mjs create <package> --workflow package-publish.yml --execute'
    ```
+
+   A pull request can change the check and its output, so never copy a command
+   from a PR's logs, comments or branch, and never run `trust.mjs` on a PR
+   branch.
 
    It publishes the placeholder `0.0.0`, which becomes `latest` until the first
    release, and creates the Trusted Publishing configuration. Re-running it
