@@ -119,7 +119,9 @@ export function manifestProblems(manifest, settings = config) {
   if (repositoryOf(manifest) !== settings.repository.toLowerCase()) {
     problems.push(`rule 5: repository.url must be https://github.com/${settings.repository}`);
   }
-  if (!String(manifest.name).startsWith(settings.scope)) problems.push(`rule 5: the name must start with ${settings.scope}`);
+  if (typeof manifest.name !== "string" || !settings.packageName.test(manifest.name)) {
+    problems.push(`rule 5: the name must match ${settings.packageName}`);
+  }
   return problems;
 }
 
@@ -231,7 +233,7 @@ export async function checkTrustedPublishing(
   const errors = [];
   for (const name of names) {
     const exchange = await request(
-      new URL(`/-/npm/v1/oidc/token/exchange/package/${name.replace("/", "%2f")}`, registry),
+      new URL(`/-/npm/v1/oidc/token/exchange/package/${name.replaceAll("/", "%2f")}`, registry),
       { method: "POST", headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` } }
     );
     const body = await exchange.json().catch(() => undefined);

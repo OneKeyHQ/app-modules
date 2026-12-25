@@ -9,6 +9,7 @@ import {
   checkRelease,
   checkTrustedPublishing,
   locateNpm,
+  manifestProblems,
   readTarballs,
 } from "./publish.mjs";
 
@@ -63,7 +64,7 @@ const settings = {
   repository: "OneKeyHQ/app-modules",
   defaultBranch: "main",
   registry: "https://registry.npmjs.org/",
-  scope: "@onekeyfe/",
+  packageName: /^@onekeyfe\/[a-z0-9][a-z0-9._-]*$/,
   testVersion: /^\d+\.\d+\.\d+-[A-Za-z][0-9A-Za-z.-]*$/,
   workflows: { "package-publish.yml": { stableVersion: /^\d+\.\d+\.\d+-[1-9]\d*$/, testTags: ["next", "pr-145"] } },
 };
@@ -156,7 +157,7 @@ test("rejects every release that breaks the publishing rules", async () => {
       { manifest: { version: "6.9.0-33", repository: { url: "git+https://github.com/someone/app-modules.git" } } },
       /rule 5: repository.url must be/,
     ],
-    ["5: name outside the scope", { manifest: { version: "6.9.0-33", name: "native-list" } }, /native-list@6.9.0-33: rule 5: the name must start with @onekeyfe\//],
+    ["5: name outside the scope", { manifest: { version: "6.9.0-33", name: "native-list" } }, /native-list@6.9.0-33: rule 5: the name must match/],
     [
       "6: same version, different content",
       { packument: { "dist-tags": { latest: "6.9.0-32" }, versions: { "6.9.0-33": { dist: { integrity: "sha512-other" } } } } },
@@ -176,6 +177,10 @@ test("rejects every release that breaks the publishing rules", async () => {
     assert.match(errors.join("\n"), expected, rule);
     assert.equal(plan.length, 0, rule);
   }
+  // npm cannot read a tarball with this name, but check.mjs reads package.json
+  // and prints a command with the name of a package that is not on npm yet.
+  const shellName = { name: "@onekeyfe/x$(touch pwned)", repository };
+  assert.match(manifestProblems(shellName, settings).join("\n"), /rule 5: the name must match/);
 });
 
 test("rule 6: an identical published version is skipped so a failed run can be re-run", async () => {

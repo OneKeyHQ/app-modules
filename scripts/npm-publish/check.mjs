@@ -225,16 +225,18 @@ async function main() {
   }
   record("Public packages point at this repository and leave publishing to the script (rules 4 and 5)", () => checkManifests(packages));
 
-  const documents = await inBatches(packages, ({ name }) => readPackument(name));
+  const documents = await inBatches(packages, ({ name }) => (config.packageName.test(name) ? readPackument(name) : null));
   const packuments = new Map(packages.map(({ name }, index) => [name, documents[index]]));
   const missing = packages.filter(({ name }) => !packuments.get(name));
   results.push([
     "Every package exists on npm",
-    missing.map(
-      ({ name, workflow }) =>
-        // trust.mjs needs npm 11.19; npx runs it without installing npm globally.
-        `${name} is not on npm; ask the npm owner (Leon) to run on ${config.defaultBranch}: ` +
-        `npx -y -p npm@11.19.0 -c 'node scripts/npm-publish/trust.mjs create ${name} --workflow ${workflow} --execute'`
+    missing.map(({ name, workflow }) =>
+      // Only a valid name goes into a command someone copies; rule 5 reports the rest.
+      config.packageName.test(name)
+        ? // trust.mjs needs npm 11.19; npx runs it without installing npm globally.
+          `${name} is not on npm; ask the npm owner (Leon) to run on ${config.defaultBranch}: ` +
+          `npx -y -p npm@11.19.0 -c 'node scripts/npm-publish/trust.mjs create ${name} --workflow ${workflow} --execute'`
+        : `${JSON.stringify(name)} is not on npm and is not a valid package name (rule 5)`
     ),
   ]);
 

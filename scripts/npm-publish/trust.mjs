@@ -143,6 +143,11 @@ async function main() {
     throw new Error("Usage: trust.mjs <configure|create|lock> [package...] [--workflow <file>] [--execute]");
   }
   const workflows = await packageWorkflows();
+  // Names end up in npm commands and in the commands printed here.
+  const invalid = [...workflows.keys(), ...requested].filter((name) => !config.packageName.test(name));
+  if (invalid.length) {
+    throw new Error(`Invalid package names (rule 5, ${config.packageName}): ${invalid.map((name) => JSON.stringify(name)).join(", ")}`);
+  }
   if (values.workflow) {
     if (!config.workflows[values.workflow]) throw new Error(`${values.workflow} is not a workflow in config.mjs`);
     for (const name of requested) {

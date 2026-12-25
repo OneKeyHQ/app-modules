@@ -104,7 +104,9 @@ whole release, naming the package and the rule, when:
 4. `package.json` tries to steer npm: a top-level `tag`, `private`, or anything in
    `publishConfig` besides `access: public` and `registry:
    https://registry.npmjs.org/`;
-5. `repository.url` is not this repository, or the name is outside `@onekeyfe/`;
+5. `repository.url` is not this repository, or the name is not `@onekeyfe/`
+   followed by lowercase letters, digits, `.`, `_` and `-`, starting with a
+   letter or digit;
 6. npm has the same version with different content (identical versions are
    skipped, so a failed run can be re-run);
 7. the tag would move back: it points at a higher version than the tarball, for
