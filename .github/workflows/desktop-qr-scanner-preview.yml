@@ -2,6 +2,10 @@ name: desktop-qr-scanner-preview
 
 on:
   workflow_call:
+    outputs:
+      dist_tag:
+        description: npm dist-tag for the verified archive
+        value: ${{ jobs.verify.outputs.dist_tag }}
 
 permissions:
   contents: read
@@ -122,18 +126,19 @@ jobs:
           subject-path: desktop/dist/qr-scanner/*.tgz
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: desktop-qr-scanner-preview
+          name: npm-tarballs
           if-no-files-found: error
           path: desktop/dist/qr-scanner/*.tgz
 
-  publish:
+  # The calling workflow publishes the verified archive.
+  verify:
     needs: package
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       attestations: read
-      id-token: write
-    environment: runtime-npm-publish
+    outputs:
+      dist_tag: ${{ steps.channel.outputs.dist_tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -141,23 +146,16 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 24.21.0
-          registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: desktop-qr-scanner-preview
+          name: npm-tarballs
           path: desktop/dist/qr-scanner
       - name: Verify the approved archive and runtime proof
         env:
           GH_TOKEN: ${{ github.token }}
         run: node desktop/scripts/release-qr-scanner.mjs verify
-      - name: Publish the immutable release (latest on main for stable, next for alpha)
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Select the dist-tag (latest on main for stable, next for alpha)
+        id: channel
         run: |
-          test -n "$NODE_AUTH_TOKEN"
           node desktop/scripts/release-qr-scanner.mjs check-version
-          archive_path="$(node desktop/scripts/release-qr-scanner.mjs archive-path)"
-          dist_tag="$(node desktop/scripts/release-qr-scanner.mjs dist-tag)"
-          npm publish "$archive_path" --access public --tag "$dist_tag" --provenance --ignore-scripts
-      - name: Verify npm version, integrity and provenance
-        run: node desktop/scripts/release-qr-scanner.mjs verify-npm
+          echo "dist_tag=$(node desktop/scripts/release-qr-scanner.mjs dist-tag)" >> "$GITHUB_OUTPUT"

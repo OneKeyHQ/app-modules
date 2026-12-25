@@ -39,7 +39,7 @@
     "prepare": "rm -rf lib && bob build && cp -r nitrogen lib/nitrogen",
     "nitrogen": "nitrogen",
     "typecheck": "tsc",
-    "release": "yarn nitrogen && yarn prepare && npm whoami && npm publish --access public"
+    "build": "yarn nitrogen && yarn prepare"
   },
   "keywords": [
     "react-native",

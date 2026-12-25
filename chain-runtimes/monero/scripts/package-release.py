@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pack the Monero runtime npm archive from a wasm-pack build.
 
-Usage: python3 scripts/package-release.py --version 0.1.0-alpha.1 --tag next
+Usage: python3 scripts/package-release.py --version 0.1.0-alpha.1 --tag next --revision <commit>
 """
 
 import argparse
@@ -32,7 +32,7 @@ def check_version(value, expected, tag):
         raise ValueError(f"Version {value} requires npm dist-tag {required_tag}")
 
 
-def prepare(root=ROOT):
+def prepare(revision, root=ROOT):
     pkg = root / "pkg"
     path = pkg / "package.json"
     package = json.loads(path.read_text())
@@ -51,6 +51,9 @@ def prepare(root=ROOT):
     }
     # A scoped package is private unless published public.
     package["publishConfig"] = {"access": "public", "registry": "https://registry.npmjs.org/"}
+    # The tarball is published from another job, often on the default branch,
+    # so npm cannot read the source commit from git.
+    package["gitHead"] = revision
     path.write_text(json.dumps(package, indent=2) + "\n")
     shutil.copyfile(root / "LICENSE", pkg / "LICENSE")
 
@@ -59,9 +62,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", required=True)
     parser.add_argument("--tag", required=True, choices=["next", "latest"])
+    parser.add_argument("--revision", required=True)
     args = parser.parse_args()
     check_version(args.version, workspace_version(), args.tag)
-    prepare()
+    if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+        raise ValueError("--revision must be the full source commit")
+    prepare(args.revision)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     subprocess.run(

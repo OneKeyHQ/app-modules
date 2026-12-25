@@ -45,7 +45,7 @@
     "test:android": "python3 scripts/test_android_sdk.py",
     "test:live": "python3 scripts/test_live_jpush_e2e.py",
     "verify:clean": "python3 scripts/verify_clean_sdk.py",
-    "release": "yarn prepare && npm whoami && npm publish --access public"
+    "build": "yarn prepare"
   },
   "keywords": [
     "react-native",

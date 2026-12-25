@@ -93,6 +93,12 @@ def pack(root, expected, tag, revision, allow_dirty=False):
     output = root / "dist"
     output.mkdir(exist_ok=True)
     for directory, (module, name) in PACKAGES.items():
+        # The tarball is published from another job, often on the default
+        # branch, so npm cannot read the source commit from git.
+        path = root / directory / "package.json"
+        package = json.loads(path.read_text())
+        package["gitHead"] = revision
+        path.write_text(json.dumps(package, indent=2) + "\n")
         result = subprocess.check_output([
             "npm", "pack", "--ignore-scripts", "--json", "--pack-destination", str(output.resolve()),
         ], cwd=root / directory, text=True)

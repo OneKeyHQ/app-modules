@@ -7,26 +7,41 @@ on:
         description: Publish macOS and Windows @onekeyfe/electron-qr-scanner (stable to latest from main, alpha to next)
         type: boolean
         default: false
+      relay_ref:
+        description: "Branch whose workflow publishes a preview. Leave empty for main; set only to test publishing changes before merge."
+        required: false
+        default: ""
+        type: string
+      source_run_id:
+        description: "Set by the relay job. Leave empty."
+        required: false
+        default: ""
+        type: string
+      npm_dist_tag:
+        description: "Set by the relay job. Leave empty."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-win-release-${{ github.ref }}
+  # A relayed run publishes for a branch run that is waiting for it.
+  group: ${{ inputs.source_run_id && format('desktop-win-release-relay-{0}', inputs.source_run_id) || format('desktop-win-release-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
   qr-scanner-preview:
-    if: inputs.qr_scanner_preview
+    if: inputs.qr_scanner_preview && !inputs.source_run_id
     permissions:
       contents: read
       id-token: write
       attestations: write
     uses: ./.github/workflows/desktop-qr-scanner-preview.yml
-    secrets: inherit
 
   baseline:
-    if: ${{ !inputs.qr_scanner_preview }}
+    if: ${{ !inputs.qr_scanner_preview && !inputs.source_run_id }}
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.baseline.outputs.version }}
@@ -178,18 +193,16 @@ jobs:
           subject-path: desktop/dist/*.tgz
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: desktop-win-release
+          name: npm-tarballs
           if-no-files-found: error
           path: desktop/dist/*.tgz
 
-  publish:
+  verify:
     needs: [baseline, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       attestations: read
-      id-token: write
-    environment: runtime-npm-publish
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -197,25 +210,29 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 24.21.0
-          registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: desktop-win-release
+          name: npm-tarballs
           path: desktop/dist
       - name: Verify approved source and package attestations
         env:
           GH_TOKEN: ${{ github.token }}
         run: node desktop/scripts/release.mjs verify-release
-      - name: Publish npm packages with provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          DESKTOP_VERSION: ${{ needs.baseline.outputs.version }}
-          NPM_DIST_TAG: ${{ needs.baseline.outputs.dist_tag }}
+      - name: Reject unsafe publication or reused version
         run: |
           node desktop/scripts/release.mjs validate-publish
-          test -n "$NODE_AUTH_TOKEN" || { echo 'NPM_TOKEN is required and must have publish access to @onekeyfe/electron-windows-hello.' >&2; exit 1; }
-          npm whoami
           node desktop/scripts/release.mjs check-version
-          npm publish "desktop/dist/onekeyfe-electron-windows-hello-$DESKTOP_VERSION.tgz" --access public --tag "$NPM_DIST_TAG" --provenance --ignore-scripts
-      - name: Verify npm availability, dist-tag, integrity and provenance metadata
-        run: node desktop/scripts/release.mjs verify-npm
+
+  publish:
+    needs: [baseline, verify, qr-scanner-preview]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && (inputs.source_run_id || needs.verify.result == 'success' || needs.qr-scanner-preview.result == 'success') }}
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    uses: ./.github/workflows/npm-publish.yml
+    with:
+      dist_tag: ${{ needs.baseline.outputs.dist_tag || needs.qr-scanner-preview.outputs.dist_tag || inputs.npm_dist_tag }}
+      artifacts: npm-tarballs
+      source_run_id: ${{ inputs.source_run_id }}
+      relay_ref: ${{ inputs.relay_ref }}

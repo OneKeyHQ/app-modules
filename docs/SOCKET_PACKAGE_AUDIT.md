@@ -182,7 +182,7 @@ SDK中已无字体二进制。字体家族名称、接收调用方字体名的AP
 
 1. 审阅本地提交和逐包构建/pack 证据，解决未确认许可证来源，尤其 native 二进制闭包、GPChannelSDKCore、品牌图标和缺失上游声明；确认 repo URL 的大小写与 GitHub 仓库一致。
 2. 在 npm 查询全部 43 包，选择尚未占用的新版本。通过现有版本工具同步 workspace versions 和 lock，不手工冒充已发布版本；候选如 3.0.166 仅作方案示例，未核验可用性。
-3. 用户确认候选版本、渠道（先 next）、完整包清单、提交 SHA 与发布 workflow 后，在 GitHub-hosted runner 发布。job-local id-token:write 与三个发布入口的 NPM_CONFIG_PROVENANCE=true 配合现有 NPM_TOKEN。Yarn4.1 只运行脚本，实际发布命令是 npm publish。[npm provenance 要求](https://docs.npmjs.com/generating-provenance-statements/)
+3. 用户确认候选版本、渠道（先 next）、完整包清单、提交 SHA 与发布 workflow 后，在 GitHub-hosted runner 发布。发布走 npm Trusted Publishing 并自动生成 provenance，流程见 [发布说明](RELEASE.md)。Yarn4.1 只运行脚本，实际发布命令是 npm publish。[npm provenance 要求](https://docs.npmjs.com/generating-provenance-statements/)
 4. Registry 检查全部精确版本、tarball integrity、README、许可证、导出/native 文件、dist.attestations 与 Sigstore source/workflow/commit；原历史版本的恢复/retag 不强制要求 attestations。确认来源证明实际生成，不能将本地 YAML 检查当作已发布 provenance。
 5. 使用 packages:list token 对每包 exact version 取得官方浅层五项、Overall、Deep 与所有告警；同时在 App 对新依赖锁/PR head 创建新 Socket scan。两个 dependency graphs 分开记录。无 token 时继续使用已授权网页的实际字段，其余保持未知。
 6. 记录新扫描 source/time、完整依赖闭包与告警，对照本表。仅五项均 >90 且没有未处置高危风险才满足完整验收；任何未知字段或本地预测不能算达标。旧3.0.165分数不会被源码修改更新。

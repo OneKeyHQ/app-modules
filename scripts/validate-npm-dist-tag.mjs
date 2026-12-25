@@ -101,10 +101,7 @@ export async function loadReleaseWorkspaces(repoRoot) {
         }
         throw error;
       }
-      if (
-        workspacePackage.private !== true &&
-        typeof workspacePackage.scripts?.release === "string"
-      ) {
+      if (workspacePackage.private !== true) {
         const manifestPath = join(
           workspacePattern.slice(0, -2),
           entry.name,

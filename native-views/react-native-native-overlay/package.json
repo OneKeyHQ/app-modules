@@ -39,7 +39,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint \"src/**/*.{ts,tsx}\" && prettier --check \"src/**/*.{ts,tsx}\"",
     "test": "jest",
-    "release": "yarn prepare && npm whoami && npm publish --access public"
+    "build": "yarn prepare"
   },
   "keywords": [
     "react-native",

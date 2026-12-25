@@ -65,21 +65,26 @@ build environments, archive name and each runtime file's SHA-256. It does
 not hash itself, its proof or the enclosing archive, avoiding circular hashes.
 The completed archive is separately attested before the publish job accepts it.
 
-The isolated publish job verifies the archive attestation before extraction,
-then verifies the embedded inventory proof, source, baseline and all files.
-It uses the existing `runtime-npm-publish` environment and `NPM_TOKEN` convention
-to publish with npm provenance, public access and the validated dist-tag.
-The token must have publish permission for `@onekeyfe/electron-windows-hello`;
-permission failures require maintainer action, not an authentication fallback.
-Registry/network errors fail closed. Existing npm versions are rejected before
-building and again before publication; npm also rejects version replacement.
-After publication, the existing registry-visibility checker confirms the version
-and selected dist-tag. The workflow then checks registry SHA-512 against the
-exact approved archive, repository identity and npm provenance metadata.
+A verify job in the same run checks the archive attestation before extraction,
+then verifies the embedded inventory proof, source, baseline and all files, and
+again rejects an existing npm version. The archive's `package.json` records the
+source commit as `gitHead`.
 
-Actions use full commit pins. Native and packaging jobs have no npm publishing
-credential. The token is exposed only to the isolated publication step. The
-workflow does not access or modify consumer repositories.
+Publishing goes through the shared `npm-publish.yml` workflow and npm Trusted
+Publishing (see [releases](../docs/RELEASE.md)); there is no npm token. npm trusts
+`desktop-win-release.yml` with environment `npm`, which only `main` may use. On
+another branch the run builds and verifies the archive, then starts
+`desktop-win-release.yml` on `main` with its run ID; that run publishes the alpha
+archive to `next` and the branch run reports the result. Stable versions publish
+only from archives built in the same `main` run. The publish job checks the
+archive's identity, version, dist-tag, repository and Trusted Publishing
+configuration before publishing, with npm provenance and public access. Registry
+or network errors fail closed. Afterwards it confirms the version, SHA-512,
+Trusted Publishing publisher, provenance and dist-tag on the registry.
+
+Actions use full commit pins. Native, packaging and verify jobs have no npm
+publishing credential. Only the publish job can request one. The workflow does
+not access or modify consumer repositories.
 
 ## QR scanner preview
 
@@ -97,10 +102,12 @@ shared-texture preview pixels. Windows video, camera and GPU preview
 acceptance runs on physical machines.
 
 The workflow verifies and attests the native binaries, the runtime inventory
-and the archive before publishing the immutable package (stable versions to
-`latest` from `main`, alpha versions to `next`).
+and the archive. `desktop-win-release.yml` then publishes the immutable package
+through the same Trusted Publishing path (stable versions to `latest` from
+`main`, alpha versions to `next`).
 The QR scanner release script supplies the version and dist-tag to the registry
-lookup, inventory, archive path and publication steps. The runtime inventory
+lookup, inventory, archive and verify steps, and records the source commit as
+`gitHead`. The runtime inventory
 includes the bundled ZXing-C++ Apache-2.0 license.
 Consumers verify the packaged proof against the source commit, branch and
 workflow when adding the npm pin. Desktop packaging then checks the pinned

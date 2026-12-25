@@ -4,8 +4,7 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { verifyPublished } from "../../scripts/verify-published.mjs";
-import { checkPe, verifyRegistryPackage } from "./release.mjs";
+import { checkPe } from "./release.mjs";
 import policy from "./verify-desktop-modules.cjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -65,6 +64,8 @@ const manifest = {
   engines: { node: ">=20.17.0" },
   license: "MIT",
   repository: { type: "git", url: `git+https://github.com/${repository}.git` },
+  // npm keeps gitHead from the tarball, so the registry shows the source commit.
+  gitHead: sourceCommit,
 };
 const previewSource = join(root, "qr-scanner-preview");
 const previewFiles = ["index.cjs", "index.d.ts", "LICENSE-ZXING-CXX"];
@@ -147,9 +148,7 @@ function verifyFiles(directory, proofs) {
 
 const staging = join(dist, "staging");
 const directory = join(staging, "package");
-if (process.argv[2] === "archive-path") {
-  console.log(archive);
-} else if (process.argv[2] === "dist-tag") {
+if (process.argv[2] === "dist-tag") {
   console.log(checkSource());
 } else if (process.argv[2] === "prepare") {
   checkSource();
@@ -203,15 +202,6 @@ if (process.argv[2] === "archive-path") {
   if (response.status !== 404) {
     throw new Error(`QR scanner version is already published or registry lookup failed (HTTP ${response.status})`);
   }
-} else if (process.argv[2] === "verify-npm") {
-  const channel = checkSource();
-  const missing = await verifyPublished([{ name: packageName, version }], channel);
-  if (missing.length) throw new Error("The QR scanner release is not available on npm");
-  const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/${version}?write=true`, {
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) throw new Error(`Cannot verify the published registry metadata (HTTP ${response.status})`);
-  verifyRegistryPackage(await response.json(), readFileSync(archive), packageName, version);
 } else {
-  throw new Error("Expected archive-path, dist-tag, prepare, pack, verify, check-version or verify-npm");
+  throw new Error("Expected dist-tag, prepare, pack, verify or check-version");
 }
