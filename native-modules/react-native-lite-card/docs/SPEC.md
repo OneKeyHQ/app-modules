@@ -44,6 +44,12 @@ This compatibility applies only to command construction. Certificate, TLV,
 handshake and response decoding retain strict even-length validation, including
 protected response length, receipt and MAC checks.
 
+Both platforms derive five 16-byte SCP11 session keys. Before copying any
+segment, the internal decoder must reject nonpositive widths and inputs that
+do not contain exactly five complete segments of the requested width. Rejection
+leaves the destination unchanged. The host test in `sdk/tests/safety.cpp`
+checks segment order, length boundaries and rejection after a valid decode.
+
 Before any PIN setup/verification, reset or backup write, native `setMnemonic`
 rejects null, empty, non-ASCII-hex (including embedded NUL) and oversized backup
 input without constructing a safe APDU or advancing secure-channel state. Both

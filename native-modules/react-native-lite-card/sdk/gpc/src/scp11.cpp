@@ -439,51 +439,43 @@ bool scp11_session_key::decode() {
 bool scp11_session_key::decode(const std::vector<unsigned char>& data,
                                const int key_length) {
 
-    if (scp11_session_key::N != data.size()/key_length
-        ||                      data.size()%key_length
-        ) {
+    if (key_length <= 0 || data.size() / key_length != scp11_session_key::N ||
+        data.size() % key_length != 0) {
         return false;
     }
 
-    for (int i=0; i<scp11_session_key::N; ++i) {
+    using Offset = std::vector<unsigned char>::difference_type;
+    for (Offset i = 0; i < scp11_session_key::N; ++i) {
+        const auto first = data.begin() + i * key_length;
+        const auto last = first + key_length;
         switch (i) {
         case ENUM_SCP11_SESSION::KEY_DEK:
         {
-            key_dek.resize(key_length);
-            std::copy(std::begin(data)+i*key_length, std::begin(data)+(i+1)*key_length,
-                      std::begin(key_dek));
+            key_dek.assign(first, last);
             DEBUG_LOG("scp11_session_key::decode::key_dek[%d]: %s\n", key_dek.size(), uchar_vector(key_dek).getHex().c_str());
             break;
         }
         case ENUM_SCP11_SESSION::S_ENC:
         {
-            s_enc.resize(key_length);
-            std::copy(std::begin(data)+i*key_length, std::begin(data)+(i+1)*key_length,
-                      std::begin(s_enc));
+            s_enc.assign(first, last);
             DEBUG_LOG("scp11_session_key::decode::s_enc[%d]:   %s\n", s_enc.size(), uchar_vector(s_enc).getHex().c_str());
             break;
         }
         case ENUM_SCP11_SESSION::S_MAC:
         {
-            s_mac.resize(key_length);
-            std::copy(std::begin(data)+i*key_length, std::begin(data)+(i+1)*key_length,
-                      std::begin(s_mac));
+            s_mac.assign(first, last);
             DEBUG_LOG("scp11_session_key::decode::s_mac[%d]:   %s\n", s_mac.size(), uchar_vector(s_mac).getHex().c_str());
             break;
         }
         case ENUM_SCP11_SESSION::S_RMAC:
         {
-            s_rmac.resize(key_length);
-            std::copy(std::begin(data)+i*key_length, std::begin(data)+(i+1)*key_length,
-                      std::begin(s_rmac));
+            s_rmac.assign(first, last);
             DEBUG_LOG("scp11_session_key::decode::s_rmac[%d]:  %s\n", s_rmac.size(), uchar_vector(s_rmac).getHex().c_str());
             break;
         }
         case ENUM_SCP11_SESSION::S_DEK:
         {
-            s_dek.resize(key_length);
-            std::copy(std::begin(data)+i*key_length, std::begin(data)+(i+1)*key_length,
-                      std::begin(s_dek));
+            s_dek.assign(first, last);
             DEBUG_LOG("scp11_session_key::decode::s_dek[%d]:   %s\n", s_dek.size(), uchar_vector(s_dek).getHex().c_str());
             break;
         }
