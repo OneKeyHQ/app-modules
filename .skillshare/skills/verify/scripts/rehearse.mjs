@@ -242,15 +242,19 @@ async function dryRuns() {
   const source = await developmentRun().catch((error) => error);
   if (source && !(source instanceof Error)) {
     const relayed = ["--source-run", String(source.id)];
+    // publish.mjs reads the source run from GitHub as developmentRun() did:
+    // with the rehearsal's GITHUB_TOKEN when there is one, otherwise with gh.
+    // Only these cases get it; the others show a dry run without it.
+    const relayEnv = process.env.GITHUB_TOKEN ? { ...base, GITHUB_TOKEN: process.env.GITHUB_TOKEN } : base;
     const first = readdirSync(join(temp, "alpha")).find((item) => item.endsWith(".tgz"));
     const alpha = JSON.parse(readFileSync(join(extract(join(temp, "alpha", first), dir("probe")), "package.json"), "utf8")).version;
     retag("alpha", "relayed", { version: alpha, gitHead: source.head_sha });
     // Below every next on npm: test tags may not move back here.
     retag("alpha", "older", { version: "0.0.1-alpha.1", gitHead: source.head_sha });
     cases.push(
-      [`relayed-next-from-${source.head_branch}-run-${source.id}`, "sets/relayed", ["--tag", "next", ...relayed, ...dryRun], base],
-      ["refused-latest-from-another-run", "latest", ["--tag", "latest", ...relayed, ...dryRun], base, /rule 1: .*latest only takes tarballs built in the same run/],
-      ["refused-next-moving-back", "sets/older", ["--tag", "next", ...relayed, ...dryRun], base, /rule 7: next points at \S+, which is higher/],
+      [`relayed-next-from-${source.head_branch}-run-${source.id}`, "sets/relayed", ["--tag", "next", ...relayed, ...dryRun], relayEnv],
+      ["refused-latest-from-another-run", "latest", ["--tag", "latest", ...relayed, ...dryRun], relayEnv, /rule 1: .*latest only takes tarballs built in the same run/],
+      ["refused-next-moving-back", "sets/older", ["--tag", "next", ...relayed, ...dryRun], relayEnv, /rule 7: next points at \S+, which is higher/],
     );
   } else {
     record("relayed dry runs", "NOT RUN", "", `no development run read from GitHub${source instanceof Error ? `: ${source.message}` : ""}`);
