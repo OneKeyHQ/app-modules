@@ -1438,6 +1438,9 @@ private func bundleUpdateError(_ error: Error, step: BundleUpdateStep) -> Bundle
     if error is RangeDownloadSizeLimitError {
         return BundleUpdateError(.security, step)
     }
+    if let protectedError = error as? RangeDownloadLogic.ProtectedDataUnavailableError {
+        return BundleUpdateError(protectedError.timedOut ? .timeout : .network, step)
+    }
     if let httpError = error as? RangeDownloader.HTTPStatusError {
         return BundleUpdateError(.http, step, httpStatus: httpError.statusCode)
     }
@@ -1874,7 +1877,8 @@ class ReactNativeBundleUpdate: HybridReactNativeBundleUpdateSpec {
                     code: updateError.code.rawValue,
                     httpStatus: updateError.httpStatus,
                     rangeIsTransient: rangeClass == .fallbackTransient,
-                    hasRetryBudget: concurrentAttempt < maxConcurrentAttempts
+                    hasRetryBudget: concurrentAttempt < maxConcurrentAttempts,
+                    isProtectedDataDeferred: rangeError is RangeDownloadLogic.ProtectedDataUnavailableError
                 ) {
                     if emitErrorEvents {
                         self.sendEvent(type: "update/error", message: updateError.description)
