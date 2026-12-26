@@ -7,18 +7,13 @@ on:
         description: Publish macOS and Windows @onekeyfe/electron-qr-scanner (stable to latest from main, alpha to next)
         type: boolean
         default: false
-      relay_ref:
-        description: "Branch whose workflow publishes a preview. Leave empty for main; set only to test publishing changes before merge."
-        required: false
-        default: ""
-        type: string
       source_run_id:
-        description: "Set by the relay job. Leave empty."
+        description: 'Filled in automatically. Leave empty.'
         required: false
         default: ""
         type: string
       npm_dist_tag:
-        description: "Set by the relay job. Leave empty."
+        description: 'Filled in automatically. Leave empty.'
         required: false
         default: ""
         type: string
@@ -234,4 +229,3 @@ jobs:
     with:
       dist_tag: ${{ needs.baseline.outputs.dist_tag || needs.qr-scanner-preview.outputs.dist_tag || inputs.npm_dist_tag }}
       source_run_id: ${{ inputs.source_run_id }}
-      relay_ref: ${{ inputs.relay_ref }}
