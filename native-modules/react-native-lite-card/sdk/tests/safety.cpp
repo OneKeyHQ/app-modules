@@ -1,5 +1,6 @@
 #include "GPChannelSDK.h"
 #include "GPChannelSDKCore.h"
+#include "scp11/scp11.hpp"
 #include <TrezorCrypto/aes.h>
 #include <TrezorCrypto/cmac.h>
 #include <TrezorCrypto/ecdsa.h>
@@ -294,7 +295,24 @@ struct MockJniRuntime {
 };
 #endif
 
+static void checkSessionKeyLengths() {
+    scp11_session_key keys;
+    std::vector<unsigned char> data(80);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<unsigned char>(i);
+    require(keys.decode(data) && keys.encode() == data, "Session key order must round-trip");
+    require(keys.key_dek.size() == 16 && keys.s_enc.size() == 16 && keys.s_mac.size() == 16 &&
+            keys.s_rmac.size() == 16 && keys.s_dek.size() == 16, "Expected five 16-byte keys");
+
+    require(!keys.decode(data, 0) && !keys.decode(data, -1), "Nonpositive key width");
+    for (size_t length : {0, 64, 79, 81, 96}) {
+        require(!keys.decode(std::vector<unsigned char>(length)), "Invalid session key length");
+    }
+    require(keys.encode() == data, "Rejected input must leave session keys unchanged");
+}
+
 int main() {
+    checkSessionKeyLengths();
+
     // 1. Basic lifecycle & allocation checks
     require(JUB_GPC_Finalize() == 0);
     require(JUB_GPC_Finalize() == 0);
