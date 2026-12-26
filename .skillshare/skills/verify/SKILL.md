@@ -82,9 +82,14 @@ worktree of `HEAD` it:
   or an empty comparison fail;
 - dry-runs `publish.mjs` on the `latest` release and on the alpha, both as built
   by this run, and runs it for real on the alpha without a GitHub OIDC token,
-  which rule 8 must refuse before anything is published. Without
+  which rule 8 must refuse before anything is published; the alpha on `latest`
+  must be refused too. With the most recent successful manual run on a
+  development branch, read from GitHub, it dry-runs the alpha relayed from that
+  run, and expects refusals for `latest` from that run and for an alpha that
+  would move `next` back (NOT RUN when GitHub lists no such run). Without
   `GITHUB_TOKEN` the dry runs skip the older-code check of rule 7;
-- runs the unit tests with one bad example per refusal rule.
+- runs the unit tests in `scripts/npm-publish/` with one bad example per refusal
+  rule.
 
 It prints a PASS / FAIL / NOT RUN table, saves it with every log under
 `.tmp/verify/<timestamp>/` and exits 1 on any FAIL. When piping its output, use
@@ -92,11 +97,15 @@ It prints a PASS / FAIL / NOT RUN table, saves it with every log under
 
 ## 3. Publish real alphas (changes npm; ask first)
 
-Trigger the workflows from the branch under test as a developer would, with
-`relay_ref` set to that branch until it merges:
+Until the branch under test merges, trigger the workflows from a throwaway
+branch based on it that sets `RELAY_REF` in its own
+`.github/workflows/npm-publish.yml` to the branch under test, so the run it
+starts uses the publishing files under test. Environment `npm` must allow the
+branch under test for the time of the test; remove it afterwards. After the
+merge nothing needs editing. Trigger the workflows as a developer would:
 
 ```sh
-gh workflow run package-publish.yml --ref <branch> -f npm_dist_tag=next -f relay_ref=<branch>
+gh workflow run package-publish.yml --ref <throwaway branch> -f npm_dist_tag=next
 ```
 
 When the shared publishing changed, all three publishing workflows publish, in
@@ -104,9 +113,8 @@ four runs: `package-publish.yml` (main packages), `publish-runtime-packages.yml`
 (zcash and monero), and `desktop-win-release.yml` once for Windows Hello and once
 with `-f qr_scanner_preview=true` for the QR scanner. The versions of these five
 packages are already on npm and would be skipped, so publish them from a
-throwaway branch based on the branch under test that only sets alpha versions
-higher than each package's current `next` (check with
-`npm view <package> dist-tags`):
+throwaway branch that also sets alpha versions higher than each package's
+current `next` (check with `npm view <package> dist-tags`):
 
 - zcash and monero: `[workspace.package] version` in
   `chain-runtimes/<runtime>/Cargo.toml`, and the same version in `Cargo.lock`
@@ -118,8 +126,8 @@ higher than each package's current `next` (check with
 - `version` in `desktop/release.json` and in
   `desktop/scripts/release-qr-scanner.mjs`.
 
-Run those three workflows with `--ref <throwaway branch> -f relay_ref=<branch
-under test>`, never merge the throwaway branch, and delete it afterwards.
+Run those three workflows with `--ref <throwaway branch>`, never merge the
+throwaway branch, and delete it afterwards.
 
 Watch each pair of runs: the branch run and the run it starts. Then check npm
 for every published package: the version exists, `_npmUser.trustedPublisher.id`
