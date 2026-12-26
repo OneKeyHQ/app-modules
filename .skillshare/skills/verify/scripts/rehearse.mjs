@@ -1,7 +1,8 @@
 // /verify step 2 in one command. Builds and packs HEAD as the package-publish
 // build job does, in a temporary worktree with the npm of CI, compares the main
-// packages with npm's latest and dry-runs the publish script on a normal release
-// and alpha. Reads npm; writes only to a temporary directory and the evidence
+// packages with npm's latest and dry-runs the publish script on a normal release,
+// alphas, alphas relayed from a recent development-branch run and refusals.
+// Reads npm and GitHub; writes only to a temporary directory and the evidence
 // directory.
 //
 //   node .skillshare/skills/verify/scripts/rehearse.mjs [--evidence <dir>]
@@ -22,7 +23,7 @@ const BUILD_INPUTS = ["yarn.lock", "package.json", ".yarnrc.yml", ".yarn/", "scr
 const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const repo = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
 const { default: config } = await import(join(repo, "scripts/npm-publish/config.mjs"));
-const { locateNpm, readPackument } = await import(join(repo, "scripts/npm-publish/publish.mjs"));
+const { githubApi, locateNpm, onRegistry, readPackument } = await import(join(repo, "scripts/npm-publish/publish.mjs"));
 const { updatePreviewManifest } = await import(join(repo, "scripts/prepare-preview.mjs"));
 
 const started = Date.now();
@@ -39,7 +40,7 @@ const workspaceDirs = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"
 );
 const dirty = execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo, encoding: "utf8" })
   .split("\n")
-  .filter((line) => line && (!line.startsWith("??") || workspaceDirs.some((dir) => line.slice(3).startsWith(dir))));
+  .filter((line) => line && (!line.startsWith("??") || [...workspaceDirs, "scripts/", ".github/"].some((dir) => line.slice(3).startsWith(dir))));
 if (dirty.length) {
   console.error(`Commit these changes first; the rehearsal builds HEAD:\n${dirty.join("\n")}`);
   process.exit(2);
@@ -99,7 +100,9 @@ async function download(name, into) {
   const version = document?.["dist-tags"]?.latest;
   if (!version || version === config.placeholderVersion) return { isNew: true };
   const meta = document.versions[version];
-  const bytes = Buffer.from(await (await fetch(meta.dist.tarball, { signal: AbortSignal.timeout(60_000) })).arrayBuffer());
+  if (!onRegistry(meta.dist.tarball)) throw new Error(`${name}@${version}: npm lists the tarball outside ${config.registry}`);
+  const response = await fetch(meta.dist.tarball, { redirect: "error", signal: AbortSignal.timeout(60_000) });
+  const bytes = Buffer.from(await response.arrayBuffer());
   if (`sha512-${createHash("sha512").update(bytes).digest("base64")}` !== meta.dist.integrity) {
     throw new Error(`${name}@${version}: download does not match npm's integrity`);
   }
@@ -188,9 +191,42 @@ function compare(packages, published) {
   return !lines.some((line) => line.startsWith("FAIL"));
 }
 
+// Tarballs as another run would have built them: a new version and gitHead,
+// with workspace dependencies on the new version.
+function retag(set, name, { version, gitHead }) {
+  const out = dir("sets", name);
+  for (const file of readdirSync(join(temp, set)).filter((item) => item.endsWith(".tgz"))) {
+    const work = dir("retag", name, file);
+    const root = extract(join(temp, set, file), work);
+    const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    const updated = { ...manifest, version, gitHead };
+    for (const field of DEPENDENCY_FIELDS) {
+      if (!manifest[field]) continue;
+      updated[field] = Object.fromEntries(
+        Object.entries(manifest[field]).map(([dependency, range]) => [dependency, workspaces.has(dependency) && range === manifest.version ? version : range])
+      );
+    }
+    writeFileSync(join(root, "package.json"), `${JSON.stringify(updated, null, 2)}\n`);
+    tar.c({ gzip: true, file: join(out, file), cwd: work, portable: true, sync: true }, ["package"]);
+  }
+  return out;
+}
+
+// The most recent successful manual run on a development branch, whose
+// tarballs a relayed alpha names.
+async function developmentRun() {
+  const runs = await githubApi(
+    `repos/${config.repository}/actions/workflows/package-publish.yml/runs?event=workflow_dispatch&status=success&per_page=100`
+  );
+  return (runs?.workflow_runs ?? []).find(({ head_branch: branch }) => branch !== config.defaultBranch);
+}
+
 async function dryRuns() {
   const script = join(repo, "scripts/npm-publish/publish.mjs");
-  const base = { ...env, GITHUB_REPOSITORY: config.repository, GITHUB_RUN_ID: "1", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_SHA: head };
+  const base = {
+    ...env, GITHUB_REPOSITORY: config.repository, GITHUB_RUN_ID: "1", GITHUB_EVENT_NAME: "workflow_dispatch",
+    GITHUB_REF: `refs/heads/${config.defaultBranch}`, GITHUB_SHA: head,
+  };
   const dryRun = ["--workflow", "package-publish.yml", "--dry-run"];
   // A real (not dry) run without credentials or OIDC: rule 8 must stop it first.
   const empty = join(dir("no-credentials"), "npmrc");
@@ -201,10 +237,33 @@ async function dryRuns() {
     ["normal-latest", "latest", ["--tag", "latest", ...dryRun], base],
     ["normal-alpha", "alpha", ["--tag", "next", ...dryRun], base],
     ["real-publish-without-oidc", "alpha", ["--tag", "next"], real, /rule 8: no GitHub OIDC token/],
+    ["refused-alpha-on-latest", "alpha", ["--tag", "latest", ...dryRun], base, /rule 2: latest needs a release version/],
   ];
+  const source = await developmentRun().catch((error) => error);
+  if (source && !(source instanceof Error)) {
+    const relayed = ["--source-run", String(source.id)];
+    // publish.mjs reads the source run from GitHub as developmentRun() did:
+    // with the rehearsal's GITHUB_TOKEN when there is one, otherwise with gh.
+    // Only these cases get it; the others show a dry run without it.
+    const relayEnv = process.env.GITHUB_TOKEN ? { ...base, GITHUB_TOKEN: process.env.GITHUB_TOKEN } : base;
+    const first = readdirSync(join(temp, "alpha")).find((item) => item.endsWith(".tgz"));
+    const alpha = JSON.parse(readFileSync(join(extract(join(temp, "alpha", first), dir("probe")), "package.json"), "utf8")).version;
+    retag("alpha", "relayed", { version: alpha, gitHead: source.head_sha });
+    // Below every next on npm: test tags may not move back here.
+    retag("alpha", "older", { version: "0.0.1-alpha.1", gitHead: source.head_sha });
+    cases.push(
+      [`relayed-next-from-${source.head_branch}-run-${source.id}`, "sets/relayed", ["--tag", "next", ...relayed, ...dryRun], relayEnv],
+      ["refused-latest-from-another-run", "latest", ["--tag", "latest", ...relayed, ...dryRun], relayEnv, /rule 1: .*latest only takes tarballs built in the same run/],
+      ["refused-next-moving-back", "sets/older", ["--tag", "next", ...relayed, ...dryRun], relayEnv, /rule 7: next points at \S+, which is higher/],
+    );
+  } else {
+    record("relayed dry runs", "NOT RUN", "", `no development run read from GitHub${source instanceof Error ? `: ${source.message}` : ""}`);
+  }
+  const fileName = (name) => `dry-run-${name.replace(/[^\w.-]+/g, "-")}`;
+  const tests = readdirSync(join(repo, "scripts/npm-publish")).filter((file) => file.endsWith(".test.mjs"));
   const [unit, ...outcomes] = await Promise.all([
-    run("unit-test-bad-examples", "node", ["--test", join(repo, "scripts/npm-publish/publish.test.mjs")], { env }),
-    ...cases.map(([name, set, args, caseEnv]) => run(`dry-run-${name}`, "node", [script, join(temp, set), ...args], { env: caseEnv })),
+    run("unit-tests", "node", ["--test", ...tests.map((file) => join(repo, "scripts/npm-publish", file))], { env }),
+    ...cases.map(([name, set, args, caseEnv]) => run(fileName(name), "node", [script, join(temp, set), ...args], { env: caseEnv })),
   ]);
   cases.forEach(([name, , , , expected], index) => {
     const { code, output } = outcomes[index];
@@ -212,12 +271,12 @@ async function dryRuns() {
     let ok = !expected && code === 0 && /Dry run passed/.test(output);
     if (expected) {
       ok = code !== 0 && expected.test(output) && /Nothing was published/.test(output);
-      note = ok ? "refused by rule 8" : code === 0 ? "passed, expected a refusal" : "refused for another reason";
+      note = ok ? "refused as expected" : code === 0 ? "passed, expected a refusal" : "refused for another reason";
     }
     if (/Older-code check \(rule 7\) not run/.test(output)) note += "; rule 7 older-code check not run";
-    record(`dry run ${name}`, ok ? "PASS" : "FAIL", `dry-run-${name}.txt`, note);
+    record(`dry run ${name}`, ok ? "PASS" : "FAIL", `${fileName(name)}.txt`, note);
   });
-  record("unit test: one bad example per refusal rule", unit.code === 0 ? "PASS" : "FAIL", "unit-test-bad-examples.txt");
+  record("unit tests, one bad example per refusal rule", unit.code === 0 ? "PASS" : "FAIL", "unit-tests.txt");
 }
 
 const mainPackages = await config.workflows["package-publish.yml"].packages(repo);
@@ -240,6 +299,8 @@ try {
   record("compare main packages with npm latest", compare(mainPackages, byName) ? "PASS" : "FAIL", "compare.txt");
   await dryRuns();
 } catch (error) {
+  // A step that throws after earlier rows passed must still fail the rehearsal.
+  record("rehearsal stopped", "FAIL", "", error.message);
   console.error(error.message);
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", join(temp, "build")], { cwd: repo });

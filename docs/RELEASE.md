@@ -109,23 +109,37 @@ whole release, naming the package and the rule, when:
    letter or digit;
 6. npm has the same version with different content (identical versions are
    skipped, so a failed run can be re-run);
-7. the tag would move back: it points at a higher version than the tarball, for
-   every tag and also for versions that are already published. For `latest`,
-   this run's commit must also contain the commit (`gitHead`) of every current
-   `latest`, by GitHub's comparison (`ahead` or `identical`), so older code
-   cannot replace it; a dry run without `GITHUB_TOKEN` skips this part;
+7. npm already has the version but the tag does not point at it, for every
+   tag: CI cannot move a tag, and skipping the version would leave the release
+   under two versions, so publish it again with a new version. For a version
+   npm does not have yet, the tag would move back: it points at a higher
+   version. For `latest`, this run's commit must also contain the commit
+   (`gitHead`) of every current `latest`, by GitHub's comparison (`ahead` or
+   `identical`), so older code cannot replace it. A `latest` that Trusted
+   Publishing did not publish is not compared, and the log says so; a dry run
+   without `GITHUB_TOKEN` skips this part;
 8. npm refuses a Trusted Publishing credential for a package, or there is no
    GitHub OIDC token to ask with (only `--dry-run` skips this check);
 9. `gitHead` is not the commit that built the tarball: the `head_sha` of the
    source run, or this run's `GITHUB_SHA`, for every tarball, including
    versions that are already published.
 
+It also refuses a package that pins a package of this repository to its own
+version (`dependencies`, `optionalDependencies`, `peerDependencies`) when that
+version is neither in the release nor on npm.
+
+`scripts/npm-publish/` (except `config.mjs` and `config.test.mjs`) and
+`npm-publish.yml` are the same files as in hardware-js-sdk; change them there
+too. Their rule 10, approval in a second environment, does not apply here:
+`config.mjs` sets no `approval`, and callers pass no `approval_environment`.
+
 It publishes each package after the packages of the same release it depends
 on, so no version on npm waits for a dependency that is not there yet.
 
 After publishing it checks npm right away and then every 15 seconds, 41 times in
 all (10 minutes), until every version has the tarball's content, Trusted
-Publishing as publisher, provenance and the right dist-tag. A test release must
+Publishing as publisher, provenance and the right dist-tag, and its tarball can
+be downloaded. It requests tarballs only from the registry. A test release must
 not have taken `latest`.
 
 Each tarball's `package.json` carries the source commit as `gitHead`, which npm
@@ -170,9 +184,11 @@ The run on `main` downloads those tarballs and publishes them. The branch run
 keeps the workflow's concurrency group while it waits, so versions stay serial;
 the relayed run uses its own group.
 
-To test publishing changes before they merge, set `relay_ref` to the PR branch.
-That run is only allowed while an administrator lists the branch in environment
-`npm`; remove it again after testing. Merging development work into `main`
+To test publishing changes before they merge, a throwaway branch based on the
+PR branch sets `RELAY_REF` in its own `.github/workflows/npm-publish.yml` to the
+PR branch, so the relayed run uses the publishing files under test. That run is
+only allowed while an administrator lists the PR branch in environment `npm`;
+remove it again after testing. Never merge the throwaway branch. Merging development work into `main`
 promotes the code through a newly numbered stable release.
 
 `publish-runtime-packages` and `desktop-win-release` relay the same way. The
