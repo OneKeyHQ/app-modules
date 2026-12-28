@@ -3066,7 +3066,7 @@ __metadata:
     react-dom: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-mmkv: "npm:4.3.2"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     react-native-safe-area-context: "npm:5.10.1"
     react-native-screens: "npm:4.30.0"
     react-native-web: "npm:0.21.2"
@@ -3099,12 +3099,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3112,7 +3112,7 @@ __metadata:
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3169,12 +3169,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3184,7 +3184,7 @@ __metadata:
     "@onekeyfe/react-native-range-downloader": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3242,19 +3242,19 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3332,12 +3332,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3345,7 +3345,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3374,13 +3374,13 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     openpgp: "npm:5.11.3"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     semver: "npm:7.5.4"
     turbo: "npm:^2.5.6"
@@ -3390,7 +3390,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3414,12 +3414,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3427,7 +3427,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3451,12 +3451,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3464,7 +3464,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3488,12 +3488,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3501,7 +3501,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3540,12 +3540,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3553,7 +3553,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3577,12 +3577,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3590,7 +3590,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3649,12 +3649,12 @@ __metadata:
     fast-base64-decode: "npm:2.0.0"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3663,7 +3663,7 @@ __metadata:
     expo: "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3687,12 +3687,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3700,7 +3700,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3721,19 +3721,19 @@ __metadata:
     eslint-config-prettier: "npm:^10.1.8"
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     react-test-renderer: "npm:19.3.0"
     typescript: "npm:^5.9.2"
   peerDependencies:
     "@onekeyfe/react-native-skeleton": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3757,12 +3757,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3770,7 +3770,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3794,12 +3794,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -3807,7 +3807,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3863,19 +3863,19 @@ __metadata:
     fake-indexeddb: "npm:6.2.4"
     jest: "npm:^29.7.0"
     jsdom: "npm:26.1.0"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     typescript: "npm:^5.9.2"
   peerDependencies:
     "@onekeyfe/react-native-image": "*"
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -3899,19 +3899,19 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4097,12 +4097,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -4110,7 +4110,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4134,12 +4134,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -4147,7 +4147,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4171,19 +4171,19 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4207,12 +4207,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -4220,7 +4220,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4261,12 +4261,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     react-test-renderer: "npm:19.3.0"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
@@ -4275,7 +4275,7 @@ __metadata:
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4301,12 +4301,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -4315,7 +4315,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4325,16 +4325,16 @@ __metadata:
   dependencies:
     "@react-native/babel-preset": "npm:0.88.0"
     del-cli: "npm:^6.0.0"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     typescript: "npm:^5.9.2"
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4361,13 +4361,13 @@ __metadata:
     jest: "npm:^29.7.0"
     jest-environment-jsdom: "npm:29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-dom: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     react-test-renderer: "npm:19.3.0"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
@@ -4375,7 +4375,7 @@ __metadata:
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4399,19 +4399,19 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "npm:0.88.0"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4435,19 +4435,19 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4504,12 +4504,12 @@ __metadata:
     eslint-plugin-prettier: "npm:^5.5.4"
     jest: "npm:^29.7.0"
     lefthook: "npm:^2.0.3"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     prettier: "npm:^2.8.8"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.13"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     release-it: "npm:^19.0.4"
     turbo: "npm:^2.5.6"
     typescript: "npm:^5.9.2"
@@ -4517,7 +4517,7 @@ __metadata:
     "@onekeyfe/react-native-native-logger": "*"
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -4675,16 +4675,16 @@ __metadata:
   resolution: "@onekeyfe/react-native-zip-archive@workspace:native-modules/react-native-zip-archive"
   dependencies:
     "@react-native/babel-preset": "npm:0.88.0"
-    nitrogen: "npm:0.37.0"
+    nitrogen: "npm:0.37.2"
     react: "npm:19.3.0"
     react-native: "patch:react-native@npm%3A0.88.0#~/.yarn/patches/react-native-npm-0.88.0-60c6201dd2.patch"
     react-native-builder-bob: "npm:^0.40.17"
-    react-native-nitro-modules: "npm:0.37.0"
+    react-native-nitro-modules: "npm:0.37.2"
     typescript: "npm:^5.9.2"
   peerDependencies:
     react: "*"
     react-native: "*"
-    react-native-nitro-modules: 0.37.0
+    react-native-nitro-modules: 0.37.2
   languageName: unknown
   linkType: soft
 
@@ -12158,18 +12158,25 @@ __metadata:
   languageName: node
   linkType: hard
 
-"nitrogen@npm:0.37.0":
-  version: 0.37.0
-  resolution: "nitrogen@npm:0.37.0"
+"nitro-core@npm:0.37.2":
+  version: 0.37.2
+  resolution: "nitro-core@npm:0.37.2"
+  checksum: 10/94b69303cfef0b2f060bac3ee9907d2b31fa217b054cd0134721f14eb9a0de575ff39a7556b821cf36f0c17a3533e73535fe3385b48ed6e5e79847a73df3a500
+  languageName: node
+  linkType: hard
+
+"nitrogen@npm:0.37.2":
+  version: 0.37.2
+  resolution: "nitrogen@npm:0.37.2"
   dependencies:
     chalk: "npm:^5.3.0"
-    react-native-nitro-modules: "npm:^0.37.0"
+    nitro-core: "npm:0.37.2"
     ts-morph: "npm:^28.0.0"
     yargs: "npm:^18.0.0"
     zod: "npm:^4.4.3"
   bin:
     nitrogen: lib/index.js
-  checksum: 10/fdf5d8bc63fa7ff944c8841c08169e35d43cecafacdde0cee5b800488496ef39b30cfe0905ad3ad30c9b0036a397667e4bf4ab7214ba59e9ae663cda177ad9b8
+  checksum: 10/f9baa87a746131c59b2fe7393224dcee9edd76f5291c7a6edbee41d7230479bd960385794d13da6e3361e37db55c972eea82f3061199390f1bc6113319e5e1cf
   languageName: node
   linkType: hard
 
@@ -13259,13 +13266,15 @@ __metadata:
   languageName: node
   linkType: hard
 
-"react-native-nitro-modules@npm:0.37.0":
-  version: 0.37.0
-  resolution: "react-native-nitro-modules@npm:0.37.0"
+"react-native-nitro-modules@npm:0.37.2":
+  version: 0.37.2
+  resolution: "react-native-nitro-modules@npm:0.37.2"
+  dependencies:
+    nitro-core: "npm:0.37.2"
   peerDependencies:
     react: "*"
     react-native: "*"
-  checksum: 10/b04414f7a49e1cef031ff17fdbf535b62ccd577f9af1e5f952f0d8531872e0726f0cdca19821ae84c9237bab0bc524320c37baf56a5008cfc956ecec3a8dd39b
+  checksum: 10/3460802e8830f6f92e95b773c9f277acfe94d33289108b57be6814adbcceac9adb136f16c3af308b8591ddfe0ceedf7979a65c2f43d30cbe91a67abe1b20bb0f
   languageName: node
   linkType: hard
 

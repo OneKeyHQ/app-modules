@@ -40,10 +40,10 @@ Web. The package has no Web renderer for `OneKeyImage` itself.
 ```sh
 yarn add @onekeyfe/react-native-image \
   @onekeyfe/react-native-skeleton \
-  react-native-nitro-modules@0.37.0
+  react-native-nitro-modules@0.37.2
 ```
 
-Peer dependencies: `react`, `react-native`, `react-native-nitro-modules` 0.37.0
+Peer dependencies: `react`, `react-native`, `react-native-nitro-modules` 0.37.2
 and `@onekeyfe/react-native-skeleton` (the native skeleton renderer). Install the
 app's iOS pods and rebuild the native binary; a JavaScript-only install does not
 register the views:
