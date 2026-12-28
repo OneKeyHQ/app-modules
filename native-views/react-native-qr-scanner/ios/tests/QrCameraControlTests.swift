@@ -77,6 +77,34 @@ final class QrCameraControlTests: XCTestCase {
     XCTAssertEqual(cameras.map(\.1), ["back", "front", "external"])
   }
 
+  func testFailedSwitchRestoresReadinessOnlyAfterMetadataRecovery() {
+    var readiness = QrCaptureReadiness()
+    readiness.set(true)
+    let oldCapture = readiness.token
+
+    // The switch fails during the unfreeze retry window, with the original input still installed.
+    readiness.set(false)
+    XCTAssertFalse(readiness.restoreIfNeeded(running: true, inputInstalled: true, outputInstalled: false))
+    XCTAssertNil(readiness.token)
+
+    XCTAssertTrue(readiness.restoreIfNeeded(running: true, inputInstalled: true, outputInstalled: true))
+    XCTAssertNotNil(readiness.token)
+    XCTAssertNotEqual(readiness.token, oldCapture)
+  }
+
+  func testMetadataRecoveryPreservesPendingFocusAndIgnoresAnInactiveCapture() {
+    var readiness = QrCaptureReadiness()
+    readiness.set(true)
+    let focusCapture = readiness.token
+    XCTAssertFalse(readiness.restoreIfNeeded(running: true, inputInstalled: true, outputInstalled: true))
+    XCTAssertEqual(readiness.token, focusCapture)
+
+    readiness.set(false)
+    XCTAssertFalse(readiness.restoreIfNeeded(running: false, inputInstalled: true, outputInstalled: true))
+    XCTAssertFalse(readiness.restoreIfNeeded(running: true, inputInstalled: false, outputInstalled: true))
+    XCTAssertNil(readiness.token)
+  }
+
   func testTapToFocusRequiresPointOfInterestAndAnAutoFocusMode() {
     XCTAssertTrue(
       QrCameraControl.supportsTapToFocus(

@@ -226,6 +226,21 @@ final class QrPreviewView: UIView {
   }
 }
 
+struct QrCaptureReadiness {
+  private(set) var token: UUID?
+
+  mutating func set(_ ready: Bool) {
+    token = ready ? UUID() : nil
+  }
+
+  // Preserve the token of focus requests submitted with a normal unfreeze.
+  mutating func restoreIfNeeded(running: Bool, inputInstalled: Bool, outputInstalled: Bool) -> Bool {
+    guard token == nil, running, inputInstalled, outputInstalled else { return false }
+    set(true)
+    return true
+  }
+}
+
 class HybridQrScanner: HybridQrScannerSpec {
   var view: UIView { previewView }
   private let previewView = QrPreviewView()
@@ -261,18 +276,18 @@ class HybridQrScanner: HybridQrScannerSpec {
   private var lastFocusRequestId = -Double.infinity
   private let frameRevisionLock = NSLock()
   private var frameRevision = 0
-  private var readyCapture: UUID?
+  private var readiness = QrCaptureReadiness()
 
   private func setReadyCapture(_ isReady: Bool) {
     frameRevisionLock.lock()
-    readyCapture = isReady ? UUID() : nil
+    readiness.set(isReady)
     frameRevisionLock.unlock()
   }
 
   private func currentReadyCapture() -> UUID? {
     frameRevisionLock.lock()
     defer { frameRevisionLock.unlock() }
-    return readyCapture
+    return readiness.token
   }
 
   private func updateFrameRevision() {
@@ -552,7 +567,7 @@ class HybridQrScanner: HybridQrScannerSpec {
 
   // Replace the QR output while keeping the same input and preview layer. An
   // old output can still deliver queued metadata after the preview resumes.
-  private func replaceMetadataOutput(generation: Int, retry: Bool = true) {
+  private func replaceMetadataOutput(generation: Int, isRetry: Bool = false) {
     let previous = output
     session.beginConfiguration()
     if let previous, session.outputs.contains(previous) { session.removeOutput(previous) }
@@ -564,15 +579,22 @@ class HybridQrScanner: HybridQrScannerSpec {
     }
     session.commitConfiguration()
     updatePreviewConnection()
-    guard error != nil else { return }
+    guard error != nil else {
+      // A switch may have failed with no detector installed. Only the synchronous
+      // unfreeze gets a torch refresh from afterUpdate.
+      let restored = restoreReadyCaptureIfNeeded()
+      if isRetry && restored { updateTorch() }
+      return
+    }
 
-    if retry {
+    if !isRetry {
       let revision = currentFrameRevision()
-      sessionQueue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
-        guard let self, self.running, self.captureProps.active, !self.captureProps.frozen,
+      sessionQueue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self, weak input] in
+        guard let self, let input, self.input === input,
+          self.running, self.captureProps.active, !self.captureProps.frozen,
           self.currentGeneration() == generation, self.currentFrameRevision() == revision
         else { return }
-        self.replaceMetadataOutput(generation: generation, retry: false)
+        self.replaceMetadataOutput(generation: generation, isRetry: true)
       }
     } else {
       // If the running session cannot add the detector, recover once through
@@ -601,6 +623,18 @@ class HybridQrScanner: HybridQrScannerSpec {
     return nil
   }
 
+  @discardableResult
+  private func restoreReadyCaptureIfNeeded() -> Bool {
+    guard let input, input.device === device, input.device.isConnected, let output else { return false }
+    let sessionRunning = running && session.isRunning
+    let inputInstalled = session.inputs.contains(input)
+    let outputInstalled = session.outputs.contains(output)
+    frameRevisionLock.lock()
+    defer { frameRevisionLock.unlock() }
+    return readiness.restoreIfNeeded(
+      running: sessionRunning, inputInstalled: inputInstalled, outputInstalled: outputInstalled)
+  }
+
   private func switchCameraIfNeeded() {
     guard running, let target = QrCameraControl.device(forId: requestedCameraId),
       target.uniqueID != device?.uniqueID
@@ -611,9 +645,7 @@ class HybridQrScanner: HybridQrScannerSpec {
     // Both a successful switch and a rollback can leave a usable camera.
     defer { updateTorch() }
     if let error = configureCamera(target, generation: generation) {
-      if let input, let output, session.inputs.contains(input), session.outputs.contains(output) {
-        setReadyCapture(running)
-      }
+      restoreReadyCaptureIfNeeded()
       emitError(error.code, error.message, currentGeneration())
       return
     }
