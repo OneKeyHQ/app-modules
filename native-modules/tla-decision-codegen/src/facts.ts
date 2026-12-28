@@ -16,7 +16,7 @@ ExportFields(row, keys) == IF keys = {} THEN "" ELSE
 ASSUME Assert(Cardinality(DOMAIN P!MachineRules) \in 1..512,"Invalid MachineRules")
 ASSUME \A name \in DOMAIN P!MachineRules :
   LET fn == P!MachineRules[name] IN
-  /\ Assert(Cardinality(DOMAIN fn) \in 1..8192,"Invalid fact domain")
+  /\ Assert(Cardinality(DOMAIN fn) \in 1..32768,"Invalid fact domain")
   /\ \A row \in DOMAIN fn :
       /\ Assert(Cardinality(DOMAIN row) \in 1..16,"Invalid fields")
       /\ PrintT("fact|" \o ToString(name) \o "|" \o ToString(fn[row]) \o ExportFields(row, DOMAIN row))
@@ -88,8 +88,8 @@ export function validateRules(rules: Rules) {
     }
     count += size;
     assert(
-      size <= 8192 &&
-        count <= 16384 &&
+      size <= 32768 &&
+        count <= 65536 &&
         Array.isArray(rule.results) &&
         rule.results.length === size,
       "Expected complete finite fact table"
@@ -100,7 +100,7 @@ export function validateRules(rules: Rules) {
 }
 export function readRules(lines: string[][]): Rules {
   const groups = new Map<string, Sample[]>();
-  assert(lines.length <= 16384, "Too many fact vectors");
+  assert(lines.length <= 65536, "Too many fact vectors");
   for (const [name, result, ...pairs] of lines) {
     assert(pairs.length > 0 && pairs.length % 2 === 0, "Invalid fact record");
     const facts: Sample["facts"] = Object.create(null);

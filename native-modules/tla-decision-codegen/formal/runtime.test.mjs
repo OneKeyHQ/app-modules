@@ -40,7 +40,7 @@ function tlc(dir) {
   const result = spawnSync(
     "java",
     [
-      "-Xmx512m",
+      "-Xmx1024m",
       "-cp",
       tlcJar(),
       "tlc2.TLC",
@@ -54,7 +54,7 @@ function tlc(dir) {
       cwd: dir,
       encoding: "utf8",
       timeout: 120000,
-      maxBuffer: 4 * 1024 * 1024,
+      maxBuffer: 16 * 1024 * 1024,
     }
   );
   if (result.error) throw result.error;

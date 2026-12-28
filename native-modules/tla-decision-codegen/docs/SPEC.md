@@ -64,7 +64,9 @@ Inspect defaults to the current directory. Its optional `--out` selects a
 directory. Verify accepts `--report <directory>` to emit the same report
 only after successful compiled replay. Neither report changes canonical
 outputs. Both report modes support `--baseline <previous.tla>` with the same
-module name, evaluated separately with its own local imports.
+module name, evaluated separately with its own local imports, and optional
+`--host-map <host-map.json>` supplying deterministic AST host-handler locations
+and side-effect metadata.
 
 ## Review evidence
 
@@ -109,8 +111,8 @@ Keep the runtime table and checkpoint identity independent of review evidence.
   Check and verify never overwrite the generated decision artifacts.
 
 The Node subpath `@onekeyfe/tla-decision-codegen/policy` exports
-`generatePolicyReport(input, {outDir, baseline})`. It accepts a policy path
-and optional paths for the output directory and comparison file. It runs
+`generatePolicyReport(input, {outDir, baseline, hostMap})`. It accepts a policy path
+and optional paths for the output directory, comparison file and host AST map object. It runs
 the same inspection as `tla-decisions inspect` and returns an absolute
 HTML path. The local `yarn inspect:policy` script builds and runs this CLI.
 All three require the pinned TLC jar and Java.
@@ -195,8 +197,8 @@ exhaustive dispatch and canonical policy identity are unchanged.
 Only export, build and generate overwrite their named policy outputs. Failed evaluation or validation
 must leave existing output files untouched. Writes are not transactional across files.
 One writer per directory. Each invocation uses a private temporary directory
-with cleanup on exit, one TLC worker and a 120-second subprocess timeout and 4 MiB per captured output stream.
-Each TLC graph or replay file is also capped at 4 MiB. Compiled probes
+with cleanup on exit, one TLC worker and a 120-second subprocess timeout and 16 MiB per captured output stream.
+Each TLC graph or replay file is also capped at 16 MiB. Compiled probes
 run in batches targeting 3 MiB of expected output each. Excessive branching can exceed these limits. Reduce the modeled domain
 if verification reports resource exhaustion.
 Local imports resolve relative to the policy. No cache, service or network
@@ -275,8 +277,8 @@ a total deterministic Decide(state,event) returning `<<nextState,effect>>` and
 an independently authored ValidDecision(state,event,result) predicate. Keep
 Print and PrintT out of the policy. Explicit policies include no-op effects when used.
 Identifiers are 1–64 ASCII letters, digits or underscores starting with a
-letter. Support at most 512 states, events and effects each, 8192 pairs and
-1024 transitions other than the implicit identity with None. This limit
+letter. Support at most 512 states, events and effects each, 32768 pairs and
+2048 transitions other than the implicit identity with None. This limit
 bounds the number of distinct branches independently of the 512-step
 default per command. Kotlin outcome dispatch must fit a JVM method even
 for dense outcome sets. Check membership against the declared event domain
@@ -660,7 +662,7 @@ record of finite facts to one scalar. Use identifiers for names and string
 values, booleans for flags and nonnegative 32-bit integers for counts.
 Each input axis uses one scalar type. TLC evaluates every row, including
 unreachable combinations and any policy assertions. Limit the sum to
-16384 combinations in total, 8192 per rule, 16 fields per rule, 512 rules and 512 values per axis.
+65536 combinations in total, 32768 per rule, 16 fields per rule, 512 rules and 512 values per axis.
 Export these as optional canonical JSON rules with sorted axes and a dense
 row-major result vector. Validate structure and completeness on build,
 compare against the TLC oracle on check and replay every vector through the
@@ -728,10 +730,13 @@ a non-idempotent operation without checking external evidence. start(id,data) jo
 operation retains its last receipt until the next admission. No cross-process
 locking, unbounded history, or guarantee of exactly-once external I/O.
 
---sync emits a separate lightweight TS facts module for a policy with
-MachineRules. It exposes synchronous exhaustive flow dispatch independent
-of the command engine. Verify replays every exported fact vector against
-this module too. --replay-native on TS verify compiles temporary Swift and
+--sync emits only the lightweight `<Module>Sync.ts` facts module (plus
+canonical JSON) for a policy with MachineRules, omitting the stateful
+`<Module>Decisions.ts` output when callers consume synchronous projections
+alone. It exposes synchronous exhaustive flow dispatch independent
+of the command engine. Verify still compiles a temporary stateful runner to
+replay TLC transitions and replays every exported fact vector against
+the sync module too. --replay-native on TS verify compiles temporary Swift and
 Kotlin transition graphs against the same TLC oracle without TS-only rules.
 It does not ship native business rules or verify the TS owner on native.
 
@@ -817,7 +822,7 @@ requires a fresh flow against current business receipts.
 When --strict-bindings is enabled, verify requires a binding trace and zero
 unobserved action results even when a baseline exists. Count phase and probe
 evidence only after checking the actual route. Limit the aggregate finite
-fact table to 16384 combinations and each rule to 8192 combinations. Keep
+fact table to 65536 combinations and each rule to 32768 combinations. Keep
 the separate decision-table bound unchanged.
 
 With probes, capture recovery-only continuations before opening the transport
