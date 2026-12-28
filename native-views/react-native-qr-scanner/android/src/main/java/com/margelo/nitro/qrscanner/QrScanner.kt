@@ -225,6 +225,9 @@ class HybridQrScanner(val context: ThemedReactContext) : HybridQrScannerSpec(), 
   private var cameraProvider: ProcessCameraProvider? = null
   /** The bound camera while running. Main thread only. */
   private var camera: Camera? = null
+  private var torch: QrTorch? = null
+  private var torchListener: ((Double, Boolean, Boolean) -> Unit)? = null
+
   /** Last `cameraId` prop value, and the id actually bound. Main thread only. */
   private var requestedCameraId: String? = null
   private var boundCameraId: String? = null
@@ -387,6 +390,43 @@ class HybridQrScanner(val context: ThemedReactContext) : HybridQrScannerSpec(), 
       .start()
   }
 
+  override fun setTorchListener(listener: ((Double, Boolean, Boolean) -> Unit)?) {
+    main.post {
+      if (dropped) return@post
+      torchListener = listener
+      if (listener == null || torch == null) {
+        updateTorch(previewView.previewStreamState.value == PreviewView.StreamState.STREAMING)
+      } else {
+        torch?.publish()
+      }
+    }
+  }
+
+  override fun setTorch(generation: Double, enabled: Boolean) {
+    main.post {
+      torch?.takeIf { it.generation == generation }?.set(enabled)
+    }
+  }
+
+  private fun updateTorch(streaming: Boolean) {
+    val bound = camera
+    val generation = gate.currentGeneration.toDouble()
+    if (!streaming || isFrozenMain || bound == null || torchListener == null) {
+      torch.release(generation, ready = streaming && bound != null, listener = torchListener)
+      torch = null
+      return
+    }
+    if (torch != null) return
+    val info = bound.cameraInfo
+    if (boundLensFacing != CameraSelector.LENS_FACING_BACK || !info.hasFlashUnit()) {
+      torchListener?.invoke(generation, false, false)
+      return
+    }
+    torch = QrTorch(
+      generation, info.torchState, bound.cameraControl::enableTorch, ContextCompat.getMainExecutor(context),
+    ) { id, available, enabled -> torchListener?.invoke(id, available, enabled) }
+  }
+
   override fun afterUpdate() {
     val shouldRun = active
     val requested = cameraId
@@ -414,6 +454,9 @@ class HybridQrScanner(val context: ThemedReactContext) : HybridQrScannerSpec(), 
         frameCutoff = if (freezeChanged) null else previous.frameCutoff,
       )
       applyFrozen(if (shouldRun) nextFrozen else false)
+      if (freezeChanged && shouldRun) {
+        updateTorch(previewView.previewStreamState.value == PreviewView.StreamState.STREAMING)
+      }
       val changed = requested != requestedCameraId || shouldRun != this.shouldRun
       requestedCameraId = requested
       this.shouldRun = shouldRun
@@ -503,6 +546,7 @@ class HybridQrScanner(val context: ThemedReactContext) : HybridQrScannerSpec(), 
     main.post {
       if (dropped) return@post
       dropped = true
+      torchListener = null
       callbacks = CaptureCallbacks()
       applyFrozen(false)
       cancelPermissionWait()
@@ -706,12 +750,14 @@ class HybridQrScanner(val context: ThemedReactContext) : HybridQrScannerSpec(), 
     var ready = false
     var lastErrorCode: Int? = null
     val previewStateObserver = Observer<PreviewView.StreamState> { state ->
-      if (state == PreviewView.StreamState.STREAMING && gate.currentGeneration == generation) {
+      if (gate.currentGeneration != generation) return@Observer
+      if (state == PreviewView.StreamState.STREAMING) {
         if (!ready) {
           ready = true
           gate.setCapturing(true)
           callbacks.ready?.invoke(generation.toDouble(), activeCameraId)
         }
+        updateTorch(true)
         if (isFrozenMain && pendingFreezeSnapshot && !captureFrozenSnapshot()) {
           targetPreview.post {
             if (isFrozenMain && pendingFreezeSnapshot && gate.currentGeneration == generation) {
@@ -719,12 +765,15 @@ class HybridQrScanner(val context: ThemedReactContext) : HybridQrScannerSpec(), 
             }
           }
         }
+      } else {
+        updateTorch(false)
       }
     }
     val cameraStateObserver = Observer<CameraState> { state ->
       if (gate.currentGeneration == generation) {
         val error = state.error
         if (error != null && error.code != lastErrorCode) {
+          updateTorch(false)
           emitError("camera-busy", error.cause?.message ?: "The camera is unavailable", generation)
         }
         lastErrorCode = error?.code
@@ -801,6 +850,7 @@ class HybridQrScanner(val context: ThemedReactContext) : HybridQrScannerSpec(), 
   }
 
   private fun unbind() {
+    updateTorch(false)
     clearResumeTimeout()
     gate.setCapturing(false)
     pendingBindLayoutListener?.let { listener ->

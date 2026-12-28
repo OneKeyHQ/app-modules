@@ -303,6 +303,26 @@ and `onReady(generation, cameraId)`, `onFrameText(text, generation)`,
   `onReady`; the JS scan session, and so collected UR parts, stays. iOS
   falls back to the default when the camera in use is unplugged. The front
   preview is mirrored by the platform; detection reads unmirrored frames.
+- Torch (native raw view only, hardware verification pending). Feature-detect
+  both methods on the existing `hybridRef` for compatibility with older binaries.
+  `setTorchListener(listener?)` replaces or clears one listener per view. It
+  reports `(generation, available, enabled)` on registration with a ready
+  camera, on readiness and on changes. Only a ready back camera with a torch
+  is eligible. `setTorch(generation, enabled)` targets that capture only.
+  Observe the device state to render the switch. Failures report actual state
+  without a scanner error, capture restart or change to frame delivery.
+  - The torch starts off. Freeze, interruption, background, stopping, switching
+    cameras and disposal cancel the previous intent and request off. Returning
+    never replays an enable request. A dropped view releases its listener.
+    A camera that becomes ready while frozen reports unavailable, even when
+    there was no torch binding to release.
+  - iOS configures the session's AVCaptureDevice on the session queue and
+    observes availability and activity. A failed switch restores observation
+    if the previous camera survived. During shutdown, report actual activity
+    and retry transient failures at most twice while the same capture still
+    requires shutdown. Android uses the bound CameraX control
+    and observes torch state on the main thread. Late completions from retired
+    bindings must have no effect. Neither platform opens another camera.
 - Camera and gestures (Implemented; matches the camera-kit 17 behavior the
   app had before):
   - iOS picks the back virtual device first (`builtInTripleCamera`, then
@@ -643,6 +663,7 @@ camera sees one original frame followed by mixed frames.
 | Scan modes | `src/ur/session.ts` | `src/ur/__tests__/session.test.ts`: static/auto/ur, `allowPlainText`, foreign text while bound, terminal after rejection |
 
 | Native error codes to `QrScannerError` | `src/errors.ts` | `src/__tests__/errors.test.ts` |
+| Back-camera torch | `ios/QrTorch.swift`, `QrTorch.kt` and both scanner views | `QrTorchTests.swift` covers capability, lock failure and availability loss. `QrTorchTest.kt` covers state observation, failed and superseded requests and closing during an enable. Device verification is pending. |
 | iOS image passes and Vision engine | `ios/QrImageDecodingPipeline.swift` | Compiled and run on macOS (Vision only, no ZXing) against generated BTCPay-style lightning invoice QR images (`lightning:` + upper-case BOLT11, version 13, no margin, center icon, dark page): clean, 3x, and edge-to-edge images hit on `original`; a 2x image with an oversized center icon, which plain Vision and CIDetector both miss, hits on `padded`. A missing file rejects with `invalid-image`. Source evidence only, not a device run. |
 
 | iOS image pipeline at runtime | `ios/QrImageDecodingPipeline.swift`, `ios/HybridQrImageDecoder.swift`, `ios/QrZXingReader.mm` | `QrScanner-Unit-Tests` (`ios/tests/`, fixtures in `ios/tests/fixtures/`), 9 tests passing on the iOS 27.2 simulator (iPad Air 13-inch M4; 20 in the whole `QrScanner-Unit-Tests` target with the gate and camera-control suites). Vision + ZXing decode the real expired BTCPay invoice payload (461 chars) from clean, BTCPay-dark (no QR margin, page padding, center icon), inverted and EXIF-rotated fixtures; ZXing alone decodes clean and inverted codes, proving it is linked; no-QR image resolves `nil`; corrupt and missing files throw `invalid-image`; fake engines prove pass order, stop-at-first-hit, platform-before-fallback and the `maxPixels` downscale. Also in the CI `services` group (`scripts/ios-native-plan.mjs`). |
@@ -696,6 +717,11 @@ expected failures in `testStressFixturesAreKnownGaps`):
   recorded yet.
 
 Still required:
+
+- On iOS and Android verify off/on/off while continuously reading synthetic
+  codes, no switch on a front or flashless camera, and off after freeze,
+  background, interruption, camera switch, exit and re-entry. Repeat with
+  a pending enable and check failures leave focus and scanning usable.
 
 - iOS: device run of live scanning with a real camera (simulators have
   none), including an animated UR played on a screen; completion time and
