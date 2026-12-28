@@ -47,11 +47,11 @@ data model and imperative API.
 yarn add @onekeyfe/react-native-native-list \
   @onekeyfe/react-native-image \
   @onekeyfe/react-native-native-logger \
-  react-native-nitro-modules@0.37.0
+  react-native-nitro-modules@0.37.2
 ```
 
 Peer dependencies: `react`, `react-native`, `react-native-nitro-modules`
-0.37.0, `@onekeyfe/react-native-image` and `@onekeyfe/react-native-native-logger`.
+0.37.2, `@onekeyfe/react-native-image` and `@onekeyfe/react-native-native-logger`.
 Keep NativeList and OneKeyImage on the same release, because recycled image
 slots use the image host's native view.
 

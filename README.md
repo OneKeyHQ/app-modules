@@ -99,7 +99,7 @@ the README is the quick path in.
 | Requirement | Version |
 | --- | --- |
 | React Native | 0.88, new architecture |
-| `react-native-nitro-modules` | 0.37.0 |
+| `react-native-nitro-modules` | 0.37.2 |
 | Node.js | >= 20 |
 | Yarn | 4.1.0 |
 | iOS | 16.4+ |
