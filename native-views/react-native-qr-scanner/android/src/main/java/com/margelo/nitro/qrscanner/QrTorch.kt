@@ -6,6 +6,15 @@ import androidx.lifecycle.Observer
 import com.google.common.util.concurrent.ListenableFuture
 import java.util.concurrent.Executor
 
+/** A frozen capture can reach STREAMING before it has ever bound a torch. */
+internal fun QrTorch?.release(
+  generation: Double,
+  ready: Boolean,
+  listener: ((Double, Boolean, Boolean) -> Unit)?,
+) {
+  if (this != null) close() else if (ready) listener?.invoke(generation, false, false)
+}
+
 /** One streaming back camera. All access, including completions, is on the main thread. */
 internal class QrTorch(
   val generation: Double,

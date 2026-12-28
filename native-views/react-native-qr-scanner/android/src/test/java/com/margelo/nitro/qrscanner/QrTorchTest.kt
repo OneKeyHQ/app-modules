@@ -28,6 +28,24 @@ class QrTorchTest {
   }
 
   @Test
+  fun frozenReadyCaptureReportsUnavailableWithOrWithoutAnExistingBinding() {
+    val listener: (Double, Boolean, Boolean) -> Unit = { id, available, enabled ->
+      assertEquals(3.0, id, 0.0)
+      reports += available to enabled
+    }
+    val unbound: QrTorch? = null
+    unbound.release(3.0, ready = false, listener)
+    assertEquals(0, reports.size)
+    unbound.release(3.0, ready = true, listener)
+    assertEquals(listOf(false to false), reports)
+    val torch = bind()
+    reports.clear()
+    torch.release(3.0, ready = true, listener)
+    assertEquals(listOf(false to false), reports)
+    assertFalse(state.hasObservers())
+  }
+
+  @Test
   fun aNewBindingNeverInheritsAnEnabledTorch() {
     state.value = TorchState.ON
     val torch = bind()

@@ -608,8 +608,12 @@ class HybridQrScanner: HybridQrScannerSpec {
     let generation = currentGeneration() + 1
     releaseTorch()
     setReadyCapture(false)
+    // Both a successful switch and a rollback can leave a usable camera.
+    defer { updateTorch() }
     if let error = configureCamera(target, generation: generation) {
-      setReadyCapture(running)
+      if let input, let output, session.inputs.contains(input), session.outputs.contains(output) {
+        setReadyCapture(running)
+      }
       emitError(error.code, error.message, currentGeneration())
       return
     }
@@ -617,7 +621,6 @@ class HybridQrScanner: HybridQrScannerSpec {
     setCapturing(true)
     setReadyCapture(true)
     captureProps.ready?(Double(generation), target.uniqueID)
-    updateTorch()
   }
 
   // MARK: - Torch (sessionQueue)
@@ -665,12 +668,23 @@ class HybridQrScanner: HybridQrScannerSpec {
   }
 
   private func releaseTorch() {
-    if !torchObservers.isEmpty {
-      torchObservers.removeAll()
-      if let device { QrTorch.set(false, on: device) }
+    let capture = currentReadyCapture()
+    guard !torchObservers.isEmpty, let device else {
+      if capture != nil {
+        torchListener?(Double(currentGeneration()), false, device?.isTorchActive == true)
+      }
+      return
     }
-    if currentReadyCapture() != nil {
-      torchListener?(Double(currentGeneration()), false, false)
+    torchObservers.removeAll()
+    QrTorch.shutdown(device, stillRequired: { [weak self] in
+      guard let self, let capture else { return false }
+      return self.device === device && self.currentReadyCapture() == capture
+        && self.torchObservers.isEmpty && !self.canUseTorch
+    }, schedule: { [sessionQueue] retry in
+      sessionQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { retry() }
+    }) { [weak self] active in
+      guard let self, capture != nil else { return }
+      self.torchListener?(Double(self.currentGeneration()), false, active)
     }
   }
 

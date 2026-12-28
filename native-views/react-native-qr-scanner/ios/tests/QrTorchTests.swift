@@ -8,6 +8,7 @@ final class QrTorchTests: XCTestCase {
     var position = AVCaptureDevice.Position.back
     var hasTorch = true
     var isTorchAvailable = true
+    var isTorchActive: Bool { torchMode == .on }
     var torchMode = AVCaptureDevice.TorchMode.off
     var failLock = false
     var locked = false
@@ -47,5 +48,42 @@ final class QrTorchTests: XCTestCase {
     device.failLock = true
     QrTorch.set(true, on: device)
     XCTAssertEqual(device.torchMode, .off)
+  }
+
+  func testShutdownReportsActualActivityUntilTheLockIsAvailable() {
+    let device = Device()
+    device.torchMode = .on
+    device.failLock = true
+    var reports: [Bool] = []
+    var retries: [() -> Void] = []
+    QrTorch.shutdown(device, stillRequired: { true }, schedule: { retries.append($0) }) {
+      reports.append($0)
+    }
+    XCTAssertEqual(reports, [true])
+    device.failLock = false
+    retries.first?()
+    XCTAssertEqual(reports, [true, false])
+    XCTAssertEqual(retries.count, 1)
+    XCTAssertEqual(device.torchMode, .off)
+  }
+
+  func testShutdownIsBoundedAndCannotDisableAResumedCapture() {
+    for resumed in [false, true] {
+      let device = Device()
+      device.torchMode = .on
+      device.failLock = true
+      var retries: [() -> Void] = []
+      var current = true
+      QrTorch.shutdown(device, stillRequired: { current }, schedule: { retries.append($0) }) {
+        XCTAssertTrue($0)
+      }
+      if resumed {
+        current = false
+        device.failLock = false
+      }
+      for index in 0..<3 where index < retries.count { retries[index]() }
+      XCTAssertEqual(retries.count, resumed ? 1 : 2)
+      XCTAssertEqual(device.torchMode, .on)
+    }
   }
 }

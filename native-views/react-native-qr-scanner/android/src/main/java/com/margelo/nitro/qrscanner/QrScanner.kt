@@ -410,13 +410,13 @@ class HybridQrScanner(val context: ThemedReactContext) : HybridQrScannerSpec(), 
 
   private fun updateTorch(streaming: Boolean) {
     val bound = camera
+    val generation = gate.currentGeneration.toDouble()
     if (!streaming || isFrozenMain || bound == null || torchListener == null) {
-      torch?.close()
+      torch.release(generation, ready = streaming && bound != null, listener = torchListener)
       torch = null
       return
     }
     if (torch != null) return
-    val generation = gate.currentGeneration.toDouble()
     val info = bound.cameraInfo
     if (boundLensFacing != CameraSelector.LENS_FACING_BACK || !info.hasFlashUnit()) {
       torchListener?.invoke(generation, false, false)

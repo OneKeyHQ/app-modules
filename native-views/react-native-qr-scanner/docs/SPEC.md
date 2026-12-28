@@ -314,8 +314,13 @@ and `onReady(generation, cameraId)`, `onFrameText(text, generation)`,
   - The torch starts off. Freeze, interruption, background, stopping, switching
     cameras and disposal cancel the previous intent and request off. Returning
     never replays an enable request. A dropped view releases its listener.
+    A camera that becomes ready while frozen reports unavailable, even when
+    there was no torch binding to release.
   - iOS configures the session's AVCaptureDevice on the session queue and
-    observes availability and activity. Android uses the bound CameraX control
+    observes availability and activity. A failed switch restores observation
+    if the previous camera survived. During shutdown, report actual activity
+    and retry transient failures at most twice while the same capture still
+    requires shutdown. Android uses the bound CameraX control
     and observes torch state on the main thread. Late completions from retired
     bindings must have no effect. Neither platform opens another camera.
 - Camera and gestures (Implemented; matches the camera-kit 17 behavior the
