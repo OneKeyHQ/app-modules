@@ -2162,3 +2162,30 @@ INSTANCE DecisionGraph`
     /tla-decisions/
   );
 });
+
+test("sync and owner cannot silently override each other", (t) => {
+  const out = scratch(t);
+  const source = join(scratch(t), "Delivery.tla");
+  writeFileSync(
+    source,
+    readFileSync("examples/Delivery.tla", "utf8").replace(
+      "INSTANCE DecisionGraph",
+      String.raw`MachineRules == [Gate |-> [f \in [ok: BOOLEAN] |-> f.ok]]
+INSTANCE DecisionGraph`
+    )
+  );
+  invoke("generate", out, source, "--targets", "ts", "--sync");
+  const before = readdirSync(out).map((name) => readFileSync(join(out, name)));
+  for (const mode of ["generate", "build", "check", "verify"]) {
+    const input =
+      mode === "build" ? join(out, "DeliveryDecisions.json") : source;
+    assert.throws(
+      () => invoke(mode, out, input, "--targets", "ts", "--sync", "--owner"),
+      /--sync and --owner are mutually exclusive/
+    );
+  }
+  assert.deepEqual(
+    readdirSync(out).map((name) => readFileSync(join(out, name))),
+    before
+  );
+});

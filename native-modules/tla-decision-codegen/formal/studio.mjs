@@ -19,6 +19,11 @@
     hostMap = null,
   } = model;
 
+  // JSON restores ordinary object prototypes, including inherited policy names.
+  const own = (obj, key) =>
+    obj && Object.hasOwn(obj, key) ? obj[key] : undefined;
+  const representative = (state) => own(memberToRep, state) ?? state;
+  const mapState = (state) => (foldNoise ? representative(state) : state);
   const pair = (s, e) => s + ":" + e;
   const inputSet = new Set(inputs);
   const terminalSet = new Set(terminal);
@@ -69,6 +74,14 @@
     return fragment;
   }
 
+  function option(value, label, selected) {
+    const el = document.createElement("option");
+    el.value = value;
+    el.textContent = label;
+    el.defaultSelected = selected;
+    return el;
+  }
+
   const svg = (tag, attrs = {}) => {
     const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
@@ -96,7 +109,7 @@
     if (d.rule) ruleDiffs.set(d.rule, d);
     if (d.state && d.event) {
       cellDiffs.set(pair(d.state, d.event), d);
-      const rep = memberToRep[d.state] ?? d.state;
+      const rep = representative(d.state);
       const prev = stateDiffKind.get(rep);
       if (
         !prev ||
@@ -118,7 +131,7 @@
     if (!c.reachable || c.status !== "handled" || c.action === "None") continue;
     const w = warnedActionMap.get(c.action);
     if (!w) continue;
-    const rep = memberToRep[c.state] ?? c.state;
+    const rep = representative(c.state);
     if (!stateWarnings.has(rep)) stateWarnings.set(rep, new Set());
     stateWarnings.get(rep).add(c.action);
   }
@@ -132,12 +145,12 @@
   let activeRuleName = Object.keys(model.rules ?? {})[0] ?? "";
   let showRawRuleTable = false;
   let ruleOutcomeFilter = "";
-  const factSelections = {};
+  const factSelections = Object.create(null);
 
   // Sandbox simulation state
   // Supports both guide.nodes routes AND free-play step chains from any state
   let scenarioKey = "";
-  let simSteps = []; // [{ state, event, next, action, recovery, guideAt? }]
+  let simSteps = [];
   let activeStepIdx = 0;
 
   // Pan & Zoom state
@@ -156,150 +169,89 @@
   $("meta").textContent =
     verifiedText + (hostMap ? ` · AST ${hostMap.scannedFiles} 文件已对齐` : "");
 
-  // Helpers to convert guide question route -> simSteps
+  // Keep TLC node IDs through edits. Equal states can have different monitor
+  // facts, queued results or recovery handlers.
+  function successors(step) {
+    const targets = new Map();
+    for (const way of guide.nodes[step?.at]?.ways ?? []) {
+      if (way.event === step.event && way.recovery === step.recovery) {
+        targets.set(guide.nodes[way.to].pending, way.to);
+      }
+    }
+    return targets;
+  }
+
   function loadGuideQuestion(qIdx) {
     const q = guide.questions[qIdx];
     if (!q) return;
     scenarioKey = "q:" + qIdx;
-    simSteps = [];
-    for (let i = 0; i < q.route.length; i++) {
-      const r = q.route[i];
-      const gNode = guide.nodes[r.at];
-      if (!gNode) continue;
-      if (r.event) {
-        const c = allCells.get(pair(gNode.state, r.event));
-        if (c) {
-          simSteps.push({
-            state: c.state,
-            event: c.event,
-            next: c.next,
-            action: c.action,
-            recovery: !!r.recovery,
-            status: c.status,
-            entry: c.entry,
-            pendingOutcome: !!gNode.pending,
-          });
-        }
-      } else {
-        simSteps.push({
-          state: gNode.state,
-          event: "",
-          next: gNode.state,
-          action: "None",
-          recovery: false,
-          status: "pending",
-          pendingOutcome: !!gNode.pending,
-        });
-      }
-    }
-    activeStepIdx = Math.max(0, simSteps.length - 1);
+    simSteps = q.route.map(({ at, event, recovery = false }) => ({
+      ...allCells.get(pair(guide.nodes[at].state, event)),
+      at,
+      recovery,
+    }));
+    activeStepIdx = simSteps.length - 1;
     syncSelectionFromSimStep();
   }
 
-  function startFreeSimFromState(stateId, preferredEvent) {
-    if (!states.includes(stateId)) return;
-    const candidates = (byState.get(stateId) || []).filter(
-      (c) =>
-        (c.reachable && c.status === "handled") ||
-        (inputSet.has(c.event) && c.status !== "outside")
-    );
+  function startFreeSimFromState(state, preferredEvent) {
+    const local = byState.get(state);
+    if (!local) return;
     const chosen =
-      (preferredEvent && allCells.get(pair(stateId, preferredEvent))) ||
-      candidates.find((c) => c.status === "handled" && inputSet.has(c.event)) ||
-      candidates.find((c) => c.status === "handled") ||
-      candidates[0];
-    scenarioKey = "free:" + stateId;
-    if (chosen) {
-      simSteps = [
-        {
-          state: chosen.state,
-          event: chosen.event,
-          next: chosen.next,
-          action: chosen.action,
-          recovery: false,
-          status: chosen.status,
-          entry: chosen.entry,
-          pendingOutcome: !inputSet.has(chosen.event),
-        },
-      ];
-      appendNextPromptIfNeeded();
+      (preferredEvent && allCells.get(pair(state, preferredEvent))) ||
+      local.find(
+        (c) => c.reachable && c.status === "handled" && inputSet.has(c.event)
+      ) ||
+      local.find((c) => c.reachable && c.status === "handled") ||
+      local.find((c) => inputSet.has(c.event) && c.status !== "outside");
+    const idx = guide.questions.findIndex(
+      (q) => q.state === state && q.event === chosen?.event
+    );
+    if (idx >= 0) {
+      loadGuideQuestion(idx);
+      appendPrompt(simSteps[activeStepIdx]);
     } else {
-      simSteps = [
-        {
-          state: stateId,
-          event: "",
-          next: stateId,
-          action: "None",
-          recovery: false,
-          status: "idle",
-          pendingOutcome: false,
-        },
-      ];
+      simSteps = [chosen ?? { state, next: state, action: "None", event: "" }];
+      activeStepIdx = 0;
+      syncSelectionFromSimStep();
     }
-    activeStepIdx = 0;
-    syncSelectionFromSimStep();
+    scenarioKey = "free:" + state;
   }
 
-  function appendNextPromptIfNeeded() {
-    const last = simSteps[simSteps.length - 1];
-    if (!last || !last.event || last.status !== "handled") return;
-    if (terminalSet.has(last.next)) return;
-    const dispatched = last.recovery
-      ? model.resume[last.action] ?? last.action
-      : last.action;
-    const outs = dispatched !== "None" ? model.outcomes[dispatched] || [] : [];
-    if (outs.length > 0) {
-      const defEv = outs[0];
-      const nextCell = allCells.get(pair(last.next, defEv));
-      if (nextCell) {
-        simSteps.push({
-          state: nextCell.state,
-          event: "",
-          next: nextCell.state,
-          action: "None",
-          recovery: false,
-          status: "await_outcome",
-          producerAction: dispatched,
-          pendingOutcome: true,
-        });
-      }
-    } else if (availableSet.has(last.next)) {
-      simSteps.push({
-        state: last.next,
-        event: "",
-        next: last.next,
-        action: "None",
-        recovery: false,
-        status: "await_command",
-        pendingOutcome: false,
-      });
+  function branchChoices(index) {
+    const step = simSteps[index];
+    if (!step) return [];
+    if (guide.nodes[step.at]?.pending) {
+      return [...successors(simSteps[index - 1])].map(([event, at]) => ({
+        ...allCells.get(pair(step.state, event)),
+        at,
+      }));
     }
+    return byState
+      .get(step.state)
+      .filter((c) => inputSet.has(c.event) && c.reachable);
   }
 
-  function pickBranchAtStep(stepIndex, nextEvent, useRecovery = false) {
-    const cur = simSteps[stepIndex];
-    if (!cur) return;
-    const c = allCells.get(pair(cur.state, nextEvent));
-    if (!c) return;
+  function pickBranchAtStep(index, event, recovery = false) {
+    const cell = branchChoices(index).find((c) => c.event === event);
+    if (!cell) return;
+    const at =
+      cell.at ??
+      simSteps[index].at ??
+      guide.nodes.findIndex((n) => n.state === cell.state && !n.pending);
+    const step = { ...cell, at, recovery };
     scenarioKey = "custom";
-    simSteps = simSteps.slice(0, stepIndex);
-    simSteps.push({
-      state: c.state,
-      event: c.event,
-      next: c.next,
-      action: c.action,
-      recovery: useRecovery,
-      status: c.status,
-      entry: c.entry,
-      producerAction: cur.producerAction,
-      pendingOutcome: cur.pendingOutcome,
-    });
-    appendNextPromptIfNeeded();
-    activeStepIdx = Math.min(stepIndex + 1, simSteps.length - 1);
-    if (!simSteps[activeStepIdx].event && stepIndex < simSteps.length) {
-      activeStepIdx = simSteps.length - 1;
-    }
+    simSteps.splice(index, simSteps.length, step);
+    appendPrompt(step);
+    activeStepIdx = simSteps.length - 1;
     syncSelectionFromSimStep();
+  }
+
+  function appendPrompt(step) {
+    const [at] = successors(step).values();
+    if (at === undefined || terminalSet.has(step.next)) return;
+    const state = guide.nodes[at].state;
+    simSteps.push({ at, state, next: state, event: "", action: "None" });
   }
 
   function syncSelectionFromSimStep() {
@@ -308,7 +260,7 @@
       simSteps.filter((s) => s.event).at(-1) ??
       simSteps[0];
     if (!step) return;
-    selectedState = memberToRep[step.state] ?? step.state;
+    selectedState = step.state;
     const act = step.recovery
       ? model.resume[step.action] ?? step.action
       : step.action;
@@ -420,6 +372,7 @@
     if (activeLens === "diff" && diffStage) {
       return {
         layout: foldNoise ? diffStage.layoutClean : diffStage.layoutRaw,
+        rawStates: diffStage.states,
         states: foldNoise ? diffStage.cleanStates : diffStage.states,
         stage: null,
       };
@@ -428,12 +381,14 @@
     if (st) {
       return {
         layout: foldNoise ? st.layoutClean : st.layoutRaw,
+        rawStates: st.states,
         states: foldNoise ? st.cleanStates : st.states,
         stage: st,
       };
     }
     return {
       layout: foldNoise ? model.layoutClean : model.layout,
+      rawStates: model.states,
       states: foldNoise ? model.cleanStates : model.states,
       stage: null,
     };
@@ -465,7 +420,7 @@
     const items = [];
     stages.forEach((st, idx) => {
       const title =
-        (labels?.stages?.[st.id] && translated
+        (own(labels?.stages, st.id) && translated
           ? labels.stages[st.id]
           : st.title) || st.id;
       const prefix = stages.length > 1 ? `${nums[idx] || idx + 1} ` : "";
@@ -596,7 +551,7 @@
     }
 
     const stageTitle =
-      (labels?.stages?.[st.id] && translated
+      (own(labels?.stages, st.id) && translated
         ? labels.stages[st.id]
         : st.title) || st.id;
     banner.replaceChildren(
@@ -641,7 +596,7 @@
     board.style.height = lay.height + "px";
 
     const hubSet = new Set(lay.hubs || []);
-    const mapState = (s) => (foldNoise ? memberToRep[s] ?? s : s);
+    const selected = mapState(selectedState);
 
     // Compute active simulation trail on this canvas
     const pathStepNum = new Map();
@@ -693,8 +648,15 @@
 
     // Group active transitions per directed pair for edge action chips
     const edgeGroups = new Map();
+    const scope = new Set(view.rawStates);
     for (const c of cells) {
-      if (!c.reachable || c.status !== "handled") continue;
+      if (
+        !c.reachable ||
+        c.status !== "handled" ||
+        !scope.has(c.state) ||
+        !scope.has(c.next)
+      )
+        continue;
       const s = mapState(c.state);
       const t = mapState(c.next);
       const ek = pair(s, t);
@@ -707,7 +669,7 @@
       const { from: s, to: t, kind, points, labelPos } = edge;
       const ek = pair(s, t);
       const onPath = pathEdges.has(ek);
-      const touchesSel = selectedState === s || selectedState === t;
+      const touchesSel = selected === s || selected === t;
       if (kind === "hub" && !showHubs && !onPath && !touchesSel) continue;
 
       const tone = onPath ? "path" : kind in colors ? kind : "forward";
@@ -732,7 +694,10 @@
         opacity: onPath ? 1 : touchesSel ? 0.92 : kind === "hub" ? 0.35 : 0.72,
         "marker-end": `url(#m-${tone})`,
       });
+      const list = edgeGroups.get(ek) || [];
+      const trigger = list.length ? pair(list[0].state, list[0].event) : "";
       const hit = svg("path", {
+        "data-trigger": trigger,
         class: "edge-hit",
         d,
         "data-edgefrom": s,
@@ -740,7 +705,6 @@
       });
       layer.append(line, hit);
 
-      const list = edgeGroups.get(ek) || [];
       const acts = [
         ...new Set(list.map((c) => c.action).filter((a) => a !== "None")),
       ];
@@ -752,7 +716,7 @@
           onPath ? "on-path" : ""
         } ${
           hasWarn ? "has-warn" : ""
-        }" data-edgefrom="${s}" data-edgeto="${t}" title="${stateName(
+        }" data-trigger="${trigger}" data-edgefrom="${s}" data-edgeto="${t}" title="${stateName(
           s
         )} → ${stateName(t)}: ${acts.map(actionName).join("、")}">${
           hasWarn ? "⚠ " : "ϟ "
@@ -765,7 +729,7 @@
 
     const nodeEls = [];
     for (const s of visStates) {
-      const box = lay.nodes[s];
+      const box = own(lay.nodes, s);
       if (!box) continue;
       const role = model.initial.includes(s)
         ? "seed"
@@ -784,8 +748,8 @@
           : role === "idle"
           ? "可接收命令"
           : "内部处理";
-      const fam = foldNoise ? counterFamilies[s] : null;
-      const guards = foldNoise ? foldedGuards[s] || [] : [];
+      const fam = foldNoise ? own(counterFamilies, s) : null;
+      const guards = foldNoise ? own(foldedGuards, s) || [] : [];
       const warns = stateWarnings.get(s);
       const diffKind = stateDiffKind.get(s);
       const stepNo = pathStepNum.get(s);
@@ -831,7 +795,7 @@
         stepNo ? "on-path" : ""
       } ${
         diffKind ? "diff-" + diffKind : ""
-      }" data-vertex="${s}" aria-pressed="${selectedState === s}">
+      }" data-vertex="${s}" aria-pressed="${selected === s}">
         <span class="v-top"><span>${roleText}</span>${
         stepNo ? markup`<span class="v-step">${stepNo}</span>` : ""
       }</span>
@@ -844,6 +808,26 @@
       el.style.width = box.w + "px";
       el.style.height = box.h + "px";
       nodeEls.push(el);
+      // The router omits self-edges. Keep their actual triggers distinct
+      // from transitions between members of a folded counter family.
+      const loops = (edgeGroups.get(pair(s, s)) || []).filter(
+        (c) => c.state === c.next
+      );
+      if (loops.length) {
+        const row = markup`<div class="self-actions">${loops.map(
+          (c) =>
+            markup`<button type="button" class="edge-chip" data-edgefrom="${s}" data-edgeto="${s}"
+            data-trigger="${pair(c.state, c.event)}" title="${stateName(
+              c.state
+            )} · ${eventName(c.event)} → ${actionName(
+              c.action
+            )}">↻ ${actionName(c.action)}</button>`
+        )}</div>`.firstElementChild;
+        row.style.left = box.x + "px";
+        row.style.top = box.y + box.h + "px";
+        row.style.width = box.w + "px";
+        nodeEls.push(row);
+      }
     }
 
     board.replaceChildren(layer, ...nodeEls, ...edgeChips);
@@ -876,14 +860,16 @@
   }
 
   // Quine-McCluskey / Iterated Cube-Merge Wildcard Boolean Minimizer (Cached)
+  const bit = (index) => 1n << BigInt(index);
+  const includesBit = (mask, index) => (mask & bit(index)) !== 0n;
   const minimizedCache = new Map();
   function getMinimizedRule(ruleName) {
     if (minimizedCache.has(ruleName)) return minimizedCache.get(ruleName);
-    const rule = model.rules?.[ruleName];
+    const rule = own(model.rules, ruleName);
     if (!rule) return null;
     const keys = Object.keys(rule.axes);
     const dims = keys.map((k) => rule.axes[k]);
-    const fullMasks = dims.map((d) => (1 << d.length) - 1);
+    const fullMasks = dims.map((d) => bit(d.length) - 1n);
 
     let rawTuples = [[]];
     let rawValues = [[]];
@@ -892,7 +878,7 @@
       const nextVals = [];
       for (let r = 0; r < rawTuples.length; r++) {
         for (let v = 0; v < dims[i].length; v++) {
-          nextMasks.push([...rawTuples[r], 1 << v]);
+          nextMasks.push([...rawTuples[r], bit(v)]);
           nextVals.push([...rawValues[r], dims[i][v]]);
         }
       }
@@ -925,7 +911,7 @@
           const next = [];
           for (const list of groups.values()) {
             if (list.length > 1) {
-              let mask = 0;
+              let mask = 0n;
               for (const item of list) mask |= item[d];
               if (mask !== list[0][d]) changedAny = true;
               const copy = list[0].slice();
@@ -939,20 +925,10 @@
         }
         if (!changedAny) break;
       }
-      // Remove subsumed cubes
-      cubes = cubes.filter(
-        (c, idx) =>
-          !cubes.some(
-            (other, jdx) =>
-              idx !== jdx &&
-              other.every((m, k) => (m & c[k]) === c[k]) &&
-              (other.some((m, k) => m !== c[k]) || jdx < idx)
-          )
-      );
+      // Merging disjoint tuples along one axis preserves disjointness.
       for (const c of cubes) {
         clauses.push({
           masks: c,
-          result: rule.results.find((res) => JSON.stringify(res) === outKey),
           outKey,
         });
       }
@@ -972,9 +948,9 @@
 
   function formatMaskCell(mask, domain, fullMask) {
     if (mask === fullMask) return { text: "—", wild: true };
-    const picked = domain.filter((_, idx) => (mask & (1 << idx)) !== 0);
+    const picked = domain.filter((_, idx) => includesBit(mask, idx));
     if (domain.length >= 4 && picked.length === domain.length - 1) {
-      const excluded = domain.find((_, idx) => (mask & (1 << idx)) === 0);
+      const excluded = domain.find((_, idx) => !includesBit(mask, idx));
       return { text: `≠ ${String(excluded)}`, wild: false };
     }
     return { text: picked.map(String).join(" | "), wild: false };
@@ -997,28 +973,13 @@
     const scenarios = st?.scenarios || [];
     const curStep = simSteps[activeStepIdx] || simSteps[0];
 
-    // Alternatives at activeStepIdx
-    let primaryChoices = [];
-    let secondaryChoices = [];
-    if (curStep) {
-      if (curStep.pendingOutcome && curStep.producerAction) {
-        const outs = model.outcomes[curStep.producerAction] || [];
-        primaryChoices = outs
-          .map((ev) => allCells.get(pair(curStep.state, ev)))
-          .filter(Boolean);
-      } else {
-        const local = byState.get(curStep.state) || [];
-        primaryChoices = local.filter(
-          (c) =>
-            c.status === "handled" && (c.reachable || inputSet.has(c.event))
-        );
-        secondaryChoices = local.filter(
-          (c) =>
-            inputSet.has(c.event) &&
-            ["wait", "reject", "separate", "open"].includes(c.status)
-        );
-      }
-    }
+    const choices = branchChoices(activeStepIdx);
+    const primaryChoices = choices.filter(
+      (c) => c.status === "handled" || !inputSet.has(c.event)
+    );
+    const secondaryChoices = choices.filter(
+      (c) => inputSet.has(c.event) && c.status !== "handled"
+    );
 
     const effAction =
       curStep && curStep.event
@@ -1049,8 +1010,9 @@
       return false;
     });
 
-    const curRep = curStep ? memberToRep[curStep.state] ?? curStep.state : "";
-    const stateGuards = foldNoise && curRep ? foldedGuards[curRep] || [] : [];
+    const curRep = curStep ? representative(curStep.state) : "";
+    const stateGuards =
+      foldNoise && curRep ? own(foldedGuards, curRep) || [] : [];
 
     return markup`<section class="card">
       <div class="card-head">
@@ -1067,12 +1029,18 @@
               ${scenarios.map((sc, i) => {
                 const val =
                   sc.questionIndex >= 0 ? "q:" + sc.questionIndex : `sc:${i}`;
-                return markup`<option value="${val}" ${
-                  scenarioKey === val ? "selected" : ""
-                }>${String(i + 1).padStart(2, "0")} · ${sc.title}</option>`;
+                return option(
+                  val,
+                  `${String(i + 1).padStart(2, "0")} · ${sc.title}`,
+                  scenarioKey === val
+                );
               })}
               ${
-                scenarioKey.startsWith("free:") || scenarioKey === "custom"
+                !scenarios.some(
+                  (sc) =>
+                    sc.questionIndex >= 0 &&
+                    scenarioKey === "q:" + sc.questionIndex
+                )
                   ? markup`<option value="${scenarioKey}" selected>✦ 自定义分支推演（${stateName(
                       simSteps[0]?.state || selectedState
                     )}）</option>`
@@ -1270,6 +1238,7 @@
     ];
     const rDiff = ruleDiffs.get(activeRuleName);
 
+    if (!distinctOutcomes.includes(ruleOutcomeFilter)) ruleOutcomeFilter = "";
     const filteredClauses = min.clauses.filter(
       (cl) => !ruleOutcomeFilter || cl.outKey === ruleOutcomeFilter
     );
@@ -1283,11 +1252,8 @@
     } 种组合折叠为 ${min.clauses.length} 条意图规则）</small></h3>
         </div>
         <select id="ruleSelector" aria-label="选择 MachineRules 规则" style="max-width:190px">
-          ${ruleNames.map(
-            (n) =>
-              markup`<option value="${n}" ${
-                n === activeRuleName ? "selected" : ""
-              }>${ruleDiffs.has(n) ? "✨ " : ""}${n}</option>`
+          ${ruleNames.map((n) =>
+            option(n, (ruleDiffs.has(n) ? "✨ " : "") + n, n === activeRuleName)
           )}
         </select>
       </div>
@@ -1354,11 +1320,8 @@
           <small>按结果筛选：</small>
           <select id="outcomeFilter" aria-label="按结果筛选决策表">
             <option value="">全部结果 (${distinctOutcomes.length})</option>
-            ${distinctOutcomes.map(
-              (o) =>
-                markup`<option value="${o}" ${
-                  ruleOutcomeFilter === o ? "selected" : ""
-                }>${o}</option>`
+            ${distinctOutcomes.map((o) =>
+              option(o, o, ruleOutcomeFilter === o)
             )}
           </select>
         </div>
@@ -1405,8 +1368,8 @@
                         )}</b></td></tr>`
                     )
                 : filteredClauses.map((cl) => {
-                    const isMatch = cl.masks.every(
-                      (m, idx) => (m & (1 << sel[idx])) !== 0
+                    const isMatch = cl.masks.every((m, idx) =>
+                      includesBit(m, sel[idx])
                     );
                     return markup`<tr class="${isMatch ? "matched" : ""}">
                       ${cl.masks.map((m, idx) => {
@@ -1419,7 +1382,7 @@
                           cell.wild ? "wild" : ""
                         }">${cell.text}</td>`;
                       })}
-                      <td class="mono"><b>${JSON.stringify(cl.result)}</b></td>
+                      <td class="mono"><b>${cl.outKey}</b></td>
                     </tr>`;
                   })
             }
@@ -1436,7 +1399,7 @@
       (curStep?.action && curStep.action !== "None" ? curStep.action : "");
     const hostAction = act ? hostMap?.actions?.[act] : null;
     const ruleSites = activeRuleName
-      ? hostMap?.rules?.[activeRuleName] || []
+      ? own(hostMap?.rules, activeRuleName) || []
       : [];
     const cov = hostMap?.coverage;
     const allowedOuts = act ? model.outcomes[act] || [] : [];
@@ -1480,13 +1443,14 @@
         ${
           model.effects.length
             ? markup`<select id="actionSelector" aria-label="切换审查动作" style="max-width:175px">
-                ${model.effects.map(
-                  (a) =>
-                    markup`<option value="${a}" ${
-                      a === act ? "selected" : ""
-                    }>${warnedActionMap.has(a) ? "⚠️ " : ""}${actionName(
+                ${model.effects.map((a) =>
+                  option(
+                    a,
+                    `${warnedActionMap.has(a) ? "⚠️ " : ""}${actionName(
                       a
-                    )} (${a})</option>`
+                    )} (${a})`,
+                    a === act
+                  )
                 )}
               </select>`
             : ""
@@ -1634,7 +1598,7 @@
 
   // Event Delegation
   document.addEventListener("click", (e) => {
-    const btn = e.target.closest("button");
+    const btn = e.target.closest("button, .edge-hit");
     if (!btn) {
       if (!e.target.closest(".search-wrap")) {
         $("searchDropdown").hidden = true;
@@ -1650,26 +1614,16 @@
       return;
     }
     if (d.vertex) {
-      selectedState = d.vertex;
       startFreeSimFromState(d.vertex);
       renderCanvas(false);
       renderSandboxDock();
       return;
     }
-    if (d.edgefrom && d.edgeto) {
-      const match = cells.find(
-        (c) =>
-          c.reachable &&
-          c.status === "handled" &&
-          (memberToRep[c.state] ?? c.state) === d.edgefrom &&
-          (memberToRep[c.next] ?? c.next) === d.edgeto
-      );
-      if (match) {
-        selectedState = d.edgefrom;
-        startFreeSimFromState(match.state, match.event);
-        renderCanvas(false);
-        renderSandboxDock();
-      }
+    if (d.trigger) {
+      const cell = allCells.get(d.trigger);
+      startFreeSimFromState(cell.state, cell.event);
+      renderCanvas(false);
+      renderSandboxDock();
       return;
     }
     if (d.simstep !== undefined) {
@@ -1703,10 +1657,6 @@
       return;
     }
     if (d.factaxis !== undefined && d.factval !== undefined) {
-      if (!factSelections[activeRuleName]) {
-        const m = getMinimizedRule(activeRuleName);
-        factSelections[activeRuleName] = m ? m.dims.map(() => 0) : [];
-      }
       factSelections[activeRuleName][Number(d.factaxis)] = Number(d.factval);
       renderSandboxDock();
       return;
@@ -1895,7 +1845,7 @@
   let startX = 0;
   let startY = 0;
   vp.addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button")) return;
+    if (e.target.closest("button, .edge-hit")) return;
     dragging = true;
     startX = e.clientX - panX;
     startY = e.clientY - panY;

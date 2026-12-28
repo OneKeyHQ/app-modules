@@ -28,7 +28,7 @@ const usage = [
   "tla-decisions inspect <Module.tla> [--out <dir>] [--baseline <old/Module.tla>] [--host-map <host-map.json>]",
   "Optional for build, generate, check, verify: --targets ts,swift,kotlin (default all)",
   "tla-decisions instrument <ModuleDecisions.json> --out <isolated-dir>",
-  "Optional for TS: --owner, --sync (finite rules), verify --replay-native",
+  "Optional for TS: --owner or --sync (finite rules), verify --replay-native",
   "Optional for verify: --strict-commands --bindings <bindings.jsonl> [--strict-bindings]",
   "Optional for verify: --report <dir> [--baseline <old/Module.tla>] [--host-map <host-map.json>]",
   "Optional: --kotlin-package com.example.decisions",
@@ -57,6 +57,8 @@ function main() {
     console.log(usage);
     return;
   }
+  if (values.sync && values.owner)
+    throw new Error("--sync and --owner are mutually exclusive");
   const [mode, input] = positionals;
   const out = values.out ?? (mode === "inspect" ? "." : undefined);
   const report = mode === "inspect" ? out : values.report;

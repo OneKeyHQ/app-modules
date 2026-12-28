@@ -157,6 +157,15 @@ A removed decision may be reported with a baseline. A never-declared
 requirement cannot be inferred. Labels are presentation only. No companion
 file, manual scenarios or predefined question list is required.
 
+In the Studio, guided branch choices follow the outgoing TLC edges for the
+actual monitor node, event and normal or recovery dispatch. Folded counter
+families retain every reachable non-plumbing exit in the stage. Expanded
+edges use the original state names. Expose same-state actions on their node.
+Rule names and state names are own keys, including names such as constructor.
+Minimized clauses must agree with the raw table for every supported axis
+width. Selectors reflect the displayed scenario, rule, filter and action
+after each redraw.
+
 ## Closed command boundaries
 
 A DecisionGraph policy may define a top-level `CommandBoundaries == ...`.
@@ -711,7 +720,9 @@ the command runner's result, storage or recovery checks.
 
 ## Optional TS execution owners and synchronous projection
 
-The opt-in --owner flag adds a command owner to TS generation, check, verify
+The flags --sync and --owner are mutually exclusive. Reject their combination
+before reading the input or writing any files in generate, build, check and verify.
+The opt-in --owner flag adds a command owner to TS generation, build, check, verify
 and instrument. The ordinary Machine API and its Busy semantics are unchanged.
 createWriter serializes storage operations in FIFO order in one JS heap.
 createOwner keeps one durable command slot per storage key. The host must

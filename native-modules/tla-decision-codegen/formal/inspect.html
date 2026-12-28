@@ -597,6 +597,18 @@
         box-shadow: var(--shadow-sm);
         z-index: 3;
       }
+      .self-actions {
+        position: absolute;
+        display: flex;
+        justify-content: center;
+        transform: translateY(-50%);
+        z-index: 5;
+      }
+      .self-actions .edge-chip {
+        position: static;
+        transform: none;
+        min-width: 0;
+      }
       .edge-chip.on-path {
         background: var(--accent);
         color: #fff;

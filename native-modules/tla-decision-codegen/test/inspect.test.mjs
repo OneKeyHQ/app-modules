@@ -257,13 +257,13 @@ Start == "Start"
 InitialStates == {Start}
 Rules == {
   [at |-> Start, from |-> {}, on |-> [Go |-> <<"Request1","None">>, Finish |-> <<"Done","None">>]],
-  [at |-> "Request1", from |-> {}, on |-> [Fail |-> <<"Request2","None">>, PauseCmd |-> <<"Pause","None">>, Finish |-> <<"Done","None">>]],
+  [at |-> "Request1", from |-> {}, on |-> [Fail |-> <<"Request2","None">>, PauseCmd |-> <<"Pause","None">>]],
   [at |-> "Pause", from |-> {}, on |-> [Try_Again |-> <<"Request1","None">>]],
-  [at |-> "Request2", from |-> {}, on |-> [Fail |-> <<"Request3","None">>, Finish |-> <<"Done","None">>]],
+  [at |-> "Request2", from |-> {}, on |-> [Fail |-> <<"Request3","Run">>]],
   [at |-> "Request3", from |-> {}, on |-> [Finish |-> <<"Done","None">>]]
 }
-Recovery == <<>>
-NoResult == {}
+Recovery == [Run |-> "Run"]
+NoResult == {"Run"}
 MachineRules == [Mixed |-> [f \\in [ok: BOOLEAN, fast: BOOLEAN] |-> IF f.ok THEN "false" ELSE FALSE]]
 INSTANCE DecisionGraph
 InitialFacts == FALSE
@@ -310,9 +310,22 @@ ValidDecision(s,e,r) == TRUE
     /Request 1\.\.3/
   );
   assert.equal(find('.vertex[data-vertex="Request2"]'), null);
+  const finish = find(
+    '.edge-hit[data-edgefrom="Request1"][data-edgeto="Done"]'
+  );
+  finish.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  assert.match(find(".causal-chain").textContent, /Request3.*Finish.*Done/s);
   find("#noiseToggle").click();
   assert.ok(find('.vertex[data-vertex="Request2"]'));
   assert.ok(find('.vertex[data-vertex="Request3"]'));
+
+  assert.equal(find('.vertex[aria-pressed="true"]').dataset.vertex, "Request3");
+  find('.edge-chip[data-edgefrom="Request2"][data-edgeto="Request3"]').click();
+  assert.match(
+    find(".causal-chain").textContent,
+    /Request2.*Fail.*Run.*Request3/s
+  );
+  assert.equal(find('.vertex[aria-pressed="true"]').dataset.vertex, "Request2");
 
   // Pause displays translated @event Try_Again label in sandbox choices.
   find('.vertex[data-vertex="Pause"]').click();
@@ -578,4 +591,162 @@ CommandBoundaries ==
     () => run("verify", ...target),
     /Unclassified command.*Idle.*Extra/
   );
+});
+
+function studio(t, source, baseline) {
+  const dir = mkdtempSync(join(tmpdir(), "studio-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "Delivery.tla");
+  writeFileSync(file, source);
+  const html = generatePolicyReport(file, {
+    outDir: dir,
+    baseline,
+    hostMap: { scannedFiles: 0, rules: {} },
+  });
+  const { window } = new JSDOM(readFileSync(html, "utf8"), {
+    runScripts: "outside-only",
+  });
+  t.after(() => window.close());
+  const find = (q) => window.document.querySelector(q);
+  const all = (q) => [...window.document.querySelectorAll(q)];
+  window.eval(find('script[type="module"]').textContent);
+  function select(id, value) {
+    const el = find(id);
+    el.value = value;
+    el.dispatchEvent(new window.Event("change", { bubbles: true }));
+    assert.equal(find(id).value, value);
+  }
+  return {
+    file,
+    find,
+    all,
+    select,
+    model: JSON.parse(find("#model").textContent),
+  };
+}
+
+test("guided outcomes follow actual TLC dispatches, including recovery and self-actions", (t) => {
+  const source = readFileSync("examples/Delivery.tla", "utf8").replace(
+    "Start ==",
+    String.raw`\* @stage flow Flow | states: Reconstruct, Saving, Full, Verifying, Stopped
+\* @scenario flow | Reconstruct | Built | Build
+\* @scenario flow | Full | DownloadFinished | Download
+Start ==`
+  );
+  const { find, all, select, model } = studio(t, source);
+  const choices = () =>
+    all("[data-branch]")
+      .map((b) => b.dataset.branch)
+      .sort();
+  select("#scenarioPicker", "q:" + model.stages[0].scenarios[1].questionIndex);
+  assert.deepEqual(choices(), ["DownloadFinished"]);
+  assert.match(find(".step-list").textContent, /DownloadFull/);
+  const invalid = find("[data-branch]");
+  invalid.dataset.branch = "BundleFound";
+  invalid.click();
+  assert.doesNotMatch(find(".step-list").textContent, /BundleFound/);
+  find('[data-simstep="1"]').click();
+  find("[data-simcrash]").click();
+  assert.deepEqual(choices(), ["BundleFound", "BundleMissing"]);
+  find('[data-branch="BundleMissing"]').click();
+  assert.deepEqual(choices(), ["DownloadFinished"]);
+
+  for (const [event, action] of [
+    ["DownloadFinished", "CheckDownload"],
+    ["BundleMissing", "DownloadFull"],
+  ]) {
+    const loop = find(`.self-actions [data-trigger="Full:${event}"]`);
+    assert.ok(loop.textContent.includes(action));
+    loop.click();
+    assert.equal(find(".c-pill.event").title, event);
+    assert.equal(find(".c-pill.action").title, action);
+  }
+  select("#actionSelector", "PersistFallback");
+  assert.match(find(".card:last-child h3").textContent, /PersistFallback/);
+});
+
+test("guided recovery respects TLC restrictions on the handler's outcomes", (t) => {
+  const source = readFileSync("examples/Delivery.tla", "utf8").replace(
+    "INSTANCE DecisionGraph",
+    String.raw`INSTANCE DecisionGraph
+InitialFacts == FALSE
+Possible(f,a,o) == o # "BundleMissing"
+AdvanceFacts(f,s,e,a,o) == f
+Terminal(s) == s \in {"Stopped","Verifying"}`
+  );
+  const { find, all } = studio(t, source);
+  find('[data-trigger="Full:DownloadFinished"]').click();
+  find('[data-simstep="1"]').click();
+  find("[data-simcrash]").click();
+  assert.deepEqual(
+    all("[data-branch]").map((b) => b.dataset.branch),
+    ["BundleFound"]
+  );
+});
+
+test("wide fact axes match only the evaluated result and selectors survive redraw", (t) => {
+  const sizes = [31, 32, 33, 512];
+  const rules = sizes.map((size) => {
+    const axis = Array.from({ length: size }, (_, i) => i);
+    return `Axis${size} |-> [f \\in [x: {${axis}}] |-> f.x = 0]`;
+  });
+  const { find, all, select } = studio(
+    t,
+    readFileSync("examples/Delivery.tla", "utf8").replace(
+      "INSTANCE DecisionGraph",
+      `MachineRules == [${rules}]\nINSTANCE DecisionGraph`
+    )
+  );
+  for (const size of sizes) {
+    select("#ruleSelector", "Axis" + size);
+    assert.equal(find(".matched td").textContent, "0");
+    for (const i of new Set([0, size - 1, Math.min(size - 1, 32)])) {
+      find(`[data-factval="${i}"]`).click();
+      assert.deepEqual(
+        all(".matched b").map((b) => b.textContent),
+        [String(i === 0)]
+      );
+      assert.equal(find(".live-outcome strong").textContent, String(i === 0));
+    }
+  }
+  select("#outcomeFilter", "true");
+  assert.equal(all(".rule-table tbody tr").length, 1);
+  find("#toggleRawRule").click();
+  assert.equal(find("#outcomeFilter").value, "true");
+});
+
+test("prototype names survive baseline additions, removals, graph and fact selection", (t) => {
+  const source = readFileSync("examples/Delivery.tla", "utf8")
+    .replaceAll('"Full"', '"constructor"')
+    .replaceAll('"Saving"', '"toString"');
+  const before = studio(t, source);
+  const after = studio(
+    t,
+    source.replace(
+      "INSTANCE DecisionGraph",
+      String.raw`MachineRules == [constructor |-> [f \in [ok: BOOLEAN] |-> f.ok]]
+INSTANCE DecisionGraph`
+    ),
+    before.file
+  );
+  assert.equal(
+    after.model.changes.find((c) => c.rule === "constructor").kind,
+    "added"
+  );
+  assert.equal(
+    studio(t, source, after.file).model.changes.find(
+      (c) => c.rule === "constructor"
+    ).kind,
+    "lost"
+  );
+  for (const name of ["constructor", "toString"]) {
+    after.find(`[data-vertex="${name}"]`).click();
+    assert.equal(
+      after.find('.vertex[aria-pressed="true"]').dataset.vertex,
+      name
+    );
+  }
+  assert.equal(after.find(".live-outcome strong").textContent, "false");
+  after.find('[data-factval="1"]').click();
+  assert.equal(after.find(".live-outcome strong").textContent, "true");
 });

@@ -287,8 +287,12 @@ export function changes(previous: Snapshot, current: Snapshot) {
   ])) {
     const diff = diffSingleRule(
       name,
-      (before.rules ?? {})[name],
-      (after.rules ?? {})[name]
+      before.rules && Object.hasOwn(before.rules, name)
+        ? before.rules[name]
+        : undefined,
+      after.rules && Object.hasOwn(after.rules, name)
+        ? after.rules[name]
+        : undefined
     );
     if (diff) result.push(diff);
   }
@@ -336,7 +340,7 @@ function detectCounterFamilies(states: string[]) {
     byPrefix.get(prefix)!.push({ state: s, num: Number(numStr) });
   }
   const counterFamilies: Record<string, CounterFamily> = {};
-  const memberToRep: Record<string, string> = {};
+  const memberToRep: Record<string, string> = Object.create(null);
   for (const [prefix, list] of byPrefix) {
     if (list.length < 3) continue;
     list.sort((a, b) => a.num - b.num);
@@ -365,12 +369,11 @@ function buildCleanProjection(
     cleanSet.add(memberToRep[s] ?? s);
   }
   const cleanStates = [...cleanSet];
-  const seen = new Set<string>();
   const cleanCells: InspectCell[] = [];
   for (const c of cells) {
     const s = memberToRep[c.state] ?? c.state;
     const n = memberToRep[c.next] ?? c.next;
-    if (!cleanSet.has(s)) continue;
+    if (!c.reachable || c.status !== "handled") continue;
     // Hide pure plumbing abort wires to shared terminal sinks in clean view
     if (
       terminal.has(n) &&
@@ -380,14 +383,8 @@ function buildCleanProjection(
     ) {
       continue;
     }
-    const k = `${s}:${c.event}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    cleanCells.push({
-      ...c,
-      state: s,
-      next: cleanSet.has(n) ? n : s,
-    });
+    // Layout groups parallel edges by endpoints after projecting each member.
+    cleanCells.push({ ...c, state: s, next: n });
   }
   return { cleanStates, cleanCells };
 }
@@ -434,13 +431,11 @@ function buildStageLayouts(
 
   const { cleanStates, cleanCells } = buildCleanProjection(
     finalRaw,
-    cells,
+    rawCells,
     terminal,
     memberToRep
   );
-  const cleanStart = cleanStates.includes(policy.start)
-    ? policy.start
-    : cleanStates[0] ?? policy.start;
+  const cleanStart = memberToRep[rawStart] ?? rawStart;
   const cleanInitial = [
     ...new Set(
       rawInitial
@@ -706,7 +701,7 @@ export function inspect(
   const foldedGuards: Record<
     string,
     { event: string; next: string; action: string }[]
-  > = {};
+  > = Object.create(null);
   for (const c of cells) {
     if (!c.reachable || c.status !== "handled") continue;
     const s = memberToRep[c.state] ?? c.state;
