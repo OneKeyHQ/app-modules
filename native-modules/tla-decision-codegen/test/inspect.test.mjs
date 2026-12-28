@@ -861,3 +861,55 @@ test("an unreachable action clears stale simulation steps and can be left", (t) 
     ["Found"]
   );
 });
+
+test("switching grouped triggers keeps the next prompt for the selected action", (t) => {
+  const source = groupedPolicy
+    .replace(
+      "Start ==",
+      String.raw`\* @stage send Send | states: Ready, Busy
+\* @stage end End | states: Done
+Start ==`
+    )
+    .replace('Cancel |-> <<"Done","None">>', 'Cancel |-> <<"Busy","Retry">>')
+    .replace('{"Send"}', '{"Send","Retry"}');
+  const { find, all, select, model } = studio(t, source);
+  find('[data-lens="all"]').click();
+  find('.edge-chip[data-edgefrom="Ready"][data-edgeto="Busy"]').click();
+  for (const event of ["Go", "Cancel"]) {
+    const index = model.guide.questions.findIndex((q) => q.event === event);
+    select("#scenarioPicker", "q:" + index);
+    assert.equal(find(".c-pill.event").title, event);
+    assert.equal(all(".step-btn").length, 2);
+    assert.equal(find('[aria-pressed="true"].step-btn').dataset.simstep, "0");
+    find('[data-simstep="1"]').click();
+    assert.deepEqual(
+      all("[data-branch]").map((b) => b.dataset.branch),
+      ["Ack"]
+    );
+    assert.equal(find("#scenarioPicker").value, "q:" + index);
+  }
+});
+
+test("terminal command diffs show both behaviors without enabling simulation", (t) => {
+  const baseline = studio(
+    t,
+    groupedPolicy.replace(
+      'Go |-> <<"Done","None">>',
+      'Cancel |-> <<"Done","None">>, Old |-> <<"Done","None">>'
+    )
+  );
+  const { find, all } = studio(t, groupedPolicy, baseline.file);
+  find('[data-lens="diff"]').click();
+  assert.match(find(".step-list").textContent, /Cancel.*显式等待.*无显式依据/s);
+  for (const [event, expected] of [
+    ["Go", /Go.*无显式依据.*显式等待/s],
+    ["Old", /Old.*显式等待.*不在定义域/s],
+    ["Cancel", /Cancel.*显式等待.*无显式依据/s],
+  ]) {
+    find(`[data-diffcell="Done:${event}"]`).click();
+    assert.match(find(".step-list").textContent, expected);
+    assert.deepEqual(all("[data-branch], [data-simcrash]"), []);
+  }
+  find('[data-vertex="Done"]').click();
+  assert.doesNotMatch(find(".step-list").textContent, /Go|Old|Cancel/);
+});

@@ -160,10 +160,14 @@ file, manual scenarios or predefined question list is required.
 In the Studio, guided branch choices follow the outgoing TLC edges for the
 actual monitor node, event and normal or recovery dispatch. For grouped
 edges, the scenario selector opens each trigger with its own TLC history.
+Every guided entry point includes the next prompt when a successor exists
+and is not terminal. The selected step remains focused.
 Focusing an action selects a reachable dispatch, preferring a normal call
 over recovery. If no caller is reachable, clear the prior simulation and
 show that the action is unreachable.
 Opening a terminal node selects no command and offers no further steps.
+Baseline changes for terminal commands and removed cells remain available
+as read-only comparisons of the previous and current behavior.
 Folded counter families retain every reachable non-plumbing exit in the
 stage. Expanded edges use the original state names. Expose same-state
 actions on their node.

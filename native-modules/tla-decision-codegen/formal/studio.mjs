@@ -210,7 +210,9 @@
       recovery,
     }));
     activeStepIdx = simSteps.length - 1;
-    if (focusRecovery) simSteps[activeStepIdx].recovery = true;
+    const step = simSteps[activeStepIdx];
+    if (focusRecovery) step.recovery = true;
+    appendPrompt(step);
     syncSelectionFromSimStep();
   }
 
@@ -228,7 +230,6 @@
     const idx = chosen && questionByPair.get(pair(state, chosen.event));
     if (idx !== undefined) {
       loadGuideQuestion(idx);
-      appendPrompt(simSteps[activeStepIdx]);
     } else {
       simSteps = [chosen ?? { state, next: state, action: "None", event: "" }];
       activeStepIdx = 0;
@@ -294,20 +295,28 @@
     if (rule) activeRuleName = rule;
   }
 
+  function clearSimulation(key, state) {
+    selectedState = state;
+    simSteps = [];
+    activeStepIdx = 0;
+    scenarioKey = key;
+  }
+
+  function focusCellDiff(key) {
+    const diff = cellDiffs.get(key);
+    if (!diff) return;
+    const index = questionByPair.get(key);
+    if (index !== undefined) loadGuideQuestion(index);
+    else if (terminalSet.has(diff.state) || !allCells.has(key)) {
+      // A comparison is still inspectable without a runnable command.
+      clearSimulation("diff:" + key, diff.state);
+    } else startFreeSimFromState(diff.state, diff.event);
+  }
+
   function selectDefaultScenarioForLens() {
     if (activeLens === "diff" && changes?.length) {
-      const firstCellDiff = changes.find(
-        (d) => d.state && d.event && allCells.has(pair(d.state, d.event))
-      );
-      if (firstCellDiff) {
-        const qIdx = questionByPair.get(
-          pair(firstCellDiff.state, firstCellDiff.event)
-        );
-        if (qIdx !== undefined) {
-          loadGuideQuestion(qIdx);
-          return;
-        }
-        startFreeSimFromState(firstCellDiff.state, firstCellDiff.event);
+      if (cellDiffs.size) {
+        focusCellDiff(cellDiffs.keys().next().value);
         return;
       }
       const firstRuleDiff = changes.find(
@@ -348,15 +357,11 @@
   function focusActionInStudio(actName, switchStage = true) {
     const caller = actionCallers.get(actName);
     if (!caller) {
-      selectedState = "";
-      simSteps = [];
-      activeStepIdx = 0;
-      scenarioKey = "custom";
+      clearSimulation("custom", "");
       selectHostAction(actName);
       return;
     }
     loadGuideQuestion(caller.index, caller.recovery);
-    appendPrompt(simSteps[activeStepIdx]);
     if (switchStage && activeLens !== "xray" && activeLens !== "all") {
       const st = stages.find((s) => s.states.includes(selectedState));
       if (st) activeLens = st.id;
@@ -982,9 +987,10 @@
 
     // Parallel edges can span different producers or monitor histories.
     // Offer separate TLC journeys without widening the current step's choices.
-    if (curStep?.event) {
-      const from = mapState(curStep.state);
-      const to = mapState(curStep.next);
+    const trigger = curStep?.event ? curStep : simSteps[activeStepIdx - 1];
+    if (trigger) {
+      const from = mapState(trigger.state);
+      const to = mapState(trigger.next);
       const group = from !== to && edgeGroups.get(pair(from, to));
       if (group && group.length > 1) {
         const listed = new Set(scenarios.map((sc) => sc.questionIndex));
@@ -999,8 +1005,15 @@
       }
     }
 
-    const unreachable = curStep
+    const diff = scenarioKey.startsWith("diff:")
+      ? cellDiffs.get(scenarioKey.slice(5))
+      : null;
+    const emptyMessage = curStep
       ? ""
+      : diff
+      ? `${stateName(diff.state)} × ${eventName(diff.event)} · ${
+          diff.before
+        } → ${diff.after}`
       : `${actionName(selectedAction)} · 无可达调用路径`;
     const choices = branchChoices(activeStepIdx);
     const primaryChoices = choices.filter(
@@ -1080,7 +1093,7 @@
       }
 
       <div class="step-list">
-      ${unreachable}
+      ${emptyMessage}
       ${simSteps.map((s, idx) => {
         const act = s.recovery ? model.resume[s.action] ?? s.action : s.action;
         const summary = terminalSet.has(s.state)
@@ -1660,7 +1673,6 @@
       const idx = questionByPair.get(pair(cell.state, cell.event));
       if (idx === undefined) return;
       loadGuideQuestion(idx);
-      appendPrompt(simSteps[activeStepIdx]);
       renderCanvas(false);
       renderSandboxDock();
       return;
@@ -1719,10 +1731,7 @@
       return;
     }
     if (d.diffcell) {
-      const [stName, evName] = d.diffcell.split(":");
-      const qIdx = questionByPair.get(d.diffcell);
-      if (qIdx !== undefined) loadGuideQuestion(qIdx);
-      else startFreeSimFromState(stName, evName);
+      focusCellDiff(d.diffcell);
       renderCanvas(false);
       renderSandboxDock();
       return;
