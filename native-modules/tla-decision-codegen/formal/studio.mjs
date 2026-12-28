@@ -29,6 +29,25 @@
   const terminalSet = new Set(terminal);
   const availableSet = new Set(available);
   const allCells = new Map(cells.map((c) => [pair(c.state, c.event), c]));
+  const questionByPair = new Map(
+    guide.questions.map((q, i) => [pair(q.state, q.event), i])
+  );
+  // Questions are shortest-first. Prefer a direct dispatch over a probe
+  // even when the recovery route is shorter.
+  const actionCallers = new Map();
+  guide.questions.forEach(({ state, event, route }, index) => {
+    const { action } = allCells.get(pair(state, event));
+    if (action === "None") return;
+    for (const way of guide.nodes[route.at(-1).at].ways) {
+      if (way.event !== event) continue;
+      const name = way.recovery ? model.resume[action] : action;
+      const prior = actionCallers.get(name);
+      if (!prior || (prior.recovery && !way.recovery)) {
+        actionCallers.set(name, { index, recovery: way.recovery });
+      }
+    }
+  });
+  const edgeGroups = new Map();
   const byState = new Map(states.map((s) => [s, []]));
   for (const c of cells) {
     if (byState.has(c.state)) byState.get(c.state).push(c);
@@ -181,33 +200,33 @@
     return targets;
   }
 
-  function loadGuideQuestion(qIdx) {
+  function loadGuideQuestion(qIdx, focusRecovery = false) {
     const q = guide.questions[qIdx];
     if (!q) return;
-    scenarioKey = "q:" + qIdx;
+    scenarioKey = focusRecovery ? "custom" : "q:" + qIdx;
     simSteps = q.route.map(({ at, event, recovery = false }) => ({
       ...allCells.get(pair(guide.nodes[at].state, event)),
       at,
       recovery,
     }));
     activeStepIdx = simSteps.length - 1;
+    if (focusRecovery) simSteps[activeStepIdx].recovery = true;
     syncSelectionFromSimStep();
   }
 
   function startFreeSimFromState(state, preferredEvent) {
     const local = byState.get(state);
     if (!local) return;
-    const chosen =
-      (preferredEvent && allCells.get(pair(state, preferredEvent))) ||
-      local.find(
-        (c) => c.reachable && c.status === "handled" && inputSet.has(c.event)
-      ) ||
-      local.find((c) => c.reachable && c.status === "handled") ||
-      local.find((c) => inputSet.has(c.event) && c.status !== "outside");
-    const idx = guide.questions.findIndex(
-      (q) => q.state === state && q.event === chosen?.event
-    );
-    if (idx >= 0) {
+    const chosen = terminalSet.has(state)
+      ? undefined
+      : (preferredEvent && allCells.get(pair(state, preferredEvent))) ||
+        local.find(
+          (c) => c.reachable && c.status === "handled" && inputSet.has(c.event)
+        ) ||
+        local.find((c) => c.reachable && c.status === "handled") ||
+        local.find((c) => inputSet.has(c.event) && c.status !== "outside");
+    const idx = chosen && questionByPair.get(pair(state, chosen.event));
+    if (idx !== undefined) {
       loadGuideQuestion(idx);
       appendPrompt(simSteps[activeStepIdx]);
     } else {
@@ -220,7 +239,7 @@
 
   function branchChoices(index) {
     const step = simSteps[index];
-    if (!step) return [];
+    if (!step || terminalSet.has(step.state)) return [];
     if (guide.nodes[step.at]?.pending) {
       return [...successors(simSteps[index - 1])].map(([event, at]) => ({
         ...allCells.get(pair(step.state, event)),
@@ -264,16 +283,15 @@
     const act = step.recovery
       ? model.resume[step.action] ?? step.action
       : step.action;
-    if (act && act !== "None") {
-      selectedAction = act;
-      const hostAct = hostMap?.actions?.[act];
-      if (hostAct?.rulesUsed?.length) {
-        const firstValid = hostAct.rulesUsed.find((r) =>
-          Object.hasOwn(model.rules ?? {}, r)
-        );
-        if (firstValid) activeRuleName = firstValid;
-      }
-    }
+    if (act && act !== "None") selectHostAction(act);
+  }
+
+  function selectHostAction(act) {
+    selectedAction = act;
+    const rule = hostMap?.actions?.[act]?.rulesUsed?.find((r) =>
+      Object.hasOwn(model.rules ?? {}, r)
+    );
+    if (rule) activeRuleName = rule;
   }
 
   function selectDefaultScenarioForLens() {
@@ -282,11 +300,10 @@
         (d) => d.state && d.event && allCells.has(pair(d.state, d.event))
       );
       if (firstCellDiff) {
-        const qIdx = guide.questions.findIndex(
-          (q) =>
-            q.state === firstCellDiff.state && q.event === firstCellDiff.event
+        const qIdx = questionByPair.get(
+          pair(firstCellDiff.state, firstCellDiff.event)
         );
-        if (qIdx >= 0) {
+        if (qIdx !== undefined) {
           loadGuideQuestion(qIdx);
           return;
         }
@@ -329,28 +346,20 @@
   }
 
   function focusActionInStudio(actName, switchStage = true) {
-    selectedAction = actName;
-    const caller =
-      cells.find((c) => c.reachable && c.action === actName) ||
-      cells.find((c) => c.action === actName);
-    if (caller) {
-      if (switchStage && activeLens !== "xray" && activeLens !== "all") {
-        const st = stages.find((s) => s.states.includes(caller.state));
-        if (st) activeLens = st.id;
-      }
-      const qIdx = guide.questions.findIndex(
-        (q) => q.state === caller.state && q.event === caller.event
-      );
-      if (qIdx >= 0) loadGuideQuestion(qIdx);
-      else startFreeSimFromState(caller.state, caller.event);
-      selectedAction = actName;
+    const caller = actionCallers.get(actName);
+    if (!caller) {
+      selectedState = "";
+      simSteps = [];
+      activeStepIdx = 0;
+      scenarioKey = "custom";
+      selectHostAction(actName);
+      return;
     }
-    const hostAct = hostMap?.actions?.[actName];
-    if (hostAct?.rulesUsed?.length) {
-      const r = hostAct.rulesUsed.find((x) =>
-        Object.hasOwn(model.rules ?? {}, x)
-      );
-      if (r) activeRuleName = r;
+    loadGuideQuestion(caller.index, caller.recovery);
+    appendPrompt(simSteps[activeStepIdx]);
+    if (switchStage && activeLens !== "xray" && activeLens !== "all") {
+      const st = stages.find((s) => s.states.includes(selectedState));
+      if (st) activeLens = st.id;
     }
   }
 
@@ -647,7 +656,7 @@
     layer.append(defs);
 
     // Group active transitions per directed pair for edge action chips
-    const edgeGroups = new Map();
+    edgeGroups.clear();
     const scope = new Set(view.rawStates);
     for (const c of cells) {
       if (
@@ -695,9 +704,7 @@
         "marker-end": `url(#m-${tone})`,
       });
       const list = edgeGroups.get(ek) || [];
-      const trigger = list.length ? pair(list[0].state, list[0].event) : "";
       const hit = svg("path", {
-        "data-trigger": trigger,
         class: "edge-hit",
         d,
         "data-edgefrom": s,
@@ -716,7 +723,7 @@
           onPath ? "on-path" : ""
         } ${
           hasWarn ? "has-warn" : ""
-        }" data-trigger="${trigger}" data-edgefrom="${s}" data-edgeto="${t}" title="${stateName(
+        }" data-edgefrom="${s}" data-edgeto="${t}" title="${stateName(
           s
         )} → ${stateName(t)}: ${acts.map(actionName).join("、")}">${
           hasWarn ? "⚠ " : "ϟ "
@@ -970,9 +977,31 @@
   function buildScenarioSandboxCard() {
     const view = currentViewData();
     const st = view.stage;
-    const scenarios = st?.scenarios || [];
+    const scenarios = [...(st?.scenarios || [])];
     const curStep = simSteps[activeStepIdx] || simSteps[0];
 
+    // Parallel edges can span different producers or monitor histories.
+    // Offer separate TLC journeys without widening the current step's choices.
+    if (curStep?.event) {
+      const from = mapState(curStep.state);
+      const to = mapState(curStep.next);
+      const group = from !== to && edgeGroups.get(pair(from, to));
+      if (group && group.length > 1) {
+        const listed = new Set(scenarios.map((sc) => sc.questionIndex));
+        for (const { state, event } of group) {
+          const index = questionByPair.get(pair(state, event));
+          if (index === undefined || listed.has(index)) continue;
+          scenarios.push({
+            questionIndex: index,
+            title: `${stateName(state)} × ${eventName(event)}`,
+          });
+        }
+      }
+    }
+
+    const unreachable = curStep
+      ? ""
+      : `${actionName(selectedAction)} · 无可达调用路径`;
     const choices = branchChoices(activeStepIdx);
     const primaryChoices = choices.filter(
       (c) => c.status === "handled" || !inputSet.has(c.event)
@@ -1024,7 +1053,7 @@
       </div>
 
       ${
-        scenarios.length
+        scenarios.length && curStep
           ? markup`<select id="scenarioPicker" class="scenario-select" aria-label="选择业务意图场景">
               ${scenarios.map((sc, i) => {
                 const val =
@@ -1050,9 +1079,13 @@
           : ""
       }
 
-      <div class="step-list">${simSteps.map((s, idx) => {
+      <div class="step-list">
+      ${unreachable}
+      ${simSteps.map((s, idx) => {
         const act = s.recovery ? model.resume[s.action] ?? s.action : s.action;
-        const summary = !s.event
+        const summary = terminalSet.has(s.state)
+          ? `${stateName(s.state)} · 终态`
+          : !s.event
           ? `在「${stateName(s.state)}」等待选择下一步分支…`
           : s.status === "wait"
           ? `${eventName(s.event)} → 明确忽略（保持 ${stateName(s.state)}）`
@@ -1073,7 +1106,7 @@
       })}</div>
 
       ${
-        curStep
+        curStep && !terminalSet.has(curStep.state)
           ? markup`<div class="causal-box">
               <div class="causal-chain">
                 <span class="c-pill state" title="${
@@ -1619,9 +1652,15 @@
       renderSandboxDock();
       return;
     }
-    if (d.trigger) {
-      const cell = allCells.get(d.trigger);
-      startFreeSimFromState(cell.state, cell.event);
+    if (d.edgefrom && d.edgeto) {
+      const cell = d.trigger
+        ? allCells.get(d.trigger)
+        : edgeGroups.get(pair(d.edgefrom, d.edgeto))?.[0];
+      if (!cell) return;
+      const idx = questionByPair.get(pair(cell.state, cell.event));
+      if (idx === undefined) return;
+      loadGuideQuestion(idx);
+      appendPrompt(simSteps[activeStepIdx]);
       renderCanvas(false);
       renderSandboxDock();
       return;
@@ -1681,10 +1720,8 @@
     }
     if (d.diffcell) {
       const [stName, evName] = d.diffcell.split(":");
-      const qIdx = guide.questions.findIndex(
-        (q) => q.state === stName && q.event === evName
-      );
-      if (qIdx >= 0) loadGuideQuestion(qIdx);
+      const qIdx = questionByPair.get(d.diffcell);
+      if (qIdx !== undefined) loadGuideQuestion(qIdx);
       else startFreeSimFromState(stName, evName);
       renderCanvas(false);
       renderSandboxDock();

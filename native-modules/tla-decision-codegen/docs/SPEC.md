@@ -158,9 +158,15 @@ requirement cannot be inferred. Labels are presentation only. No companion
 file, manual scenarios or predefined question list is required.
 
 In the Studio, guided branch choices follow the outgoing TLC edges for the
-actual monitor node, event and normal or recovery dispatch. Folded counter
-families retain every reachable non-plumbing exit in the stage. Expanded
-edges use the original state names. Expose same-state actions on their node.
+actual monitor node, event and normal or recovery dispatch. For grouped
+edges, the scenario selector opens each trigger with its own TLC history.
+Focusing an action selects a reachable dispatch, preferring a normal call
+over recovery. If no caller is reachable, clear the prior simulation and
+show that the action is unreachable.
+Opening a terminal node selects no command and offers no further steps.
+Folded counter families retain every reachable non-plumbing exit in the
+stage. Expanded edges use the original state names. Expose same-state
+actions on their node.
 Rule names and state names are own keys, including names such as constructor.
 Minimized clauses must agree with the raw table for every supported axis
 width. Selectors reflect the displayed scenario, rule, filter and action

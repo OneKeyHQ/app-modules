@@ -156,6 +156,10 @@ test("the policy API derives stages, sandbox simulations, crash recovery, and ho
           },
         ],
       },
+      CheckFallback: {
+        warnings: [{ kind: "read_side_effect", title: "Check fallback" }],
+        sites: [],
+      },
     },
     rules: {},
     coverage: {
@@ -241,6 +245,10 @@ test("the policy API derives stages, sandbox simulations, crash recovery, and ho
   );
   assert.match(find("#sandboxDock").textContent, /Persisted: 5×/);
   assert.match(find("#sandboxDock").textContent, /崩溃恢复实测: 1×/);
+  find('[data-focusaction="CheckFallback"]').click();
+  assert.equal(find("#actionSelector").value, "CheckFallback");
+  assert.match(find(".causal-chain").textContent, /恢复探针: CheckFallback/);
+  assert.equal(find(".c-pill.event").title, "BaseMissing");
 });
 
 test("stage annotations, counter-family noise folding, and wildcard boolean rule minimization", (t) => {
@@ -749,4 +757,107 @@ INSTANCE DecisionGraph`
   assert.equal(after.find(".live-outcome strong").textContent, "false");
   after.find('[data-factval="1"]').click();
   assert.equal(after.find(".live-outcome strong").textContent, "true");
+});
+
+const groupedPolicy = `------------------------------ MODULE Delivery -----------------------------
+Start == "Ready"
+InitialStates == {Start}
+Rules == {
+  [at |-> Start, from |-> {}, on |-> [Go |-> <<"Busy","Send">>, Cancel |-> <<"Done","None">>]],
+  [at |-> "Busy", from |-> {"Send"}, on |-> [Ack |-> <<"Done","Commit">>]],
+  [at |-> "Busy", from |-> {"Check"}, on |-> [Found |-> <<"Done","None">>]],
+  [at |-> "Done", from |-> {}, on |-> [Go |-> <<"Done","None">>]]
+}
+Recovery == [Send |-> "Check", Commit |-> "Commit"]
+NoResult == {"Commit"}
+INSTANCE DecisionGraph
+InitialFacts == FALSE
+Possible(f,a,o) == TRUE
+AdvanceFacts(f,s,e,a,o) == f
+Terminal(s) == s = "Done"
+ValidDecision(s,e,r) == TRUE
+=============================================================================`;
+
+test("a shared edge opens each trigger with its own normal or recovery history", (t) => {
+  const { find, all, select, model } = studio(t, groupedPolicy);
+  const edge = '[data-edgefrom="Busy"][data-edgeto="Done"]';
+  const key = (event) =>
+    "q:" + model.guide.questions.findIndex((q) => q.event === event);
+  const choices = () => all("[data-branch]").map((el) => el.dataset.branch);
+  find(".edge-chip" + edge).click();
+  assert.equal(find("#scenarioPicker").value, key("Ack"));
+  assert.deepEqual(choices(), ["Ack"]);
+  select("#scenarioPicker", key("Found"));
+  assert.match(find(".step-list").textContent, /Check.*恢复.*Found/s);
+  assert.deepEqual(choices(), ["Found"]);
+  assert.equal(find(".c-pill.action").title, "None");
+
+  const path = find(".edge-hit" + edge);
+  const { MouseEvent } = path.ownerDocument.defaultView;
+  path.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  assert.equal(find("#scenarioPicker").value, key("Ack"));
+  assert.match(find(".step-list").textContent, /Send.*Ack.*Commit/s);
+  assert.doesNotMatch(find(".step-list").textContent, /Check/);
+  select("#scenarioPicker", key("Found"));
+  assert.deepEqual(choices(), ["Found"]);
+});
+
+test("terminal nodes offer neither default commands nor declared waits", (t) => {
+  const { find, all } = studio(t, groupedPolicy);
+  find('[data-vertex="Done"]').click();
+  assert.deepEqual(all("[data-branch]"), []);
+  assert.match(find(".step-list").textContent, /Done.*终态/s);
+  assert.doesNotMatch(find(".step-list").textContent, /Cancel|Go/);
+  find('[data-vertex="Ready"]').click();
+  assert.ok(find('[data-branch="Go"]'));
+});
+
+test("action search focuses real recovery dispatches and prefers direct calls", (t) => {
+  const { find, all, select } = studio(
+    t,
+    readFileSync("examples/Delivery.tla", "utf8")
+  );
+  select("#actionSelector", "Verify");
+  const input = find("#quickSearch");
+  input.value = "CheckFallback";
+  const { Event } = input.ownerDocument.defaultView;
+  input.dispatchEvent(new Event("input"));
+  find('[data-searchid="CheckFallback"]').click();
+  assert.match(
+    find('.step-btn[aria-pressed="true"]').textContent,
+    /BaseMissing.*CheckFallback.*恢复/s
+  );
+  assert.equal(find(".c-pill.action").title, "CheckFallback");
+  find('[data-simstep="1"]').click();
+  assert.deepEqual(
+    all("[data-branch]")
+      .map((b) => b.dataset.branch)
+      .sort(),
+    ["Persisted", "WriteFailed"]
+  );
+  select("#actionSelector", "CheckDownload");
+  assert.equal(find(".c-pill.event").title, "DownloadFinished");
+  assert.match(find(".causal-chain").textContent, /动作: CheckDownload/);
+});
+
+test("an unreachable action clears stale simulation steps and can be left", (t) => {
+  const source = groupedPolicy
+    .replace(
+      "Rules == {",
+      `Rules == {
+  [at |-> "Isolated", from |-> {}, on |-> [Go |-> <<"Done","Orphan">>]],`
+    )
+    .replace('NoResult == {"Commit"}', 'NoResult == {"Commit","Orphan"}');
+  const { find, all, select } = studio(t, source);
+  select("#actionSelector", "Send");
+  select("#actionSelector", "Orphan");
+  assert.deepEqual(all(".step-btn, .causal-chain, [data-branch]"), []);
+  assert.match(find(".step-list").textContent, /Orphan.*无可达调用路径/);
+  select("#actionSelector", "Check");
+  assert.equal(find(".c-pill.action").title, "Check");
+  find('[data-simstep="1"]').click();
+  assert.deepEqual(
+    all("[data-branch]").map((b) => b.dataset.branch),
+    ["Found"]
+  );
 });
