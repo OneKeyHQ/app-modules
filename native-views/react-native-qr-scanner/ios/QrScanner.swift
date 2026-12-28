@@ -309,6 +309,9 @@ class HybridQrScanner: HybridQrScannerSpec {
   /// Last `cameraId` prop value. Owned by `sessionQueue`.
   private var requestedCameraId: String?
   private var subjectAreaObserver: NSObjectProtocol?
+  private var torchListener: ((Double, Bool, Bool) -> Void)?
+  private var torchObservers: [NSKeyValueObservation] = []
+  private var appActive = true
   /// Zoom factor when the current pinch began. Owned by `sessionQueue`.
   private var pinchStartZoom: CGFloat = 1
   private lazy var gestureHandler = GestureHandler(owner: self)
@@ -380,6 +383,7 @@ class HybridQrScanner: HybridQrScannerSpec {
       } else if !previous.active || cameraId != previousCamera {
         self.start()
       }
+      if previous.frozen != props.frozen { self.updateTorch() }
       if canFocus, let focusCapture, focusCapture == self.currentReadyCapture(),
         let request = newFocus, (0...1).contains(request.x), (0...1).contains(request.y)
       {
@@ -404,6 +408,7 @@ class HybridQrScanner: HybridQrScannerSpec {
     sessionQueue.async {
       guard !self.disposed else { return }
       self.disposed = true
+      self.torchListener = nil
       self.captureProps = CaptureProps()
       self.stop()
       DispatchQueue.main.async { [weak self] in
@@ -467,12 +472,14 @@ class HybridQrScanner: HybridQrScannerSpec {
       setReadyCapture(true)
       updatePreviewConnection()
       captureProps.ready?(Double(currentGeneration), device.uniqueID)
+      updateTorch()
     } else {
       emitError("camera-busy", "The camera could not start", currentGeneration)
     }
   }
 
   private func stop() {
+    releaseTorch()
     setReadyCapture(false)
     // A new generation makes late metadata from the old one stale.
     _ = nextGeneration()
@@ -599,6 +606,7 @@ class HybridQrScanner: HybridQrScannerSpec {
       target.uniqueID != device?.uniqueID
     else { return }
     let generation = currentGeneration() + 1
+    releaseTorch()
     setReadyCapture(false)
     if let error = configureCamera(target, generation: generation) {
       setReadyCapture(running)
@@ -609,6 +617,61 @@ class HybridQrScanner: HybridQrScannerSpec {
     setCapturing(true)
     setReadyCapture(true)
     captureProps.ready?(Double(generation), target.uniqueID)
+    updateTorch()
+  }
+
+  // MARK: - Torch (sessionQueue)
+
+  func setTorchListener(listener: ((Double, Bool, Bool) -> Void)?) {
+    sessionQueue.async { [weak self] in
+      guard let self, !self.disposed else { return }
+      self.torchListener = listener
+      self.updateTorch()
+    }
+  }
+
+  func setTorch(generation: Double, enabled: Bool) {
+    sessionQueue.async { [weak self] in
+      guard let self, generation == Double(self.currentGeneration()),
+        !self.torchObservers.isEmpty, let device = self.device
+      else { return }
+      if !enabled || self.canUseTorch { QrTorch.set(enabled, on: device) }
+      self.updateTorch()
+    }
+  }
+
+  private var canUseTorch: Bool {
+    running && session.isRunning && !session.isInterrupted && appActive
+      && !captureProps.frozen && currentReadyCapture() != nil && torchListener != nil
+  }
+
+  private func updateTorch() {
+    guard canUseTorch, let device, QrTorch.supports(device) else {
+      releaseTorch()
+      return
+    }
+    if torchObservers.isEmpty {
+      let changed: (AVCaptureDevice, NSKeyValueObservedChange<Bool>) -> Void = { [weak self] _, _ in
+        self?.sessionQueue.async { [weak self] in self?.updateTorch() }
+      }
+      torchObservers = [
+        device.observe(\.isTorchAvailable, changeHandler: changed),
+        device.observe(\.isTorchActive, changeHandler: changed),
+      ]
+      QrTorch.set(false, on: device)
+    }
+    if !device.isTorchAvailable { QrTorch.set(false, on: device) }
+    torchListener?(Double(currentGeneration()), device.isTorchAvailable, device.isTorchActive)
+  }
+
+  private func releaseTorch() {
+    if !torchObservers.isEmpty {
+      torchObservers.removeAll()
+      if let device { QrTorch.set(false, on: device) }
+    }
+    if currentReadyCapture() != nil {
+      torchListener?(Double(currentGeneration()), false, false)
+    }
   }
 
   private func resetInactivePreview(for deactivation: UUID) {
@@ -748,6 +811,26 @@ class HybridQrScanner: HybridQrScannerSpec {
 
   private func addObservers() {
     let center = NotificationCenter.default
+    for name in [UIApplication.willResignActiveNotification, UIApplication.didBecomeActiveNotification] {
+      observers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+        self?.sessionQueue.async { [weak self] in
+          self?.appActive = name == UIApplication.didBecomeActiveNotification
+          self?.updateTorch()
+        }
+      })
+    }
+    for name in [AVCaptureSession.wasInterruptedNotification, AVCaptureSession.didStopRunningNotification,
+                 AVCaptureSession.interruptionEndedNotification, AVCaptureSession.didStartRunningNotification] {
+      observers.append(center.addObserver(forName: name, object: session, queue: nil) { [weak self] _ in
+        self?.sessionQueue.async { [weak self] in
+          if name == AVCaptureSession.wasInterruptedNotification || name == AVCaptureSession.didStopRunningNotification {
+            self?.releaseTorch()
+          } else {
+            self?.updateTorch()
+          }
+        }
+      })
+    }
     observers.append(
       center.addObserver(
         forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil
@@ -783,6 +866,7 @@ class HybridQrScanner: HybridQrScannerSpec {
         let generation = self.currentGeneration()
         self.sessionQueue.async {
           guard self.running, self.currentGeneration() == generation else { return }
+          self.releaseTorch()
           self.running = false
           self.setCapturing(false)
           self.emitError(

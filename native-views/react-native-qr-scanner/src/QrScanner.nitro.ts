@@ -66,6 +66,17 @@ export interface QrScannerProps extends HybridViewProps {
   onError?: (code: string, message: string, generation: number) => void;
 }
 
-export interface QrScannerMethods extends HybridViewMethods {}
+export interface QrScannerMethods extends HybridViewMethods {
+  /** Observe the ready camera's actual torch state. Pass undefined to detach. */
+  setTorchListener(
+    listener?: (
+      generation: number,
+      available: boolean,
+      enabled: boolean
+    ) => void
+  ): void;
+  /** Only the current, ready generation can turn on its back camera's torch. */
+  setTorch(generation: number, enabled: boolean): void;
+}
 
 export type QrScanner = HybridView<QrScannerProps, QrScannerMethods>;
