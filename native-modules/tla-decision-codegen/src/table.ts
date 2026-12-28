@@ -44,7 +44,7 @@ export function serialize(policy: Policy) {
 }
 
 export const domainLimit = 512;
-export const productLimit = 8192;
+export const productLimit = 32768;
 export function commands({
   events,
   outcomes,
@@ -53,11 +53,11 @@ export function commands({
   return events.filter((e) => !results.has(e));
 }
 
-const activeLimit = 1024;
+const activeLimit = 2048;
 export function validateSize(rows: Row[]) {
   assert(
     rows.filter(([s, , n, a]) => s !== n || a !== "None").length <= activeLimit,
-    "Expected at most 1024 active transitions"
+    "Expected at most 2048 active transitions"
   );
 }
 

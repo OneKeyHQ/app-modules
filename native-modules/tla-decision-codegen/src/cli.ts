@@ -25,12 +25,12 @@ import { verify } from "./verify.js";
 const usage = [
   "tla-decisions export|generate|check|verify <Module.tla> --out <dir>",
   "tla-decisions build <ModuleDecisions.json> --out <dir>",
-  "tla-decisions inspect <Module.tla> [--out <dir>] [--baseline <old/Module.tla>]",
+  "tla-decisions inspect <Module.tla> [--out <dir>] [--baseline <old/Module.tla>] [--host-map <host-map.json>]",
   "Optional for build, generate, check, verify: --targets ts,swift,kotlin (default all)",
   "tla-decisions instrument <ModuleDecisions.json> --out <isolated-dir>",
-  "Optional for TS: --owner, --sync (finite rules), verify --replay-native",
+  "Optional for TS: --owner or --sync (finite rules), verify --replay-native",
   "Optional for verify: --strict-commands --bindings <bindings.jsonl> [--strict-bindings]",
-  "Optional for verify: --report <dir> [--baseline <old/Module.tla>]",
+  "Optional for verify: --report <dir> [--baseline <old/Module.tla>] [--host-map <host-map.json>]",
   "Optional: --kotlin-package com.example.decisions",
 ].join("\n");
 function main() {
@@ -48,6 +48,7 @@ function main() {
       "strict-commands": { type: "boolean" },
       report: { type: "string" },
       baseline: { type: "string" },
+      "host-map": { type: "string" },
       "kotlin-package": { type: "string", default: "generated.decisions" },
       help: { type: "boolean", short: "h" },
     },
@@ -56,6 +57,8 @@ function main() {
     console.log(usage);
     return;
   }
+  if (values.sync && values.owner)
+    throw new Error("--sync and --owner are mutually exclusive");
   const [mode, input] = positionals;
   const out = values.out ?? (mode === "inspect" ? "." : undefined);
   const report = mode === "inspect" ? out : values.report;
@@ -74,6 +77,7 @@ function main() {
       (!report ||
         !values.baseline ||
         basename(values.baseline) !== basename(input ?? ""))) ||
+    (values["host-map"] !== undefined && (!report || !values["host-map"])) ||
     positionals.length !== 2 ||
     ![
       "generate",
@@ -132,9 +136,23 @@ function main() {
   ) {
     throw new Error("Invalid lowercase Kotlin package");
   }
+  const hostMapRaw = values["host-map"]
+    ? (JSON.parse(readFileSync(resolve(values["host-map"]), "utf8")) as unknown)
+    : undefined;
+  if (
+    hostMapRaw !== undefined &&
+    (!hostMapRaw || typeof hostMapRaw !== "object" || Array.isArray(hostMapRaw))
+  ) {
+    throw new Error("Expected a JSON object for --host-map");
+  }
+  const hostMap = hostMapRaw as Record<string, unknown> | undefined;
   const suffix = mode === "build" ? "Decisions.json" : ".tla";
   if (mode === "inspect") {
-    generatePolicyReport(input, { outDir: out, baseline: values.baseline });
+    generatePolicyReport(input, {
+      outDir: out,
+      baseline: values.baseline,
+      hostMap,
+    });
     return;
   }
   const moduleName = policyName(input, suffix);
@@ -157,13 +175,20 @@ function main() {
     const json =
       generated?.json ?? readFileSync(checking ? jsonFile : input, "utf8");
     const data = generated?.data ?? readTable(json, oracle);
-    const files =
-      mode === "export" ? {} : render(name, pkg, data, json, targets, !!owner);
-    if (owner) files[name + ".ts"] += owner;
     const syncName = moduleName + "Sync";
+    let files: Record<string, string>;
     if (values.sync) {
       if (!data.rules) throw new Error("--sync requires MachineRules");
-      files[syncName + ".ts"] = renderRules(data.rules, "", true);
+      files =
+        mode === "export"
+          ? {}
+          : { [syncName + ".ts"]: renderRules(data.rules, "", true) };
+    } else {
+      files =
+        mode === "export"
+          ? {}
+          : render(name, pkg, data, json, targets, !!owner);
+      if (owner) files[name + ".ts"] += owner;
     }
     if (!checking) {
       mkdirSync(out, { recursive: true });
@@ -196,6 +221,10 @@ function main() {
       ).length;
       const limit = Math.min(domainLimit, Math.max(6, active + 1));
       if (values.sync && oracle.rules) {
+        writeFileSync(
+          join(tmp, name + ".ts"),
+          render(name, pkg, data, json, ["ts"], false)[name + ".ts"]
+        );
         compileTypeScript(tmp, syncName + ".ts");
         verifyRules(tmp, syncName, oracle.rules, []);
       }
@@ -237,7 +266,8 @@ function main() {
           flow,
           replayTargets,
           report,
-          values.baseline
+          values.baseline,
+          hostMap
         );
     }
     console.log(

@@ -320,7 +320,7 @@ ASSUME \A rule \in P!Rules : \A input \in DOMAIN rule.on :
 function modelCheck(tmp: string, file: string, model: string) {
   const output = join(tmp, "results.txt");
   run(tmp, "java", [
-    "-Xmx512m",
+    "-Xmx1024m",
     // Concurrent TLC processes extract standard modules with identical names.
     "-Djava.io.tmpdir=" + tmp,
     "-DTLA-Library=" + dirname(file),
@@ -335,9 +335,9 @@ function modelCheck(tmp: string, file: string, model: string) {
   ]);
   if (
     model !== "OneKeyDecisionExport" &&
-    statSync(output).size > 4 * 1024 * 1024
+    statSync(output).size > 16 * 1024 * 1024
   )
-    throw new Error("TLC traces exceed 4 MiB. Reduce branching in the model.");
+    throw new Error("TLC traces exceed 16 MiB. Reduce branching in the model.");
   return readFileSync(output, "utf8");
 }
 

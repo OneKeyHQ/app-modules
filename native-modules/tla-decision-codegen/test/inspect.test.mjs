@@ -30,19 +30,28 @@ INSTANCE DecisionGraph
 ValidDecision(s,e,r) == TRUE
 ==================================================================`;
 
-test("inspect distinguishes explicit waits, default waits and deleted rules", (t) => {
+test("inspect distinguishes explicit waits, default waits, deleted rules, and rule counterexamples", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "review-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const file = "Branch.tla";
   mkdirSync(join(cwd, "old"));
-  writeFileSync(join(cwd, file), policy);
-  writeFileSync(
-    join(cwd, "old", file),
-    policy.replace(
+  const currentWithRule = policy.replace(
+    "INSTANCE DecisionGraph",
+    String.raw`MachineRules == [Gate |-> [f \in [mac: BOOLEAN, ready: BOOLEAN] |-> f.ready]]
+INSTANCE DecisionGraph`
+  );
+  const oldWithRule = policy
+    .replace(
       "Ack |->",
       'Go |-> <<"Done","None">>, Removed |-> <<Start,"None">>, Ack |->'
     )
-  );
+    .replace(
+      "INSTANCE DecisionGraph",
+      String.raw`MachineRules == [Gate |-> [f \in [mac: BOOLEAN, ready: BOOLEAN] |-> ~f.mac /\ f.ready]]
+INSTANCE DecisionGraph`
+    );
+  writeFileSync(join(cwd, file), currentWithRule);
+  writeFileSync(join(cwd, "old", file), oldWithRule);
   execFileSync(
     process.execPath,
     [resolve("lib/cli.js"), "inspect", file, "--baseline", join("old", file)],
@@ -71,75 +80,100 @@ test("inspect distinguishes explicit waits, default waits and deleted rules", (t
       ["Removed", "Idle", "不在定义域"],
     ]
   );
+  const gateDiff = report.changes.find((c) => c.rule === "Gate");
+  assert.ok(gateDiff);
+  assert.equal(gateDiff.changedCount, 1);
+  assert.equal(gateDiff.totalCount, 4);
+  assert.match(gateDiff.examples[0].facts, /mac=true, ready=true/);
 
   const { window } = new JSDOM(html, { runScripts: "outside-only" });
   t.after(() => window.close());
   window.scrollTo = () => {};
   const find = (selector) => window.document.querySelector(selector);
   window.eval(find('script[type="module"]').textContent);
-  assert.match(find('[data-dispatch="Ping"]').textContent, /无返回事件/);
-  assert.match(find('[data-input="Idle:Ignore"]').textContent, /明确等待/);
-  assert.match(find('[data-input="Idle:Go"]').textContent, /等待输入 <示例>/);
-  assert.equal(find('[data-input="Idle:Ack"]'), null);
-  find('[data-tab="overview"]').click();
+
+  // Zero legacy tabs; studio uses stage & audit lenses instead.
+  assert.equal(find("nav.tabs"), null);
   assert.equal(window.document.querySelectorAll(".vertex").length, 2);
   assert.equal(report.guide.questions.length, 4);
-  assert.equal(find('[data-vertex="Idle"] .v-role b').textContent, "状态");
-  assert.equal(find('[data-transition="Idle:Done"]'), null);
-  find('.self-action[data-transition="Idle:Idle"]').click();
-  assert.match(find(".selected-transition").textContent, /Ping/);
-  assert.match(find(".selected-transition").textContent, /Ignore/);
-  assert.equal(
-    find('.vertex[data-vertex="Done"] .v-badge.missing').textContent,
-    "! 疑似遗漏 2"
-  );
-  find('[data-vertex="Done"]').click();
-  assert.match(find("#atlasDetail .callout.lost").textContent, /疑似遗漏（2）/);
-  const removedRule = find('#atlasDetail .condition.lost[data-tab="diff"]');
-  assert.ok(removedRule);
-  assert.equal(removedRule.dataset.rule, undefined);
-  assert.match(removedRule.textContent, /Removed/);
-  assert.match(removedRule.textContent, /Idle/);
-  removedRule.click();
-  assert.equal(find("nav.tabs button.active").dataset.tab, "diff");
-  assert.match(find("#app").textContent, /Done × Removed/);
-  find('[data-tab="overview"]').click();
-  find('[data-vertex="Idle"]').click();
-  assert.match(find("#atlasDetail").textContent, /明确忽略/);
   assert.match(
     find('.vertex[data-vertex="Idle"]').textContent,
     /等待输入 <示例>/
   );
-  find('#atlasDetail [data-rule="Idle:Open"]').click();
-  assert.match(find(".rule-chain").textContent, /等待输入 <示例>/);
-  assert.match(find(".rule-page section").textContent, /无返回事件/);
-  assert.match(find(".rule-recovery").textContent, /重新执行原动作/);
-  assert.equal(find(".return-row"), null);
-  find('[data-rule="Idle:Ignore"]').click();
-  assert.match(find(".rule-page section").textContent, /显式等待/);
-  assert.equal(find(".rule-recovery"), null);
-  find('[data-rule="Idle:Ack"]').click();
-  assert.match(find(".rule-page section").textContent, /默认等待 · 意图待确认/);
-  assert.equal(find("#ruleOpen").open, true);
-  find('[data-tab="matrix"]').click();
-  assert.equal(window.document.querySelectorAll("#matrix .cell").length, 8);
-  find('[data-tab="flow"]').click();
-  assert.equal(find("#node").value, "Idle");
-  find('[data-tab="actions"]').click();
-  assert.equal(find("#list .chosen").dataset.action, "Ping");
-  find('[data-tab="diff"]').click();
-  assert.match(find("#app").textContent, /Removed/);
-  find('[data-tab="source"]').click();
-  assert.ok(find("#source").textContent.includes(policy.split("\n")[1]));
-  assert.equal(find("#source script"), null);
+  assert.match(find("#meta").textContent, /TLC 模型穷举/);
+
+  // Diff lens surfaces both state×event removals and MachineRules counterexamples.
+  const diffBtn = find('[data-lens="diff"]');
+  assert.ok(diffBtn);
+  diffBtn.click();
+  assert.match(find("#stageBanner").textContent, /相对基线版本语义差异/);
+  assert.match(find("#sandboxDock").textContent, /mac=true, ready=true/);
+
+  // Selecting Idle in the canvas surfaces explicit ignore boundary choice in the sandbox.
+  find('.vertex[data-vertex="Idle"]').click();
+  assert.ok(find('.choice-pill.wait[data-branch="Ignore"]'));
+  find('.choice-pill.wait[data-branch="Ignore"]').click();
+  assert.match(find("#sandboxDock").textContent, /明确忽略/);
+
+  // Source snippet escapes embedded <script> tags safely as text nodes.
+  assert.equal(find("#sandboxDock script"), null);
 });
 
-test("the policy API derives the map, questions and recovery from one TLA file", (t) => {
+test("the policy API derives stages, sandbox simulations, crash recovery, and host AST X-ray", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "guide test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "Delivery.tla");
   writeFileSync(file, readFileSync("examples/Delivery.tla"));
-  const output = generatePolicyReport(file, { outDir: dir });
+  const hostMap = {
+    scannedFiles: 3,
+    actions: {
+      PersistFallback: {
+        rulesUsed: [],
+        warnings: [
+          {
+            kind: "read_side_effect",
+            title: "持久化附带副作用",
+            detail: "onPersistFallback writes fallback marker before download",
+          },
+        ],
+        portals: [{ via: "checkDownload", entry: "Full:DownloadFinished" }],
+        sites: [
+          {
+            file: "packages/updater/delivery.ts",
+            line: 42,
+            context: "onPersistFallback",
+            forwarding: false,
+            effects: [
+              {
+                kind: "storage",
+                line: 44,
+                label: "saveFallback",
+                call: "journal.saveFallback",
+              },
+            ],
+            excerpt:
+              "return (await target.saveFallback(step)) ? Event.Persisted : Event.WriteFailed;",
+          },
+        ],
+      },
+      CheckFallback: {
+        warnings: [{ kind: "read_side_effect", title: "Check fallback" }],
+        sites: [],
+      },
+    },
+    rules: {},
+    coverage: {
+      available: true,
+      outcomes: {
+        "PersistFallback:Persisted": 5,
+        "PersistFallback:WriteFailed": 2,
+      },
+      recoveries: {
+        PersistFallback: 1,
+      },
+    },
+  };
+  const output = generatePolicyReport(file, { outDir: dir, hostMap });
   assert.equal(output, join(dir, "Delivery.html"));
   assert.deepEqual(readdirSync(dir).sort(), ["Delivery.html", "Delivery.tla"]);
   const { window } = new JSDOM(readFileSync(output, "utf8"), {
@@ -173,157 +207,72 @@ test("the policy API derives the map, questions and recovery from one TLA file",
       );
     });
   }
+
   window.eval(find('script[type="module"]').textContent);
   window.scrollTo = () => {};
-  const diagram = find('[data-dispatch="PersistFallback"]');
-  assert.equal(diagram.dataset.commit, "Saving");
-  assert.ok(diagram.querySelector('[data-input="Reconstruct:BaseMissing"]'));
-  assert.deepEqual(
-    [...diagram.querySelectorAll("[data-result]")]
-      .map((row) => row.dataset.result)
-      .sort(),
-    ["Persisted", "WriteFailed"]
-  );
-  const failed = diagram.querySelector('[data-result="WriteFailed"]');
-  assert.equal(
-    failed.querySelector(".branch-state").dataset.mapstate,
-    "Stopped"
-  );
-  assert.equal(
-    failed.querySelector(".branch-event").dataset.rule,
-    "Saving:WriteFailed"
-  );
-  assert.match(
-    find('[data-dispatch="CheckFallback"]').textContent,
-    /中断后执行/
-  );
-  diagram.querySelector('[data-result="Persisted"] [data-jump]').click();
-  assert.equal(
-    find(".branch-diagram.highlight").dataset.dispatch,
-    "DownloadFull"
-  );
-  failed.querySelector(".branch-event").click();
-  assert.match(find(".rule-chain").textContent, /WriteFailed/);
-  find('[data-tab="overview"]').click();
+  assert.match(find("#meta").textContent, /AST 3 文件已对齐/);
   assert.equal(
     window.document.querySelectorAll(".vertex").length,
     report.states.length
   );
-  assert.equal(
-    new Set(Object.values(report.layout.positions).map(String)).size,
-    report.states.length
-  );
-  const persist = find('[data-transition="Reconstruct:Saving"]');
-  assert.match(persist.title, /PersistFallback/);
-  persist.click();
-  assert.match(find(".selected-transition").textContent, /Persisted/);
-  assert.match(find(".selected-transition").textContent, /WriteFailed/);
-  find(".rule-preview").click();
-  find('[data-rule="Reconstruct:BaseMissing"]').click();
-  assert.match(find(".rule-chain").textContent, /外部命令/);
-  assert.match(find(".rule-chain .role-action").textContent, /PersistFallback/);
+
+  // Start simulation at Reconstruct -> BaseMissing -> PersistFallback, then simulate crash recovery.
+  find('.vertex[data-vertex="Reconstruct"]').click();
+  find('.choice-pill[data-branch="BaseMissing"]').click();
+  find('[data-simstep="0"]').click();
+  assert.match(find(".causal-box").textContent, /PersistFallback/);
+  assert.match(find(".recovery-bar").textContent, /CheckFallback/);
+  find("[data-simcrash]").click();
+  find('[data-simstep="0"]').click();
+  assert.match(find(".causal-box").textContent, /恢复探针: CheckFallback/);
+
+  // Branch switching at step 1 rewrites downstream outcome path.
+  find('[data-simstep="1"]').click();
+  find('.choice-pill[data-branch="Persisted"]').click();
+  assert.match(find(".step-list").textContent, /DownloadFull/);
+
+  // X-Ray audit lens surfaces AST implicit operation warnings, bindings coverage, and TS file:line.
+  const xrayBtn = find('[data-lens="xray"]');
+  assert.ok(xrayBtn);
+  xrayBtn.click();
   assert.match(
-    find(".rule-page section").textContent,
-    /Decide\("Reconstruct", "BaseMissing"\) = <<"Saving", "PersistFallback">>/
+    find("#stageBanner").textContent,
+    /持久化附带副作用|读取含副作用/
   );
-  assert.match(find(".rule-recovery").textContent, /CheckFallback/);
-  const result = find('.return-row[data-rule="Saving:Persisted"]');
   assert.match(
-    result.querySelector(".role-action").textContent,
-    /DownloadFull/
+    find("#sandboxDock").textContent,
+    /packages\/updater\/delivery\.ts:42/
   );
-  assert.match(result.querySelector(".role-state").textContent, /Full/);
-  assert.match(
-    find('.return-row[data-rule="Saving:WriteFailed"]').textContent,
-    /Stopped/
-  );
-  result.click();
-  assert.match(find(".rule-chain").textContent, /动作返回/);
-  assert.match(find(".rule-page section").textContent, /PersistFallback/);
-  assert.match(find(".rule-page section").textContent, /CheckFallback/);
-  assert.ok(find('.return-row[data-rule="Full:DownloadFinished"]'));
-  assert.ok(find('.rule-recovery [data-rule="Full:BundleMissing"]'));
-  assert.equal(
-    find('.rule-recovery [data-rule="Full:DownloadFinished"]'),
-    null
-  );
-  find("#ruleBack").click();
-  assert.match(find(".rule-chain .role-action").textContent, /PersistFallback/);
-  find('[data-tab="overview"]').click();
-  find('[data-vertex="Saving"]').click();
-  const i = questions.findIndex(
-    (q) => q.state === "Saving" && q.event === "WriteFailed"
-  );
-  find(`[data-question="${i}"]`).click();
-  assert.match(
-    find(".decision[aria-pressed=true]").textContent,
-    /WriteFailed\s*→\s*状态 · Stopped/
-  );
-  const pick = [...window.document.querySelectorAll(".choice")].find((el) =>
-    el.textContent.includes("Persisted")
-  );
-  pick.click();
-  assert.match(find("#fork h2").textContent, /DownloadFull/);
-  find("[data-again]").click();
-  find('.decision[data-line="0"]').click();
-  find("[data-interrupt]").click();
-  assert.match(find("#fork h2").textContent, /CheckFallback/);
-  find('.decision[data-line="0"]').click();
-  find("#fork [data-rule]").click();
-  assert.match(find(".rule-chain .role-action").textContent, /CheckFallback/);
-  assert.match(
-    find(".rule-page section").textContent,
-    /Resume\("PersistFallback"\)/
-  );
-  find('.return-row[data-rule="Saving:Persisted"]').click();
-  find("#ruleBack").click();
-  assert.match(find(".rule-chain .role-action").textContent, /CheckFallback/);
-  find('[data-tab="branches"]').click();
-  find(
-    '[data-dispatch="CheckDownload"] [data-input="Saving:Persisted"] [data-rule]'
-  ).click();
-  assert.match(find(".rule-chain .role-action").textContent, /CheckDownload/);
-  assert.ok(find('.return-row[data-rule="Full:BundleMissing"]'));
-  assert.equal(find('.return-row[data-rule="Full:DownloadFinished"]'), null);
-  find('[data-tab="actions"]').click();
-  find('#list [data-action="CheckFallback"]').click();
-  assert.match(
-    find(".actions").textContent,
-    /恢复 PersistFallback.*再次中断.*CheckFallback/
-  );
-  assert.doesNotMatch(find(".actions").textContent, /阻止自动重放/);
-  find('#list [data-action="CheckDownload"]').click();
-  assert.match(find(".actions").textContent, /直接调用.*原动作重试/);
-  assert.match(
-    find(".actions").textContent,
-    /恢复 DownloadFull.*再次中断.*CheckDownload/
-  );
+  assert.match(find("#sandboxDock").textContent, /Persisted: 5×/);
+  assert.match(find("#sandboxDock").textContent, /崩溃恢复实测: 1×/);
+  find('[data-focusaction="CheckFallback"]').click();
+  assert.equal(find("#actionSelector").value, "CheckFallback");
+  assert.match(find(".causal-chain").textContent, /恢复探针: CheckFallback/);
+  assert.equal(find(".c-pill.event").title, "BaseMissing");
 });
 
-test("the map preserves independent entries, terminal labels and graph coordinates", (t) => {
+test("stage annotations, counter-family noise folding, and wildcard boolean rule minimization", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "map-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "Network.tla");
   writeFileSync(
     file,
     `-------------------------- MODULE Network --------------------------
+\\* @stage retry_flow 请求退避阶段 | states: Start, Request*, Pause | rules: Mixed | summary: 验证重试族折叠与布尔规则化简
+\\* @scenario retry_flow | Request1 | Fail | 首次请求失败进入下一次尝试
 \\* @event Try_Again 再次尝试
 Start == "Start"
-InitialStates == {Start, "Seed"}
+InitialStates == {Start}
 Rules == {
-  [at |-> Start, from |-> {}, on |-> [Go |-> <<"A","None">>, Finish |-> <<"Done","None">>]],
-  [at |-> "A", from |-> {}, on |-> [Go |-> <<"toString","None">>, Finish |-> <<"Done","None">>, Retry |-> <<"Pause","None">>, Extra |-> <<"Shared","None">>]],
-  [at |-> "Pause", from |-> {}, on |-> [Try_Again |-> <<"A","None">>]],
-  [at |-> "toString", from |-> {}, on |-> [Go |-> <<"B","None">>, Finish |-> <<"Done","None">>]],
-  [at |-> "B", from |-> {}, on |-> [Go |-> <<"C","None">>, Finish |-> <<"Done","None">>, Extra |-> <<"Shared","None">>]],
-  [at |-> "Shared", from |-> {}, on |-> [Try_Again |-> <<"B","None">>]],
-  [at |-> "C", from |-> {}, on |-> [Go |-> <<"End","None">>, Finish |-> <<"Done","None">>, Retry |-> <<"Seed","None">>]],
-  [at |-> "Seed", from |-> {}, on |-> [Try_Again |-> <<"C","None">>]],
-  [at |-> "End", from |-> {}, on |-> [Finish |-> <<"Done","None">>]]
+  [at |-> Start, from |-> {}, on |-> [Go |-> <<"Request1","None">>, Finish |-> <<"Done","None">>]],
+  [at |-> "Request1", from |-> {}, on |-> [Fail |-> <<"Request2","None">>, PauseCmd |-> <<"Pause","None">>]],
+  [at |-> "Pause", from |-> {}, on |-> [Try_Again |-> <<"Request1","None">>]],
+  [at |-> "Request2", from |-> {}, on |-> [Fail |-> <<"Request3","Run">>]],
+  [at |-> "Request3", from |-> {}, on |-> [Finish |-> <<"Done","None">>]]
 }
-Recovery == <<>>
-NoResult == {}
-MachineRules == [Mixed |-> [f \\in [ok: BOOLEAN] |-> IF f.ok THEN "false" ELSE FALSE]]
+Recovery == [Run |-> "Run"]
+NoResult == {"Run"}
+MachineRules == [Mixed |-> [f \\in [ok: BOOLEAN, fast: BOOLEAN] |-> IF f.ok THEN "false" ELSE FALSE]]
 INSTANCE DecisionGraph
 InitialFacts == FALSE
 Possible(f,a,o) == TRUE
@@ -339,62 +288,19 @@ ValidDecision(s,e,r) == TRUE
   );
   t.after(() => window.close());
   const find = (s) => window.document.querySelector(s);
-  const { layout } = JSON.parse(find("#model").textContent);
-  assert.deepEqual(layout.satellites, { Pause: "A" });
-  assert.deepEqual(layout.hubs, ["Done"]);
+  const report = JSON.parse(find("#model").textContent);
+  assert.equal(report.stages.length, 1);
+  assert.equal(report.stages[0].id, "retry_flow");
+  assert.equal(report.counterFamilies.Request1.count, 3);
   window.scrollTo = () => {};
-  Object.defineProperties(window.HTMLElement.prototype, {
-    clientWidth: { value: 1000 },
-    clientHeight: { value: 600 },
-  });
   window.eval(find('script[type="module"]').textContent);
-  find('[data-mapstate="End"]').click();
-  const center = () => {
-    const [x, y, k] = find("#board")
-      .style.transform.match(/-?[\d.]+/g)
-      .map(Number);
-    return [(500 - x) / k, (300 - y) / k].map(Math.round);
-  };
-  const end = layout.nodes.End;
-  assert.deepEqual(
-    center(),
-    [end.x + end.w / 2, end.y + end.h / 2].map(Math.round)
-  );
-  assert.match(find("#atlasDetail").textContent, /共享终态/);
-  assert.doesNotMatch(find("#app").textContent, /异常终止/);
-  find('.vertex[data-vertex="toString"]').click();
-  find("#foldSats").click();
-  assert.equal(find(".vertex.folded").dataset.vertex, "Pause");
-  assert.equal(find(".vertex[aria-pressed=true]").dataset.vertex, "toString");
-  assert.ok(
-    !find('.vertex[data-vertex="Shared"]').classList.contains("folded")
-  );
-  const mm = find("#minimap");
-  mm.setPointerCapture = () => {};
-  mm.getScreenCTM = () => ({
-    inverse: () => ({ a: 10, d: 10, e: -250, f: -400 }),
-  });
-  window.DOMPoint = class {
-    constructor(x, y) {
-      this.x = x;
-      this.y = y;
-    }
-    matrixTransform({ a, d, e, f }) {
-      return { x: a * this.x + e, y: d * this.y + f };
-    }
-  };
-  mm.onpointerdown({ stopPropagation() {}, clientX: 35, clientY: 50 });
-  assert.deepEqual(center(), [100, 100]);
-  mm.onpointermove({ clientX: 0, clientY: 5000 });
-  assert.deepEqual(center(), [0, layout.height]);
-  mm.onpointerup();
 
-  // Underscored @state/@action/@event display labels work end-to-end.
+  // @state/@action/@event/@stage display labels parse cleanly.
   assert.deepEqual(
     JSON.parse(
       JSON.stringify(
         window.readPolicyLabels(
-          "\\* @state Wait_1 等待\n\\* @action Check_2 检查\n\\* @event Try_Again 再次尝试"
+          "\\* @state Wait_1 等待\n\\* @action Check_2 检查\n\\* @event Try_Again 再次尝试\n\\* @stage s1 阶段一 | states: Wait_1"
         )
       )
     ),
@@ -402,52 +308,52 @@ ValidDecision(s,e,r) == TRUE
       states: { Wait_1: "等待" },
       actions: { Check_2: "检查" },
       events: { Try_Again: "再次尝试" },
+      stages: { s1: "阶段一" },
     }
   );
-  find("#foldSats").click();
+
+  // With noise folding on by default, Request1..3 collapse into Request 1..3; toggling expands all 3.
+  assert.match(
+    find('.vertex[data-vertex="Request1"]').textContent,
+    /Request 1\.\.3/
+  );
+  assert.equal(find('.vertex[data-vertex="Request2"]'), null);
+  const finish = find(
+    '.edge-hit[data-edgefrom="Request1"][data-edgeto="Done"]'
+  );
+  finish.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  assert.match(find(".causal-chain").textContent, /Request3.*Finish.*Done/s);
+  find("#noiseToggle").click();
+  assert.ok(find('.vertex[data-vertex="Request2"]'));
+  assert.ok(find('.vertex[data-vertex="Request3"]'));
+
+  assert.equal(find('.vertex[aria-pressed="true"]').dataset.vertex, "Request3");
+  find('.edge-chip[data-edgefrom="Request2"][data-edgeto="Request3"]').click();
+  assert.match(
+    find(".causal-chain").textContent,
+    /Request2.*Fail.*Run.*Request3/s
+  );
+  assert.equal(find('.vertex[aria-pressed="true"]').dataset.vertex, "Request2");
+
+  // Pause displays translated @event Try_Again label in sandbox choices.
   find('.vertex[data-vertex="Pause"]').click();
-  assert.match(find("#atlasDetail").textContent, /再次尝试/);
+  assert.match(find("#sandboxDock").textContent, /再次尝试/);
 
-  // Terminal states expose no command trigger in overview strip or rules picker.
-  find('.vertex[data-vertex="Done"]').click();
-  assert.match(find("#ruleStrip").textContent, /暂无可审查的流转/);
-  assert.equal(find("#ruleStrip [data-rule]"), null);
-  find('[data-tab="rules"]').click();
-  assert.ok(
-    ![...find("#ruleState").options].some((opt) => opt.value === "Done")
+  // Wildcard boolean rule minimizer collapses irrelevant `fast` axis (4 combos -> 2 clauses) while preserving false vs "false".
+  assert.equal(
+    window.document.querySelectorAll("table.rule-table tbody tr").length,
+    2
   );
-  assert.ok(
-    ![...window.document.querySelectorAll(".rule-choice")].some((btn) =>
-      btn.dataset.rule.startsWith("Done:")
-    )
-  );
-
-  // Opening a terminal cell directly from the matrix identifies it as terminal.
-  find('[data-tab="matrix"]').click();
-  find("#scope").value = "all";
-  find("#scope").onchange({ target: find("#scope") });
-  find('[data-cell="Done:Go"]').click();
-  find('#detail [data-rule="Done:Go"]').click();
-  assert.equal(find("nav.tabs button.active").dataset.tab, "rules");
-  assert.equal(find("#ruleState").value, "Done");
   assert.deepEqual(
-    [...window.document.querySelectorAll(".rule-choice")].map(
-      (btn) => btn.dataset.rule
-    ),
-    ["Done:Go"]
-  );
-  assert.match(find('.rule-choice[data-rule="Done:Go"]').textContent, /已终止/);
-  assert.match(find(".rule-page section").textContent, /已终止/);
-  assert.match(find(".rule-page section").textContent, /当前状态为终态/);
-  assert.doesNotMatch(find(".rule-page section").textContent, /TLC 可达/);
-
-  // Fact table preserves distinct typed results (boolean false vs string "false").
-  find('[data-tab="facts"]').click();
-  assert.deepEqual(
-    [...window.document.querySelectorAll("#factTable tbody tr b")].map(
+    [...window.document.querySelectorAll("table.rule-table tbody tr b")].map(
       (el) => el.textContent
     ),
     ["false", '"false"']
+  );
+  find("#toggleRawRule").click();
+  assert.equal(
+    window.document.querySelectorAll("table.rule-table tbody tr").length,
+    4
   );
 });
 
@@ -640,24 +546,11 @@ CommandBoundaries ==
   window.scrollTo = () => {};
   const find = (selector) => window.document.querySelector(selector);
   window.eval(find('script[type="module"]').textContent);
-  find('[data-tab="overview"]').click();
-  assert.equal(find("#auditToggle").textContent, "审计关注 (2)");
-  assert.equal(
-    find('.vertex[data-vertex="Done"] .v-badge.missing').textContent,
-    "! 疑似遗漏"
-  );
-  find('[data-tab="matrix"]').click();
-  assert.equal(find("#matrix tbody tr td [data-node]").dataset.node, "Done");
-  assert.equal(find(".cell.reject").textContent.trim(), "×");
-  find(".cell.separate").click();
-  const entry = find('.callout [data-cell="Idle:Open"]');
-  assert.match(entry.textContent, /Idle:Open/);
-  entry.click();
-  assert.equal(find(".cell.selected").dataset.cell, "Idle:Open");
-  find(".cell.separate").click();
-  find('[data-rule="Done:Open"]').click();
-  find('.rule-page section [data-rule="Idle:Open"]').click();
-  assert.match(find(".rule-page section").textContent, /Ping/);
+  find('.vertex[data-vertex="Done"]').click();
+  assert.ok(find('.choice-pill.reject[data-branch="Go"]'));
+  assert.ok(find('.choice-pill.separate[data-branch="Open"]'));
+  find('.choice-pill.separate[data-branch="Open"]').click();
+  assert.match(find("#sandboxDock").textContent, /独立入口 Idle:Open/);
 
   const incomplete = closed.replace('"Go","Ignore"', '"Go"');
   write(closed.replace('Start,"Open")', '"","")'));
@@ -706,4 +599,317 @@ CommandBoundaries ==
     () => run("verify", ...target),
     /Unclassified command.*Idle.*Extra/
   );
+});
+
+function studio(t, source, baseline) {
+  const dir = mkdtempSync(join(tmpdir(), "studio-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "Delivery.tla");
+  writeFileSync(file, source);
+  const html = generatePolicyReport(file, {
+    outDir: dir,
+    baseline,
+    hostMap: { scannedFiles: 0, rules: {} },
+  });
+  const { window } = new JSDOM(readFileSync(html, "utf8"), {
+    runScripts: "outside-only",
+  });
+  t.after(() => window.close());
+  const find = (q) => window.document.querySelector(q);
+  const all = (q) => [...window.document.querySelectorAll(q)];
+  window.eval(find('script[type="module"]').textContent);
+  function select(id, value) {
+    const el = find(id);
+    el.value = value;
+    el.dispatchEvent(new window.Event("change", { bubbles: true }));
+    assert.equal(find(id).value, value);
+  }
+  return {
+    file,
+    find,
+    all,
+    select,
+    model: JSON.parse(find("#model").textContent),
+  };
+}
+
+test("guided outcomes follow actual TLC dispatches, including recovery and self-actions", (t) => {
+  const source = readFileSync("examples/Delivery.tla", "utf8").replace(
+    "Start ==",
+    String.raw`\* @stage flow Flow | states: Reconstruct, Saving, Full, Verifying, Stopped
+\* @scenario flow | Reconstruct | Built | Build
+\* @scenario flow | Full | DownloadFinished | Download
+Start ==`
+  );
+  const { find, all, select, model } = studio(t, source);
+  const choices = () =>
+    all("[data-branch]")
+      .map((b) => b.dataset.branch)
+      .sort();
+  select("#scenarioPicker", "q:" + model.stages[0].scenarios[1].questionIndex);
+  assert.deepEqual(choices(), ["DownloadFinished"]);
+  assert.match(find(".step-list").textContent, /DownloadFull/);
+  const invalid = find("[data-branch]");
+  invalid.dataset.branch = "BundleFound";
+  invalid.click();
+  assert.doesNotMatch(find(".step-list").textContent, /BundleFound/);
+  find('[data-simstep="1"]').click();
+  find("[data-simcrash]").click();
+  assert.deepEqual(choices(), ["BundleFound", "BundleMissing"]);
+  find('[data-branch="BundleMissing"]').click();
+  assert.deepEqual(choices(), ["DownloadFinished"]);
+
+  for (const [event, action] of [
+    ["DownloadFinished", "CheckDownload"],
+    ["BundleMissing", "DownloadFull"],
+  ]) {
+    const loop = find(`.self-actions [data-trigger="Full:${event}"]`);
+    assert.ok(loop.textContent.includes(action));
+    loop.click();
+    assert.equal(find(".c-pill.event").title, event);
+    assert.equal(find(".c-pill.action").title, action);
+  }
+  select("#actionSelector", "PersistFallback");
+  assert.match(find(".card:last-child h3").textContent, /PersistFallback/);
+});
+
+test("guided recovery respects TLC restrictions on the handler's outcomes", (t) => {
+  const source = readFileSync("examples/Delivery.tla", "utf8").replace(
+    "INSTANCE DecisionGraph",
+    String.raw`INSTANCE DecisionGraph
+InitialFacts == FALSE
+Possible(f,a,o) == o # "BundleMissing"
+AdvanceFacts(f,s,e,a,o) == f
+Terminal(s) == s \in {"Stopped","Verifying"}`
+  );
+  const { find, all } = studio(t, source);
+  find('[data-trigger="Full:DownloadFinished"]').click();
+  find('[data-simstep="1"]').click();
+  find("[data-simcrash]").click();
+  assert.deepEqual(
+    all("[data-branch]").map((b) => b.dataset.branch),
+    ["BundleFound"]
+  );
+});
+
+test("wide fact axes match only the evaluated result and selectors survive redraw", (t) => {
+  const sizes = [31, 32, 33, 512];
+  const rules = sizes.map((size) => {
+    const axis = Array.from({ length: size }, (_, i) => i);
+    return `Axis${size} |-> [f \\in [x: {${axis}}] |-> f.x = 0]`;
+  });
+  const { find, all, select } = studio(
+    t,
+    readFileSync("examples/Delivery.tla", "utf8").replace(
+      "INSTANCE DecisionGraph",
+      `MachineRules == [${rules}]\nINSTANCE DecisionGraph`
+    )
+  );
+  for (const size of sizes) {
+    select("#ruleSelector", "Axis" + size);
+    assert.equal(find(".matched td").textContent, "0");
+    for (const i of new Set([0, size - 1, Math.min(size - 1, 32)])) {
+      find(`[data-factval="${i}"]`).click();
+      assert.deepEqual(
+        all(".matched b").map((b) => b.textContent),
+        [String(i === 0)]
+      );
+      assert.equal(find(".live-outcome strong").textContent, String(i === 0));
+    }
+  }
+  select("#outcomeFilter", "true");
+  assert.equal(all(".rule-table tbody tr").length, 1);
+  find("#toggleRawRule").click();
+  assert.equal(find("#outcomeFilter").value, "true");
+});
+
+test("prototype names survive baseline additions, removals, graph and fact selection", (t) => {
+  const source = readFileSync("examples/Delivery.tla", "utf8")
+    .replaceAll('"Full"', '"constructor"')
+    .replaceAll('"Saving"', '"toString"');
+  const before = studio(t, source);
+  const after = studio(
+    t,
+    source.replace(
+      "INSTANCE DecisionGraph",
+      String.raw`MachineRules == [constructor |-> [f \in [ok: BOOLEAN] |-> f.ok]]
+INSTANCE DecisionGraph`
+    ),
+    before.file
+  );
+  assert.equal(
+    after.model.changes.find((c) => c.rule === "constructor").kind,
+    "added"
+  );
+  assert.equal(
+    studio(t, source, after.file).model.changes.find(
+      (c) => c.rule === "constructor"
+    ).kind,
+    "lost"
+  );
+  for (const name of ["constructor", "toString"]) {
+    after.find(`[data-vertex="${name}"]`).click();
+    assert.equal(
+      after.find('.vertex[aria-pressed="true"]').dataset.vertex,
+      name
+    );
+  }
+  assert.equal(after.find(".live-outcome strong").textContent, "false");
+  after.find('[data-factval="1"]').click();
+  assert.equal(after.find(".live-outcome strong").textContent, "true");
+});
+
+const groupedPolicy = `------------------------------ MODULE Delivery -----------------------------
+Start == "Ready"
+InitialStates == {Start}
+Rules == {
+  [at |-> Start, from |-> {}, on |-> [Go |-> <<"Busy","Send">>, Cancel |-> <<"Done","None">>]],
+  [at |-> "Busy", from |-> {"Send"}, on |-> [Ack |-> <<"Done","Commit">>]],
+  [at |-> "Busy", from |-> {"Check"}, on |-> [Found |-> <<"Done","None">>]],
+  [at |-> "Done", from |-> {}, on |-> [Go |-> <<"Done","None">>]]
+}
+Recovery == [Send |-> "Check", Commit |-> "Commit"]
+NoResult == {"Commit"}
+INSTANCE DecisionGraph
+InitialFacts == FALSE
+Possible(f,a,o) == TRUE
+AdvanceFacts(f,s,e,a,o) == f
+Terminal(s) == s = "Done"
+ValidDecision(s,e,r) == TRUE
+=============================================================================`;
+
+test("a shared edge opens each trigger with its own normal or recovery history", (t) => {
+  const { find, all, select, model } = studio(t, groupedPolicy);
+  const edge = '[data-edgefrom="Busy"][data-edgeto="Done"]';
+  const key = (event) =>
+    "q:" + model.guide.questions.findIndex((q) => q.event === event);
+  const choices = () => all("[data-branch]").map((el) => el.dataset.branch);
+  find(".edge-chip" + edge).click();
+  assert.equal(find("#scenarioPicker").value, key("Ack"));
+  assert.deepEqual(choices(), ["Ack"]);
+  select("#scenarioPicker", key("Found"));
+  assert.match(find(".step-list").textContent, /Check.*恢复.*Found/s);
+  assert.deepEqual(choices(), ["Found"]);
+  assert.equal(find(".c-pill.action").title, "None");
+
+  const path = find(".edge-hit" + edge);
+  const { MouseEvent } = path.ownerDocument.defaultView;
+  path.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  assert.equal(find("#scenarioPicker").value, key("Ack"));
+  assert.match(find(".step-list").textContent, /Send.*Ack.*Commit/s);
+  assert.doesNotMatch(find(".step-list").textContent, /Check/);
+  select("#scenarioPicker", key("Found"));
+  assert.deepEqual(choices(), ["Found"]);
+});
+
+test("terminal nodes offer neither default commands nor declared waits", (t) => {
+  const { find, all } = studio(t, groupedPolicy);
+  find('[data-vertex="Done"]').click();
+  assert.deepEqual(all("[data-branch]"), []);
+  assert.match(find(".step-list").textContent, /Done.*终态/s);
+  assert.doesNotMatch(find(".step-list").textContent, /Cancel|Go/);
+  find('[data-vertex="Ready"]').click();
+  assert.ok(find('[data-branch="Go"]'));
+});
+
+test("action search focuses real recovery dispatches and prefers direct calls", (t) => {
+  const { find, all, select } = studio(
+    t,
+    readFileSync("examples/Delivery.tla", "utf8")
+  );
+  select("#actionSelector", "Verify");
+  const input = find("#quickSearch");
+  input.value = "CheckFallback";
+  const { Event } = input.ownerDocument.defaultView;
+  input.dispatchEvent(new Event("input"));
+  find('[data-searchid="CheckFallback"]').click();
+  assert.match(
+    find('.step-btn[aria-pressed="true"]').textContent,
+    /BaseMissing.*CheckFallback.*恢复/s
+  );
+  assert.equal(find(".c-pill.action").title, "CheckFallback");
+  find('[data-simstep="1"]').click();
+  assert.deepEqual(
+    all("[data-branch]")
+      .map((b) => b.dataset.branch)
+      .sort(),
+    ["Persisted", "WriteFailed"]
+  );
+  select("#actionSelector", "CheckDownload");
+  assert.equal(find(".c-pill.event").title, "DownloadFinished");
+  assert.match(find(".causal-chain").textContent, /动作: CheckDownload/);
+});
+
+test("an unreachable action clears stale simulation steps and can be left", (t) => {
+  const source = groupedPolicy
+    .replace(
+      "Rules == {",
+      `Rules == {
+  [at |-> "Isolated", from |-> {}, on |-> [Go |-> <<"Done","Orphan">>]],`
+    )
+    .replace('NoResult == {"Commit"}', 'NoResult == {"Commit","Orphan"}');
+  const { find, all, select } = studio(t, source);
+  select("#actionSelector", "Send");
+  select("#actionSelector", "Orphan");
+  assert.deepEqual(all(".step-btn, .causal-chain, [data-branch]"), []);
+  assert.match(find(".step-list").textContent, /Orphan.*无可达调用路径/);
+  select("#actionSelector", "Check");
+  assert.equal(find(".c-pill.action").title, "Check");
+  find('[data-simstep="1"]').click();
+  assert.deepEqual(
+    all("[data-branch]").map((b) => b.dataset.branch),
+    ["Found"]
+  );
+});
+
+test("switching grouped triggers keeps the next prompt for the selected action", (t) => {
+  const source = groupedPolicy
+    .replace(
+      "Start ==",
+      String.raw`\* @stage send Send | states: Ready, Busy
+\* @stage end End | states: Done
+Start ==`
+    )
+    .replace('Cancel |-> <<"Done","None">>', 'Cancel |-> <<"Busy","Retry">>')
+    .replace('{"Send"}', '{"Send","Retry"}');
+  const { find, all, select, model } = studio(t, source);
+  find('[data-lens="all"]').click();
+  find('.edge-chip[data-edgefrom="Ready"][data-edgeto="Busy"]').click();
+  for (const event of ["Go", "Cancel"]) {
+    const index = model.guide.questions.findIndex((q) => q.event === event);
+    select("#scenarioPicker", "q:" + index);
+    assert.equal(find(".c-pill.event").title, event);
+    assert.equal(all(".step-btn").length, 2);
+    assert.equal(find('[aria-pressed="true"].step-btn').dataset.simstep, "0");
+    find('[data-simstep="1"]').click();
+    assert.deepEqual(
+      all("[data-branch]").map((b) => b.dataset.branch),
+      ["Ack"]
+    );
+    assert.equal(find("#scenarioPicker").value, "q:" + index);
+  }
+});
+
+test("terminal command diffs show both behaviors without enabling simulation", (t) => {
+  const baseline = studio(
+    t,
+    groupedPolicy.replace(
+      'Go |-> <<"Done","None">>',
+      'Cancel |-> <<"Done","None">>, Old |-> <<"Done","None">>'
+    )
+  );
+  const { find, all } = studio(t, groupedPolicy, baseline.file);
+  find('[data-lens="diff"]').click();
+  assert.match(find(".step-list").textContent, /Cancel.*显式等待.*无显式依据/s);
+  for (const [event, expected] of [
+    ["Go", /Go.*无显式依据.*显式等待/s],
+    ["Old", /Old.*显式等待.*不在定义域/s],
+    ["Cancel", /Cancel.*显式等待.*无显式依据/s],
+  ]) {
+    find(`[data-diffcell="Done:${event}"]`).click();
+    assert.match(find(".step-list").textContent, expected);
+    assert.deepEqual(all("[data-branch], [data-simcrash]"), []);
+  }
+  find('[data-vertex="Done"]').click();
+  assert.doesNotMatch(find(".step-list").textContent, /Go|Old|Cancel/);
 });

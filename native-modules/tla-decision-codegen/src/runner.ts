@@ -7,7 +7,7 @@ export function run(cwd: string, program: string, args: string[], input = "") {
     input,
     encoding: "utf8",
     timeout: 120_000,
-    maxBuffer: 4 * 1024 * 1024,
+    maxBuffer: 16 * 1024 * 1024,
   });
   if (proc.error) throw proc.error;
   if (proc.status !== 0) {

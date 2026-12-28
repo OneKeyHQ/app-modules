@@ -21,7 +21,7 @@ import { fingerprint, render, symbol } from "../lib/render.js";
 import { compileTypeScript, run, runSwift } from "../lib/runner.js";
 
 test("branch width is bounded independently of per-command depth", () => {
-  const rows = Array.from({ length: 1024 }, (_, i) => [
+  const rows = Array.from({ length: 2048 }, (_, i) => [
     "S" + Math.floor(i / 32),
     "E" + (i % 32),
     "Done",
@@ -29,8 +29,8 @@ test("branch width is bounded independently of per-command depth", () => {
   ]);
   validateSize([...rows, ["Done", "E0", "Done", "None"]]);
   assert.throws(
-    () => validateSize([...rows, ["S32", "E0", "Done", "None"]]),
-    /1024 active transitions/
+    () => validateSize([...rows, ["S64", "E0", "Done", "None"]]),
+    /2048 active transitions/
   );
 });
 
@@ -1002,9 +1002,9 @@ test("finite rules replay all typed facts and dispatch only the chosen callback"
     readdirSync(dir).some((f) => /\.(kt|swift)$/.test(f)),
     false
   );
-  window.document.querySelector('[data-tab="facts"]').click();
+  window.document.querySelector("#toggleRawRule").click();
   assert.equal(
-    window.document.querySelectorAll("#factTable tbody tr").length,
+    window.document.querySelectorAll("table.rule-table tbody tr").length,
     4
   );
   const json = JSON.parse(
@@ -2070,4 +2070,122 @@ if (false) {
   );
   compileTypeScript(dir, "check.ts");
   run(dir, process.execPath, ["check.js"]);
+});
+
+test("--sync emits sync-only MachineRules module while verify still replays full TLC lifecycle", (t) => {
+  const dir = scratch(t);
+  const report = scratch(t);
+  const file = join(dir, "Delivery.tla");
+  const hostMapFile = join(dir, "host-map.json");
+  const source = readFileSync("examples/Delivery.tla", "utf8");
+  writeFileSync(
+    file,
+    source.replace(
+      "INSTANCE DecisionGraph",
+      String.raw`MachineRules == [Gate |-> [f \in [locked: BOOLEAN, force: BOOLEAN] |-> IF f.locked THEN "Locked" ELSE IF f.force THEN "Forced" ELSE "Normal"]]
+INSTANCE DecisionGraph`
+    )
+  );
+  writeFileSync(
+    hostMapFile,
+    JSON.stringify({
+      scannedFiles: 2,
+      actions: {
+        PersistFallback: {
+          rulesUsed: ["Gate"],
+          warnings: [
+            {
+              kind: "read_side_effect",
+              title: "隐式写库",
+              detail: "PersistFallback writes local storage directly",
+            },
+          ],
+          portals: [],
+          sites: [
+            {
+              file: "src/host.ts",
+              line: 12,
+              context: "onPersistFallback",
+              forwarding: false,
+              effects: [
+                {
+                  kind: "storage",
+                  line: 14,
+                  label: "saveFallback",
+                  call: "storage.set",
+                },
+              ],
+              excerpt: "await storage.set('fallback', true);",
+            },
+          ],
+        },
+      },
+      rules: {},
+      coverage: { available: false, outcomes: {}, recoveries: {} },
+    })
+  );
+  invoke("generate", dir, file, "--targets", "ts", "--sync");
+  assert.deepEqual(readdirSync(dir).sort(), [
+    "Delivery.tla",
+    "DeliveryDecisions.json",
+    "DeliverySync.ts",
+    "host-map.json",
+  ]);
+  invoke("check", dir, file, "--targets", "ts", "--sync");
+  const out = invoke(
+    "verify",
+    dir,
+    file,
+    "--targets",
+    "ts",
+    "--sync",
+    "--report",
+    report,
+    "--host-map",
+    hostMapFile
+  );
+  assert.match(out, /4 combinations across 1 rules/);
+  assert.match(out, /verify passed for Delivery/);
+  assert.equal(readdirSync(dir).includes("DeliveryDecisions.ts"), false);
+  assert.throws(
+    () =>
+      invoke(
+        "verify",
+        dir,
+        file,
+        "--targets",
+        "ts",
+        "--sync",
+        "--host-map",
+        hostMapFile
+      ),
+    /tla-decisions/
+  );
+});
+
+test("sync and owner cannot silently override each other", (t) => {
+  const out = scratch(t);
+  const source = join(scratch(t), "Delivery.tla");
+  writeFileSync(
+    source,
+    readFileSync("examples/Delivery.tla", "utf8").replace(
+      "INSTANCE DecisionGraph",
+      String.raw`MachineRules == [Gate |-> [f \in [ok: BOOLEAN] |-> f.ok]]
+INSTANCE DecisionGraph`
+    )
+  );
+  invoke("generate", out, source, "--targets", "ts", "--sync");
+  const before = readdirSync(out).map((name) => readFileSync(join(out, name)));
+  for (const mode of ["generate", "build", "check", "verify"]) {
+    const input =
+      mode === "build" ? join(out, "DeliveryDecisions.json") : source;
+    assert.throws(
+      () => invoke(mode, out, input, "--targets", "ts", "--sync", "--owner"),
+      /--sync and --owner are mutually exclusive/
+    );
+  }
+  assert.deepEqual(
+    readdirSync(out).map((name) => readFileSync(join(out, name))),
+    before
+  );
 });

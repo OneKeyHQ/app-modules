@@ -7,7 +7,15 @@ import { policyName, writeReview } from "./inspect.js";
 /** Inspect a local policy with TLC and return the standalone HTML path. */
 export function generatePolicyReport(
   input: string,
-  { outDir = ".", baseline }: { outDir?: string; baseline?: string } = {}
+  {
+    outDir = ".",
+    baseline,
+    hostMap,
+  }: {
+    outDir?: string;
+    baseline?: string;
+    hostMap?: Record<string, unknown>;
+  } = {}
 ): string {
   const moduleName = policyName(input, ".tla");
   const file = resolve(input);
@@ -24,7 +32,8 @@ export function generatePolicyReport(
       flow,
       [],
       outDir,
-      baseline
+      baseline,
+      hostMap
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
