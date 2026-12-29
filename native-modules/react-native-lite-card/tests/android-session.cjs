@@ -16,6 +16,7 @@ function run(command, args, capture = false) {
 const stubs = {
   Activity: 'package android.app\nopen class Activity { var isFinishing = false; var isDestroyed = false }',
   MainThread: `package android.os
+object SystemClock { fun elapsedRealtime() = System.nanoTime() / 1000000 }
 object Looper {
   fun getMainLooper() = this
   fun myLooper() = this
@@ -36,12 +37,25 @@ open class NfcStatusChangeBroadcastReceiver {
 }`,
   ReactHost: `package com.facebook.react.bridge
 import com.onekeyfe.reactnativelitecard.nfc.broadcast.NfcStatusChangeBroadcastReceiver
+fun interface Callback { fun invoke(vararg args: Any?) }
+open class BaseActivityEventListener { open fun onNewIntent(intent: android.content.Intent) {} }
+object Arguments { fun createMap() = WritableMap() }
+class WritableMap : HashMap<String, Any?>() {
+  fun putInt(key: String, value: Int) { this[key] = value }
+  fun putString(key: String, value: String?) { this[key] = value }
+  fun putBoolean(key: String, value: Boolean) { this[key] = value }
+  fun copy() = WritableMap().also { it.putAll(this) }
+}
 interface LifecycleEventListener {
   fun onHostResume()
   fun onHostPause()
   fun onHostDestroy()
 }
 class ReactApplicationContext {
+  lateinit var listener: BaseActivityEventListener
+  fun addActivityEventListener(value: BaseActivityEventListener) { listener = value }
+  fun removeActivityEventListener(value: BaseActivityEventListener) {}
+  fun addLifecycleEventListener(value: LifecycleEventListener) {}
   var currentActivity: android.app.Activity? = null
   var receiver: NfcStatusChangeBroadcastReceiver? = null
   fun registerReceiver(value: NfcStatusChangeBroadcastReceiver, filter: Any) {
@@ -54,9 +68,24 @@ class ReactApplicationContext {
   }
   fun removeLifecycleEventListener(listener: LifecycleEventListener) {}
 }`,
+  ReactModule: 'package com.facebook.react.module.annotations\nannotation class ReactModule(val name: String)',
+  Intent: `package android.content
+class Intent(val tag: android.nfc.Tag) {
+  val action: String? = android.nfc.NfcAdapter.ACTION_TAG_DISCOVERED
+  inline fun <reified T> getParcelableExtra(name: String) = tag as? T
+}`,
+  Tag: `package android.nfc
+class Tag(val isoDep: android.nfc.tech.IsoDep)
+object NfcAdapter {
+  const val ACTION_NDEF_DISCOVERED = "ndef"
+  const val ACTION_TECH_DISCOVERED = "tech"
+  const val ACTION_TAG_DISCOVERED = "tag"
+  const val EXTRA_TAG = "extra"
+}`,
   IsoDep: `package android.nfc.tech
 class IsoDep(val label: String, val serial: String = label, val newCard: Boolean = true,
              val backedUp: Boolean = false, val failStage: String? = null, val v2: Boolean = true) {
+  companion object { fun get(tag: android.nfc.Tag?) = tag?.isoDep }
   val calls = mutableListOf<String>()
   private fun access(stage: String) {
     calls.add(stage)
@@ -84,6 +113,7 @@ object OneKeyLog {
     if (message.contains("stage=input_preflight") && throwPreflight) throw IllegalStateException("PRIVATE-LOGGER-EXCEPTION")
     messages.add(message)
   }
+  fun debug(tag: String, message: String) {}
   fun error(tag: String, message: String) {}
 }`,
   Gson: 'package com.google.gson\nclass Gson',
@@ -98,12 +128,18 @@ object NfcUtils {
   val mPendingIntent: Any? = null
   val mIntentFilter: Any? = null
   val mTechList: Any? = null
+  fun isNfcEnable(activity: android.app.Activity) = true
+  fun intentToNfcSetting(activity: android.app.Activity) {}
   fun isNfcExits(activity: android.app.Activity) = true
   fun init(activity: android.app.Activity) = mNfcAdapter
 }`,
   Utils: `package com.onekeyfe.reactnativelitecard.utils
 object LogUtil { fun printLog(tag: String, message: String) {} }
 object HexUtils
+object Utils {
+  fun init(context: com.facebook.react.bridge.ReactApplicationContext) {}
+  fun getTopActivity(): android.app.Activity? = android.app.Activity()
+}
 object NfcPermissionUtils {
   inline fun checkPermission(activity: android.app.Activity, doNext: () -> Unit): Int { doNext(); return 0 }
 }`,
@@ -128,6 +164,7 @@ try {
   const jar = join(output, 'session-tests.jar');
   run(compiler, [
     ...fixtures,
+    join(source, 'ReactNativeLiteCardModule.kt'),
     join(source, 'onekeyLite/OnekeyLiteCard.kt'),
     join(source, 'onekeyLite/entitys/CardState.kt'),
     join(source, 'onekeyLite/NfcConstant.kt'),
@@ -136,6 +173,8 @@ try {
     join(source, 'onekeyLite/NfcTagQueue.kt'),
     join(source, 'onekeyLite/nfc/IsoDepTransport.kt'),
     join(__dirname, 'kotlin/FakeConnection.kt'),
+    join(__dirname, 'kotlin/FakeModuleSpec.kt'),
+    join(__dirname, 'kotlin/ModuleRetryTest.kt'),
     join(__dirname, 'kotlin/CardSessionTest.kt'),
     '-nowarn', '-cp', coroutineJar, '-include-runtime', '-d', jar,
   ]);

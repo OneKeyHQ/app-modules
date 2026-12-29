@@ -102,7 +102,7 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
             }
           } catch (e: Exception) {
             OneKeyLog.error("LiteCard", "stage=connection_failure type=${if (e is NFCExceptions) "nfc" else "other"}")
-            if (e is NFCExceptions.ConnectionFailException) tags.discard(pendingTag)
+            if (e is NFCExceptions.TagRevokedException) tags.discard(pendingTag)
             if (pendingTag.isClaimed()) return@launch
             // 未知设备或连接失败
             val dataMap = Arguments.createMap().apply {
@@ -184,11 +184,11 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
           execute(session)
         }
         OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=callback code=0 elapsedMs=${SystemClock.elapsedRealtime() - started}")
-        callback?.invoke(null, executeResult, cardState.createArguments())
+        callback?.invoke(null, executeResult, cardState?.createArguments())
       } catch (e: NFCExceptions) {
-        if (e is NFCExceptions.ConnectionFailException) acquired?.let(tags::forget)
+        if (e is NFCExceptions.TagRevokedException) acquired?.let(tags::forget)
         OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=callback code=${e.code} elapsedMs=${SystemClock.elapsedRealtime() - started}")
-        callback?.invoke(e.createArguments(), null, cardState.createArguments())
+        callback?.invoke(e.createArguments(), null, cardState?.createArguments())
       } finally {
         releaseDevice()
       }
@@ -200,9 +200,8 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
     callback?.invoke(NFCExceptions.NotNFCPermission().createArguments(), null, null)
   }
 
-  private fun CardState?.createArguments(): WritableMap {
+  private fun CardState.createArguments(): WritableMap {
     val map = Arguments.createMap()
-    if (this == null) return map
     map.putBoolean("hasBackup", this.hasBackup)
     map.putBoolean("isNewCard", this.isNewCard)
     map.putString("serialNum", this.serialNum)

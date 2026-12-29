@@ -11,6 +11,11 @@ internal class NfcTagQueue {
 
     @Synchronized
     fun offer(tag: PendingTag?): Boolean {
+        // Only replace a buffered discovery. A tag already handed to a waiter
+        // belongs to that operation, and a pending cancellation must survive.
+        if (tag != null && lastOffered != null) {
+            channel.tryReceive().getOrNull()?.claim()
+        }
         if (channel.trySend(tag).isFailure) return false
         lastOffered = tag
         return true
@@ -39,12 +44,16 @@ internal class NfcTagQueue {
             previous.takeIf { it.isConnected }
         } catch (_: SecurityException) {
             forget(previous)
-            throw NFCExceptions.ConnectionFailException()
+            throw NFCExceptions.TagRevokedException()
         }
     }
 
+    // Never inspect the cached connection halfway through a slot replacement.
+    @Synchronized
+    private fun poll() = channel.tryReceive()
+
     suspend fun acquire(onSource: (String) -> Unit): IsoDep? {
-        val queued = channel.tryReceive()
+        val queued = poll()
         if (queued.isSuccess) onSource("channel")
         val connection = queued.getOrNull()?.claim()
             ?: reusableConnection()?.also { onSource("last") }

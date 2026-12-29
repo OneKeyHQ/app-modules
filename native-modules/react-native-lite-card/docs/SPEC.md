@@ -46,8 +46,12 @@ terminates the exchange. Active operations return the existing connection
 failure (2001) once, release session ownership and close the operation UI.
 No automatic command retry or card-version fallback follows this failure.
 Passive inspection retains the unknown-device event for unclaimed failures.
-Discard the failed discovery or cached connection without evicting a newer
-tap. A fresh tap must repeat normal initialization and all applicable checks.
+Only revocation evicts the affected discovery or cached connection on error.
+An ordinary failed state read also returns 2001 but preserves the tag for
+explicit retry, subject to the existing connection check for cached tags.
+Before a session supplies card state, the third callback argument is null,
+never an empty object that callers could mistake for a different serial.
+A fresh tap must repeat normal initialization and all applicable checks.
 Never expose tag identifiers or platform exception details in logs or errors.
 
 ## Failure and safety
@@ -157,6 +161,10 @@ Passive Android discovery shares the same mutex, skips a busy context without
 queuing an old discovery, and never replaces an operation's connection. Only a
 successfully queued tag may be inspected. Consumed tags are marked before active
 acquisition; passive inspection and its event discard consumed discoveries.
+The Android queue holds one unconsumed discovery. A newer discovery replaces
+a buffered one and suppresses its passive result. Replacement and late
+failure cleanup must not evict the newer tag, overwrite a cancellation
+signal or switch a tag already delivered to an active operation.
 Freshly delivered tags may connect during acquisition; only reuse of the previous
 tag requires an existing connection. Cancellation before acquiring a tag retains
 the existing null-channel behavior and releases the operation UI once.
@@ -283,7 +291,9 @@ cancelled waiters, initialization/command failure cleanup and completion reentry
 The same runner exercises production foreground dispatch, tag queue and
 IsoDep exchange with simulated host transitions, NFC-on, delayed start,
 revocation at each transport call, cleanup and a fresh tap. It uses a fake
-Connection for session orchestration and does not run the actual RN module.
+Connection for session orchestration. The production Android module runs with
+fake React Native adapters for missing card info, ordinary read retries,
+rapid taps, identity mismatch and callback/UI cleanup.
 The fake transport does not prove Android NFC, React Native event delivery,
 module lifecycle or physical-card behavior. The module keeps tag waits outside
 ownership and terminal UI cleanup in its single operation `finally`.

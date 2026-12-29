@@ -12,6 +12,6 @@ internal fun IsoDep.exchange(request: ByteArray): ByteArray? {
         return transceive(request)
     } catch (_: SecurityException) {
         // Android can revoke a Tag between any two calls. Never propagate its ID.
-        throw NFCExceptions.ConnectionFailException()
+        throw NFCExceptions.TagRevokedException()
     }
 }
