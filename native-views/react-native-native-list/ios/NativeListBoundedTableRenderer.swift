@@ -217,6 +217,15 @@ final class NativeListBoundedTableCell: NativeListRendererCell {
     var height: CGFloat = 0
     for (index, column) in columns.enumerated() {
       labels.bindTableText(column, style: style, theme: theme, fonts: fonts)
+      // Row heights are cached across ticks. Measure every allowed line with
+      // the live label's actual typography, regardless of the fallback length.
+      if let time = NativeListRelativeTime(column: column) {
+        let label = labels.timeLabel(for: time.field)
+        if label.numberOfLines > 1, let text = label.attributedText, text.length > 0 {
+          let lines = Array(repeating: "0", count: label.numberOfLines).joined(separator: "\n")
+          label.attributedText = NSAttributedString(string: lines, attributes: text.attributes(at: 0, effectiveRange: nil))
+        }
+      }
       let hasImage = column.dictionary("leading") != nil
       let inset = hasImage ? CGFloat(image.double("width", default: 24) + style.double("leadingGap", default: 4)) : 0
       let count = min(2, column.dictionaries("actions").count)

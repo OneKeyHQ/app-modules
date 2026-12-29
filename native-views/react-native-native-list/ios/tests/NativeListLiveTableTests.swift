@@ -64,10 +64,82 @@ final class NativeListLiveTableTests: XCTestCase {
     XCTAssertEqual(changes, [true, false, true, false, true])
   }
 
+  func testSectionIndexScrubEndsOnReleaseOrCancellation() async throws {
+    final class IndexTouch: UITouch {
+      override func location(in view: UIView?) -> CGPoint {
+        CGPoint(x: 8, y: view?.bounds.midY ?? 0)
+      }
+    }
+    let view = NativeListView(frame: CGRect(x: 0, y: 0, width: 240, height: 360))
+    defer { view.dispose() }
+    var changes = [Bool]()
+    view.onScrollInteractionChange = { changes.append($0) }
+    var snapshot: [String: Any] = ["schemaVersion": 1, "generation": 1,
+      "layout": ["kind": "sectioned"], "capabilities": ["sectionIndex": ["enabled": true]],
+      "rows": [["key": "a", "type": "sectionHeader", "title": "A", "indexTitle": "A"]]]
+    view.applySnapshotJson(String(decoding: try JSONSerialization.data(withJSONObject: snapshot), as: UTF8.self))
+    view.layoutIfNeeded()
+    let index = try XCTUnwrap(view.subviews.compactMap { $0 as? UIControl }.first {
+      $0.accessibilityTraits.contains(.adjustable)
+    })
+    let touch = IndexTouch()
+    for cancel in [false, true] {
+      changes.removeAll()
+      XCTAssertTrue(index.beginTracking(touch, with: nil))
+      XCTAssertTrue(index.continueTracking(touch, with: nil))
+      if cancel {
+        snapshot["generation"] = 2
+        view.applySnapshotJson(String(decoding: try JSONSerialization.data(withJSONObject: snapshot), as: UTF8.self))
+      }
+      await drainMainQueue()
+      XCTAssertEqual(changes, [true])
+      if cancel { index.cancelTracking(with: nil) } else { index.endTracking(touch, with: nil) }
+      await drainMainQueue()
+      XCTAssertEqual(changes, [true, false])
+    }
+  }
+
   private func drainMainQueue() async {
     await withCheckedContinuation { continuation in
       DispatchQueue.main.async { continuation.resume() }
     }
+  }
+
+  func testWrappingTimeKeepsBelowActionsInsideMeasuredHeight() throws {
+    let view = NativeListView(frame: CGRect(x: 0, y: 0, width: 240, height: 360))
+    defer { view.dispose() }
+    let collection = try XCTUnwrap(view.subviews.compactMap { $0 as? UICollectionView }.first)
+    let time: [String: Any] = ["timestampMs": 0, "line": "primary",
+      "units": ["s", "m", " hours since last update", "d", "mo", "y"]]
+    let column: [String: Any] = ["key": "time", "text": "1m", "width": 48, "relativeTime": time,
+      "actionPlacement": "below", "actions": [["name": "Copy3Outline", "actionKey": "copy", "accessibilityLabel": "Copy"]]]
+    let row: [String: Any] = ["key": "auto", "type": "dataRow", "columns": [],
+      "tableColumns": [column, ["key": "value", "text": "42"]],
+      "style": ["columns": ["lines": 3, "lineHeight": 20], "container": ["contentVerticalAlignment": "top"]]]
+    var fixed = row
+    fixed["key"] = "fixed"
+    fixed["height"] = 64
+    let snapshot: [String: Any] = ["schemaVersion": 1, "generation": 1,
+      "layout": ["kind": "linear"], "rows": [row, fixed]]
+    view.applySnapshotJson(String(decoding: try JSONSerialization.data(withJSONObject: snapshot), as: UTF8.self))
+    view.layoutIfNeeded()
+    func height(_ index: Int) -> CGFloat {
+      view.collectionView(collection, layout: collection.collectionViewLayout,
+        sizeForItemAt: IndexPath(item: index, section: 0)).height
+    }
+    XCTAssertEqual(height(1), 64)
+    let cell = NativeListBoundedTableCell(frame: CGRect(x: 0, y: 0, width: 240, height: height(0)))
+    cell.bind(item: try NativeListItem(data: row), theme: nil, layout: "linear", selected: false,
+      checkboxState: { _, _, fallback in fallback }, fonts: NativeListFontFamilies())
+    cell.layoutIfNeeded()
+    let content = try XCTUnwrap(cell.root.arrangedSubviews.first?.subviews.first)
+    let icon = try XCTUnwrap(content.subviews.compactMap { $0 as? NativeListIconButton }.first)
+    let initialY = icon.frame.minY
+    cell.updateRelativeTime(at: 3_600_000)
+    content.layoutIfNeeded()
+    XCTAssertGreaterThan(icon.frame.minY, initialY + 20)
+    XCTAssertLessThanOrEqual(icon.frame.maxY, content.bounds.height)
+    XCTAssertTrue(content.hitTest(icon.center, with: nil) === icon)
   }
 
   func testVisibleCellTickReuseAndDisposal() throws {

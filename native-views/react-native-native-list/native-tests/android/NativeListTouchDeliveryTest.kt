@@ -180,6 +180,59 @@ class NativeListTouchDeliveryTest : InstrumentationTestCase() {
     }
   }
 
+  fun testSidecarHoldAndForwardedDragShareOneInteraction() {
+    onMain {
+      list.unmountContainerSlot(0)
+      repeat(3) { list.mountContainerSlot(View(activity), it) }
+      list.mountContainerSlot(slot, 3)
+      list.setContainerSlotHeightsJson("[0,0,0,200]")
+      list.setSidecarLayoutJson("""{"width":80,"gap":8,"maxContentWidth":500}""")
+    }
+    awaitSlot()
+    onMain {
+      val edges = mutableListOf<Boolean>()
+      list.onScrollInteractionChange = { edges.add(it) }
+      beginTouch()
+      assertEquals(listOf(true), edges)
+      val slop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
+      touch(MotionEvent.ACTION_MOVE, y - slop / 2)
+      touch(MotionEvent.ACTION_MOVE, y - slop * 3)
+      touch(MotionEvent.ACTION_MOVE, y - slop * 6)
+      assertEquals(RecyclerView.SCROLL_STATE_DRAGGING, recycler.scrollState)
+      assertEquals(listOf(true), edges)
+      touch(MotionEvent.ACTION_CANCEL, y)
+      assertEquals(listOf(true, false), edges)
+    }
+  }
+
+  fun testStickyTitleTapStartsAtDownAndPreservesAction() {
+    val actions = mutableListOf<String>()
+    onMain {
+      list.setContainerSlotHeightsJson("[0,0,0,0]")
+      list.onRowAction = { actions.add(JSONObject(it).getString("actionKey")) }
+      list.applySnapshot("""{"schemaVersion":1,"generation":2,"layout":{"kind":"sectioned","stickyHeaders":true},
+        "rows":[{"key":"a","type":"sectionHeader","title":"Section","titleActionKey":"help","height":44}]}""")
+    }
+    instrumentation.waitForIdleSync()
+    onMain {
+      val header = NativeListView::class.java.getDeclaredField("stickyHeaderView").apply { isAccessible = true }
+      val titles = arrayListOf<View>()
+      (header.get(list) as View).findViewsWithText(titles, "Section", View.FIND_VIEWS_WITH_TEXT)
+      slot = titles.single().apply { id = 31 }
+    }
+    awaitSlot()
+    onMain {
+      val edges = mutableListOf<Boolean>()
+      list.onScrollInteractionChange = { edges.add(it) }
+      beginTouch()
+      assertEquals(listOf(true), edges)
+      touch(MotionEvent.ACTION_UP, y)
+      assertEquals(listOf(true, false), edges)
+    }
+    instrumentation.waitForIdleSync()
+    assertEquals(listOf("help"), actions)
+  }
+
   fun testFlingEndsOnlyAtIdle() {
     val idle = CountDownLatch(1)
     val edges = mutableListOf<Boolean>()

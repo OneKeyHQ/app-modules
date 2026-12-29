@@ -6,6 +6,7 @@ final class NativeListInteractionObserver: UIGestureRecognizer {
   var onChange: ((Bool) -> Void)?
   private var contacts = 0
   private var active = false
+  private var scrubbing = false
   private var dragging = false
   private var decelerating = false
 
@@ -49,6 +50,17 @@ final class NativeListInteractionObserver: UIGestureRecognizer {
     setActive(true)
   }
 
+  func setScrubbing(_ value: Bool) {
+    guard scrubbing != value else { return }
+    scrubbing = value
+    if value {
+      decelerating = false
+      setActive(true)
+    } else {
+      settle()
+    }
+  }
+
   func endDrag(decelerating: Bool) {
     dragging = false
     self.decelerating = decelerating
@@ -65,7 +77,7 @@ final class NativeListInteractionObserver: UIGestureRecognizer {
     // UIKit commits the transition to deceleration after touch delivery.
     // A new down can also interrupt deceleration in this same event.
     DispatchQueue.main.async { [weak self] in
-      guard let self, self.contacts == 0, !self.dragging, !self.decelerating,
+      guard let self, self.contacts == 0, !self.scrubbing, !self.dragging, !self.decelerating,
         let scroll = self.view as? UIScrollView,
         !scroll.isDragging, !scroll.isDecelerating else { return }
       self.setActive(false)
@@ -74,6 +86,7 @@ final class NativeListInteractionObserver: UIGestureRecognizer {
 
   @objc func interrupt() {
     contacts = 0
+    scrubbing = false
     dragging = false
     decelerating = false
     setActive(false)

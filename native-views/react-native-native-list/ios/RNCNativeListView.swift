@@ -2593,7 +2593,8 @@ final class NativeListView: UIView {
 
   private func configureSectionIndex(_ config: NativeListConfig) {
     let previousKey = sectionIndexView.activeIndex.flatMap { sectionIndexEntries[safe: $0]?.key }
-    finishSectionIndexInteraction(immediately: true)
+    // Keep an observed scrub across snapshots unless the rail disappears.
+    if !sectionIndexScrubbing || interaction == nil { finishSectionIndexInteraction(immediately: true) }
     let enabled = config.sectionIndexEnabled &&
       config.layout == "sectioned" &&
       config.orientation != "horizontal"
@@ -2710,6 +2711,7 @@ final class NativeListView: UIView {
           let entry = sectionIndexEntries[safe: index] else { return }
     let changed = sectionIndexView.activeIndex != index
     sectionIndexScrubbing = interacting
+    interaction?.setScrubbing(interacting)
     sectionIndexView.setActiveIndex(index)
     scrollToIndex(entry.position, animated: false, alignment: "start")
     if interacting {
@@ -2727,6 +2729,7 @@ final class NativeListView: UIView {
 
   private func finishSectionIndexInteraction(immediately: Bool = false) {
     sectionIndexScrubbing = false
+    interaction?.setScrubbing(false)
     let hide: () -> Void = { [weak self] in
       guard let self else { return }
       self.sectionIndexPreview.alpha = 0

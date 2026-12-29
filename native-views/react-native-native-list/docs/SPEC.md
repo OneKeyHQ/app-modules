@@ -3147,7 +3147,11 @@ hosts use the supplied static lines and existing row styles.
 On iOS and Android `onScrollInteractionChange?(active: boolean)` reports
 edges on the owning list. A touch down or a user drag starts one interval,
 including a tap, a stationary hold and a drag with no change of visible
-rows. End or cancellation closes it only after the final touch and native
+rows. Touches on a sticky header or sidecar begin at the original down
+event, even if the overlay only forwards a drag later. This includes a
+section index scrub, whether the rail belongs to the list or the window.
+Rebinding a usable rail keeps the interval open until release or cancellation.
+End or cancellation closes the interval only after all touches, scrubbing,
 drag and deceleration have ended. Interrupting a fling with a new touch
 keeps it open. Native gesture ownership can cancel React's touch stream
 without ending this interval. Programmatic movement alone does not start
@@ -3160,7 +3164,9 @@ A bounded table column can provide `relativeTime` with a finite integer
 `secondary`, and `units`, six nonempty suffixes of at most 32 UTF-16 units
 in seconds, minutes, hours, days, months and years order. Supply nonempty
 plain fallback text on that line and no segments there. Missing or invalid
-descriptors retain the static line. The other line, actions, visual,
+descriptors retain the static line. A non-finite timestamp drops only the
+optional time descriptor from a snapshot or patch. Other non-finite data
+is still invalid. The other line, actions, visual,
 segments, geometry and explicit accessibility label remain independent.
 Generated announcements track the displayed time. The absolute elapsed
 duration rounds down. Below 24 hours use elapsed seconds, minutes or hours.
@@ -3173,6 +3179,9 @@ and once a second while needed. Rebinding replaces the descriptor.
 Recycling, detachment and disposal release subscriptions. The clock stops
 without subscribers and in the background, and refreshes on return.
 Ticks never deliver JS events, change snapshot data or rebind rows.
+When iOS measures automatic table height for actions below text, it
+reserves the configured line count of the live label so a later unit can
+wrap without clipping the buttons. Explicit heights still take precedence.
 Optional native `textStyle` and `secondaryTextStyle` on a table column
 override the corresponding row typography (font size, weight and line
 height) without changing tones or other columns. Set `monospace: true`

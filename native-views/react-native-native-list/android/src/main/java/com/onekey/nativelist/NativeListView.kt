@@ -227,6 +227,11 @@ class NativeListView(
     setInteractionActive(false)
   }
 
+  private fun finishInteractionIfIdle() {
+    if (interactionActive && !touchingList && !sectionIndexScrubbing &&
+        recyclerView.scrollState == RecyclerView.SCROLL_STATE_IDLE) setInteractionActive(false)
+  }
+
   var onVisibleRangeChanged: ((String) -> Unit)? = null
   var onStructuralTransitionSettled: ((String) -> Unit)? = null
   var keyboardDismissMode = NativeListKeyboardDismissMode.NONE
@@ -262,19 +267,7 @@ class NativeListView(
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-      // RecyclerView can stop the previous fling inside DOWN and start the
-      // next one inside UP. Keep touch ownership across both transitions.
-      if (onScrollInteractionChange != null && event.actionMasked == MotionEvent.ACTION_DOWN) {
-        touchingList = true
-        setInteractionActive(true)
-      }
       val handled = super.dispatchTouchEvent(event)
-      if (touchingList && (event.actionMasked == MotionEvent.ACTION_UP ||
-          event.actionMasked == MotionEvent.ACTION_CANCEL ||
-          (event.actionMasked == MotionEvent.ACTION_DOWN && !handled))) {
-        touchingList = false
-        if (scrollState == SCROLL_STATE_IDLE) setInteractionActive(false)
-      }
       if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
         finishPagerNativeGesture(event)
       }
@@ -385,7 +378,25 @@ class NativeListView(
   private val refreshIndicatorTravelPx = refreshLayout.progressViewEndOffset
   private val defaultRefreshTriggerDistancePx = (64 * resources.displayMetrics.density).roundToInt()
   private var refreshIndicatorOffsetPx = 0
-  private val contentContainer = FrameLayout(context)
+  private val contentContainer = object : FrameLayout(context) {
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+      if (onScrollInteractionChange == null) return super.dispatchTouchEvent(event)
+      // Observe the original stream before sticky headers and sidecars can
+      // forward a drag. RecyclerView may stop a fling on DOWN or start one on UP.
+      val action = event.actionMasked
+      if (action == MotionEvent.ACTION_DOWN) {
+        touchingList = true
+        setInteractionActive(true)
+      }
+      val handled = super.dispatchTouchEvent(event)
+      if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL ||
+          (action == MotionEvent.ACTION_DOWN && !handled)) {
+        touchingList = false
+        finishInteractionIfIdle()
+      }
+      return handled
+    }
+  }
   private val sidecarHost = object : FrameLayout(context) {
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var down: MotionEvent? = null
@@ -2287,7 +2298,7 @@ class NativeListView(
       override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
         if (onScrollInteractionChange != null) {
           if (newState == RecyclerView.SCROLL_STATE_DRAGGING) setInteractionActive(true)
-          if (newState == RecyclerView.SCROLL_STATE_IDLE && !touchingList) setInteractionActive(false)
+          if (newState == RecyclerView.SCROLL_STATE_IDLE) finishInteractionIfIdle()
         }
         if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
           if (structuralTail != null) finishStructuralTail(interrupted = true)
@@ -3763,11 +3774,10 @@ class NativeListView(
 
   private fun configureSectionIndex(next: NativeListConfig) {
     val previousKey = sectionIndexView.activeIndex?.let { sectionIndexEntries.getOrNull(it) }?.key
-    finishSectionIndexInteraction(immediately = true)
     val enabled = next.sectionIndexEnabled &&
       next.layout == "sectioned" &&
       next.orientation != "horizontal"
-    sectionIndexEntries = if (enabled) {
+    val entries = if (enabled) {
       next.items.mapIndexedNotNull { position, item ->
         if (item.type != "sectionHeader") return@mapIndexedNotNull null
         val title = item.json.optString("indexTitle")
@@ -3776,6 +3786,11 @@ class NativeListView(
     } else {
       emptyList()
     }
+    // Rebinding the same rail is not a touch release.
+    if (!sectionIndexScrubbing || onScrollInteractionChange == null || entries.isEmpty()) {
+      finishSectionIndexInteraction(immediately = true)
+    }
+    sectionIndexEntries = entries
     sectionIndexHapticsEnabled = next.sectionIndexHapticsEnabled
     sectionIndexView.configure(
       sectionIndexEntries.map { it.title },
@@ -3797,6 +3812,8 @@ class NativeListView(
     val entry = sectionIndexEntries.getOrNull(index) ?: return
     val changed = sectionIndexView.activeIndex != index
     sectionIndexScrubbing = interacting
+    // A centered rail receives touches directly from the window.
+    if (interacting && onScrollInteractionChange != null) setInteractionActive(true)
     sectionIndexProgrammaticScroll = true
     sectionIndexView.setActiveIndex(index)
     recyclerView.stopScroll()
@@ -3819,6 +3836,7 @@ class NativeListView(
 
   private fun finishSectionIndexInteraction(immediately: Boolean = false) {
     sectionIndexScrubbing = false
+    finishInteractionIfIdle()
     if (immediately) sectionIndexProgrammaticScroll = false
     syncSectionIndexToVisibleRows()
     sectionIndexPreview.animate().cancel()

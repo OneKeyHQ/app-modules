@@ -229,7 +229,7 @@ export function captureNativeListInput<T>(value: T): T {
  * Single-pass plain-data check and bridge normalization.
  * - Rejects circular references, non-plain objects, unsafe keys, and non-finite numbers.
  * - Normalizes empty image descriptors, titleImage bounds, sparkline sample caps,
- *   empty segment arrays, and malformed descriptionActionStart offsets.
+ *   invalid table timestamps, empty segment arrays, and malformed descriptionActionStart offsets.
  * - Never strips unknown or style fields; DEV and PROD follow the exact same path.
  */
 function transformValue(
@@ -237,7 +237,8 @@ function transformValue(
   path: string,
   field: string,
   seen: Set<object>,
-  inPatch: boolean
+  inPatch: boolean,
+  tableTime = false
 ): unknown {
   if (value === null || value === undefined) return value;
   const valueType = typeof value;
@@ -354,6 +355,16 @@ function transformValue(
         continue;
       }
 
+      // Validate the rest of the descriptor even when the time is unusable.
+      if (
+        tableTime &&
+        key === 'timestampMs' &&
+        typeof item === 'number' &&
+        !Number.isFinite(item)
+      ) {
+        continue;
+      }
+
       if (!inPatch) {
         if (
           key === 'accessibilityLabel' &&
@@ -397,12 +408,20 @@ function transformValue(
       const normalized =
         field === 'headers'
           ? transformHeaderValue(item, `${path}.${key}`)
-          : transformValue(item, `${path}.${key}`, key, seen, inPatch);
+          : transformValue(
+              item,
+              `${path}.${key}`,
+              key,
+              seen,
+              inPatch,
+              field === 'tableColumns' && key === 'relativeTime'
+            );
       if (normalized !== undefined) next[key] = normalized;
       if (normalized !== item) changed = true;
     }
 
     if (
+      (tableTime && next.timestampMs === undefined) ||
       (field === 'media' &&
         object.source !== undefined &&
         next.source === undefined) ||

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.os.SystemClock
 import android.test.InstrumentationTestCase
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -54,6 +55,35 @@ class NativeListSectionIndexReparentingTest : InstrumentationTestCase() {
       activity.finish()
     }
     super.tearDown()
+  }
+
+  fun testWindowIndexScrubbingEndsOnceOnReleaseOrCancellation() {
+    onMain { list.visibility = View.VISIBLE }
+    instrumentation.waitForIdleSync()
+    onMain {
+      val rail = rail()
+      assertSame(window(), rail.parent)
+      val edges = mutableListOf<Boolean>()
+      list.onScrollInteractionChange = { edges.add(it) }
+      for (end in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL)) {
+        edges.clear()
+        val start = SystemClock.uptimeMillis()
+        fun touch(action: Int) {
+          val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+            rail.width / 2f, rail.height / 2f, 0)
+          try { assertTrue(rail.dispatchTouchEvent(event)) } finally { event.recycle() }
+        }
+        touch(MotionEvent.ACTION_DOWN)
+        assertEquals(listOf(true), edges)
+        touch(MotionEvent.ACTION_MOVE)
+        if (end == MotionEvent.ACTION_CANCEL) {
+          list.applySnapshot(snapshot(generation = 2))
+          assertEquals(listOf(true), edges)
+        }
+        touch(end)
+        assertEquals(listOf(true, false), edges)
+      }
+    }
   }
 
   fun testListToWindowFinishesPreviousTransition() {
