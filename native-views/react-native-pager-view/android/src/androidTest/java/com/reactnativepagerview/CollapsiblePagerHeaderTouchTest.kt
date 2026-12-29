@@ -12,8 +12,10 @@ import android.view.MotionEvent.ACTION_UP
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.ImageView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.facebook.react.uimanager.RootView
 
 @Suppress("DEPRECATION")
@@ -37,6 +39,7 @@ class CollapsiblePagerHeaderTouchTest : InstrumentationTestCase() {
 
   private class RecordingList(context: Context) : RecyclerView(context) {
     val actions = mutableListOf<Int>()
+    val preFlings = mutableListOf<Boolean>()
     init {
       layoutManager = LinearLayoutManager(context)
       adapter = object : Adapter<ViewHolder>() {
@@ -50,6 +53,8 @@ class CollapsiblePagerHeaderTouchTest : InstrumentationTestCase() {
       actions.add(event.actionMasked)
       return super.dispatchTouchEvent(event)
     }
+    override fun dispatchNestedPreFling(velocityX: Float, velocityY: Float): Boolean =
+      super.dispatchNestedPreFling(velocityX, velocityY).also { preFlings.add(it) }
   }
 
   override fun setUp() {
@@ -124,6 +129,61 @@ class CollapsiblePagerHeaderTouchTest : InstrumentationTestCase() {
     send(ACTION_CANCEL)
     assertEquals(listOf(ACTION_DOWN, ACTION_MOVE, ACTION_CANCEL), target.actions)
     assertEquals(listOf(ACTION_CANCEL), root.ends)
+  }
+
+  fun testDisabledPressCannotReuseAnEarlierHeaderDown() = onMain {
+    send(ACTION_DOWN, 220f)
+    host.nativeSmoothHeaderScrollEnabled = false
+    send(ACTION_UP, 220f)
+    send(ACTION_DOWN, 190f)
+    host.nativeSmoothHeaderScrollEnabled = true
+    send(ACTION_MOVE)
+    send(ACTION_UP)
+    assertTrue(target.actions.toString(), target.actions.isEmpty())
+    startDrag()
+    send(ACTION_CANCEL)
+    assertEquals(listOf(ACTION_CANCEL), root.ends)
+  }
+
+  fun testDelayedMoveCannotStartForwardingAnotherPress() = onMain {
+    send(ACTION_DOWN, 220f)
+    val previous = downTime
+    send(ACTION_UP, 220f)
+    send(ACTION_DOWN, 220f)
+    send(ACTION_MOVE, originalDown = previous)
+    send(ACTION_UP, 220f)
+    assertTrue(target.actions.toString(), target.actions.isEmpty())
+  }
+
+  fun testRefreshReversalSettlesWhenSmoothModeChangesBeforeRelease() = onMain {
+    val refresh = SwipeRefreshLayout(activity)
+    page.removeView(target)
+    refresh.addView(target)
+    page.addView(refresh)
+    refresh.measure(
+      View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+      View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+    )
+    refresh.layout(0, 0, 800, 1000)
+    send(ACTION_DOWN, 70f)
+    send(ACTION_MOVE, 190f)
+    send(ACTION_MOVE, 330f)
+    send(ACTION_MOVE, 430f)
+    eventTime += 120
+    send(ACTION_MOVE, 430f)
+    send(ACTION_MOVE, 408f)
+    send(ACTION_MOVE, 379f)
+    val indicator = (0 until refresh.childCount)
+      .map { refresh.getChildAt(it) }
+      .filterIsInstance<ImageView>()
+      .single()
+    assertEquals(View.VISIBLE, indicator.visibility)
+    assertEquals(0, host.headerOffsetPx)
+    host.nativeSmoothHeaderScrollEnabled = false
+    send(ACTION_UP, 350f)
+    assertEquals(listOf(true), target.preFlings)
+    assertEquals(RecyclerView.SCROLL_STATE_IDLE, target.scrollState)
+    assertEquals(listOf(ACTION_UP), root.ends)
   }
 
   fun testNewDownInterruptsPreviousGestureAndUsesLatestSetting() = onMain {

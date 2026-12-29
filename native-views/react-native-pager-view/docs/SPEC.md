@@ -606,6 +606,11 @@ On Android, smooth-touch coordination and nested interception share the same
 native-gesture state. Once either path starts the gesture, later MOVE events
 MUST NOT start it again before its end or cancellation clears that state.
 
+A header MOVE can start Android forwarding only for the same DOWN received
+with smooth scrolling enabled. A disabled press cannot inherit a previous
+press when the setting changes. A terminal event also clears a pending press
+when forwarding has not started.
+
 After the Android header forwards DOWN to the selected page's scroller,
 that scroller owns the stream through a single UP or CANCEL. Changing
 `nativeSmoothHeaderScrollEnabled` applies to the next gesture. It cannot
@@ -842,6 +847,9 @@ at the top, the coordinator MUST consume nested pre-fling on release. A small
 upward reversal before lifting must settle the pull instead of starting a
 content fling and abruptly collapsing the header. SwipeRefreshLayout still owns
 whether the release triggers or cancels refresh.
+
+The same settlement rule applies while delivering a forwarded UP, even
+when smooth mode has since been disabled for new gestures.
 
 The pending target is weak, scoped to the current touch nested-scroll gesture,
 and cleared at its stop or replacement. An old indicator's exit animation alone
