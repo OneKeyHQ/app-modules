@@ -775,7 +775,9 @@ Column labels use disjoint, nonnegative frames inside the remaining viewport
 in either direction. Preserve the normal midpoint and trailing column width
 when they fit. Otherwise fit the trailing column between the insets, then
 limit the middle and leading labels to the space before the gap. Labels
-truncate within their frames and can shrink to zero.
+truncate within their frames and can shrink to zero. The leading heading
+aligns to the logical start of its frame and the other two to the logical
+end. The header direction determines these edges for both Latin and RTL text.
 
 On iOS a width change during secondary dragging or deceleration defers
 selection centering until scrolling ends. End-of-drag without deceleration

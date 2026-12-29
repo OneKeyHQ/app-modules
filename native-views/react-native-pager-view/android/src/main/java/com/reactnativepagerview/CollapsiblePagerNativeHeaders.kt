@@ -1014,7 +1014,12 @@ internal class CollapsiblePagerNativeSubHeaderView(context: Context) : ViewGroup
     columns.addView(middle)
     columns.addView(trailing)
     listOf(leading, middle, trailing).forEach { label ->
-      label.gravity = Gravity.CENTER_VERTICAL or if (label === leading) Gravity.START else Gravity.END
+      label.gravity = Gravity.CENTER_VERTICAL
+      label.textAlignment = if (label === leading) {
+        View.TEXT_ALIGNMENT_VIEW_START
+      } else {
+        View.TEXT_ALIGNMENT_VIEW_END
+      }
       label.isSingleLine = true
       label.ellipsize = TextUtils.TruncateAt.END
     }

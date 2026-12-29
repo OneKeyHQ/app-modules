@@ -476,6 +476,40 @@ class CollapsiblePagerTabReservationTest : InstrumentationTestCase() {
     }
   }
 
+  fun testSecondaryColumnTextAlignsToViewEdgesRegardlessOfScript() {
+    runTestOnUiThread {
+      val context = instrumentation.targetContext
+      fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
+      val secondary = CollapsiblePagerNativeSubHeaderView(context)
+      val columns = secondary.getChildAt(1) as ViewGroup
+      for ((leading, middle, trailing) in listOf(Triple("L", "M", "R"), Triple("ل", "م", "ر"))) {
+        secondary.updateConfigJSON(
+          """{"items":[{"key":"all","title":"All"}],"selectedKey":"all",
+             "columns":{"leading":"$leading","middle":"$middle","trailing":"$trailing"},
+             "style":{"height":64,"tabsHeight":32}}""",
+        )
+        for (rtl in listOf(false, true, false)) {
+          secondary.layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+          secondary.measure(View.MeasureSpec.makeMeasureSpec(dp(320), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(64), View.MeasureSpec.EXACTLY))
+          secondary.layout(0, 0, dp(320), dp(64))
+          for (i in 0..2) {
+            val label = columns.getChildAt(i) as TextView
+            // Single-line TextViews position the line with scrollX just before drawing.
+            label.onPreDraw()
+            val left = label.layout.getLineLeft(0) - label.scrollX
+            val right = label.layout.getLineRight(0) - label.scrollX
+            val alignLeft = (i == 0) != rtl
+            val detail = "rtl=$rtl ${label.text} line=$left..$right width=${label.width}"
+            assertTrue(detail, right > left && right - left < label.width / 2)
+            val inset = if (alignLeft) left else label.width - right
+            assertEquals(detail, 0f, inset, 1f)
+          }
+        }
+      }
+    }
+  }
+
   fun testUnmountWithTransitioningPageHoldersSkipsEmptyRecyclerLayout() {
     val context = instrumentation.targetContext
     val activity = instrumentation.startActivitySync(
