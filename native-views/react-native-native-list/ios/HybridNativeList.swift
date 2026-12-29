@@ -1,6 +1,10 @@
 import Foundation
 import UIKit
 
+final class HybridNativeListCapabilities: HybridNativeListCapabilitiesSpec {
+  let liveTable = true
+}
+
 final class HybridNativeList: HybridNativeListSpec {
   private var hostView: NativeListView? = NativeListView(frame: .zero)
   private let disposedView = UIView(frame: .zero)
@@ -22,6 +26,15 @@ final class HybridNativeList: HybridNativeListSpec {
       runOnMain { [weak self] in
         guard let self else { return }
         self.hostView?.onScrollPositionThresholdChange = self.onScrollPositionThresholdChange
+      }
+    }
+  }
+
+  var onScrollInteractionChange: ((Bool) -> Void)? {
+    didSet {
+      runOnMain { [weak self] in
+        guard let self else { return }
+        self.hostView?.onScrollInteractionChange = self.onScrollInteractionChange
       }
     }
   }
@@ -250,6 +263,7 @@ final class HybridNativeList: HybridNativeListSpec {
     onSelectionDelta = nil
     onReorder = nil
     onEndReached = nil
+    onScrollInteractionChange = nil
     onStructuralTransitionSettled = nil
     onVisibleRangeChanged = nil
     onScrollPositionThresholdChange = nil

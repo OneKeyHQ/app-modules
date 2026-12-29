@@ -1,6 +1,7 @@
 package com.margelo.nitro.nativelist
 
 import android.graphics.Rect
+import android.text.SpannableStringBuilder
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.TouchDelegate
@@ -12,6 +13,44 @@ import kotlin.math.roundToInt
 
 internal class NativeListBoundedTableView(context: ThemedReactContext, fonts: NativeListFonts) :
   NativeListMarketGestureRowView(context, fonts) {
+  private val times = mutableMapOf<Int, NativeListRelativeTime>()
+  private var displayed = false
+
+  override fun onVisibilityAggregated(isVisible: Boolean) {
+    super.onVisibilityAggregated(isVisible)
+    displayed = isVisible
+    if (times.isNotEmpty()) syncClock()
+  }
+
+  override fun onDetachedFromWindow() {
+    displayed = false
+    if (times.isNotEmpty()) syncClock()
+    super.onDetachedFromWindow()
+  }
+
+  private fun syncClock() {
+    NativeListRelativeClock.setDisplayed(this, displayed && isAttachedToWindow && times.isNotEmpty())
+  }
+
+  fun clearRelativeTimes() {
+    if (times.isEmpty()) return
+    times.clear()
+    syncClock()
+  }
+
+  fun updateRelativeTime(now: Long) {
+    var changed = false
+    for ((index, time) in times) {
+      val label = (getChildAt(index) as Cell).labels.timeLabel(time.field)
+      val text = time.text(now)
+      if (label.text.toString() == text) continue
+      // Preserve the existing line-height span and all non-time content.
+      label.text = SpannableStringBuilder(label.text).replace(0, label.length(), text)
+      changed = true
+    }
+    if (changed) boundItem?.let { contentDescription = accessibilityText(it) }
+  }
+
   internal class Cell(context: ThemedReactContext, fonts: NativeListFonts) : LinearLayout(context) {
     val visual = NativeListLeadingVisual(context, fonts)
     val labels = NativeListTableColumnView(context, fonts, wrapSecondary = true)
@@ -154,7 +193,9 @@ internal class NativeListBoundedTableView(context: ThemedReactContext, fonts: Na
     orientation = HORIZONTAL
     gravity = Gravity.CENTER_VERTICAL or Gravity.START
     val columns = item.json.getJSONArray("tableColumns")
-    val count = minOf(columns.length(), if (item.type == "market") 7 else 6)
+    val count = minOf(columns.length(), 7)
+    val hadTime = times.isNotEmpty()
+    times.clear()
     while (childCount > count) {
       (getChildAt(childCount - 1) as Cell).visual.dispose()
       removeViewAt(childCount - 1)
@@ -164,6 +205,7 @@ internal class NativeListBoundedTableView(context: ThemedReactContext, fonts: Na
       val cell = if (index < childCount) getChildAt(index) as Cell
         else Cell(reactContext, fonts).also { addView(it) }
       val column = columns.getJSONObject(index)
+      NativeListRelativeTime.from(column)?.let { times[index] = it }
       val geometry = if (column.has("width"))
         LayoutParams(stylePx(column.getDouble("width")), LayoutParams.MATCH_PARENT)
         else LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
@@ -208,6 +250,7 @@ internal class NativeListBoundedTableView(context: ThemedReactContext, fonts: Na
       cell.contentDescription = column.optString("accessibilityLabel").takeIf { it.isNotEmpty() }
       if (cell.isClickable) cell.setOnClickListener { emitAction(action, cell, "leadingAction", index) }
     }
+    if (hadTime || times.isNotEmpty()) syncClock()
   }
 
   private fun columnColor(tone: String, theme: JSONObject?): Int {
@@ -236,11 +279,16 @@ internal class NativeListBoundedTableView(context: ThemedReactContext, fonts: Na
     val columns = item.json.getJSONArray("tableColumns")
     return (0 until columns.length()).flatMap { index ->
       val cell = columns.getJSONObject(index)
-      listOf(spokenLine(cell, "text"), spokenLine(cell, "secondaryText"))
+      listOf("text", "secondaryText").map { field ->
+        if (times[index]?.field == field)
+          (getChildAt(index) as Cell).labels.timeLabel(field).text.toString()
+        else spokenLine(cell, field)
+      }
     }.filter { it.isNotEmpty() }.joinToString(", ")
   }
 
   override fun recycleContent() {
+    clearRelativeTimes()
     resetMarketGesture()
     for (index in 0 until childCount) {
       val cell = getChildAt(index) as Cell
@@ -253,6 +301,7 @@ internal class NativeListBoundedTableView(context: ThemedReactContext, fonts: Na
   }
 
   override fun disposeContent() {
+    clearRelativeTimes()
     resetMarketGesture()
     for (index in 0 until childCount) (getChildAt(index) as Cell).visual.dispose()
     removeAllViews()

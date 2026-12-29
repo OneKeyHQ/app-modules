@@ -104,6 +104,7 @@ internal data class NativeListResolvedText(
           "medium" -> fonts.medium(context)
           "semibold" -> fonts.semibold(context)
           "bold" -> fonts.bold(context)
+          "monospace" -> fonts.monospace(context)
           else -> fonts.regular(context)
         }
       val line =

@@ -51,11 +51,12 @@ It does not establish physical-device interaction acceptance.
 
 The same build command includes `NativeListTouchDeliveryTest`. Run it with
 `-e class com.margelo.nitro.nativelist.NativeListTouchDeliveryTest` and require
-`OK (4 tests)`. It dispatches actual MotionEvents through a standalone
+`OK (7 tests)`. It dispatches actual MotionEvents through a standalone
 NativeListView, its RecyclerView and a clickable container slot, using React
 Native's JSTouchDispatcher at the root. It checks one React touch-cancel per
 vertical drag, continued native scrolling, ordinary tap touch-end/click,
-ACTION_CANCEL cleanup, and removal/reattachment with the retained list and slot.
+ACTION_CANCEL cleanup, a hold and slow drag, natural fling completion,
+retouch during a fling, and removal/reattachment with the retained list and slot.
 It uses the existing platform runner without additional dependencies. It does
 not run JavaScript press handlers or establish physical-device gesture feel.
 
@@ -90,7 +91,8 @@ adb -s "$REORDER_TEST_SERIAL" shell am instrument -w -r \
   com.margelo.nitro.nativelist.test/android.test.InstrumentationTestRunner
 ```
 
-Require `OK (11 tests)`. The keyboard case checks that the chosen tap hits
+Require `OK (12 tests)`. The live clock case checks a displayed row, hiding,
+showing and removal from the window. The keyboard case checks that the chosen tap hits
 the expanded Copy target and would be rejected by the old root-relative
 bounds check before dispatching the pointer event.
 

@@ -1,8 +1,14 @@
 import type {
+  HybridObject,
   HybridView,
   HybridViewMethods,
   HybridViewProps,
 } from 'react-native-nitro-modules';
+
+export interface NativeListCapabilities
+  extends HybridObject<{ ios: 'swift'; android: 'kotlin' }> {
+  readonly liveTable: boolean;
+}
 
 /**
  * Nitro owns only the React Native host boundary. Snapshot diffing, layout,
@@ -19,6 +25,7 @@ export interface NativeListNativeProps extends HybridViewProps {
   topOverlayHeight: number;
   scrollPositionThresholdsJson: string;
   onScrollPositionThresholdChange?: (isBeyondThreshold: boolean) => void;
+  onScrollInteractionChange?: (active: boolean) => void;
   keyboardDismissMode: NativeListKeyboardDismissMode;
   keyboardShouldPersistTaps: NativeListKeyboardShouldPersistTaps;
   onRowAction?: (payloadJson: string) => void;

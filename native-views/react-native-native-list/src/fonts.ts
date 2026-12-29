@@ -5,10 +5,13 @@ export type NativeListFontFamilies = Readonly<{
   medium?: string;
   semibold?: string;
   bold?: string;
+  /** Regular monospace face for native table lines. */
+  monospace?: string;
 }>;
 
-const weights = ['regular', 'medium', 'semibold', 'bold'] as const;
+const weights = ['regular', 'medium', 'semibold', 'bold', 'monospace'] as const;
 let configuration = '{}';
+let standardConfiguration = '{}';
 const listeners = new Set<() => void>();
 
 /** Configure names already provided by the host in this JavaScript runtime. */
@@ -47,6 +50,9 @@ export function configureNativeListFonts(
   const next = JSON.stringify(normalized);
   if (next === configuration) return;
   configuration = next;
+  // Legacy hosts reject the entire mapping if any face is unknown.
+  delete normalized.monospace;
+  standardConfiguration = JSON.stringify(normalized);
   listeners.forEach((listener) => listener());
 }
 
@@ -59,6 +65,11 @@ function getSnapshot(): string {
   return configuration;
 }
 
-export function useNativeListFontFamiliesJson(): string {
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+export function useNativeListFontFamiliesJson(
+  supportsLiveTable?: () => boolean
+): string {
+  const mapping = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return mapping === standardConfiguration || supportsLiveTable?.()
+    ? mapping
+    : standardConfiguration;
 }

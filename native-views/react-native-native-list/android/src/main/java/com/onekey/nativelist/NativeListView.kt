@@ -205,6 +205,28 @@ class NativeListView(
   var onSelectionDelta: ((String) -> Unit)? = null
   var onReorder: ((String) -> Unit)? = null
   var onEndReached: ((String) -> Unit)? = null
+  var onScrollInteractionChange: ((Boolean) -> Unit)? = null
+    set(value) {
+      field = if (disposed) null else value
+      if (field == null) {
+        touchingList = false
+        interactionActive = false
+      }
+    }
+  private var touchingList = false
+  private var interactionActive = false
+
+  private fun setInteractionActive(active: Boolean) {
+    if (active == interactionActive) return
+    interactionActive = active
+    onScrollInteractionChange?.invoke(active)
+  }
+
+  private fun finishInteraction() {
+    touchingList = false
+    setInteractionActive(false)
+  }
+
   var onVisibleRangeChanged: ((String) -> Unit)? = null
   var onStructuralTransitionSettled: ((String) -> Unit)? = null
   var keyboardDismissMode = NativeListKeyboardDismissMode.NONE
@@ -240,7 +262,19 @@ class NativeListView(
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+      // RecyclerView can stop the previous fling inside DOWN and start the
+      // next one inside UP. Keep touch ownership across both transitions.
+      if (onScrollInteractionChange != null && event.actionMasked == MotionEvent.ACTION_DOWN) {
+        touchingList = true
+        setInteractionActive(true)
+      }
       val handled = super.dispatchTouchEvent(event)
+      if (touchingList && (event.actionMasked == MotionEvent.ACTION_UP ||
+          event.actionMasked == MotionEvent.ACTION_CANCEL ||
+          (event.actionMasked == MotionEvent.ACTION_DOWN && !handled))) {
+        touchingList = false
+        if (scrollState == SCROLL_STATE_IDLE) setInteractionActive(false)
+      }
       if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
         finishPagerNativeGesture(event)
       }
@@ -2251,6 +2285,10 @@ class NativeListView(
 
     recyclerView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
       override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+        if (onScrollInteractionChange != null) {
+          if (newState == RecyclerView.SCROLL_STATE_DRAGGING) setInteractionActive(true)
+          if (newState == RecyclerView.SCROLL_STATE_IDLE && !touchingList) setInteractionActive(false)
+        }
         if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
           if (structuralTail != null) finishStructuralTail(interrupted = true)
           if (structuralAnimator != null || pendingStructuralTransition != null)
@@ -2394,6 +2432,11 @@ class NativeListView(
     refreshLayout.isRefreshing = refreshing
   }
 
+  override fun onVisibilityAggregated(isVisible: Boolean) {
+    super.onVisibilityAggregated(isVisible)
+    if (!isVisible) finishInteraction()
+  }
+
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
     if (containerSlotRelayoutPending) scheduleContainerSlotRelayout()
@@ -2410,6 +2453,7 @@ class NativeListView(
   }
 
   override fun onDetachedFromWindow() {
+    finishInteraction()
     // The menu window must not outlive the host window it was shown from.
     dismissContextMenu()
     val disclosureId = activeDisclosureTransitionId
@@ -3493,6 +3537,7 @@ class NativeListView(
     if (userScrollEnabled == enabled) return
     userScrollEnabled = enabled
     if (!enabled) {
+      finishInteraction()
       val wasRefreshing = refreshLayout.isRefreshing
       val now = SystemClock.uptimeMillis()
       val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
@@ -3547,6 +3592,10 @@ class NativeListView(
   fun dispose() {
     if (disposed) return
     disposed = true
+    onScrollInteractionChange = null
+    for (index in 0 until recyclerView.childCount) {
+      (recyclerView.getChildAt(index) as? NativeListBoundedTableView)?.clearRelativeTimes()
+    }
     acceptedKeyIndex = null
     patchSequencer.reset()
     if (structuralTail != null) discardStructuralTail()

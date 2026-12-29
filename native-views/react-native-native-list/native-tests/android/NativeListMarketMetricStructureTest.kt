@@ -277,6 +277,46 @@ class NativeListMarketMetricStructureTest : InstrumentationTestCase() {
     assertEquals(0x72000000, row.findViewWithTag<OneKeyIconView>("copy").tintColor)
   }
 
+  fun testLiveTableClockTracksVisibilityAndRemoval() = withMarketActivity { activity, context ->
+    val now = System.currentTimeMillis()
+    val column = actionColumn().put("secondaryText", "fallback").put("relativeTime",
+      JSONObject("""{"timestampMs":$now,"line":"secondary","units":["s","m","h","d","mo","y"]}"""))
+    lateinit var row: NativeListBoundedTableView
+    instrumentation.runOnMainSync {
+      row = NativeListBoundedTableView(context, NativeListFonts())
+      activity.setContentView(row)
+      row.bindColumn(column)
+    }
+    fun value() = (row.getChildAt(0) as NativeListBoundedTableView.Cell)
+      .labels.timeLabel("secondaryText").text.toString()
+    try {
+      instrumentation.waitForIdleSync()
+      instrumentation.runOnMainSync {
+        assertTrue(value().endsWith("s"))
+        row.updateRelativeTime(now + 300_000)
+        assertEquals("5m", value())
+      }
+      SystemClock.sleep(1300)
+      instrumentation.runOnMainSync {
+        assertTrue(value().endsWith("s"))
+        row.visibility = View.GONE
+        row.updateRelativeTime(now + 300_000)
+      }
+      SystemClock.sleep(1300)
+      instrumentation.runOnMainSync {
+        assertEquals("5m", value())
+        row.visibility = View.VISIBLE
+        assertTrue(value().endsWith("s"))
+        activity.setContentView(View(activity))
+        row.updateRelativeTime(now + 300_000)
+      }
+      SystemClock.sleep(1300)
+      instrumentation.runOnMainSync { assertEquals("5m", value()) }
+    } finally {
+      instrumentation.runOnMainSync { row.dispose() }
+    }
+  }
+
   fun testExpandedTablePressSurvivesRebind() = withMarketActivity { activity, context ->
     val column = actionColumn()
     val received = mutableListOf<String>()

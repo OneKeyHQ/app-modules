@@ -18,7 +18,11 @@ import {
   NativeAvatarPrefetchQueue,
 } from './avatarPrefetch';
 import { Platform, View } from 'react-native';
-import { callback, getHostComponent } from 'react-native-nitro-modules';
+import {
+  callback,
+  getHostComponent,
+  NitroModules,
+} from 'react-native-nitro-modules';
 import {
   nextSnapshotSequence,
   serializeSnapshot,
@@ -26,6 +30,7 @@ import {
   stampSnapshotJson,
 } from './deliverySequence';
 import type {
+  NativeListCapabilities,
   NativeListMethods,
   NativeListNativeProps,
 } from './NativeList.nitro';
@@ -89,8 +94,47 @@ const NativeListHost = getHostComponent<
   NativeListNativeProps,
   NativeListMethods
 >('NativeList', () => NativeListConfig);
-const clearedStructuralTransitionSettled = { f: undefined } as const;
+const clearedCallback = { f: undefined } as const;
 const disclosureSlotMeasurementStyle = { alignSelf: 'stretch' } as const;
+
+let liveTable: boolean | undefined;
+export function supportsNativeListLiveTable(): boolean {
+  if (liveTable === undefined) {
+    if (!NitroModules.hasHybridObject('NativeListCapabilities')) return false;
+    liveTable = NitroModules.createHybridObject<NativeListCapabilities>(
+      'NativeListCapabilities'
+    ).liveTable;
+  }
+  return liveTable;
+}
+
+function useInteractionCallback(
+  handler: NativeListProps['onScrollInteractionChange']
+) {
+  const enabled = !!handler && supportsNativeListLiveTable();
+  const wasSubscribed = useRef(false);
+  // A callback queued by Nitro belongs to one subscription, even if the
+  // caller disables and then enables observation on the same mounted list.
+  const binding = useMemo(() => {
+    if (!enabled) return undefined;
+    const listener: { current?: typeof handler } = {};
+    return {
+      listener,
+      bridge: callback((active: boolean) => listener.current?.(active)),
+    };
+  }, [enabled]);
+  useLayoutEffect(() => {
+    if (!binding) return;
+    wasSubscribed.current = true;
+    binding.listener.current = handler;
+    return () => {
+      binding.listener.current = undefined;
+    };
+  }, [binding, handler]);
+  return (
+    binding?.bridge ?? (wasSubscribed.current ? clearedCallback : undefined)
+  );
+}
 
 export function preloadNativeListAvatarImages(
   sources: readonly ImageSource[]
@@ -144,6 +188,7 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       onReorder,
       onEndReached,
       onVisibleRangeChanged,
+      onScrollInteractionChange,
       onStructuralTransitionSettled,
       onScrollPositionThresholdChange,
       onRefresh,
@@ -331,7 +376,9 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
       pendingDisclosureRevision,
     ]);
     renderedSnapshotRef.current = snapshot;
-    const fontFamiliesJson = useNativeListFontFamiliesJson();
+    const fontFamiliesJson = useNativeListFontFamiliesJson(
+      supportsNativeListLiveTable
+    );
     const slotHeights = slotMeasurements.heights;
     const [viewportWidth, setViewportWidth] = useState(0);
     const [topOverlayHeight, setTopOverlayHeight] = useState(0);
@@ -398,6 +445,9 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
         : keyboardShouldPersistTaps === false
         ? 'never'
         : keyboardShouldPersistTaps;
+    const interactionCallback = useInteractionCallback(
+      onScrollInteractionChange
+    );
     const nativeRef = useRef<NativeListMethods | null>(null);
     const callbacksRef = useRef({
       onRowAction,
@@ -880,10 +930,11 @@ export const NativeList = forwardRef<NativeListRef, NativeListProps>(
           viewProps.onLayout?.(event);
         }}
         {...nativeCallbacks}
+        onScrollInteractionChange={interactionCallback}
         onStructuralTransitionSettled={
           onStructuralTransitionSettled
             ? nativeCallbacks.onStructuralTransitionSettled
-            : clearedStructuralTransitionSettled
+            : clearedCallback
         }
         fontFamiliesJson={fontFamiliesJson}
         snapshotJson={propDelivery.stamped}

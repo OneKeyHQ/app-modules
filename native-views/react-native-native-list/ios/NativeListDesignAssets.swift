@@ -7,10 +7,11 @@ enum NativeListFontWeight {
   case medium
   case semibold
   case bold
+  case monospace
 
   var systemWeight: UIFont.Weight {
     switch self {
-    case .regular: return .regular
+    case .regular, .monospace: return .regular
     case .medium: return .medium
     case .semibold: return .semibold
     case .bold: return .bold
@@ -26,7 +27,7 @@ struct NativeListFontFamilies: Equatable {
     guard let data = json.data(using: .utf8),
       let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { return nil }
-    let weights: Set<String> = ["regular", "medium", "semibold", "bold"]
+    let weights: Set<String> = ["regular", "medium", "semibold", "bold", "monospace"]
     var names: [String: String] = [:]
     for (key, value) in value {
       guard weights.contains(key), let name = value as? String, !name.isEmpty,
@@ -45,6 +46,9 @@ struct NativeListFontFamilies: Equatable {
     case .medium: key = "medium"
     case .semibold: key = "semibold"
     case .bold: key = "bold"
+    case .monospace:
+      return names["monospace"].flatMap { UIFont(name: $0, size: size) }
+        ?? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
     return names[key].flatMap { UIFont(name: $0, size: size) }
       ?? UIFont.systemFont(ofSize: size, weight: weight.systemWeight)

@@ -138,6 +138,7 @@ intentionally restores that older state.
 | `onRowAction`, `onActionAnchorInvalidated` | event callbacks | iOS, Android, Web | Row/accessory actions with anchor metadata, and anchor invalidation. |
 | `onSelectionDelta`, `onReorder` | event callbacks | iOS, Android, Web | Native selection delta and committed reorder range. |
 | `onEndReached`, `onVisibleRangeChanged` | event callbacks | iOS, Android, Web | End-reached fires once per snapshot `generation`; visible-range events are coalesced to one per display frame. |
+| `onScrollInteractionChange` | `(active: boolean) => void` | iOS, Android | Reports touch or drag start through release and the end of momentum. Use `supportsNativeListLiveTable()` to check the installed host. |
 | `onRefresh`, `onScrollToIndexFailed` | `() => void`, `(info) => void` | iOS, Android, Web | Pull-to-refresh request and invalid explicit scroll targets. |
 | `onStructuralTransitionSettled` | event callback | iOS, Android | Settled/interrupted structural row animation. |
 
@@ -225,6 +226,11 @@ same snapshot can be validated and rendered on all three platforms.
 
 ### Row templates
 
+On supported iOS and Android hosts, bounded table columns accept per-line
+typography and an optional live timestamp. Check `supportsNativeListLiveTable()`
+before opting in. It returns false on Web and older binaries. Keep static
+fallback text on the time line. See the [live table contract](docs/SPEC.md#live-table-and-scroll-interaction).
+
 | Row type | Intended template |
 | --- | --- |
 | `identity` | Asset, account, wallet, network or settings identity row |
@@ -285,7 +291,9 @@ configureNativeListFonts({
 });
 ```
 
-The four optional faces replace the whole mapping; omitted faces and `{}` use
+An additional optional `monospace` face supplies native table lines styled
+with `monospace: true`. Web and legacy hosts receive only the original four
+faces. Each call replaces the whole mapping. Omitted faces and `{}` use
 system fonts. On iOS these are registered PostScript names, on Android they are
 React Native family keys or matching `fonts/<family>.ttf` host assets, and on Web
 they are the host's CSS families. The host remains responsible for licensing and

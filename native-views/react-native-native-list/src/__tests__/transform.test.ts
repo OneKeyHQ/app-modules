@@ -55,6 +55,35 @@ describe.each([true, false])(
       env.__DEV__ = original;
     });
 
+    it('keeps live table values and styles through snapshots and incremental patches', () => {
+      const table = (timestampMs: number): DataRow => ({
+        type: 'dataRow',
+        key: 'table',
+        columns: [{ key: 'time', text: '1m' }],
+        tableColumns: [
+          {
+            key: 'time',
+            text: '1m',
+            relativeTime: {
+              timestampMs,
+              line: 'primary',
+              units: ['s', 'm', 'h', 'd', 'mo', 'y'],
+            },
+            textStyle: { fontSize: 14, fontWeight: 'medium' },
+            secondaryText: 'token',
+            secondaryTextStyle: { fontSize: 12, lineHeight: 16 },
+          },
+          { key: 'value', text: '0.000000001' },
+        ],
+      });
+      const before = linear([table(1_700_000_000_000)]);
+      const after = linear([table(1_700_000_001_000)]);
+      expect(transformSnapshot(before)).toEqual(before);
+      const patches = planNativeListPatches(before, after);
+      expect(patches).toHaveLength(1);
+      expect(applyRowPatches(before, patches ?? [])).toEqual(after);
+    });
+
     it('preserves data row style.columns, style.columnSecondary and style.index', () => {
       const textStyle = {
         fontSize: 12,

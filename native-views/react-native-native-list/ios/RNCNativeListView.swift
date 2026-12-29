@@ -697,6 +697,21 @@ final class NativeListView: UIView {
   var onSelectionDelta: ((String) -> Void)?
   var onReorder: ((String) -> Void)?
   var onEndReached: ((String) -> Void)?
+  private var interaction: NativeListInteractionObserver?
+  var onScrollInteractionChange: ((Bool) -> Void)? {
+    didSet {
+      if let onScrollInteractionChange, !disposed {
+        if interaction == nil {
+          interaction = NativeListInteractionObserver(scrollView: collectionView)
+        }
+        interaction?.onChange = onScrollInteractionChange
+      } else if let observer = interaction {
+        observer.onChange = nil
+        collectionView.removeGestureRecognizer(observer)
+        interaction = nil
+      }
+    }
+  }
   var onStructuralTransitionSettled: ((String) -> Void)?
   var onVisibleRangeChanged: ((String) -> Void)? {
     didSet {
@@ -1045,6 +1060,7 @@ final class NativeListView: UIView {
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
+    if window == nil { interaction?.interrupt() }
     updateTopScrollEdge()
     updateSectionIndexAttachment()
     notifyPagerScrollViewReadyIfNeeded()
@@ -2025,6 +2041,7 @@ final class NativeListView: UIView {
     collectionView.isScrollEnabled = enabled
     sectionIndexView.isEnabled = enabled
     if !enabled {
+      interaction?.interrupt()
       if sectionIndexScrubbing { sectionIndexView.cancelTracking(with: nil) }
       finishSectionIndexInteraction(immediately: true)
       collectionView.setContentOffset(offset, animated: false)
@@ -3254,6 +3271,7 @@ final class NativeListView: UIView {
     guard !disposed else { return }
     setTopScrollEdge(effect: .none, overlayHeight: 0)
     disposed = true
+    onScrollInteractionChange = nil
     tableHeights.removeAllObjects()
 
     disposeActionAnchor()
@@ -3743,7 +3761,18 @@ extension NativeListView: UICollectionViewDelegateFlowLayout {
       object: collectionView, userInfo: ["phase": 2])
   }
 
+  func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell,
+    forItemAt indexPath: IndexPath) {
+    (cell as? NativeListBoundedTableCell)?.displayed = true
+  }
+
+  func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell,
+    forItemAt indexPath: IndexPath) {
+    (cell as? NativeListBoundedTableCell)?.displayed = false
+  }
+
   func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+    interaction?.beginDrag()
     if structuralDisplayLink != nil {
       structuralScrollInterrupted = true
       if structuralTail != nil { finishStructuralTail(interrupted: true) }
@@ -3759,6 +3788,7 @@ extension NativeListView: UICollectionViewDelegateFlowLayout {
   }
 
   func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+    interaction?.endDrag(decelerating: decelerate)
     defer { if !decelerate { scheduleContentShrinkCorrection() } }
     minimumDragOffset = min(minimumDragOffset, scrollView.contentOffset.y + scrollView.contentInset.top)
     guard let threshold = config?.refreshTriggerDistance,
@@ -3769,6 +3799,7 @@ extension NativeListView: UICollectionViewDelegateFlowLayout {
   }
 
   func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+    interaction?.endDeceleration()
     scheduleContentShrinkCorrection()
   }
 

@@ -21,6 +21,8 @@ import com.facebook.react.uimanager.events.EventDispatcher
 import com.facebook.react.uimanager.events.EventDispatcherListener
 import com.facebook.soloader.SoLoader
 import com.margelo.nitro.nativelogger.OneKeyLog
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -101,9 +103,13 @@ class NativeListTouchDeliveryTest : InstrumentationTestCase() {
   }
 
   fun testOrdinaryTapRetainsReactTouchEnd() {
+    val edges = mutableListOf<Boolean>()
     onMain {
+      list.onScrollInteractionChange = { edges.add(it) }
       beginTouch()
+      assertEquals(listOf(true), edges)
       touch(MotionEvent.ACTION_UP, y)
+      assertEquals(listOf(true, false), edges)
       assertEquals(listOf("topTouchStart", "topTouchEnd"), root.touches)
       assertTrue(root.starts.isEmpty())
       assertTrue(root.ends.isEmpty())
@@ -114,15 +120,20 @@ class NativeListTouchDeliveryTest : InstrumentationTestCase() {
 
   fun testCancellationReleasesGestureBeforeNextTap() {
     onMain {
+      val edges = mutableListOf<Boolean>()
+      list.onScrollInteractionChange = { edges.add(it) }
       beginTouch()
       touch(MotionEvent.ACTION_MOVE, y - ViewConfiguration.get(activity).scaledTouchSlop * 3)
+      assertEquals(listOf(true), edges)
       touch(MotionEvent.ACTION_CANCEL, y)
+      assertEquals(listOf(true, false), edges)
       assertEquals(listOf(list), root.starts)
       assertEquals(listOf(MotionEvent.ACTION_CANCEL), root.ends)
       assertEquals(1, root.touches.count { it == "topTouchCancel" })
       beginTouch()
       touch(MotionEvent.ACTION_UP, y)
       assertEquals(listOf("topTouchStart", "topTouchEnd"), root.touches.takeLast(2))
+      assertEquals(listOf(true, false, true, false), edges)
       assertEquals(1, root.starts.size)
       assertEquals(1, root.ends.size)
     }
@@ -131,10 +142,13 @@ class NativeListTouchDeliveryTest : InstrumentationTestCase() {
   }
 
   fun testRemovalCancelsDragBeforeRetainedListAndSlotReuse() {
+    val edges = mutableListOf<Boolean>()
     onMain {
+      list.onScrollInteractionChange = { edges.add(it) }
       beginTouch()
       touch(MotionEvent.ACTION_MOVE, y - ViewConfiguration.get(activity).scaledTouchSlop * 3)
       root.removeView(list)
+      assertEquals(listOf(true, false), edges)
       assertEquals(listOf(MotionEvent.ACTION_CANCEL), root.ends)
       root.addView(list, FrameLayout.LayoutParams(-1, -1))
     }
@@ -142,12 +156,68 @@ class NativeListTouchDeliveryTest : InstrumentationTestCase() {
     onMain {
       beginTouch()
       touch(MotionEvent.ACTION_UP, y)
+      assertEquals(listOf(true, false, true, false), edges)
       assertEquals(listOf("topTouchStart", "topTouchEnd"), root.touches.takeLast(2))
       assertEquals(1, root.starts.size)
       assertEquals(1, root.ends.size)
     }
     instrumentation.waitForIdleSync()
     assertEquals(1, clicks)
+  }
+
+  fun testHoldThenSlowDragEndsOnRelease() {
+    val edges = mutableListOf<Boolean>()
+    onMain {
+      list.onScrollInteractionChange = { edges.add(it) }
+      beginTouch()
+      eventTime += 500
+      touch(MotionEvent.ACTION_MOVE, y - ViewConfiguration.get(activity).scaledTouchSlop * 3)
+      eventTime += 500
+      assertEquals(listOf(true), edges)
+      touch(MotionEvent.ACTION_UP, y - ViewConfiguration.get(activity).scaledTouchSlop * 3)
+      assertEquals(RecyclerView.SCROLL_STATE_IDLE, recycler.scrollState)
+      assertEquals(listOf(true, false), edges)
+    }
+  }
+
+  fun testFlingEndsOnlyAtIdle() {
+    val idle = CountDownLatch(1)
+    val edges = mutableListOf<Boolean>()
+    onMain {
+      list.onScrollInteractionChange = {
+        edges.add(it)
+        if (!it) idle.countDown()
+      }
+      fling()
+      assertEquals(listOf(true), edges)
+    }
+    assertTrue(idle.await(5, TimeUnit.SECONDS))
+    onMain {
+      assertEquals(RecyclerView.SCROLL_STATE_IDLE, recycler.scrollState)
+      assertEquals(listOf(true, false), edges)
+    }
+  }
+
+  fun testMomentumAndRetouchAreOneInteraction() {
+    onMain {
+      val edges = mutableListOf<Boolean>()
+      list.onScrollInteractionChange = { edges.add(it) }
+      fling()
+      assertEquals(listOf(true), edges)
+      touch(MotionEvent.ACTION_DOWN, y)
+      assertEquals(listOf(true), edges)
+      touch(MotionEvent.ACTION_CANCEL, y)
+      assertEquals(listOf(true, false), edges)
+    }
+  }
+
+  private fun fling() {
+    beginTouch()
+    val slop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
+    touch(MotionEvent.ACTION_MOVE, y - slop * 3)
+    touch(MotionEvent.ACTION_MOVE, y - slop * 6)
+    touch(MotionEvent.ACTION_UP, y - slop * 8)
+    assertEquals(RecyclerView.SCROLL_STATE_SETTLING, recycler.scrollState)
   }
 
   private fun beginTouch() {

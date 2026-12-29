@@ -771,6 +771,12 @@ type TableColumnAction = Readonly<{
   accessibilityLabel: string;
 }>;
 
+type TableTextStyle = Pick<
+  NativeListTextStyle,
+  'fontSize' | 'lineHeight' | 'fontWeight'
+> &
+  Readonly<{ monospace?: boolean }>;
+
 export type NativeListTableColumn = Pick<
   DataColumn,
   | 'key'
@@ -785,6 +791,16 @@ export type NativeListTableColumn = Pick<
   Readonly<{
     width?: number;
     leading?: LeadingVisual;
+    /** Native only. Overrides the corresponding line of the row style. */
+    textStyle?: TableTextStyle;
+    secondaryTextStyle?: TableTextStyle;
+    /** Native only. Keep the static line as a fallback for older hosts and Web. */
+    relativeTime?: Readonly<{
+      timestampMs: number;
+      line: 'primary' | 'secondary';
+      /** Suffixes for seconds, minutes, hours, days, months and years. */
+      units: readonly [string, string, string, string, string, string];
+    }>;
   }> &
   (
     | Readonly<{

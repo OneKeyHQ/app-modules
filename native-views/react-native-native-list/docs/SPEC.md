@@ -1332,7 +1332,9 @@ and iOS test-target compilation verified. Device rendering acceptance pending.
 NativeList distributes no font files and registers no fonts. Hosts own font
 licensing, provisioning and registration. `configureNativeListFonts(families)`
 sets four optional face names (`regular`, `medium`, `semibold`, `bold`) for the
-current JavaScript runtime. The initial mapping is empty; `{}` resets every face
+current JavaScript runtime, plus an optional `monospace` face for live table
+hosts. Web and older binaries receive only the four original keys. The
+initial mapping is empty. An empty object resets every face
 to system fallback. Each call replaces the entire mapping. Names are trimmed,
 nonempty strings of at most 128 UTF-16 code units without control characters; unknown
 keys or invalid values throw before changing any state. Omitted/undefined faces
@@ -3077,7 +3079,7 @@ does not retroactively make alpha.445's invalid `*` Pod requirement usable.
 
 A dataRow or market row may supply ordered tableColumns to replace its ordinary
 content on Web, iOS and Android. The ordinary template fields remain required.
-A detail row accepts 2–6 cells and a market row accepts 2–7. Keys are unique
+Both row types accept 2–7 cells. Keys are unique
 within a row. Width is in logical layout units and includes the cell's visual
 and text. Adjacent cells are separated by style.columnGap (default 8 logical units, range 0–64). Unspecified widths share the remaining space equally after gaps. The caller
 computes widths from its container and owns horizontal scrolling. Each formatted line accepts up to 64 segments totaling at most 4096 characters.
@@ -3133,6 +3135,53 @@ The table takes precedence over webTable. Without it, existing templates and
 their limits apply. Runtime acceptance requires narrow/wide comparisons,
 recycling, inline actions and real native builds on both mobile platforms.
 
+
+### Live table and scroll interaction
+
+`supportsNativeListLiveTable()` checks the native Nitro registry before a
+caller selects a renderer. It returns false on Web and on older binaries
+without this capability. No view or timer is created by the check. Only
+opted-in, supported lists receive the new callback. Web and older native
+hosts use the supplied static lines and existing row styles.
+
+On iOS and Android `onScrollInteractionChange?(active: boolean)` reports
+edges on the owning list. A touch down or a user drag starts one interval,
+including a tap, a stationary hold and a drag with no change of visible
+rows. End or cancellation closes it only after the final touch and native
+drag and deceleration have ended. Interrupting a fling with a new touch
+keeps it open. Native gesture ownership can cancel React's touch stream
+without ending this interval. Programmatic movement alone does not start
+one. Detachment or losing foreground ends an active interval. Unsubscribing
+or disposing discards pending callbacks. Callers key the list by owner.
+There are no per-frame JS events, gesture claims or idle timeouts.
+
+A bounded table column can provide `relativeTime` with a finite integer
+`timestampMs` in the JavaScript Date range, `line` of `primary` or
+`secondary`, and `units`, six nonempty suffixes of at most 32 UTF-16 units
+in seconds, minutes, hours, days, months and years order. Supply nonempty
+plain fallback text on that line and no segments there. Missing or invalid
+descriptors retain the static line. The other line, actions, visual,
+segments, geometry and explicit accessibility label remain independent.
+Generated announcements track the displayed time. The absolute elapsed
+duration rounds down. Below 24 hours use elapsed seconds, minutes or hours.
+From 24 hours use local UTC-offset-adjusted days, 30-day months and 365-day
+years, displaying 12 months as one year. The caller owns units and omits
+the descriptor for inactive pages that remain mounted.
+
+One shared UI-thread clock updates displayed time labels on attachment
+and once a second while needed. Rebinding replaces the descriptor.
+Recycling, detachment and disposal release subscriptions. The clock stops
+without subscribers and in the background, and refreshes on return.
+Ticks never deliver JS events, change snapshot data or rebind rows.
+Optional native `textStyle` and `secondaryTextStyle` on a table column
+override the corresponding row typography (font size, weight and line
+height) without changing tones or other columns. Set `monospace: true`
+to use the configured regular monospace face in place of the line's weight,
+with the system monospace face when omitted. Rows never name a font file.
+
+Acceptance covers old binaries, tap, slow drag, cancellation, fling,
+interruption, detach/reattach, late callbacks, clock boundaries, background
+and reuse, and a seven-cell row with segmented numbers and two actions.
 
 ### User scroll lock — Implemented
 
