@@ -1489,6 +1489,7 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
 @interface RNCCollapsiblePagerNativeSubHeaderView : UIView <UIScrollViewDelegate>
 @property (nonatomic, copy) RNCCollapsiblePagerNativeTabPressHandler onItemPress;
 @property (nonatomic, readonly) CGFloat preferredHeight;
+@property (nonatomic, readonly) CGFloat trailingReservedWidth;
 - (void)updateConfigJSON:(NSString *)configJSON;
 - (void)updateColorsWithBackgroundColor:(UIColor *)backgroundColor
                         activeTextColor:(UIColor *)activeTextColor
@@ -1649,6 +1650,10 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
   _selectedKey = [selectedKey copy];
   if (itemsChanged || selectedKeyChanged) _shouldCenterSelectedItem = YES;
   _configuredHeight = MAX(1, [style[@"height"] doubleValue] ?: 74);
+  NSNumber *reservation = style[@"trailingReservedWidth"];
+  CGFloat width = [reservation isKindOfClass:NSNumber.class] ? reservation.doubleValue : 0;
+  _trailingReservedWidth = std::isfinite(width) ? MAX(0, width) : 0;
+  self.clipsToBounds = _trailingReservedWidth > 0;
   _tabsHeight = MAX(0, [style[@"tabsHeight"] doubleValue] ?: 42);
   _contentPaddingHorizontal = MAX(
     0,
@@ -1715,6 +1720,7 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
 {
   if (_leftToRight == leftToRight) return;
   _leftToRight = leftToRight;
+  _shouldCenterSelectedItem = YES;
   [self setNeedsLayout];
 }
 
@@ -1733,6 +1739,7 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
   CGFloat width = CGRectGetWidth(self.bounds);
   CGFloat height = CGRectGetHeight(self.bounds);
   CGFloat tabsHeight = MIN(height, _tabsHeight);
+  if (width != CGRectGetWidth(_tabsScrollView.bounds)) _shouldCenterSelectedItem = YES;
   _tabsScrollView.frame = CGRectMake(0, 0, width, tabsHeight);
   _columnsView.frame = CGRectMake(0, tabsHeight, width, MAX(0, height - tabsHeight));
 
@@ -1831,7 +1838,7 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
     );
   }
 
-  if (_shouldCenterSelectedItem && selectedButton != nil &&
+  if (width > 0 && _shouldCenterSelectedItem && selectedButton != nil &&
       !_tabsScrollView.tracking && !_tabsScrollView.dragging &&
       !_tabsScrollView.decelerating) {
     CGFloat maximumOffset = MAX(0, contentWidth - width);
@@ -4043,19 +4050,22 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
     width - tabReservedWidth,
     nativeTabBarVisibleHeight
   );
-  _nativeSubHeaderView.frame = CGRectMake(
-    0,
-    stickyChildY + nativeTabBarVisibleHeight,
-    width,
-    MIN(
-      MAX(0, self.currentStickyHeaderHeight - nativeTabBarVisibleHeight),
-      _nativeSubHeaderHeight
-    )
-  );
+  [self layoutNativeSubHeaderAt:stickyChildY width:width tabHeight:nativeTabBarVisibleHeight];
   _topOverlayHostView.frame = CGRectMake(0, 0, width, self.effectiveTopOverlayHeight);
   _topOverlayView.frame = _topOverlayHostView.bounds;
   [self bringReservedStickyControlToFront];
   [self applyHeaderOffset];
+}
+
+- (void)layoutNativeSubHeaderAt:(CGFloat)stickyY width:(CGFloat)width tabHeight:(CGFloat)tabHeight
+{
+  CGFloat reserved = MIN(width, _nativeSubHeaderView.trailingReservedWidth);
+  _nativeSubHeaderView.frame = CGRectMake(
+    self.isLtrLayout ? 0 : reserved,
+    stickyY + tabHeight,
+    width - reserved,
+    MIN(MAX(0, self.currentStickyHeaderHeight - tabHeight), _nativeSubHeaderHeight)
+  );
 }
 
 - (void)bringReservedStickyControlToFront
@@ -4124,8 +4134,7 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
   _stickyHeaderView.frame = CGRectMake(0, childY, width, self.currentStickyHeaderHeight);
   _nativeTabBarView.frame = CGRectMake(self.isLtrLayout ? 0 : tabReservedWidth,
     childY, width - tabReservedWidth, tabHeight);
-  _nativeSubHeaderView.frame = CGRectMake(0, childY + tabHeight, width,
-    MIN(MAX(0, self.currentStickyHeaderHeight - tabHeight), _nativeSubHeaderHeight));
+  [self layoutNativeSubHeaderAt:childY width:width tabHeight:tabHeight];
   _pinnedStickyHostView.hidden = !shouldPin;
   if ([_pagerScrollView isKindOfClass:RNCCollapsiblePagerDirectScrollView.class]) {
     ((RNCCollapsiblePagerDirectScrollView *)_pagerScrollView).excludedHeaderView =
@@ -7086,7 +7095,8 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
     .retainedPages = std::string(_retainedPages.UTF8String ?: "[]"),
     .reason = std::string(reason.UTF8String ?: "unknown"),
     .pageKey = std::string(self.currentPageKey.UTF8String ?: ""),
-    .headerSettledAtTop = (bool)_headerSettledAtTop
+    .headerSettledAtTop = (bool)_headerSettledAtTop,
+    .supportsNativeSubHeaderReservation = true
   });
 }
 

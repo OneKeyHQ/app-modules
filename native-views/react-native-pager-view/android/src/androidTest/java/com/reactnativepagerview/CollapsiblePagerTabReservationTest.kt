@@ -17,14 +17,21 @@ import android.widget.HorizontalScrollView
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import com.facebook.react.soloader.OpenSourceMergedSoMapping
 import com.facebook.react.uimanager.PointerEvents
 import com.facebook.react.views.view.ReactViewGroup
+import com.facebook.soloader.SoLoader
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 class CollapsiblePagerHitTestActivity : Activity()
 
 class CollapsiblePagerTabReservationTest : InstrumentationTestCase() {
+  override fun setUp() {
+    super.setUp()
+    SoLoader.init(instrumentation.targetContext, OpenSourceMergedSoMapping)
+  }
+
   fun testSegmentedNativeTabsTrackFractionalProgressAndReset() {
     val context = instrumentation.targetContext
     assertTrue(context.applicationInfo.flags and ApplicationInfo.FLAG_SUPPORTS_RTL != 0)
@@ -302,6 +309,138 @@ class CollapsiblePagerTabReservationTest : InstrumentationTestCase() {
     } finally {
       instrumentation.runOnMainSync { activity.finish() }
       instrumentation.waitForIdleSync()
+    }
+  }
+
+  fun testScrollableRtlTabsSharePhysicalFramesWithTheIndicator() {
+    val context = instrumentation.targetContext
+    val activity = instrumentation.startActivitySync(
+      Intent(context, CollapsiblePagerHitTestActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+    ) as CollapsiblePagerHitTestActivity
+    try {
+      runTestOnUiThread {
+        fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
+        val tab = CollapsiblePagerNativeTabBarView(context)
+        activity.setContentView(tab)
+        tab.updateItemsJSON(
+          """[{"key":"chart","title":"Overview"},{"key":"trades","title":"Recent trades"},""" +
+            """{"key":"holders","title":"Holders (1234)"},{"key":"info","title":"Information"}]""",
+        )
+        tab.updateConfigJSON(
+          """{"controlled":true,"selectedKey":"chart","labelOffsetY":-1.25,""" +
+            """"pageKeys":["chart","trades","holders","info"]}""",
+        )
+        tab.updateStyle(45.0, "underline", 20.0, 0.0, 2.0, 14.0, null, 1.5, 0.0)
+        val row = tab.getChildAt(0) as HorizontalScrollView
+        val content = row.getChildAt(0) as ViewGroup
+        val buttons = (0 until content.childCount).map(content::getChildAt).filterIsInstance<TextView>()
+        val indicator = content.getChildAt(1)
+        fun layout(direction: Int, width: Int) {
+          tab.layoutDirection = direction
+          tab.measure(View.MeasureSpec.makeMeasureSpec(dp(width), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(45), View.MeasureSpec.EXACTLY))
+          tab.layout(0, 0, dp(width), dp(45))
+        }
+        fun assertVisible(index: Int) {
+          val button = buttons[index]
+          assertTrue(button.left >= row.scrollX && button.right <= row.scrollX + row.width)
+          assertEquals((button.left + button.right) / 2f, (indicator.left + indicator.right) / 2f, 1f)
+        }
+        layout(View.LAYOUT_DIRECTION_RTL, 320)
+        assertTrue(buttons.zipWithNext().all { (a, b) -> b.right <= a.left })
+        assertVisible(0)
+        val start = indicator.left
+        tab.setProgress(0.5f)
+        assertTrue(indicator.left < start)
+        tab.setProgress(3f)
+        assertVisible(3)
+        layout(View.LAYOUT_DIRECTION_LTR, 280)
+        assertTrue(buttons.zipWithNext().all { (a, b) -> a.right <= b.left })
+        assertVisible(3)
+      }
+    } finally {
+      instrumentation.runOnMainSync { activity.finish() }
+    }
+  }
+
+  fun testSecondaryReservationKeepsLastItemAndSiblingClickableInBothDirections() {
+    val context = instrumentation.targetContext
+    val activity = instrumentation.startActivitySync(
+      Intent(context, CollapsiblePagerHitTestActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+    ) as CollapsiblePagerHitTestActivity
+    val presses = mutableListOf<String>()
+    try {
+      runTestOnUiThread {
+        fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
+        val width = dp(320)
+        val slot = dp(44)
+        val host = CollapsiblePagerHost(context)
+        activity.setContentView(host)
+        val sticky = ReactViewGroup(context).apply { pointerEvents = PointerEvents.BOX_NONE }
+        val edit = View(context).apply { setOnClickListener { presses.add("edit") } }
+        sticky.addView(edit)
+        host.addReactChild(View(context), 0)
+        host.addReactChild(sticky, 1)
+        host.stickyHeaderHeightPx = dp(100)
+        host.updateNativeTabBarItems("""[{"key":"main","title":"Main"}]""")
+        host.onNativeSubHeaderPress = { index, key -> presses.add("$index:$key") }
+        val children = (0 until host.childCount).map(host::getChildAt)
+        val primary = children.filterIsInstance<CollapsiblePagerNativeTabBarView>().single()
+        val secondary = children.filterIsInstance<CollapsiblePagerNativeSubHeaderView>().single()
+        val row = secondary.getChildAt(0) as HorizontalScrollView
+        val content = row.getChildAt(0) as ViewGroup
+        fun layout(reservation: Int?) {
+          val style = reservation?.let { ""","trailingReservedWidth":$it""" }.orEmpty()
+          host.updateNativeSubHeader(
+            """{"items":[{"key":"all","title":"Все"},{"key":"spot","title":"Криптовалюта"},""" +
+              """{"key":"stock","title":"Акции"},{"key":"last","title":"Бессрочные"}],""" +
+              """"selectedKey":"last","style":{"height":56,"tabsHeight":56$style}}""",
+          )
+          host.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(500), View.MeasureSpec.EXACTLY))
+          host.layout(0, 0, width, dp(500))
+          assertEquals(width, sticky.width)
+          assertEquals(width, primary.width)
+        }
+        fun tap(x: Int) {
+          val time = android.os.SystemClock.uptimeMillis()
+          for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(time, time, action, x.toFloat(), dp(72).toFloat(), 0)
+            host.dispatchTouchEvent(event)
+            event.recycle()
+          }
+        }
+        for (rtl in listOf(false, true)) {
+          host.setPagerLayoutDirection(if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR)
+          layout(null)
+          assertEquals(width, row.width)
+          layout(44)
+          val left = if (rtl) 0 else width - slot
+          edit.layout(left, slot, left + slot, dp(100))
+          assertEquals(if (rtl) slot else 0, secondary.left)
+          assertEquals(width - slot, row.width)
+          val buttons = (0 until content.childCount).map(content::getChildAt).filterIsInstance<TextView>()
+          assertTrue(buttons.zipWithNext().all { (a, b) -> if (rtl) b.right <= a.left else a.right <= b.left })
+          val last = buttons.last()
+          assertTrue(last.isSelected)
+          assertTrue(last.left >= row.scrollX && last.right <= row.scrollX + row.width)
+          tap(secondary.left + (last.left + last.right) / 2 - row.scrollX)
+          tap(left + slot / 2)
+        }
+        layout(500)
+        assertEquals(0, secondary.width)
+        layout(-1)
+        assertEquals(width, secondary.width)
+        layout(null)
+        assertEquals(0, secondary.left)
+        assertEquals(width, secondary.width)
+      }
+      instrumentation.waitForIdleSync()
+      assertEquals(listOf("3:last", "edit", "3:last", "edit"), presses)
+    } finally {
+      instrumentation.runOnMainSync { activity.finish() }
     }
   }
 

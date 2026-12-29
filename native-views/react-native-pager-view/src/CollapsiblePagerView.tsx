@@ -117,6 +117,8 @@ export type CollapsiblePagerNativeSubHeaderColumns = Readonly<{
 export type CollapsiblePagerNativeSubHeaderStyle = Readonly<{
   height?: number;
   tabsHeight?: number;
+  /** Logical space for a sibling control. Check supportsNativeSubHeaderReservation on older shells. */
+  trailingReservedWidth?: number;
   contentPaddingHorizontal?: number;
   itemSpacing?: number;
   fontSize?: number;
@@ -229,6 +231,9 @@ type State = {
   transientRetainedPages: readonly number[];
   topOverlayHeight: number | null;
 };
+
+const reservedWidth = (value?: number) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 
 const nativeToolbar = (toolbar: CollapsiblePagerNativeTabBarConfig["toolbar"]) => {
   if (!toolbar) return undefined;
@@ -664,14 +669,9 @@ export class CollapsiblePagerView extends React.PureComponent<
       requestedContentPaddingVertical >= 0
         ? requestedContentPaddingVertical
         : 0;
-    const requestedTrailingReservedWidth =
-      nativeTabBarStyle?.trailingReservedWidth;
-    const nativeTabBarTrailingReservedWidth =
-      typeof requestedTrailingReservedWidth === "number" &&
-      Number.isFinite(requestedTrailingReservedWidth) &&
-      requestedTrailingReservedWidth >= 0
-        ? requestedTrailingReservedWidth
-        : 0;
+    const nativeTabBarTrailingReservedWidth = reservedWidth(
+      nativeTabBarStyle?.trailingReservedWidth
+    );
     const nativeSubHeaderEnabled =
       (Platform.OS === "ios" || Platform.OS === "android") &&
       !!nativeSubHeader?.items.length;
@@ -681,6 +681,9 @@ export class CollapsiblePagerView extends React.PureComponent<
           ...nativeSubHeader,
           style: {
             ...nativeSubHeaderStyle,
+            trailingReservedWidth: reservedWidth(
+              nativeSubHeaderStyle?.trailingReservedWidth
+            ),
             selectedBackgroundColor: undefined,
           },
         })

@@ -35,6 +35,7 @@ class CollapsibleStateChangedEvent(
     putString("reason", reason)
     putString("pageKey", pageKey)
     putBoolean("headerSettledAtTop", headerSettledAtTop)
+    putBoolean("supportsNativeSubHeaderReservation", true)
   }
 
   companion object {

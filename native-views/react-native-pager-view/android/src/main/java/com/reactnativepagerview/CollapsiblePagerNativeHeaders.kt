@@ -108,6 +108,7 @@ private class CollapsiblePagerHorizontalItemsView(
   private var controlledSelectedKey: String? = null
   private var validControlledPageMapping = false
   private var centerSelectionWhenIdle = true
+  private var measuredDirection = View.LAYOUT_DIRECTION_LTR
   private var isTouchDragging = false
 
   var onItemPress: ((Int, String) -> Unit)? = null
@@ -316,6 +317,10 @@ private class CollapsiblePagerHorizontalItemsView(
 
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
     val width = MeasureSpec.getSize(widthMeasureSpec)
+    if (width != measuredWidth || layoutDirection != measuredDirection) {
+      centerSelectionWhenIdle = true
+      measuredDirection = layoutDirection
+    }
     val height = when (MeasureSpec.getMode(heightMeasureSpec)) {
       MeasureSpec.EXACTLY -> MeasureSpec.getSize(heightMeasureSpec)
       else -> rowHeightPx
@@ -383,25 +388,29 @@ private class CollapsiblePagerHorizontalItemsView(
       val indicatorWidth = if (pillVariant) buttonWidth else textWidth
       val indicatorX = x + (buttonWidth - indicatorWidth) / 2
       itemFrames.add(intArrayOf(x, buttonWidth, indicatorX, indicatorWidth))
-      val pillInset = min(contentPaddingVerticalPx, height / 2)
-      val itemHeight = when {
-        pillVariant -> max(0, height - 2 * pillInset)
-        showsProgressIndicator -> height
-        else -> min(dp(32.0), height)
-      }
-      val top = when {
-        pillVariant -> pillInset
-        showsProgressIndicator -> 0
-        else -> max(0, (height - itemHeight) / 2)
-      }
-      button.layoutParams = FrameLayout.LayoutParams(buttonWidth, itemHeight).apply {
-        leftMargin = x
-        topMargin = top
-      }
       x += buttonWidth
       if (index < buttons.lastIndex) x += itemSpacingPx
     }
     val contentWidth = max(width, x + contentPaddingPx)
+    val itemHeight = when {
+      pillVariant -> height - 2 * min(contentPaddingVerticalPx, height / 2)
+      showsProgressIndicator -> height
+      else -> min(dp(32.0), height)
+    }
+    val itemTop = (height - itemHeight) / 2
+    buttons.forEachIndexed { index, button ->
+      val frame = itemFrames[index]
+      // Scroll offsets and indicator interpolation both use physical coordinates.
+      if (layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+        frame[0] = contentWidth - frame[0] - frame[1]
+        frame[2] = contentWidth - frame[2] - frame[3]
+      }
+      button.layoutParams = FrameLayout.LayoutParams(frame[1], itemHeight).apply {
+        gravity = Gravity.TOP or Gravity.LEFT
+        leftMargin = frame[0]
+        topMargin = itemTop
+      }
+    }
     content.layoutParams = LayoutParams(contentWidth, height)
     content.measure(
       MeasureSpec.makeMeasureSpec(contentWidth, MeasureSpec.EXACTLY),
@@ -977,6 +986,8 @@ internal class CollapsiblePagerNativeSubHeaderView(context: Context) : ViewGroup
   private val middle = TextView(context)
   private val trailing = TextView(context)
   private var configuredHeightPx = dp(74.0)
+  var trailingReservedWidth = 0.0
+    private set
   private var tabsHeightPx = dp(42.0)
   private var contentPaddingPx = dp(20.0)
   private var itemSpacing = 8.0
@@ -1020,6 +1031,7 @@ internal class CollapsiblePagerNativeSubHeaderView(context: Context) : ViewGroup
     tabs.updateItemsJSON(itemArray.toString())
     tabs.updateSelectedKey(config.optString("selectedKey"))
     configuredHeightPx = max(1, dp(style.optDouble("height", 74.0)))
+    trailingReservedWidth = style.optDouble("trailingReservedWidth", 0.0)
     tabsHeightPx = max(0, dp(style.optDouble("tabsHeight", 42.0)))
     contentPaddingPx = max(0, dp(style.optDouble("contentPaddingHorizontal", 20.0)))
     itemSpacing = max(0.0, style.optDouble("itemSpacing", 8.0))

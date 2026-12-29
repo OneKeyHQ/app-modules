@@ -167,6 +167,86 @@ using namespace facebook::react;
   XCTAssertEqual(sharedHost.subviews.lastObject, tabBar);
 }
 
+- (void)testSecondaryReservationKeepsLastItemAndSiblingHittableInBothDirections
+{
+  UIView *sharedHost = [self.pager valueForKey:@"sharedHeaderHostView"];
+  UIView *tab = [self.pager valueForKey:@"nativeTabBarView"];
+  UIView *secondary = [self.pager valueForKey:@"nativeSubHeaderView"];
+  RCTViewComponentView *sticky = [RCTViewComponentView new];
+  auto props = std::make_shared<ViewProps>();
+  props->pointerEvents = PointerEventsMode::BoxNone;
+  [sticky updateProps:props oldProps:nullptr];
+  UIButton *edit = [UIButton new];
+  [sticky addSubview:edit];
+  [sharedHost addSubview:sticky];
+  [sharedHost addSubview:tab];
+  [sharedHost addSubview:secondary];
+  [self.pager setValue:sticky forKey:@"stickyHeaderView"];
+  [self.pager setValue:@0 forKey:@"headerHeight"];
+  [self.pager setValue:@100 forKey:@"stickyHeaderHeight"];
+  [tab updateItemsJSON:@"[{\"key\":\"main\",\"title\":\"Main\"}]"];
+  tab.hidden = NO;
+  void (^layout)(NSNumber *) = ^(NSNumber *reservation) {
+    NSMutableDictionary *style = [@{@"height": @56, @"tabsHeight": @56} mutableCopy];
+    style[@"trailingReservedWidth"] = reservation;
+    NSDictionary *config = @{
+      @"style": style, @"selectedKey": @"last",
+      @"items": @[@{@"key": @"all", @"title": @"Все"},
+                  @{@"key": @"spot", @"title": @"Криптовалюта"},
+                  @{@"key": @"stock", @"title": @"Акции"},
+                  @{@"key": @"last", @"title": @"Бессрочные"}]
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:config options:0 error:nil];
+    [secondary updateConfigJSON:[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]];
+    [self.pager layoutSharedHeaders];
+    [secondary layoutIfNeeded];
+    XCTAssertEqual(CGRectGetWidth(sticky.frame), 320);
+    XCTAssertEqual(CGRectGetWidth(tab.frame), 320);
+  };
+  for (NSString *direction in @[@"ltr", @"rtl"]) {
+    BOOL ltr = [direction isEqualToString:@"ltr"];
+    [self.pager setValue:direction forKey:@"layoutDirection"];
+    [secondary setLeftToRight:ltr];
+    edit.frame = CGRectMake(ltr ? 276 : 0, 44, 44, 56);
+    layout(nil);
+    XCTAssertEqual(CGRectGetWidth(secondary.frame), 320);
+    layout(@44);
+    XCTAssertEqual(CGRectGetMinX(secondary.frame), ltr ? 0 : 44);
+    XCTAssertEqual(CGRectGetWidth(secondary.frame), 276);
+    UIScrollView *row = [secondary valueForKey:@"tabsScrollView"];
+    UIButton *last = [[secondary valueForKey:@"buttons"] lastObject];
+    XCTAssertTrue(last.accessibilityTraits & UIAccessibilityTraitSelected);
+    XCTAssertTrue(CGRectContainsRect(row.bounds, last.frame));
+    CGPoint itemPoint = [row convertPoint:last.center toView:sharedHost];
+    XCTAssertEqual([sharedHost hitTest:itemPoint withEvent:nil], last);
+    XCTAssertEqual([sharedHost hitTest:edit.center withEvent:nil], edit);
+  }
+
+  // Collapsing a smooth header can reparent both rows into the pinned host.
+  UIScrollView *owner = [[UIScrollView alloc] initWithFrame:self.pager.bounds];
+  [self.pager addSubview:owner];
+  [owner addSubview:sharedHost];
+  [self.pager setValue:owner forKey:@"sharedHeaderScrollView"];
+  [self.pager setValue:@YES forKey:@"topScrollEdgeEnabled"];
+  [self.pager layoutSharedHeaders];
+  UIView *pinned = [self.pager valueForKey:@"pinnedStickyHostView"];
+  XCTAssertEqual(secondary.superview, pinned);
+  XCTAssertEqual(CGRectGetMinX(secondary.frame), 44);
+  XCTAssertEqual(CGRectGetWidth(secondary.frame), 276);
+  XCTAssertEqual([pinned hitTest:edit.center withEvent:nil], edit);
+  [self.pager setValue:@NO forKey:@"topScrollEdgeEnabled"];
+  [self.pager layoutSharedHeaders];
+  XCTAssertEqual(secondary.superview, sharedHost);
+  XCTAssertEqual([sharedHost hitTest:edit.center withEvent:nil], edit);
+
+  layout(@500);
+  XCTAssertEqual(CGRectGetWidth(secondary.frame), 0);
+  layout(@-1);
+  XCTAssertEqual(CGRectGetWidth(secondary.frame), 320);
+  layout(nil);
+  XCTAssertEqual(CGRectGetMinX(secondary.frame), 0);
+}
+
 - (void)testNativeTabReservationPropsRestoreDefaultOnRemoval
 {
   auto reservedProps = std::make_shared<RNCCollapsiblePagerViewProps>();
