@@ -34,6 +34,9 @@ class CollapsiblePagerViewManager : ViewGroupManager<CollapsiblePagerHost>(),
 
   override fun getName() = NAME
 
+  override fun getExportedViewConstants(): Map<String, Any> =
+    mapOf("supportsForwardedHeaderTouchCompletion" to true)
+
   override fun createViewInstance(reactContext: ThemedReactContext): CollapsiblePagerHost {
     val host = CollapsiblePagerHost(reactContext)
     host.id = View.generateViewId()
