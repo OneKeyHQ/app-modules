@@ -1610,13 +1610,13 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
                   willDecelerate:(BOOL)decelerate
 {
-  if (decelerate) return;
-  RNCLogNativeTabScrollBoundary(@"secondary", @"end", scrollView, _scrollStartOffsetX);
+  if (!decelerate) [self scrollViewDidEndDecelerating:scrollView];
 }
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView
 {
   RNCLogNativeTabScrollBoundary(@"secondary", @"end", scrollView, _scrollStartOffsetX);
+  if (_shouldCenterSelectedItem) [self setNeedsLayout];
 }
 
 - (UIFont *)fontWithSize:(CGFloat)size
@@ -1790,53 +1790,21 @@ static CGFloat RNCPagerToolbarDimension(NSDictionary *entry, NSString *key, CGFl
     label.textColor = _inactiveTextColor;
   }
   CGFloat columnHeight = CGRectGetHeight(_columnsView.bounds);
-  CGFloat half = width / 2;
-  CGFloat trailingX = width - _contentPaddingHorizontal - _trailingColumnWidth;
-  if (_leftToRight) {
-    _leadingColumnLabel.textAlignment = NSTextAlignmentLeft;
-    _middleColumnLabel.textAlignment = NSTextAlignmentRight;
-    _trailingColumnLabel.textAlignment = NSTextAlignmentRight;
-    _leadingColumnLabel.frame = CGRectMake(
-      _contentPaddingHorizontal,
-      0,
-      MAX(0, half - _contentPaddingHorizontal),
-      columnHeight
-    );
-    _middleColumnLabel.frame = CGRectMake(
-      half,
-      0,
-      MAX(0, trailingX - _columnGap - half),
-      columnHeight
-    );
-    _trailingColumnLabel.frame = CGRectMake(
-      trailingX,
-      0,
-      _trailingColumnWidth,
-      columnHeight
-    );
-  } else {
-    _leadingColumnLabel.textAlignment = NSTextAlignmentRight;
-    _middleColumnLabel.textAlignment = NSTextAlignmentLeft;
-    _trailingColumnLabel.textAlignment = NSTextAlignmentLeft;
-    _leadingColumnLabel.frame = CGRectMake(
-      half,
-      0,
-      MAX(0, width - _contentPaddingHorizontal - half),
-      columnHeight
-    );
-    _middleColumnLabel.frame = CGRectMake(
-      _contentPaddingHorizontal + _trailingColumnWidth + _columnGap,
-      0,
-      MAX(0, half - _contentPaddingHorizontal - _trailingColumnWidth - _columnGap),
-      columnHeight
-    );
-    _trailingColumnLabel.frame = CGRectMake(
-      _contentPaddingHorizontal,
-      0,
-      _trailingColumnWidth,
-      columnHeight
-    );
-  }
+  CGFloat inset = MIN(_contentPaddingHorizontal, width / 2);
+  CGFloat trailingEnd = width - inset;
+  CGFloat trailingStart = MAX(inset, trailingEnd - _trailingColumnWidth);
+  CGFloat middleEnd = MAX(inset, trailingStart - _columnGap);
+  CGFloat leadingEnd = MIN(width / 2, middleEnd);
+  BOOL ltr = _leftToRight;
+  auto columnFrame = [=](CGFloat start, CGFloat end) {
+    return CGRectMake(ltr ? start : width - end, 0, end - start, columnHeight);
+  };
+  _leadingColumnLabel.textAlignment = ltr ? NSTextAlignmentLeft : NSTextAlignmentRight;
+  _middleColumnLabel.textAlignment = ltr ? NSTextAlignmentRight : NSTextAlignmentLeft;
+  _trailingColumnLabel.textAlignment = _middleColumnLabel.textAlignment;
+  _leadingColumnLabel.frame = columnFrame(inset, leadingEnd);
+  _middleColumnLabel.frame = columnFrame(leadingEnd, middleEnd);
+  _trailingColumnLabel.frame = columnFrame(trailingStart, trailingEnd);
 
   if (width > 0 && _shouldCenterSelectedItem && selectedButton != nil &&
       !_tabsScrollView.tracking && !_tabsScrollView.dragging &&

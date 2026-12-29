@@ -1014,7 +1014,7 @@ internal class CollapsiblePagerNativeSubHeaderView(context: Context) : ViewGroup
     columns.addView(middle)
     columns.addView(trailing)
     listOf(leading, middle, trailing).forEach { label ->
-      label.gravity = Gravity.CENTER_VERTICAL
+      label.gravity = Gravity.CENTER_VERTICAL or if (label === leading) Gravity.START else Gravity.END
       label.isSingleLine = true
       label.ellipsize = TextUtils.TruncateAt.END
     }
@@ -1098,6 +1098,22 @@ internal class CollapsiblePagerNativeSubHeaderView(context: Context) : ViewGroup
       MeasureSpec.makeMeasureSpec(actualTabsHeight, MeasureSpec.EXACTLY),
     )
     val columnsHeight = max(0, height - actualTabsHeight)
+    val inset = min(contentPaddingPx, width / 2)
+    val trailingEnd = width - inset
+    val trailingStart = max(inset, trailingEnd - trailingColumnWidthPx)
+    val middleEnd = max(inset, trailingStart - columnGapPx)
+    val leadingEnd = min(width / 2, middleEnd)
+    // Measure each label at its final width so TextView can ellipsize it.
+    fun setColumn(label: TextView, start: Int, end: Int) {
+      val params = label.layoutParams as FrameLayout.LayoutParams
+      if (params.width == end - start && params.marginStart == start) return
+      params.width = end - start
+      params.marginStart = start
+      label.layoutParams = params
+    }
+    setColumn(leading, inset, leadingEnd)
+    setColumn(middle, leadingEnd, middleEnd)
+    setColumn(trailing, trailingStart, trailingEnd)
     columns.measure(
       MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
       MeasureSpec.makeMeasureSpec(columnsHeight, MeasureSpec.EXACTLY),
@@ -1111,29 +1127,5 @@ internal class CollapsiblePagerNativeSubHeaderView(context: Context) : ViewGroup
     val actualTabsHeight = min(height, tabsHeightPx)
     tabs.layout(0, 0, width, actualTabsHeight)
     columns.layout(0, actualTabsHeight, width, height)
-    val columnsHeight = height - actualTabsHeight
-    val half = width / 2
-    val isRtl = layoutDirection == View.LAYOUT_DIRECTION_RTL
-    if (!isRtl) {
-      leading.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-      middle.gravity = Gravity.END or Gravity.CENTER_VERTICAL
-      trailing.gravity = Gravity.END or Gravity.CENTER_VERTICAL
-      val trailingX = width - contentPaddingPx - trailingColumnWidthPx
-      leading.layout(contentPaddingPx, 0, half, columnsHeight)
-      middle.layout(half, 0, max(half, trailingX - columnGapPx), columnsHeight)
-      trailing.layout(trailingX, 0, width - contentPaddingPx, columnsHeight)
-    } else {
-      leading.gravity = Gravity.END or Gravity.CENTER_VERTICAL
-      middle.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-      trailing.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-      leading.layout(half, 0, width - contentPaddingPx, columnsHeight)
-      middle.layout(
-        contentPaddingPx + trailingColumnWidthPx + columnGapPx,
-        0,
-        half,
-        columnsHeight,
-      )
-      trailing.layout(contentPaddingPx, 0, contentPaddingPx + trailingColumnWidthPx, columnsHeight)
-    }
   }
 }

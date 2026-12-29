@@ -771,6 +771,17 @@ for the sibling control, including hit testing when pinned or reparented.
 Removing the configuration or recycling the view clears the reservation.
 Web keeps the caller-rendered sticky content and ignores this native option.
 
+Column labels use disjoint, nonnegative frames inside the remaining viewport
+in either direction. Preserve the normal midpoint and trailing column width
+when they fit. Otherwise fit the trailing column between the insets, then
+limit the middle and leading labels to the space before the gap. Labels
+truncate within their frames and can shrink to zero.
+
+On iOS a width change during secondary dragging or deceleration defers
+selection centering until scrolling ends. End-of-drag without deceleration
+and end-of-deceleration both complete a pending request. A manual scroll
+without a pending request keeps its offset across unrelated layouts.
+
 The width travels in the existing configuration JSON. Native
 `onCollapsibleStateChanged` snapshots include
 `supportsNativeSubHeaderReservation: true` when the installed view supports

@@ -391,12 +391,19 @@ class CollapsiblePagerTabReservationTest : InstrumentationTestCase() {
         val secondary = children.filterIsInstance<CollapsiblePagerNativeSubHeaderView>().single()
         val row = secondary.getChildAt(0) as HorizontalScrollView
         val content = row.getChildAt(0) as ViewGroup
-        fun layout(reservation: Int?) {
-          val style = reservation?.let { ""","trailingReservedWidth":$it""" }.orEmpty()
+        val columns = secondary.getChildAt(1) as ViewGroup
+        val labels = (0..2).map { columns.getChildAt(it) as TextView }
+        fun layout(reservation: Int?, withColumns: Boolean = false) {
+          val reserved = reservation?.let { ""","trailingReservedWidth":$it""" }.orEmpty()
+          val headings = if (withColumns) {
+            """"columns":{"leading":"Very long leading column heading",
+               "middle":"Very long middle column heading","trailing":"Very long trailing column heading"},"""
+          } else ""
           host.updateNativeSubHeader(
-            """{"items":[{"key":"all","title":"Все"},{"key":"spot","title":"Криптовалюта"},""" +
-              """{"key":"stock","title":"Акции"},{"key":"last","title":"Бессрочные"}],""" +
-              """"selectedKey":"last","style":{"height":56,"tabsHeight":56$style}}""",
+            """{"items":[{"key":"all","title":"Все"},{"key":"spot","title":"Криптовалюта"},
+               {"key":"stock","title":"Акции"},{"key":"last","title":"Бессрочные"}],
+               $headings "selectedKey":"last","style":{"height":56,
+               "tabsHeight":${if (withColumns) 32 else 56},"trailingColumnWidth":120$reserved}}""",
           )
           host.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(dp(500), View.MeasureSpec.EXACTLY))
@@ -404,18 +411,42 @@ class CollapsiblePagerTabReservationTest : InstrumentationTestCase() {
           assertEquals(width, sticky.width)
           assertEquals(width, primary.width)
         }
-        fun tap(x: Int) {
+        fun tap(x: Int, y: Int = dp(72)) {
           val time = android.os.SystemClock.uptimeMillis()
           for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
-            val event = MotionEvent.obtain(time, time, action, x.toFloat(), dp(72).toFloat(), 0)
+            val event = MotionEvent.obtain(time, time, action, x.toFloat(), y.toFloat(), 0)
             host.dispatchTouchEvent(event)
             event.recycle()
           }
         }
         for (rtl in listOf(false, true)) {
           host.setPagerLayoutDirection(if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR)
-          layout(null)
+          layout(null, withColumns = true)
           assertEquals(width, row.width)
+          val (leading, middle, trailing) = labels
+          assertEquals(width / 2 - dp(20), leading.width)
+          assertEquals(width / 2 - dp(20) - dp(120) - dp(8), middle.width)
+          assertEquals(dp(120), trailing.width)
+          layout(64, withColumns = true)
+          val edge = if (rtl) dp(64) else width - dp(64)
+          edit.layout(if (rtl) 0 else edge, slot, if (rtl) edge else width, dp(100))
+          assertEquals(width - dp(64), columns.width)
+          assertEquals(dp(56) - dp(32), columns.height)
+          val end = columns.width - dp(20)
+          val split = end - dp(120) - dp(8)
+          assertEquals(if (rtl) columns.width - split else dp(20), leading.left)
+          assertEquals(split - dp(20), leading.width)
+          assertEquals(if (rtl) columns.width - split else split, middle.left)
+          assertEquals(0, middle.width)
+          assertEquals(if (rtl) dp(20) else end - dp(120), trailing.left)
+          assertEquals(dp(120), trailing.width)
+          for (label in labels) {
+            assertEquals(columns.height, label.height)
+            assertEquals(label.width, label.measuredWidth)
+            if (label.width > 0) assertTrue(label.layout.getEllipsisCount(0) > 0)
+          }
+          tap(if (rtl) edge else edge - 1, dp(88))
+          tap(if (rtl) edge - 1 else edge, dp(88))
           layout(44)
           val left = if (rtl) 0 else width - slot
           edit.layout(left, slot, left + slot, dp(100))
@@ -429,8 +460,9 @@ class CollapsiblePagerTabReservationTest : InstrumentationTestCase() {
           tap(secondary.left + (last.left + last.right) / 2 - row.scrollX)
           tap(left + slot / 2)
         }
-        layout(500)
+        layout(500, withColumns = true)
         assertEquals(0, secondary.width)
+        assertTrue(labels.all { it.width == 0 })
         layout(-1)
         assertEquals(width, secondary.width)
         layout(null)
@@ -438,7 +470,7 @@ class CollapsiblePagerTabReservationTest : InstrumentationTestCase() {
         assertEquals(width, secondary.width)
       }
       instrumentation.waitForIdleSync()
-      assertEquals(listOf("3:last", "edit", "3:last", "edit"), presses)
+      assertEquals(listOf("edit", "3:last", "edit", "edit", "3:last", "edit"), presses)
     } finally {
       instrumentation.runOnMainSync { activity.finish() }
     }
