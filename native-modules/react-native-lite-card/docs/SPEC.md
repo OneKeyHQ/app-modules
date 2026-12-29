@@ -30,6 +30,26 @@ send the OCE certificate, mutual authenticate, open, exchange paired safe
 command/response calls, finalize. Finalize on disconnect, SELECT or cancellation
 and reopen before another secure operation. No persistent cache or migration.
 
+## Android NFC lifecycle and tag failures
+
+Status: Implemented in source. Physical Android acceptance remains open.
+
+Foreground dispatch follows the React host. On resume (including a module
+attached to an already resumed host) and NFC-on broadcasts, only a live,
+resumed FragmentActivity may enable dispatch on the main thread. A missing,
+paused, finishing, destroyed or non-fragment host such as a launcher alias
+is skipped. Pause, destruction and module invalidation stop dispatch on its
+owner and remove the receiver. A later valid resume can start again.
+
+A SecurityException from IsoDep status, connect, timeout setup or transceive
+terminates the exchange. Active operations return the existing connection
+failure (2001) once, release session ownership and close the operation UI.
+No automatic command retry or card-version fallback follows this failure.
+Passive inspection retains the unknown-device event for unclaimed failures.
+Discard the failed discovery or cached connection without evicting a newer
+tap. A fresh tap must repeat normal initialization and all applicable checks.
+Never expose tag identifiers or platform exception details in logs or errors.
+
 ## Failure and safety
 
 Command input compatibility (Implemented in source; physical-card acceptance
@@ -209,7 +229,8 @@ reviewed; a minified Android application logging run remains unverified.
 ### API, lifecycle, and compatibility
 
 Except for command input compatibility/preflight, the identity guard, fail-closed
-state reads, card-info boolean correction and Android operation ownership above,
+state reads, card-info boolean correction and Android NFC lifecycle, failure
+handling and operation ownership above,
 card commands, callback payloads, validation, operation ordering, cancellation,
 retry and timeout behavior
 remain unchanged. No server logs, new
@@ -259,6 +280,10 @@ identity guard and operation methods against fake transport/lifecycle adapters.
 It covers all write phases sharing one connection, two clients sharing the
 process gate, busy/consumed passive discoveries, unconnected tag delivery,
 cancelled waiters, initialization/command failure cleanup and completion reentry.
+The same runner exercises production foreground dispatch, tag queue and
+IsoDep exchange with simulated host transitions, NFC-on, delayed start,
+revocation at each transport call, cleanup and a fresh tap. It uses a fake
+Connection for session orchestration and does not run the actual RN module.
 The fake transport does not prove Android NFC, React Native event delivery,
 module lifecycle or physical-card behavior. The module keeps tag waits outside
 ownership and terminal UI cleanup in its single operation `finally`.

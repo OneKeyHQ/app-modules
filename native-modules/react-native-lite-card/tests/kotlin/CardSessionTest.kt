@@ -1,6 +1,14 @@
 package com.onekeyfe.reactnativelitecard.onekeyLite
 
+import android.app.Activity
 import android.nfc.tech.IsoDep
+import android.os.Handler
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import com.facebook.react.bridge.ReactApplicationContext
+import com.onekeyfe.reactnativelitecard.nfc.NfcForegroundDispatch
+import com.onekeyfe.reactnativelitecard.nfc.NfcUtils
+import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.exchange
 import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
 import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.Probe
 import com.margelo.nitro.nativelogger.OneKeyLog
@@ -21,8 +29,98 @@ private fun write(session: OneKeyLiteCard.CardSession, expected: String? = sessi
     OneKeyLiteCard.setMnemonic(session, "12345678901234567890123456789012345678900000001", "synthetic-pin", false, expected)
 private fun phases(tag: IsoDep) = Probe.events.filter { it.connection.isoDep === tag }.map { it.phase }
 
+private fun checkDispatch() {
+    val host = ReactApplicationContext()
+    val dispatch = NfcForegroundDispatch(host)
+    val alias = Activity()
+    val activity = FragmentActivity()
+    host.currentActivity = alias
+    dispatch.onHostResume()
+    Handler.drain()
+    for (invalid in listOf(null, alias, FragmentActivity().apply { isFinishing = true },
+        FragmentActivity().apply { isDestroyed = true },
+        FragmentActivity().apply { lifecycle.currentState = Lifecycle.State.STARTED })) {
+        host.currentActivity = invalid
+        checkNotNull(host.receiver).broadcastOn()
+        Handler.drain()
+        expect(NfcUtils.dispatches.isEmpty(), "Invalid host never enables foreground dispatch")
+    }
+    dispatch.onHostPause()
+    host.currentActivity = activity
+    activity.lifecycle.currentState = Lifecycle.State.STARTED
+    dispatch.onHostResume()
+    activity.lifecycle.currentState = Lifecycle.State.RESUMED
+    Handler.drain()
+    checkNotNull(host.receiver).broadcastOn()
+    Handler.drain()
+    expect(NfcUtils.dispatches == listOf("start" to activity, "start" to activity),
+        "Resume and NFC-on both enable dispatch on a resumed host")
+    checkNotNull(host.receiver).broadcastOn()
+    host.currentActivity = alias
+    dispatch.onHostPause()
+    dispatch.onHostDestroy()
+    Handler.drain()
+    expect(host.receiver == null && NfcUtils.dispatches.drop(2) == listOf("stop" to activity),
+        "Pause stops the original owner once and removes pending starts and the receiver")
+    host.currentActivity = activity
+    dispatch.onHostResume()
+    dispatch.dispose()
+    Handler.drain()
+    expect(host.receiver == null && NfcUtils.dispatches.size == 3, "Disposal cancels a queued resume")
+    println("PASS foreground dispatch host changes and receiver cleanup")
+}
+
+private suspend fun checkTransport() = coroutineScope {
+    val queue = NfcTagQueue()
+    val stages = listOf("status", "connect", "timeout", "transceive")
+    for ((index, stage) in stages.withIndex()) {
+        Probe.reset()
+        val tag = IsoDep("expired", failStage = stage)
+        val pending = PendingTag(tag)
+        expect(queue.offer(pending), "A fresh discovery can be queued")
+        expect(queue.acquire {} === tag, "An unconnected discovery can be acquired")
+        Probe.hook = { _, phase ->
+            if (phase == "construct") {
+                tag.isConnected = false
+                tag.exchange(byteArrayOf(1))
+            }
+        }
+        val error = runCatching { OneKeyLiteCard.withCardSession(tag) { write(it) } }.exceptionOrNull()
+        expect(error is NFCExceptions.ConnectionFailException && error.code == 2001 &&
+            error.message == null && error.cause == null, "Revocation returns only the connection error")
+        expect(tag.calls == stages.take(index + 1), "No further transport calls after revocation")
+        expect(phases(tag) == listOf("construct", "finalize"), "No card operation after revocation")
+        queue.forget(tag)
+        val next = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+        expect(!next.isCompleted, "Never reuse a failed connection even if it still reports connected")
+        val fresh = IsoDep("fresh")
+        expect(queue.offer(PendingTag(fresh)) && next.await() === fresh, "A new tap unblocks acquisition")
+        Probe.hook = { _, _ -> }
+        expect(fresh.exchange(byteArrayOf(1))!!.contentEquals(byteArrayOf(1)) && fresh.timeout == 15000,
+            "Fresh connection keeps timeout and response")
+        expect(OneKeyLiteCard.withCardSession(fresh) { write(it) }, "Fresh session succeeds after failure")
+    }
+    val cached = IsoDep("cached", failStage = "status")
+    expect(queue.offer(PendingTag(cached)) && queue.acquire {} === cached, "Fresh tag does not require a status probe")
+    expect(runCatching { queue.acquire {} }.exceptionOrNull() is NFCExceptions.ConnectionFailException,
+        "A revoked cached tag fails the current operation explicitly")
+    val waiter = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+    expect(!waiter.isCompleted && queue.offer(null) && waiter.await() == null,
+        "Failed cache is cleared and a later wait can be cancelled")
+    val expired = PendingTag(IsoDep("expired"))
+    val fresh = PendingTag(IsoDep("fresh"))
+    expect(queue.offer(expired), "Passive discovery queued")
+    queue.discard(expired)
+    expect(queue.offer(fresh), "Discarded passive failure frees the slot")
+    queue.discard(expired)
+    expect(queue.acquire {} === fresh.isoDep, "Late discard cannot remove a newer tap")
+    println("PASS revoked tag boundaries, cleanup and rediscovery")
+}
+
 fun main() = runBlocking {
     withTimeout(20_000) {
+        checkDispatch()
+        checkTransport()
         Probe.reset()
         val active = IsoDep("active")
         val passive = PendingTag(IsoDep("passive"))

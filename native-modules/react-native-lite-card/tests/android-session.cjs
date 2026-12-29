@@ -14,16 +14,65 @@ function run(command, args, capture = false) {
 
 // Android lifecycle and transport are fakes; session, guard and operation code are production sources.
 const stubs = {
-  Activity: 'package android.app\nopen class Activity',
+  Activity: 'package android.app\nopen class Activity { var isFinishing = false; var isDestroyed = false }',
+  MainThread: `package android.os
+object Looper {
+  fun getMainLooper() = this
+  fun myLooper() = this
+}
+class Handler(looper: Looper) {
+  companion object {
+    val queue = mutableListOf<Runnable>()
+    fun drain() { while (queue.isNotEmpty()) queue.removeAt(0).run() }
+  }
+  fun post(action: Runnable) = queue.add(action)
+  fun removeCallbacks(action: Runnable) { queue.removeAll { it === action } }
+}`,
+  Receiver: `package com.onekeyfe.reactnativelitecard.nfc.broadcast
+open class NfcStatusChangeBroadcastReceiver {
+  companion object { val nfcBroadcastReceiverIntentFilter = Any() }
+  protected open fun onNfcOn() {}
+  fun broadcastOn() = onNfcOn()
+}`,
+  ReactHost: `package com.facebook.react.bridge
+import com.onekeyfe.reactnativelitecard.nfc.broadcast.NfcStatusChangeBroadcastReceiver
+interface LifecycleEventListener {
+  fun onHostResume()
+  fun onHostPause()
+  fun onHostDestroy()
+}
+class ReactApplicationContext {
+  var currentActivity: android.app.Activity? = null
+  var receiver: NfcStatusChangeBroadcastReceiver? = null
+  fun registerReceiver(value: NfcStatusChangeBroadcastReceiver, filter: Any) {
+    check(receiver == null)
+    receiver = value
+  }
+  fun unregisterReceiver(value: NfcStatusChangeBroadcastReceiver) {
+    check(receiver === value)
+    receiver = null
+  }
+  fun removeLifecycleEventListener(listener: LifecycleEventListener) {}
+}`,
   IsoDep: `package android.nfc.tech
 class IsoDep(val label: String, val serial: String = label, val newCard: Boolean = true,
              val backedUp: Boolean = false, val failStage: String? = null, val v2: Boolean = true) {
+  val calls = mutableListOf<String>()
+  private fun access(stage: String) {
+    calls.add(stage)
+    if (failStage == stage) throw SecurityException("PRIVATE-TAG-ID")
+  }
   var isConnected = false
+    get() { access("status"); return field }
+  fun connect() { access("connect"); isConnected = true }
+  var timeout = 0
+    set(value) { access("timeout"); field = value }
+  fun transceive(bytes: ByteArray): ByteArray { access("transceive"); return bytes }
 }`,
   Lifecycle: `package androidx.lifecycle
 class Lifecycle {
-  enum class State { RESUMED; fun isAtLeast(other: State) = true }
-  val currentState = State.RESUMED
+  enum class State { STARTED, RESUMED; fun isAtLeast(other: State) = this >= other }
+  var currentState = State.RESUMED
 }`,
   FragmentActivity: `package androidx.fragment.app
 class FragmentActivity : android.app.Activity() { val lifecycle = androidx.lifecycle.Lifecycle() }`,
@@ -40,9 +89,10 @@ object OneKeyLog {
   Gson: 'package com.google.gson\nclass Gson',
   NfcUtils: `package com.onekeyfe.reactnativelitecard.nfc
 object NfcUtils {
+  val dispatches = mutableListOf<Pair<String, android.app.Activity>>()
   class Adapter {
-    fun enableForegroundDispatch(activity: android.app.Activity, intent: Any?, filters: Any?, tech: Any?) {}
-    fun disableForegroundDispatch(activity: android.app.Activity) {}
+    fun enableForegroundDispatch(activity: android.app.Activity, intent: Any?, filters: Any?, tech: Any?) { dispatches.add("start" to activity) }
+    fun disableForegroundDispatch(activity: android.app.Activity) { dispatches.add("stop" to activity) }
   }
   val mNfcAdapter: Adapter? = Adapter()
   val mPendingIntent: Any? = null
@@ -82,6 +132,9 @@ try {
     join(source, 'onekeyLite/entitys/CardState.kt'),
     join(source, 'onekeyLite/NfcConstant.kt'),
     join(source, 'nfc/Exceptions.kt'),
+    join(source, 'nfc/NfcForegroundDispatch.kt'),
+    join(source, 'onekeyLite/NfcTagQueue.kt'),
+    join(source, 'onekeyLite/nfc/IsoDepTransport.kt'),
     join(__dirname, 'kotlin/FakeConnection.kt'),
     join(__dirname, 'kotlin/CardSessionTest.kt'),
     '-nowarn', '-cp', coroutineJar, '-include-runtime', '-d', jar,
