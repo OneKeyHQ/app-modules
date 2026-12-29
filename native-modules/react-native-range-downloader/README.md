@@ -46,18 +46,47 @@ autolinking. `react-native-nitro-modules` is a required peer dependency, and the
 native code also links `@onekeyfe/react-native-native-logger`. The Android app
 needs the normal `INTERNET` permission; the package declares no permissions.
 
-For background transfers to complete after suspension, the app delegate must
-forward background `URLSession` events to the module:
+For background transfers to complete after suspension or cold relaunch, the app
+delegate must forward background `URLSession` events to
+`OneKeyRangeDownloaderBackgroundBridge.handleBackgroundSession(_:completionHandler:)`.
+When the bridge returns `true` (`NSNumber(value: true)`), the module owns the
+session and will invoke `completionHandler` once on the main thread when events
+drain. When it returns `false`, the bridge leaves `completionHandler` untouched
+so the host app can route it to its own background session handler without
+double-completing:
 
 ```swift
+import ReactNativeRangeDownloader
+
 func application(_ app: UIApplication,
-                 handleEventsForBackgroundURLSession id: String,
+                 handleEventsForBackgroundURLSession identifier: String,
                  completionHandler: @escaping () -> Void) {
-  NotificationCenter.default.post(
-    name: Notification.Name("RangeDownloaderBackgroundEvents"),
-    object: nil,
-    userInfo: ["identifier": id, "completionHandler": completionHandler]
-  )
+  if OneKeyRangeDownloaderBackgroundBridge.handleBackgroundSession(
+    identifier,
+    completionHandler: completionHandler
+  ).boolValue {
+    return
+  }
+  // Not owned by range-downloader — fall through to the host app's existing handler.
+  handleOtherBackgroundURLSession(identifier, completionHandler: completionHandler)
+}
+```
+
+For hosts using Objective-C, import the pod’s generated Swift interface. The
+bridge is also accessible via `NSClassFromString("OneKeyRangeDownloaderBackgroundBridge")`
+if the host uses dynamic lookup:
+
+```objc
+- (void)application:(UIApplication *)application
+    handleEventsForBackgroundURLSession:(NSString *)identifier
+                      completionHandler:(void (^)(void))completionHandler {
+  if ([[OneKeyRangeDownloaderBackgroundBridge
+          handleBackgroundSession:identifier
+                completionHandler:completionHandler] boolValue]) {
+    return;
+  }
+  // Not owned by range-downloader — fall through to the host app's existing handler.
+  [self handleOtherBackgroundURLSession:identifier completionHandler:completionHandler];
 }
 ```
 

@@ -673,6 +673,19 @@ final class BundleDiffReconstructionTests: XCTestCase {
         XCTAssertTrue(BundleDiffReconstruction.shouldContinueAfterRangeError(
             code: "NETWORK_ERROR", httpStatus: nil, rangeIsTransient: true, hasRetryBudget: false
         ), "Network exhaustion should retain the existing single-stream fallback")
+        // Protected-data deferral timeout exits downloadVerifiedFile immediately
+        // (no redundant concurrent loop or single-stream fallback), while TIMEOUT
+        // remains retryable in diff downloads so diff artifacts and metadata are preserved.
+        XCTAssertFalse(BundleDiffReconstruction.shouldContinueAfterRangeError(
+            code: "TIMEOUT",
+            httpStatus: nil,
+            rangeIsTransient: true,
+            hasRetryBudget: true,
+            isProtectedDataDeferred: true
+        ), "Protected-data deferral timeout must not enter single-stream or extra concurrent retries")
+        XCTAssertTrue(BundleDiffReconstruction.isRetryableDiffDownloadError(
+            code: "TIMEOUT", httpStatus: nil
+        ), "TIMEOUT from protected-data deferral must keep diff eligibility and resume artifacts")
     }
 
     func testVersionIsolationPayloadLimitsAndLifecycleTrustResolvers() throws {

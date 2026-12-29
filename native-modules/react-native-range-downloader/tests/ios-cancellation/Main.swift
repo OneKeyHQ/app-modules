@@ -27,6 +27,17 @@ enum RunOwnerCancellationTests {
       try await RangeDownloader.auditCancelWaitsForActualWriter()
       try await RangeDownloader.auditPermanentFallbackKeepsTaskOwner()
     }
-    print("PASS 60 production RangeDownloader owner, cancellation-join, adoption, writer-drain, and fallback checks")
+    try await RangeDownloader.auditObjCBridgeAndBackgroundCompletionLifecycle()
+    try await RangeDownloader.auditColdRecoveryStageAdoptAndCancelIsolation()
+    try await RangeDownloader.auditDirectSegmentResumeMismatchAndCleanupFailure()
+    try await RangeDownloader.auditBoundNonceCancelsLegacyV1TasksAndPreservesUnboundV1()
+    try await RangeDownloader.auditCanonicalArtifactCollisionsAndZeroPaddedPreservation()
+    try await RangeDownloader.auditLegacyEmptyTaskIdCallbacksAndCancel()
+    try await RangeDownloader.auditFinalRedirectURLBindingLiveAndColdAndDeprecatedV2()
+    try await RangeDownloader.auditProtectedDataLockedAssemblyWaitRetryCancelAndDeadline()
+    try await RangeDownloader.auditFollowupRacesLiveETagAndLockedManifest()
+    try await RangeDownloader.auditProtectedDataLifecycleDeferralAndChecksumCancelPrecedence()
+    try await RangeDownloader.auditStallWatchdogDeferredUntilMissingSegmentNetworkPhase()
+    print("PASS 60 production RangeDownloader owner/cancellation checks + ObjC bridge & cold recovery checks")
   }
 }
