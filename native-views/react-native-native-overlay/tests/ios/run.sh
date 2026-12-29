@@ -1,8 +1,12 @@
 #!/bin/zsh
 set -eu
-if [[ $# != 2 ]]; then print -u2 'Usage: run.sh <external-device-set> <device-UDID>'; exit 2; fi
+if [[ $# != 2 && ! ( $# == 3 && "$3" == --sheets ) ]]; then
+  print -u2 'Usage: run.sh <external-device-set> <device-UDID> [--sheets]'
+  exit 2
+fi
 test_set="$1"
 test_device="$2"
+shift 2
 [[ "$test_set" == /Volumes/T7Shield/Project/* ]] || exit 2
 package_dir="${0:A:h:h:h}"
 output_dir="$package_dir/node_modules/.cache/ios-window-tests"
@@ -38,7 +42,7 @@ xcrun simctl --set "$test_set" install "$test_device" "$output_dir/OverlayWindow
 xcrun simctl --set "$test_set" terminate "$test_device" so.onekey.nativeoverlay.tests 2>/dev/null || true
 container="$(xcrun simctl --set "$test_set" get_app_container "$test_device" so.onekey.nativeoverlay.tests data)"
 rm -f "$container/Documents/results.json"
-xcrun simctl --set "$test_set" launch "$test_device" so.onekey.nativeoverlay.tests
+xcrun simctl --set "$test_set" launch "$test_device" so.onekey.nativeoverlay.tests "$@"
 for iteration in {1..150}; do
   if [[ -f "$container/Documents/results.json" ]]; then
     cp "$container/Documents/results.json" "$output_dir/results.json"

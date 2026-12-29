@@ -118,6 +118,9 @@ final class NativeOverlaySheetController: UIViewController,
   private var dimmingView: UIView?
   private var backdropTap: UITapGestureRecognizer?
   private var heightAnimator: UIViewPropertyAnimator?
+  private var presentationObservation: NSKeyValueObservation?
+  private weak var compensatedLayer: CALayer?
+  private var appliedCompensation = CATransform3DIdentity
   private var shadowSuppressionDisplayLink: CADisplayLink?
   /// Set while the host itself asked UIKit to dismiss.
   var dismissRequestedByHost = false
@@ -260,6 +263,7 @@ final class NativeOverlaySheetController: UIViewController,
     backdropTap = nil
     dimmingView?.removeFromSuperview()
     dimmingView = nil
+    clearPresentationCompensation()
     if presentingViewController == nil && !dismissRequestedByHost {
       host?.sheetDidDisappearUnexpectedly(self)
     }
@@ -267,11 +271,13 @@ final class NativeOverlaySheetController: UIViewController,
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
-    host?.sheetDidLayout(self)
     removePresentationShadow()
+    host?.sheetDidLayout(self)
     if #available(iOS 26.0, *) {
       DispatchQueue.main.async { [weak self] in
-        self?.removePresentationShadow()
+        guard let self, self.viewIfLoaded?.window != nil else { return }
+        self.removePresentationShadow()
+        self.host?.sheetDidLayout(self)
       }
     }
   }
@@ -322,6 +328,21 @@ final class NativeOverlaySheetController: UIViewController,
 
   private func removePresentationShadow() {
     guard let container = presentationController?.containerView else { return }
+    if #available(iOS 26.0, *), let wrapper = presentationController?.presentedView,
+       wrapper !== view, view.isDescendant(of: wrapper) {
+      if compensatedLayer !== wrapper.layer {
+        clearPresentationCompensation()
+        compensatedLayer = wrapper.layer
+        // UIKit can restore its inset after a cancelled drag without laying
+        // the sheet out again.
+        presentationObservation = wrapper.observe(\.transform) { [weak self] view, _ in
+          guard let self, !self.isBeingDismissed, self.compensatedLayer === view.layer else { return }
+          self.compensateForPresentationTransform(in: view)
+          self.host?.sheetDidLayout(self)
+        }
+      }
+      compensateForPresentationTransform(in: wrapper)
+    }
     var ancestor = view.superview
     while let current = ancestor, current !== container {
       clearShadow(on: current)
@@ -343,10 +364,6 @@ final class NativeOverlaySheetController: UIViewController,
   private func clearShadow(on shadowView: UIView) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    if #available(iOS 26.0, *),
-       NSStringFromClass(type(of: shadowView)).contains("UIDropShadowView") {
-      compensateForPresentationScale(in: shadowView)
-    }
     shadowView.layer.shadowOpacity = 0
     shadowView.layer.shadowRadius = 0
     shadowView.layer.shadowColor = UIColor.clear.cgColor
@@ -354,16 +371,41 @@ final class NativeOverlaySheetController: UIViewController,
     CATransaction.commit()
   }
 
-  @available(iOS 26.0, *)
-  private func compensateForPresentationScale(in shadowView: UIView) {
-    guard var surfaceView = view else { return }
-    while let parent = surfaceView.superview, parent !== shadowView {
-      surfaceView = parent
+  private func clearPresentationCompensation() {
+    if let layer = compensatedLayer,
+       CATransform3DEqualToTransform(layer.sublayerTransform, appliedCompensation) {
+      layer.sublayerTransform = CATransform3DIdentity
     }
-    guard surfaceView.superview === shadowView else { return }
-    let transform = shadowView.transform
-    guard abs(transform.a) > 0.001, abs(transform.d) > 0.001 else { return }
-    surfaceView.transform = CGAffineTransform(scaleX: 1 / transform.a, y: 1 / transform.d)
+    presentationObservation = nil
+    compensatedLayer = nil
+    appliedCompensation = CATransform3DIdentity
+  }
+
+  private func compensateForPresentationTransform(in wrapper: UIView) {
+    let layer = wrapper.layer
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    // Never replace a sublayer transform owned by UIKit.
+    guard CATransform3DIsIdentity(layer.sublayerTransform) ||
+      CATransform3DEqualToTransform(layer.sublayerTransform, appliedCompensation) else { return }
+
+    // Setting the surface view's transform changes how UIKit fits its frame
+    // on the next detent change. Cancel the inset around the same layer origin
+    // instead, leaving the sheet's bounds and interactive motion to UIKit.
+    let transform = wrapper.transform
+    guard transform.b == 0, transform.c == 0, transform.a > 0.001, transform.d > 0.001 else {
+      clearPresentationCompensation()
+      return
+    }
+    let inset = transform.d < 1 && traitCollection.userInterfaceIdiom == .phone &&
+      traitCollection.verticalSizeClass == .regular
+    let compensation = CGAffineTransform(
+      a: 1 / transform.a, b: 0, c: 0, d: 1 / transform.d,
+      tx: 0, ty: inset ? -transform.ty / transform.d : 0
+    )
+    appliedCompensation = CATransform3DMakeAffineTransform(compensation)
+    layer.sublayerTransform = appliedCompensation
   }
 
   private func startSuppressingPresentationShadow() {

@@ -233,6 +233,61 @@ private func touchObserver(in window: UIWindow) throws -> NativeOverlayAppTouchO
   return restoredDuringRelease
 }
 
+@MainActor private func verifySheetBottom(
+  _ controller: NativeOverlaySheetController, in window: UIWindow, style: NativeOverlaySheetStyle
+) async throws {
+  var style = style
+  let tall = min(520, window.bounds.height * 0.7)
+  for height in [style.height, tall, 268] {
+    if height != style.height {
+      style.height = height
+      controller.update(style: style, animated: false)
+    }
+    await nextMainTurn()
+    let surface = controller.view!
+    let frame = surface.convert(surface.bounds, to: window)
+    let pixel = 1 / window.screen.scale
+    try require(abs(frame.maxY - window.bounds.maxY) <= pixel,
+      "sheet at \(height) pt leaves a gap of \(window.bounds.maxY - frame.maxY) pt")
+    try require(abs(frame.height - height - surface.safeAreaInsets.bottom) <= pixel,
+      "sheet preserves the fitted content height at \(height) pt")
+    let point = CGPoint(x: frame.minX + 20, y: frame.minY + 50)
+    try require(window.hitTest(point, with: nil)?.isDescendant(of: surface) == true,
+      "sheet receives taps near its edge at \(height) pt")
+  }
+}
+
+@MainActor private func runSheetTests(app: UIWindow) async throws -> [String] {
+  var passed = [String]()
+  let manager = NativeOverlayWindowManager()
+  let sheetA = Owner(), sheetB = Owner()
+  let sa = manager.window(for: sheetA, level: .modal, stackOrder: 1, blocking: true, appWindow: app)!
+  let sb = manager.window(for: sheetB, level: .modal, stackOrder: 2, blocking: true, appWindow: app)!
+  let style = NativeOverlaySheetStyle(height: 300, backgroundColor: .systemBackground, cornerRadius: 24,
+    showHandle: true, backdropColor: .black.withAlphaComponent(0.4), dismissOnBackdropPress: true,
+    enterMotion: .quick, exitMotion: .quick)
+  let ca = NativeOverlaySheetController(host: sheetA, style: style)
+  let cb = NativeOverlaySheetController(host: sheetB, style: style)
+  await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in sa.rootViewController!.present(ca, animated: false) { done.resume() } }
+  await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in sb.rootViewController!.present(cb, animated: false) { done.resume() } }
+  let survivorView = cb.view
+  let survivorPresenter = cb.presentingViewController
+  try require(ca.sheetPresentationController != nil && cb.sheetPresentationController != nil, "production system sheets")
+  ca.dismissRequestedByHost = true
+  await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in ca.dismiss(animated: false) { done.resume() } }
+  manager.entryRemoved(from: sa)
+  try require(cb.view === survivorView && cb.presentingViewController === survivorPresenter && cb.view.window === sb && sheetB.unexpected == 0, "production sheet survivor retains native identity")
+  if UIDevice.current.userInterfaceIdiom == .phone, sb.bounds.height > sb.bounds.width {
+    try await verifySheetBottom(cb, in: sb, style: style)
+    passed.append("global-sheet-bottom-after-resize")
+  }
+  cb.dismissRequestedByHost = true
+  await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in cb.dismiss(animated: false) { done.resume() } }
+  manager.entryRemoved(from: sb)
+  passed.append("production-system-sheet-independent-close")
+  return passed
+}
+
 @MainActor private func runTests(scene: UIWindowScene, app: UIWindow) async throws -> [String] {
   try runToastCardTests()
   var passed = ["toast-height-cap-and-accessible-stack-controls"]
@@ -320,27 +375,7 @@ private func touchObserver(in window: UIWindow) throws -> NativeOverlayAppTouchO
   try require(reused !== wb, "scene cleanup permits later registration")
   manager.entryRemoved(from: reused)
   passed.append("scene-disconnect-and-reuse")
-  let sheetA = Owner(), sheetB = Owner()
-  let sa = manager.window(for: sheetA, level: .modal, stackOrder: 1, blocking: true, appWindow: app)!
-  let sb = manager.window(for: sheetB, level: .modal, stackOrder: 2, blocking: true, appWindow: app)!
-  let style = NativeOverlaySheetStyle(height: 300, backgroundColor: .systemBackground, cornerRadius: 24,
-    showHandle: true, backdropColor: .black.withAlphaComponent(0.4), dismissOnBackdropPress: true,
-    enterMotion: .quick, exitMotion: .quick)
-  let ca = NativeOverlaySheetController(host: sheetA, style: style)
-  let cb = NativeOverlaySheetController(host: sheetB, style: style)
-  await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in sa.rootViewController!.present(ca, animated: false) { done.resume() } }
-  await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in sb.rootViewController!.present(cb, animated: false) { done.resume() } }
-  let survivorView = cb.view
-  let survivorPresenter = cb.presentingViewController
-  try require(ca.sheetPresentationController != nil && cb.sheetPresentationController != nil, "production system sheets")
-  ca.dismissRequestedByHost = true
-  await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in ca.dismiss(animated: false) { done.resume() } }
-  manager.entryRemoved(from: sa)
-  try require(cb.view === survivorView && cb.presentingViewController === survivorPresenter && cb.view.window === sb && sheetB.unexpected == 0, "production sheet survivor retains native identity")
-  cb.dismissRequestedByHost = true
-  await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in cb.dismiss(animated: false) { done.resume() } }
-  manager.entryRemoved(from: sb)
-  passed.append("production-system-sheet-independent-close")
+  passed += try await runSheetTests(app: app)
 
   let transitionApp = UIWindow(windowScene: scene)
   let transitionRoot = TransitionRoot()
@@ -1067,7 +1102,12 @@ final class TestScene: UIResponder, UIWindowSceneDelegate {
       var result: [String: Any] = ["iosVersion": UIDevice.current.systemVersion]
       do {
         result["closingOverlayRegainedKeyDuringRelease"] = try verifyClosingOverlayKeyHandoff(scene: scene, app: window)
-        let tests = try await runTests(scene: scene, app: window)
+        let tests: [String]
+        if CommandLine.arguments.contains("--sheets") {
+          tests = try await runSheetTests(app: window)
+        } else {
+          tests = try await runTests(scene: scene, app: window)
+        }
         result["outcome"] = "passed"
         result["tests"] = ["released-key-window-skips-closing-overlay"] + tests
       } catch let failure as Failure {
