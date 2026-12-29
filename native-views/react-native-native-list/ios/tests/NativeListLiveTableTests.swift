@@ -87,15 +87,31 @@ final class NativeListLiveTableTests: XCTestCase {
       changes.removeAll()
       XCTAssertTrue(index.beginTracking(touch, with: nil))
       XCTAssertTrue(index.continueTracking(touch, with: nil))
-      if cancel {
+      let preview = try XCTUnwrap(view.subviews.first { subview in
+        subview !== index && subview.subviews.compactMap { ($0 as? UILabel)?.text } == [cancel ? "B" : "A"]
+      })
+      if !cancel {
         snapshot["generation"] = 2
         view.applySnapshotJson(String(decoding: try JSONSerialization.data(withJSONObject: snapshot), as: UTF8.self))
+        XCTAssertFalse(preview.isHidden)
+      }
+      let title = cancel ? "C" : "B"
+      snapshot["generation"] = cancel ? 4 : 3
+      snapshot["rows"] = [["key": title, "type": "sectionHeader", "title": title, "indexTitle": title]]
+      view.applySnapshotJson(String(decoding: try JSONSerialization.data(withJSONObject: snapshot), as: UTF8.self))
+      XCTAssertTrue(preview.isHidden)
+      if !cancel {
+        XCTAssertTrue(index.continueTracking(touch, with: nil))
+        XCTAssertFalse(preview.isHidden)
+        XCTAssertEqual(preview.subviews.compactMap { ($0 as? UILabel)?.text }, [title])
+        XCTAssertEqual(index.accessibilityValue, title)
       }
       await drainMainQueue()
       XCTAssertEqual(changes, [true])
       if cancel { index.cancelTracking(with: nil) } else { index.endTracking(touch, with: nil) }
       await drainMainQueue()
       XCTAssertEqual(changes, [true, false])
+      XCTAssertEqual(index.accessibilityValue, title)
     }
   }
 

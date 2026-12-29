@@ -76,14 +76,26 @@ class NativeListSectionIndexReparentingTest : InstrumentationTestCase() {
         touch(MotionEvent.ACTION_DOWN)
         assertEquals(listOf(true), edges)
         touch(MotionEvent.ACTION_MOVE)
-        if (end == MotionEvent.ACTION_CANCEL) {
+        if (end == MotionEvent.ACTION_UP) {
           list.applySnapshot(snapshot(generation = 2))
-          assertEquals(listOf(true), edges)
+          assertEquals(View.VISIBLE, preview().visibility)
+          assertEquals("A", preview().text.toString())
+          list.applySnapshot(snapshot(generation = 3, indexTitle = "B"))
+          assertEquals(View.INVISIBLE, preview().visibility)
+          touch(MotionEvent.ACTION_MOVE)
+          assertEquals(View.VISIBLE, preview().visibility)
+          assertEquals("B", preview().text.toString())
+        } else {
+          list.applySnapshot(snapshot(generation = 4, indexTitle = "C"))
+          assertEquals(View.INVISIBLE, preview().visibility)
         }
+        assertEquals(listOf(true), edges)
         touch(end)
         assertEquals(listOf(true, false), edges)
       }
     }
+    instrumentation.waitForIdleSync()
+    onMain { assertEquals(0, field<Int?>(rail(), "activeIndex")) }
   }
 
   fun testListToWindowFinishesPreviousTransition() {
@@ -283,8 +295,8 @@ class NativeListSectionIndexReparentingTest : InstrumentationTestCase() {
       .put("capabilities", JSONObject().put("sectionIndex", JSONObject()
         .put("enabled", enabled).put("centeredInWindow", true)))
       .put("rows", JSONArray().put(JSONObject()
-        .put("key", "section-a").put("type", "sectionHeader")
-        .put("title", "A").put("indexTitle", indexTitle).put("height", 44)))
+        .put("key", "section-$indexTitle").put("type", "sectionHeader")
+        .put("title", indexTitle).put("indexTitle", indexTitle).put("height", 44)))
       .toString()
 
   private fun rail(): View = field(list, "sectionIndexView")

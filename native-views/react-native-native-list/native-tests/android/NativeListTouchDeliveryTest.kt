@@ -180,6 +180,40 @@ class NativeListTouchDeliveryTest : InstrumentationTestCase() {
     }
   }
 
+  fun testPagerForwardedDownStartsBeforeScrollingAndEndsOnce() {
+    onMain {
+      val edges = mutableListOf<Boolean>()
+      list.onScrollInteractionChange = { edges.add(it) }
+      for (end in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL)) {
+        edges.clear()
+        val start = SystemClock.uptimeMillis()
+        dispatchToRecycler(start, MotionEvent.ACTION_DOWN)
+        assertEquals(RecyclerView.SCROLL_STATE_IDLE, recycler.scrollState)
+        assertEquals(listOf(true), edges)
+        dispatchToRecycler(start, end)
+        assertEquals(listOf(true, false), edges)
+      }
+    }
+  }
+
+  fun testCancellingNestedRecyclerTouchKeepsOuterInteraction() {
+    onMain {
+      val edges = mutableListOf<Boolean>()
+      list.onScrollInteractionChange = { edges.add(it) }
+      beginTouch()
+      dispatchToRecycler(downTime, MotionEvent.ACTION_CANCEL)
+      assertEquals(listOf(true), edges)
+      touch(MotionEvent.ACTION_CANCEL, y)
+      assertEquals(listOf(true, false), edges)
+    }
+  }
+
+  private fun dispatchToRecycler(start: Long, action: Int) {
+    // A collapsible header forwards the original down above the viewport.
+    val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, recycler.width / 2f, -24f, 0)
+    try { recycler.dispatchTouchEvent(event) } finally { event.recycle() }
+  }
+
   fun testSidecarHoldAndForwardedDragShareOneInteraction() {
     onMain {
       list.unmountContainerSlot(0)

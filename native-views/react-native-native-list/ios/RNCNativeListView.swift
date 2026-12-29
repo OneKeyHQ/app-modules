@@ -2593,12 +2593,10 @@ final class NativeListView: UIView {
 
   private func configureSectionIndex(_ config: NativeListConfig) {
     let previousKey = sectionIndexView.activeIndex.flatMap { sectionIndexEntries[safe: $0]?.key }
-    // Keep an observed scrub across snapshots unless the rail disappears.
-    if !sectionIndexScrubbing || interaction == nil { finishSectionIndexInteraction(immediately: true) }
     let enabled = config.sectionIndexEnabled &&
       config.layout == "sectioned" &&
       config.orientation != "horizontal"
-    sectionIndexEntries = enabled
+    let entries: [NativeListSectionIndexEntry] = enabled
       ? config.items.enumerated().compactMap { position, item in
           guard item.type == "sectionHeader" else { return nil }
           let title = item.data.string("indexTitle")
@@ -2609,6 +2607,14 @@ final class NativeListView: UIView {
           )
         }
       : []
+    // Preserve an observed scrub, but a slot may now point to another section.
+    if !sectionIndexScrubbing || interaction == nil || entries.isEmpty {
+      finishSectionIndexInteraction(immediately: true)
+    } else if entries != sectionIndexEntries {
+      sectionIndexView.invalidateTouchSlot()
+      hideSectionIndexPreview(immediately: true)
+    }
+    sectionIndexEntries = entries
     sectionIndexHapticsEnabled = config.sectionIndexHapticsEnabled
     sectionIndexView.configure(
       titles: sectionIndexEntries.map(\.title),
@@ -2633,7 +2639,6 @@ final class NativeListView: UIView {
     } else {
       sectionIndexView.setActiveIndex(nil)
     }
-    if sectionIndexEntries.isEmpty { finishSectionIndexInteraction(immediately: true) }
   }
 
   private func updateSectionIndexAttachment() {
@@ -2730,6 +2735,11 @@ final class NativeListView: UIView {
   private func finishSectionIndexInteraction(immediately: Bool = false) {
     sectionIndexScrubbing = false
     interaction?.setScrubbing(false)
+    if !immediately && interaction != nil { syncSectionIndexToVisibleRows() }
+    hideSectionIndexPreview(immediately: immediately)
+  }
+
+  private func hideSectionIndexPreview(immediately: Bool) {
     let hide: () -> Void = { [weak self] in
       guard let self else { return }
       self.sectionIndexPreview.alpha = 0
@@ -4173,7 +4183,7 @@ final class NativeListFlowLayout: UICollectionViewFlowLayout {
 
 }
 
-private struct NativeListSectionIndexEntry {
+private struct NativeListSectionIndexEntry: Equatable {
   let key: String
   let title: String
   let position: Int
@@ -4273,6 +4283,8 @@ private final class NativeListSectionIndexView: UIControl, UIGestureRecognizerDe
   private var activeTextColor: UIColor = .white
   private var lastTouchIndex: Int?
   private(set) var activeIndex: Int?
+
+  func invalidateTouchSlot() { lastTouchIndex = nil }
 
   override init(frame: CGRect) {
     super.init(frame: frame)

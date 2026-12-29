@@ -3148,9 +3148,16 @@ On iOS and Android `onScrollInteractionChange?(active: boolean)` reports
 edges on the owning list. A touch down or a user drag starts one interval,
 including a tap, a stationary hold and a drag with no change of visible
 rows. Touches on a sticky header or sidecar begin at the original down
-event, even if the overlay only forwards a drag later. This includes a
-section index scrub, whether the rail belongs to the list or the window.
+event, even if the overlay only forwards a drag later. On Android a parent
+pager may dispatch directly to the RecyclerView after deciding to forward
+a vertical drag. The forwarded down starts the interval as soon as the
+list receives it. Nested dispatch and child cancellation cannot split it.
+This includes a section index scrub, whether the rail belongs to the list
+or the window.
 Rebinding a usable rail keeps the interval open until release or cancellation.
+If entries change, the old preview disappears and the next movement or
+release can select the new entry in the same slot. At the end of the
+scrub the highlight follows the visible rows again.
 End or cancellation closes the interval only after all touches, scrubbing,
 drag and deceleration have ended. Interrupting a fling with a new touch
 keeps it open. Native gesture ownership can cancel React's touch stream
