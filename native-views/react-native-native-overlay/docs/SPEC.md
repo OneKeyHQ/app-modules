@@ -488,6 +488,20 @@ retain their configured surface color on Mac Catalyst and MUST NOT call
 which are unavailable there. iOS 26.1 and later retain their existing color
 effect. Presentation, sizing, motion, and lifecycle contracts are unchanged.
 
+### iOS 26 global sheet bottom edge
+
+On iPhone in portrait, a settled global system sheet MUST reach the bottom
+of its entry window at both short and tall detents, including after fitted
+content grows or shrinks. UIKit still owns the safe area, keyboard avoidance,
+drag and dismissal. Compensation must preserve the content's layout size and
+the window coordinates reported to Fabric. Page sheets, other presentations
+and other platforms are unchanged.
+
+Run `tests/ios/run.sh <external-device-set> <device-UDID> --sheets` on a
+portrait iPhone simulator to check the bottom edge, content size and hit
+testing with the production controller. Also check keyboard dismissal and
+cancelled interactive dismissal on device.
+
 ### Sheet content width
 
 Implemented; unit-tested and iOS native build verified. The reported-width
