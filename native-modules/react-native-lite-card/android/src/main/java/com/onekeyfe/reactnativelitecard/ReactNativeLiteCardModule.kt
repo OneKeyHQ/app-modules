@@ -161,6 +161,8 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
   ) {
     val cancelled = tags.beginAcquisition()
     launch { handleOperation(cancelled, callback, operation, execute) }
+      // Also release registrations when activity or permission checks exit before acquisition.
+      .invokeOnCompletion { tags.endAcquisition(cancelled) }
   }
 
   private suspend fun <T> handleOperation(

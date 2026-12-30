@@ -11,17 +11,23 @@ internal class NfcTagQueue {
     private val channel = Channel<PendingTag>(1)
     private var lastOffered: PendingTag? = null
 
-    private var pending: CompletableDeferred<Unit>? = null
+    private val pending = ArrayDeque<CompletableDeferred<Unit>>()
 
     // Register before the coroutine is scheduled. A cancel belongs to this
     // acquisition only, never to a later tap or a subsequent operation.
     @Synchronized
-    fun beginAcquisition(): Deferred<Unit> = CompletableDeferred<Unit>().also { pending = it }
+    fun beginAcquisition(): Deferred<Unit> = CompletableDeferred<Unit>().also { pending.addLast(it) }
 
     @Synchronized
     fun cancel() {
-        pending?.complete(Unit)
-        pending = null
+        // The active dialog is the newest request. Teardown cancels each
+        // pending call, so earlier waiters must remain reachable.
+        pending.removeLastOrNull()?.complete(Unit)
+    }
+
+    @Synchronized
+    fun endAcquisition(request: Deferred<Unit>) {
+        pending.remove(request)
     }
 
     @Synchronized
@@ -69,9 +75,7 @@ internal class NfcTagQueue {
         try {
             return takeTag(cancelled, onSource)
         } finally {
-            synchronized(this) {
-                if (pending === cancelled) pending = null
-            }
+            endAcquisition(cancelled)
         }
     }
 

@@ -453,6 +453,12 @@ fun main() = runBlocking {
         expect(queue.acquire(beforePoll) { error("Cancelled request cannot select a source") } == null &&
             !immediateTap.isClaimed(), "Cancellation survives a newer discovery before poll")
         expect(queue.acquire {} === immediateTap.isoDep, "Only the next operation can claim the retap")
+        val earlier = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+        val activeWaiter = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+        queue.cancel()
+        val remainingTap = PendingTag(IsoDep("remaining-request"))
+        expect(queue.offer(remainingTap) && activeWaiter.await() == null && earlier.await() === remainingTap.isoDep,
+            "A single cancel targets the active dialog and preserves an earlier waiter")
         println("PASS consumed discovery and channel delivery")
 
         Probe.reset()

@@ -112,6 +112,20 @@ internal suspend fun checkModuleRetries() {
         module.getLiteInfo(callback)
         result(null, buffered.serial)
         expect(Probe.events.none { it.phase == "reset" }, "An unrelated read cannot trigger reset")
+        // useNFC cancels each pending native call when the screen unmounts.
+        withContext(dispatcher) {
+            module.reset(callback)
+            module.getLiteInfo(callback)
+            module.cancel()
+            module.cancel()
+        }
+        withTimeout(3000) { module.coroutineContext[Job]!!.children.toList().joinAll() }
+        expect(Probe.events.none { it.phase == "reset" } && replies.tryReceive().isFailure,
+            "Cancelling both pending calls cannot strand an earlier reset")
+        repeat(2) {
+            expect(module.ui.receive() == 1 && module.ui.receive() == 3,
+                "Each cancelled call releases its own UI")
+        }
         module.cancel()
         module.reset(callback)
         result(null, buffered.serial)

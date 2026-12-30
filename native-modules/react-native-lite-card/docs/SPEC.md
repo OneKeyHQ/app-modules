@@ -235,6 +235,9 @@ request must not use the cached tag, wait for a future tap, or issue a card
 command. It closes its operation UI once without reporting a card result.
 A subsequent tap remains available to a separate request. Cancellation
 after handoff cannot roll back a command or cancel the next request.
+If acquisitions overlap, each cancel addresses the most recently registered
+pending acquisition. Cancelling each outstanding call during screen teardown
+must leave no earlier waiter able to acquire a card.
 
 The native method adds nullable expectedSerial before callback. This changes the
 TurboModule ABI and requires generated bindings and rebuilt iOS/Android apps to
