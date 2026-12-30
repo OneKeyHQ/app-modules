@@ -42,27 +42,37 @@ internal suspend fun checkModuleRetries() {
 
     try {
         Probe.reset()
-        val lost = IsoDep("removed", failStage = "lost")
         Probe.hook = { connection, phase ->
             if (connection.isoDep.failStage == "lost" && phase == "info") connection.isoDep.exchange(byteArrayOf(1))
         }
-        tap(lost)
-        expect(module.discoveries.receive()["type"] == "unknown", "Passive loss reports an unrecognized discovery")
-        module.getLiteInfo(callback)
-        // Queue behind acquisition on the single NFC dispatcher, before the replacement tap.
-        withContext(module.coroutineContext[ContinuationInterceptor]!!) {
-            expect(Probe.finalized.get() == 1 && replies.tryReceive().isFailure, "Passive loss cannot feed a stale tag to the next read")
+        for (previous in listOf(null, IsoDep("connected"), IsoDep("revoked", failStage = "status"))) {
+            if (previous != null) {
+                tap(previous)
+                module.getLiteInfo(callback)
+                result(null, previous.serial)
+            }
+            tap(IsoDep("removed", failStage = "lost"))
+            expect(module.discoveries.receive()["type"] == "unknown", "Passive loss reports an unrecognized discovery")
+            val finalized = Probe.finalized.get()
+            module.getLiteInfo(callback)
+            // Queue behind acquisition on the NFC dispatcher, before the replacement tap.
+            withContext(module.coroutineContext[ContinuationInterceptor]!!) {
+                expect(previous == null || previous.calls.isEmpty(), "Never probe an older tag after passive loss")
+                expect(Probe.finalized.get() == finalized && replies.tryReceive().isFailure,
+                    "The next read must wait for a fresh tap")
+            }
+            val replacement = IsoDep("replacement")
+            tap(replacement)
+            result(null, replacement.serial)
         }
-        val replacement = IsoDep("replacement")
-        tap(replacement)
-        result(null, replacement.serial)
 
+        val beforeActiveLoss = Probe.finalized.get()
         tap(IsoDep("active-loss", failStage = "lost"))
         module.getLiteInfo(callback)
         result(2001, null)
         module.getLiteInfo(callback)
         withContext(module.coroutineContext[ContinuationInterceptor]!!) {
-            expect(Probe.finalized.get() == 3 && replies.tryReceive().isFailure, "Active loss evicts even a cached tag reporting connected")
+            expect(Probe.finalized.get() == beforeActiveLoss + 1 && replies.tryReceive().isFailure, "Active loss evicts even a cached tag reporting connected")
         }
         val retap = IsoDep("retap")
         tap(retap)

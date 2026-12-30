@@ -430,6 +430,19 @@ fun main() = runBlocking {
             "A cancelled waiter and a subsequent tap are independent")
         expect(cancelled.await() == null && Probe.current == null, "Cancellation holds no session")
         expect(queue.acquire {}?.label == "after-cancel", "A tap after cancellation remains available")
+
+        val lateOwner = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+        val handedOff = PendingTag(IsoDep("handed-off").apply { isConnected = true })
+        val lost = PendingTag(IsoDep("lost"))
+        expect(queue.offer(handedOff) && queue.offer(lost), "A new discovery may follow a direct handoff")
+        queue.discard(lost)
+        expect(lateOwner.await() === handedOff.isoDep, "Losing the next tag must not switch the in-flight owner")
+        val retry = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+        expect(!retry.isCompleted && handedOff.isoDep.calls.isEmpty(), "Late handoff cannot restore a superseded connection")
+        val replacement = PendingTag(IsoDep("replacement"))
+        expect(queue.offer(replacement) && retry.await() === replacement.isoDep, "Only a fresh tap can satisfy the retry")
+        replacement.isoDep.isConnected = true
+        expect(queue.acquire {} === replacement.isoDep, "The connected replacement still supports same-tap reuse")
         println("PASS consumed discovery and channel delivery")
 
         Probe.reset()

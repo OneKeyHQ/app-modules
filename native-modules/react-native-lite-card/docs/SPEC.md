@@ -225,9 +225,12 @@ The Android queue holds one unconsumed discovery. A newer discovery replaces
 a buffered one and suppresses its passive result. Replacement and late
 failure cleanup must not evict the newer tag, overwrite a cancellation
 signal or switch a tag already delivered to an active operation.
-Freshly delivered tags may connect during acquisition; only reuse of the previous
-tag requires an existing connection. Cancellation before acquiring a tag retains
-the existing null-channel behavior and releases the operation UI once.
+Only the latest accepted discovery is eligible for reuse, after it has been
+claimed and while it remains connected. Losing a newer discovery during
+passive inspection cannot restore an older connection, even if an older
+handoff completes late. A fresh discovery may connect during acquisition.
+Cancellation before acquiring a tag retains the existing null-channel
+behavior and releases the operation UI once.
 
 The native method adds nullable expectedSerial before callback. This changes the
 TurboModule ABI and requires generated bindings and rebuilt iOS/Android apps to
