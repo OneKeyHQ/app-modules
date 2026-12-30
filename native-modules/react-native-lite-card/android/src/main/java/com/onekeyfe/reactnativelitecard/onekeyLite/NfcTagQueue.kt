@@ -44,7 +44,7 @@ internal class NfcTagQueue {
             previous.takeIf { it.isConnected }
         } catch (_: SecurityException) {
             forget(previous)
-            throw NFCExceptions.TagRevokedException()
+            throw NFCExceptions.TagUnavailableException()
         }
     }
 

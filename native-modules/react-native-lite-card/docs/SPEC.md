@@ -41,12 +41,14 @@ paused, finishing, destroyed or non-fragment host such as a launcher alias
 is skipped. Pause, destruction and module invalidation stop dispatch on its
 owner and remove the receiver. A later valid resume can start again.
 
-A SecurityException from IsoDep status, connect, timeout setup or transceive
-terminates the exchange. Active operations return the existing connection
-failure (2001) once, release session ownership and close the operation UI.
+An Android TagLostException or a SecurityException from IsoDep status,
+connect, timeout setup or transceive terminates the exchange. Active operations
+return the existing connection failure (2001) once, release session ownership
+and close the operation UI.
 No automatic command retry or card-version fallback follows this failure.
 Passive inspection retains the unknown-device event for unclaimed failures.
-Only revocation evicts the affected discovery or cached connection on error.
+Revocation or explicit tag loss evicts only the affected discovery or cached
+connection. After passive loss the next operation waits for a new tap.
 An ordinary failed state read also returns 2001 but preserves the tag for
 explicit retry, subject to the existing connection check for cached tags.
 Before a session supplies card state, the third callback argument is null,
@@ -263,7 +265,10 @@ was wiped.
 For both backup modes, cancellation or failure before write dispatch, including
 during the serial check, discards retained inputs and prevents a late connection
 from writing. Once the write has claimed the completion, the operation owns
-its result, as for PIN changes. No automatic write retry or rollback is implied.
+its result, as for PIN changes. An interrupted PIN verification during a
+dispatched overwrite returns a connection failure without the activated
+card snapshot. Only a confirmed occupied slot may produce 4001 for a V2
+continuation. No automatic write retry or rollback is implied.
 `node tests/ios-input.cjs` exercises the manager with fake sessions and cards.
 Physical-card timing and React Native integration remain unverified.
 
@@ -366,7 +371,8 @@ process gate, busy/consumed passive discoveries, unconnected tag delivery,
 cancelled waiters, initialization/command failure cleanup and completion reentry.
 The same runner exercises production foreground dispatch, tag queue and
 IsoDep exchange with simulated host transitions, NFC-on, delayed start,
-revocation at each transport call, cleanup and a fresh tap. It uses a fake
+revocation at each transport call, passive and active tag loss, cleanup and a
+fresh tap. It uses a fake
 Connection for session orchestration. The production Android module runs with
 fake React Native adapters for missing card info, ordinary read retries,
 rapid taps, identity mismatch and callback/UI cleanup.

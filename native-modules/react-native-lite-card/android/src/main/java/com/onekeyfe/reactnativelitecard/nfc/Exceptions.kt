@@ -20,8 +20,8 @@ sealed class NFCExceptions(val code: Int, override val message: String? = null) 
     // 连接失败
     open class ConnectionFailException(message: String? = null) : NFCExceptions(2001, message)
 
-    // Only Android revocation invalidates the tag. Keep the public connection error.
-    internal class TagRevokedException : ConnectionFailException()
+    // Lost and revoked tags cannot be retried. Keep the public connection error.
+    internal class TagUnavailableException : ConnectionFailException()
 
     // 操作中断（可能是连接问题）
     class InterruptException(message: String? = null) : NFCExceptions(2002, message)

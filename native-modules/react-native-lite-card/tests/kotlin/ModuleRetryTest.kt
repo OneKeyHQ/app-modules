@@ -9,6 +9,7 @@ import com.facebook.react.bridge.WritableMap
 import com.onekeyfe.reactnativelitecard.ReactNativeLiteCardModule
 import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
 import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.Probe
+import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.exchange
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.ContinuationInterceptor
@@ -17,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 internal suspend fun checkModuleRetries() {
@@ -39,6 +41,32 @@ internal suspend fun checkModuleRetries() {
     }
 
     try {
+        Probe.reset()
+        val lost = IsoDep("removed", failStage = "lost")
+        Probe.hook = { connection, phase ->
+            if (connection.isoDep.failStage == "lost" && phase == "info") connection.isoDep.exchange(byteArrayOf(1))
+        }
+        tap(lost)
+        expect(module.discoveries.receive()["type"] == "unknown", "Passive loss reports an unrecognized discovery")
+        module.getLiteInfo(callback)
+        // Queue behind acquisition on the single NFC dispatcher, before the replacement tap.
+        withContext(module.coroutineContext[ContinuationInterceptor]!!) {
+            expect(Probe.finalized.get() == 1 && replies.tryReceive().isFailure, "Passive loss cannot feed a stale tag to the next read")
+        }
+        val replacement = IsoDep("replacement")
+        tap(replacement)
+        result(null, replacement.serial)
+
+        tap(IsoDep("active-loss", failStage = "lost"))
+        module.getLiteInfo(callback)
+        result(2001, null)
+        module.getLiteInfo(callback)
+        withContext(module.coroutineContext[ContinuationInterceptor]!!) {
+            expect(Probe.finalized.get() == 3 && replies.tryReceive().isFailure, "Active loss evicts even a cached tag reporting connected")
+        }
+        val retap = IsoDep("retap")
+        tap(retap)
+        result(null, retap.serial)
         Probe.reset()
         val first = IsoDep("first", failStage = "status")
         module.getLiteInfo(callback)
@@ -84,7 +112,7 @@ internal suspend fun checkModuleRetries() {
             if (connection.isoDep === old && phase == "info") {
                 inspecting.countDown()
                 check(release.await(3, TimeUnit.SECONDS))
-                throw NFCExceptions.TagRevokedException()
+                throw NFCExceptions.TagUnavailableException()
             }
         }
         tap(old)

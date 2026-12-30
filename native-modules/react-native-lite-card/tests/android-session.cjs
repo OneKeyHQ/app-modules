@@ -75,6 +75,7 @@ class Intent(val tag: android.nfc.Tag) {
   inline fun <reified T> getParcelableExtra(name: String) = tag as? T
 }`,
   Tag: `package android.nfc
+class TagLostException : java.io.IOException()
 class Tag(val isoDep: android.nfc.tech.IsoDep)
 object NfcAdapter {
   const val ACTION_NDEF_DISCOVERED = "ndef"
@@ -89,6 +90,7 @@ class IsoDep(val label: String, val serial: String = label, val newCard: Boolean
   val calls = mutableListOf<String>()
   private fun access(stage: String) {
     calls.add(stage)
+    if (failStage == "lost" && stage == "transceive") throw android.nfc.TagLostException()
     if (failStage == stage) throw SecurityException("PRIVATE-TAG-ID")
   }
   var isConnected = false

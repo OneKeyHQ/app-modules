@@ -1,6 +1,5 @@
 package com.onekeyfe.reactnativelitecard.onekeyLite.nfc
 
-import android.nfc.TagLostException
 import com.margelo.nitro.nativelogger.OneKeyLog
 import android.nfc.tech.IsoDep
 import org.haobtc.onekey.card.gpchannel.GPChannelNatives
@@ -35,10 +34,6 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
                 val sw2 = response[response.size - 1]
 
                 return SendResponse(byteArr2HexStr(response), sw1, sw2, byteArr2HexStr(resp))
-            } catch (e: TagLostException) {
-                OneKeyLog.info("LiteCard", "stage=transport_failure type=tag_lost")
-                // throw NFCExceptions.InterruptException()
-                return SendResponse("0xFFFF", 0xFF.toByte(), 0xFF.toByte())
             } catch (e: IOException) {
                 OneKeyLog.info("LiteCard", "stage=transport_failure type=io")
                 // e.printStackTrace()

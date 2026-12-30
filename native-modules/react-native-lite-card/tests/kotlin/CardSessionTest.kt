@@ -91,7 +91,7 @@ private suspend fun checkTransport() = coroutineScope {
             }
         }
         val error = runCatching { OneKeyLiteCard.withCardSession(tag) { write(it) } }.exceptionOrNull()
-        expect(error is NFCExceptions.TagRevokedException && error.code == 2001 &&
+        expect(error is NFCExceptions.TagUnavailableException && error.code == 2001 &&
             error.message == null && error.cause == null, "Revocation returns only the connection error")
         expect(tag.calls == stages.take(index + 1), "No further transport calls after revocation")
         expect(phases(tag) == listOf("construct", "finalize"), "No card operation after revocation")
@@ -107,7 +107,7 @@ private suspend fun checkTransport() = coroutineScope {
     }
     val cached = IsoDep("cached", failStage = "status")
     expect(queue.offer(PendingTag(cached)) && queue.acquire {} === cached, "Fresh tag does not require a status probe")
-    expect(runCatching { queue.acquire {} }.exceptionOrNull() is NFCExceptions.TagRevokedException,
+    expect(runCatching { queue.acquire {} }.exceptionOrNull() is NFCExceptions.TagUnavailableException,
         "A revoked cached tag fails the current operation explicitly")
     val waiter = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
     expect(!waiter.isCompleted && queue.offer(null) && waiter.await() == null,

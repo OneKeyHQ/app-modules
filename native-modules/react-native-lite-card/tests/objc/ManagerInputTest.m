@@ -129,7 +129,7 @@ static void checkCardInfo(Class cardClass, OKNFCLiteStatus status, BOOL isNewCar
 - (void)finishPendingRequestAsCancel:(BOOL)asCancel sessionError:(NSError *)sessionError;
 @end
 @interface TestManager : OKNFCManager
-@property (nonatomic, strong) FakeCard *card;
+@property (nonatomic, strong) OKLiteV1 *card;
 @property (nonatomic, assign) NSUInteger starts;
 @property (nonatomic, assign) NSUInteger ends;
 @end
@@ -401,6 +401,7 @@ static void checkV2Status(void) {
 @property (nonatomic) uint16_t word;
 @property (nonatomic, copy) NSString *parsed;
 @property (nonatomic, strong) NSError *error;
+@property (nonatomic, copy) dispatch_block_t onPin;
 @property (nonatomic) NSUInteger pins;
 @property (nonatomic) NSUInteger wipes;
 @property (nonatomic) NSUInteger retryReads;
@@ -421,6 +422,7 @@ static void checkV2Status(void) {
     } else {
         expect(modal.command == OKLiteCommandVerifyPIN || modal.command == OKLiteCommandChangePIN, @"Expected a PIN operation");
         ++self.pins;
+        if (self.onPin) self.onPin();
     }
     completion([NSData data], self.word >> 8, self.word & 0xff, self.error, self.parsed);
 }
@@ -462,6 +464,29 @@ static void checkV2Status(void) {
 - (BOOL)setMnc:(NSString *)input { return YES; }
 - (NSString *)getMnc { return @"synthetic-result"; }
 @end
+
+static void checkInterruptedVerification(Class cardClass, NSInteger code) {
+    TestManager *manager = [TestManager new];
+    OKLiteV1 *card = [[cardClass alloc] initWithDelegate:manager];
+    card.SN = @"fixture-card";
+    card.status = OKNFCLiteStatusActivated;
+    manager.card = card;
+    PinTool *tool = [PinTool new];
+    tool.error = [NSError errorWithDomain:NFCErrorDomain code:code userInfo:nil];
+    card.commandTool = tool;
+    __weak TestManager *weakManager = manager;
+    tool.onPin = ^{ invalidate(weakManager, weakManager.session, code); };
+    __block NSUInteger replies = 0;
+    [manager setMnemonic:@"ab" withPin:@"000000" overwrite:YES expectedSerial:card.SN
+                complete:^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
+        ++replies;
+        expect(!lite && status == OKNFCLiteSetMncStatusError,
+               @"An interrupted overwrite reports connection failure without an activated snapshot");
+    }];
+    [manager nfcSessionComplete:manager.session];
+    invalidate(manager, manager.session, code);
+    expect(replies == 1 && tool.pins == 1 && !tool.wipes, @"Dispatched verification settles once without retry");
+}
 
 static void checkPinCommands(OKLiteV1 *card, uint16_t word, NSString *parsed, NSError *error,
                              OKNFCLiteSetMncStatus write, OKNFCLiteGetMncStatus read, OKNFCLiteChangePinStatus change) {
@@ -641,6 +666,10 @@ int main(int argc, const char *argv[]) {
             checkInvalidation(code.integerValue, code.integerValue == 200 || code.integerValue == 6);
             checkBackupSession(NO, code.integerValue);
             checkBackupSession(YES, code.integerValue);
+        }
+        for (Class cardClass in @[PinCardV1.class, BackupCard.class]) {
+            checkInterruptedVerification(cardClass, 200);
+            checkInterruptedVerification(cardClass, 201);
         }
         checkDeferredReset(YES);
         checkDeferredReset(NO);

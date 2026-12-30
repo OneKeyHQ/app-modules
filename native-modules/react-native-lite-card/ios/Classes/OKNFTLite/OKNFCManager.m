@@ -379,21 +379,20 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
         callback(nil, OKNFCLiteSetMncStatusError);
         return;
     }
-    if (force && self.lite.version == OKNFCLiteVersionV2 && !expectedSerial.length) {
+    if (force && card.version == OKNFCLiteVersionV2 && !expectedSerial.length) {
         // An anonymous continuation can only classify the card, never dispatch a write.
-        OKLiteV1 *candidate = self.lite;
         OKNFCLiteSetMncStatus refusal = OKNFCLiteSetMncStatusSNNotMatch;
         BOOL occupied = NO;
         if (expectedSerial == nil) {
-            NSNumber *backup = [candidate syncLiteInfo] ? [candidate readBackupStatus] : nil;
-            BOOL activated = candidate.status == OKNFCLiteStatusActivated;
+            NSNumber *backup = [card syncLiteInfo] ? [card readBackupStatus] : nil;
+            BOOL activated = card.status == OKNFCLiteStatusActivated;
             occupied = activated && backup.boolValue;
             if (!activated || !backup || occupied) refusal = OKNFCLiteSetMncStatusError;
         }
         SetMnemonicCallback callback = [self takeCompletionForKey:kSetMnemonicBlock];
         if (!callback) return;
         [self endNFCSessionWithError:YES];
-        callback(occupied ? candidate : nil, refusal);
+        callback(occupied ? card : nil, refusal);
         return;
     }
     if (expectedSerial != nil) {
