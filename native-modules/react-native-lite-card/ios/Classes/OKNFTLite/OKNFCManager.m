@@ -50,7 +50,8 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
 
 
 @interface OKNFCManager() <NFCTagReaderSessionDelegate,OKNFCManagerDelegate>
-@property (nonatomic, strong) NFCTagReaderSession *session;
+@property (atomic, strong) NFCTagReaderSession *session;
+@property (nonatomic, weak) NFCTagReaderSession *processingSession;
 @property (nonatomic, assign) NSUInteger diagnosticID;
 @property (nonatomic, assign) NSUInteger diagnosticSessionID;
 @property (nonatomic, copy) NSString *pin;
@@ -133,8 +134,8 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
 }
 
 // Finishes the pending request when the session ends before the card operation
-// reports its own result: as a cancel when the user or system ended the session,
-// otherwise as a connection failure.
+// reports its own result. A partial card can misclassify a connection failure
+// as already initialized or uninitialized in the React Native bridge.
 - (void)finishPendingRequestAsCancel:(BOOL)asCancel sessionError:(NSError *)sessionError {
     switch (self.sessionType) {
         case OKNFCLiteSessionTypeGetInfo:
@@ -147,31 +148,42 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
         case OKNFCLiteSessionTypeReset: {
             ResetCallback callback = [self takeCompletionForKey:kResetBlock];
             if (callback) {
-                callback(self.lite, NO, sessionError);
+                callback(nil, NO, sessionError);
             }
         } break;
         case OKNFCLiteSessionTypeSetMnemonic:
         case OKNFCLiteSessionTypeSetMnemonicForce: {
-            self.expectedSerial = nil;
-            SetMnemonicCallback callback = [self takeCompletionForKey:kSetMnemonicBlock];
+            SetMnemonicCallback callback;
+            @synchronized (self) {
+                callback = [self takeCompletionForKey:kSetMnemonicBlock];
+                self.expectedSerial = nil;
+                self.pin = nil;
+                self.exportMnemonic = nil;
+            }
             if (callback) {
-                callback(self.lite, asCancel ? OKNFCLiteSetMncStatusCancel : OKNFCLiteSetMncStatusError);
+                callback(nil, asCancel ? OKNFCLiteSetMncStatusCancel : OKNFCLiteSetMncStatusError);
             }
         } break;
         case OKNFCLiteSessionTypeGetMnemonic: {
-            GetMnemonicCallback callback = [self takeCompletionForKey:kGetMnemonicBlock];
+            GetMnemonicCallback callback;
+            @synchronized (self) {
+                callback = [self takeCompletionForKey:kGetMnemonicBlock];
+                self.pin = nil;
+            }
             if (callback) {
-                callback(self.lite, nil, asCancel ? OKNFCLiteGetMncStatusCancel : OKNFCLiteGetMncStatusError);
+                callback(nil, nil, asCancel ? OKNFCLiteGetMncStatusCancel : OKNFCLiteGetMncStatusError);
             }
         } break;
         case OKNFCLiteSessionTypeChangePin: {
             ChangePinCallback callback;
             @synchronized (self) {
                 self.expectedSerial = nil;
+                self.pin = nil;
+                self.neoPin = nil;
                 callback = [self takeCompletionForKey:kChangePinBlock];
             }
             if (callback) {
-                callback(self.lite, asCancel ? OKNFCLiteChangePinStatusCancel : OKNFCLiteChangePinStatusError);
+                callback(nil, asCancel ? OKNFCLiteChangePinStatusCancel : OKNFCLiteChangePinStatusError);
             }
         } break;
         default:
@@ -187,15 +199,23 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
     [self.session beginSession];
 }
 
+- (BOOL)canStartCardOperation:(NFCTagReaderSession *)session {
+    @synchronized (self) {
+        return session == self.session && session != self.processingSession && _completionBlocks.count > 0;
+    }
+}
+
 #pragma mark - NFCTagReaderSessionDelegate
 
 - (void)tagReaderSession:(NFCTagReaderSession *)session didDetectTags:(NSArray<__kindof id<NFCTag>> *)tags {
     [self logSessionStage:@"detect" details:[NSString stringWithFormat:@"tagCount=%lu currentSession=%d", (unsigned long)tags.count, session == self.session]];
 
+    if (![self canStartCardOperation:session]) return;
     id<NFCISO7816Tag> tag = [tags.firstObject asNFCISO7816Tag];
     if (!tag) { return; }
 
     [session connectToTag:tag completionHandler:^(NSError * _Nullable error) {
+        if (![self canStartCardOperation:session]) return;
         if (error) {
             [self logSessionStage:@"connect_failure" details:[NSString stringWithFormat:@"code=%ld coreNFCDomain=%d", (long)error.code, [error.domain isEqualToString:NFCErrorDomain]]];
             [self endNFCSessionWithError:YES];
@@ -211,10 +231,9 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
     [self logSessionStage:@"invalidated" details:[NSString stringWithFormat:@"code=%ld coreNFCDomain=%d endedByApp=%d currentSession=%d", (long)error.code, [error.domain isEqualToString:NFCErrorDomain], self.sessionEndedByApp, session == self.session]];
     // When the app ended the session, the card operation that ended it reports
     // the real result; treating this as a cancel would race with it.
-    if ((error.code == 200 || error.code == 6) && !self.sessionEndedByApp) {
-        [self finishPendingRequestAsCancel:YES sessionError:error];
-    }
-    [session invalidateSession];
+    if (session != self.session || self.sessionEndedByApp) return;
+    BOOL cancelled = error.code == 200 || error.code == 6;
+    [self finishPendingRequestAsCancel:cancelled sessionError:error];
 }
 
 - (void)tagReaderSessionDidBecomeActive:(NFCTagReaderSession *)session {
@@ -224,10 +243,19 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
 #pragma mark - Tasks
 
 - (void)nfcSessionComplete:(NFCTagReaderSession *)session {
-    if (![self checkLiteVersion]) {
+    // A reset returns before its response. Claim dispatch once, but keep
+    // the request type available for invalidation until completion.
+    @synchronized (self) {
+        if (![self canStartCardOperation:session]) return;
+        self.processingSession = session;
+    }
+    BOOL detected = [self checkLiteVersion];
+    @synchronized (self) {
+        if (session != self.session || !_completionBlocks.count) return;
+    }
+    if (!detected) {
         [self endNFCSessionWithError:YES];
         [self finishPendingRequestAsCancel:NO sessionError:nil];
-        self.sessionType = OKNFCLiteSessionTypeNone;
         return;
     }
     self.selectNFCApp = OKNFCLiteAppNONE;
@@ -254,7 +282,6 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
         default:
             break;
     }
-    self.sessionType = OKNFCLiteSessionTypeNone;
 }
 
 
@@ -328,21 +355,28 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
 }
 
 - (void)_setMnemonic:(BOOL)force {
-    NSString *mnemonic = self.exportMnemonic;
-    NSString *pin = self.pin;
-    NSString *expectedSerial = self.expectedSerial;
-    self.expectedSerial = nil;
-    // Clear sensitive data from properties immediately
-    self.exportMnemonic = nil;
-    self.pin = nil;
-    const NSUInteger maxBytes = self.lite.version == OKNFCLiteVersionV2 ? 65511 : 65535;
+    NSString *mnemonic;
+    NSString *pin;
+    NSString *expectedSerial;
+    @synchronized (self) {
+        if (!self.exportMnemonic) return;
+        mnemonic = self.exportMnemonic;
+        pin = self.pin;
+        expectedSerial = self.expectedSerial;
+        self.expectedSerial = nil;
+        self.exportMnemonic = nil;
+        self.pin = nil;
+    }
+    OKLiteV1 *card = self.lite;
+    const NSUInteger maxBytes = card.version == OKNFCLiteVersionV2 ? 65511 : 65535;
     NSString *reason = backupInputReason(mnemonic, maxBytes);
     BOOL accepted = [reason isEqualToString:@"accepted"];
-    logBackupPreflight(mnemonic, force, reason, self.lite.version + 1);
+    logBackupPreflight(mnemonic, force, reason, card.version + 1);
     if (!accepted) {
         SetMnemonicCallback callback = [self takeCompletionForKey:kSetMnemonicBlock];
+        if (!callback) return;
         [self endNFCSessionWithError:YES];
-        if (callback) callback(nil, OKNFCLiteSetMncStatusError);
+        callback(nil, OKNFCLiteSetMncStatusError);
         return;
     }
     if (force && self.lite.version == OKNFCLiteVersionV2 && !expectedSerial.length) {
@@ -363,22 +397,21 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
         return;
     }
     if (expectedSerial != nil) {
-        BOOL infoValid = [self.lite syncLiteInfo];
-        if (!infoValid || ![expectedSerial isEqualToString:self.lite.SN]) {
+        BOOL infoValid = [card syncLiteInfo];
+        if (!infoValid || ![expectedSerial isEqualToString:card.SN]) {
             [self logSessionStage:infoValid ? @"identity_mismatch" : @"identity_read_failed" details:@"operation=setMnemonic"];
             SetMnemonicCallback callback = [self takeCompletionForKey:kSetMnemonicBlock];
+            if (!callback) return;
             [self endNFCSessionWithError:YES];
-            if (callback) callback(self.lite, infoValid ? OKNFCLiteSetMncStatusSNNotMatch : OKNFCLiteSetMncStatusError);
+            callback(card, infoValid ? OKNFCLiteSetMncStatusSNNotMatch : OKNFCLiteSetMncStatusError);
             return;
         }
     }
-    __weak typeof(self) weakSelf = self;
-    [self.lite setMnemonic:mnemonic withPin:pin overwrite:force complete:^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
-        SetMnemonicCallback callback = [weakSelf takeCompletionForKey:kSetMnemonicBlock];
-        if (callback) {
-            callback(lite, status);
-        }
-    }];
+    // Identity reads can block. Let cancellation win until the write is
+    // ready to dispatch, then give the card operation sole result ownership.
+    SetMnemonicCallback callback = [self takeCompletionForKey:kSetMnemonicBlock];
+    if (!callback) return;
+    [card setMnemonic:mnemonic withPin:pin overwrite:force complete:callback];
 }
 
 #pragma mark - getMnemonic
@@ -395,9 +428,12 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
 }
 
 - (void)_getMnemonic {
-    NSString *pin = self.pin;
-    // Clear sensitive data from property immediately
-    self.pin = nil;
+    NSString *pin;
+    @synchronized (self) {
+        if (!self.pin) return;
+        pin = self.pin;
+        self.pin = nil;
+    }
     __weak typeof(self) weakSelf = self;
     [self.lite getMnemonicWithPin:pin complete:^(OKLiteV1 *lite, NSString *mnemonic, OKNFCLiteGetMncStatus status) {
         GetMnemonicCallback callback = [weakSelf takeCompletionForKey:kGetMnemonicBlock];

@@ -88,15 +88,28 @@ static void checkCardInfo(Class cardClass, OKNFCLiteStatus status, BOOL isNewCar
 @property (nonatomic, copy) NSString *received;
 @property (nonatomic, assign) BOOL failRead;
 @property (nonatomic, copy) NSString *readSerial;
+@property (nonatomic, copy) dispatch_block_t onRead;
+@property (nonatomic, copy) dispatch_block_t onWrite;
+@property (nonatomic, copy) ResetCallback resetReply;
 @end
 @implementation FakeCard
+- (void)reset:(ResetCallback)callback {
+    ++self.writes;
+    self.resetReply = callback;
+}
+- (void)getLiteInfo:(GetLiteInfoCallback)callback {
+    if (self.onRead) self.onRead();
+    callback(self, self.status);
+}
 - (BOOL)syncLiteInfo {
     ++self.reads;
+    if (self.onRead) self.onRead();
     if (self.readSerial) self.SN = self.readSerial;
     return !self.failRead;
 }
 - (void)setMnemonic:(NSString *)input withPin:(NSString *)pin overwrite:(BOOL)overwrite complete:(SetMnemonicCallback)complete {
     ++self.writes;
+    if (self.onWrite) self.onWrite();
     self.received = input;
     complete(self, OKNFCLiteSetMncStatusSuccess);
 }
@@ -110,6 +123,8 @@ static void checkCardInfo(Class cardClass, OKNFCLiteStatus status, BOOL isNewCar
 
 @interface OKNFCManager (TestEntryPoints)
 - (void)nfcSessionComplete:(NFCTagReaderSession *)session;
+@property (atomic, strong) NFCTagReaderSession *session;
+- (void)tagReaderSession:(NFCTagReaderSession *)session didInvalidateWithError:(NSError *)error;
 - (void)beginNewNFCSession;
 - (void)finishPendingRequestAsCancel:(BOOL)asCancel sessionError:(NSError *)sessionError;
 @end
@@ -119,10 +134,161 @@ static void checkCardInfo(Class cardClass, OKNFCLiteStatus status, BOOL isNewCar
 @property (nonatomic, assign) NSUInteger ends;
 @end
 @implementation TestManager
-- (void)beginNewNFCSession { ++self.starts; }
+- (void)beginNewNFCSession { ++self.starts; self.session = [NFCTagReaderSession new]; }
 - (BOOL)checkLiteVersion { [self setValue:self.card forKey:@"lite"]; return YES; }
 - (void)endNFCSessionWithError:(BOOL)isError { ++self.ends; }
 @end
+
+static void invalidate(TestManager *manager, NFCTagReaderSession *session, NSInteger code) {
+    [manager tagReaderSession:session didInvalidateWithError:[NSError errorWithDomain:NFCErrorDomain code:code userInfo:nil]];
+}
+
+static void checkInvalidation(NSInteger code, BOOL cancel) {
+    TestManager *manager = [TestManager new];
+    __block NSUInteger callbacks = 0;
+    [manager getLiteInfo:^(OKLiteV1 *card, OKNFCLiteStatus status) {
+        expect(!card && status == OKNFCLiteStatusError, @"Invalidated info read fails without a card");
+        ++callbacks;
+    }];
+    NFCTagReaderSession *session = manager.session;
+    invalidate(manager, session, code);
+    expect(callbacks == 1, @"Invalidation completes an outstanding info read");
+    invalidate(manager, session, 200);
+    expect(callbacks == 1, @"Repeated invalidation cannot finish twice");
+
+    manager = [TestManager new];
+    [manager getMnemonicWithPin:@"p!N789" complete:^(OKLiteV1 *card, NSString *value, OKNFCLiteGetMncStatus status) {
+        expect(!value && status == (cancel ? OKNFCLiteGetMncStatusCancel : OKNFCLiteGetMncStatusError), @"Restore status");
+        ++callbacks;
+    }];
+    invalidate(manager, manager.session, code);
+    expect(callbacks == 2 && ![manager valueForKey:@"pin"], @"Restore releases pending input");
+
+    manager = [TestManager new];
+    [manager changePin:@"synthetic-old-pin" to:@"synthetic-new-pin" expectedSerial:@"fixture"
+             complete:^(OKLiteV1 *card, OKNFCLiteChangePinStatus status) {
+        expect(status == (cancel ? OKNFCLiteChangePinStatusCancel : OKNFCLiteChangePinStatusError), @"PIN status");
+        ++callbacks;
+    }];
+    invalidate(manager, manager.session, code);
+    expect(callbacks == 3 && ![manager valueForKey:@"pin"] && ![manager valueForKey:@"neoPin"] &&
+           ![manager valueForKey:@"expectedSerial"], @"PIN change releases pending inputs");
+
+    manager = [TestManager new];
+    [manager reset:^(OKLiteV1 *card, BOOL success, NSError *error) {
+        expect(!success && error.code == code, @"Reset preserves the session error for bridge mapping");
+        ++callbacks;
+    }];
+    invalidate(manager, manager.session, code);
+    expect(callbacks == 4, @"Invalidation completes reset");
+}
+
+static void checkDeferredReset(BOOL timeoutFirst) {
+    TestManager *manager = [TestManager new];
+    FakeCard *card = [FakeCard new];
+    manager.card = card;
+    __block NSUInteger callbacks = 0;
+    [manager reset:^(OKLiteV1 *lite, BOOL success, NSError *error) {
+        ++callbacks;
+        expect(timeoutFirst ? (!success && !lite && error.code == 201) : (success && lite == card && !error),
+               @"First terminal reset event determines the result");
+    }];
+    NFCTagReaderSession *session = manager.session;
+    [manager nfcSessionComplete:session];
+    [manager nfcSessionComplete:session];
+    expect(!callbacks && card.writes == 1 && card.resetReply, @"Only one wipe may be in flight");
+    if (timeoutFirst) {
+        invalidate(manager, session, 201);
+        expect(callbacks == 1, @"Invalidation settles reset before the delayed response");
+    }
+    card.resetReply(card, YES, nil);
+    card.resetReply = nil;
+    invalidate(manager, session, 201);
+    expect(callbacks == 1, @"A late reset response or invalidation is ignored");
+}
+
+static void checkBackupSession(BOOL overwrite, NSInteger code) {
+    TestManager *manager = [TestManager new];
+    FakeCard *card = [FakeCard new];
+    card.SN = @"fixture";
+    manager.card = card;
+    __block NSUInteger callbacks = 0;
+    __block OKNFCLiteSetMncStatus result = OKNFCLiteSetMncStatusSuccess;
+    SetMnemonicCallback completion = ^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
+        ++callbacks;
+        result = status;
+    };
+    [manager setMnemonic:@"ab" withPin:@"p!N789" overwrite:overwrite expectedSerial:card.SN complete:completion];
+    NFCTagReaderSession *old = manager.session;
+    invalidate(manager, old, code);
+    [manager nfcSessionComplete:old];
+    expect(!card.reads && !card.writes, @"Late connection after invalidation cannot inspect or write a card");
+    BOOL cancel = code == 200 || code == 6;
+    expect(callbacks == 1 && result == (cancel ? OKNFCLiteSetMncStatusCancel : OKNFCLiteSetMncStatusError),
+           @"Backup invalidation has one terminal result");
+    expect(![manager valueForKey:@"pin"] && ![manager valueForKey:@"exportMnemonic"] &&
+           ![manager valueForKey:@"expectedSerial"], @"Invalidation clears backup inputs");
+
+    [manager setMnemonic:@"ab" withPin:@"p!N789" overwrite:overwrite expectedSerial:card.SN complete:completion];
+    NFCTagReaderSession *retry = manager.session;
+    invalidate(manager, old, 200);
+    [manager nfcSessionComplete:old];
+    expect(callbacks == 1 && !card.writes, @"Previous session cannot consume a retry");
+    [manager nfcSessionComplete:retry];
+    expect(callbacks == 2 && result == OKNFCLiteSetMncStatusSuccess && card.reads == 1 && card.writes == 1,
+           @"Fresh session checks identity and writes once");
+
+    [manager setMnemonic:@"ab" withPin:@"p!N789" overwrite:overwrite expectedSerial:card.SN complete:completion];
+    card.readSerial = @"different-card";
+    [manager nfcSessionComplete:manager.session];
+    expect(callbacks == 3 && result == OKNFCLiteSetMncStatusSNNotMatch && card.writes == 1,
+           @"A different card cannot receive a backup on a later tap");
+}
+
+static void checkReadOrdering(BOOL appEnded) {
+    TestManager *manager = [TestManager new];
+    FakeCard *card = [FakeCard new];
+    manager.card = card;
+    card.status = OKNFCLiteStatusActivated;
+    __block NSUInteger callbacks = 0;
+    [manager getLiteInfo:^(OKLiteV1 *lite, OKNFCLiteStatus status) {
+        ++callbacks;
+        expect(status == (appEnded ? OKNFCLiteStatusActivated : OKNFCLiteStatusError),
+               @"Only app-initiated invalidation defers to the pending card result");
+    }];
+    __weak TestManager *weakManager = manager;
+    card.onRead = ^{
+        if (appEnded) [weakManager setValue:@YES forKey:@"sessionEndedByApp"];
+        invalidate(weakManager, weakManager.session, appEnded ? 200 : 201);
+    };
+    [manager nfcSessionComplete:manager.session];
+    expect(callbacks == 1, @"Read and invalidation have one winner");
+}
+
+static void checkBackupOrdering(BOOL duringRead, NSInteger code) {
+    TestManager *manager = [TestManager new];
+    FakeCard *card = [FakeCard new];
+    card.SN = @"fixture";
+    card.status = OKNFCLiteStatusActivated;
+    manager.card = card;
+    __block NSUInteger callbacks = 0;
+    [manager setMnemonic:@"ab" withPin:@"p!N789" overwrite:YES expectedSerial:card.SN
+                complete:^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
+        ++callbacks;
+        if (duringRead) expect(!lite, @"Partial card state must not influence the bridge error");
+        OKNFCLiteSetMncStatus failure = code == 200 ? OKNFCLiteSetMncStatusCancel : OKNFCLiteSetMncStatusError;
+        expect(status == (duringRead ? failure : OKNFCLiteSetMncStatusSuccess),
+               @"Cancellation wins during identity read and dispatched write owns its result");
+    }];
+    __weak TestManager *weakManager = manager;
+    NFCTagReaderSession *session = manager.session;
+    dispatch_block_t interrupt = ^{ invalidate(weakManager, session, code); };
+    if (duringRead) card.onRead = interrupt;
+    else card.onWrite = interrupt;
+    [manager nfcSessionComplete:session];
+    expect(callbacks == 1 && card.reads == 1 && card.writes == (duringRead ? 0 : 1),
+           @"Only a claimed write can reach the card");
+}
 
 static void checkPinIdentity(BOOL v2, NSString *expectedSerial, NSString *actualSerial, BOOL failRead, BOOL cancel) {
     TestManager *manager = [TestManager new];
@@ -140,7 +306,7 @@ static void checkPinIdentity(BOOL v2, NSString *expectedSerial, NSString *actual
         ++completions; result = status;
     }];
     if (cancel) [manager finishPendingRequestAsCancel:YES sessionError:nil];
-    [manager nfcSessionComplete:nil];
+    [manager nfcSessionComplete:manager.session];
     BOOL guarded = expectedSerial != nil;
     BOOL allowed = !cancel && (!guarded || (!failRead && actualSerial.length && [expectedSerial isEqualToString:actualSerial]));
     OKNFCLiteChangePinStatus expected = cancel ? OKNFCLiteChangePinStatusCancel : allowed ? OKNFCLiteChangePinStatusSuccess : failRead ? OKNFCLiteChangePinStatusError : OKNFCLiteChangePinStatusSNNotMatch;
@@ -168,7 +334,7 @@ static void checkInput(NSString *input, BOOL v2, BOOL overwrite, BOOL valid, BOO
         ++completions; result = status; nilCard = lite == nil;
     }];
     expect(manager.starts == (starts ? 1 : 0), @"Syntax rejection precedes NFC session creation");
-    if (starts) [manager nfcSessionComplete:nil];
+    if (starts) [manager nfcSessionComplete:manager.session];
     expect(completions == 1, @"Exactly one callback completes the operation");
     expect(result == (valid ? OKNFCLiteSetMncStatusSuccess : OKNFCLiteSetMncStatusError), @"Existing result status is preserved");
     expect(nilCard == !valid, @"Input failure has nil card for existing generic error mapping");
@@ -471,6 +637,19 @@ static void checkV2Backup(BOOL fresh, BOOL occupied, BOOL overwrite, BOOL setupF
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         messages = [NSMutableArray array];
+        for (NSNumber *code in @[@201, @202, @203, @200, @6, @999]) {
+            checkInvalidation(code.integerValue, code.integerValue == 200 || code.integerValue == 6);
+            checkBackupSession(NO, code.integerValue);
+            checkBackupSession(YES, code.integerValue);
+        }
+        checkDeferredReset(YES);
+        checkDeferredReset(NO);
+        checkReadOrdering(YES);
+        checkReadOrdering(NO);
+        checkBackupOrdering(YES, 200);
+        checkBackupOrdering(YES, 201);
+        checkBackupOrdering(NO, 200);
+        checkBackupOrdering(NO, 201);
         for (Class cardClass in @[[OKLiteV1 class], [OKLiteV2 class]]) {
             checkCardInfo(cardClass, OKNFCLiteStatusNewCard, YES);
             checkCardInfo(cardClass, OKNFCLiteStatusActivated, NO);
