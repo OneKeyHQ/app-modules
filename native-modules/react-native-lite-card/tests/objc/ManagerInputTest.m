@@ -262,7 +262,7 @@ static void checkInterruptedBackup(void) {
         ++callbacks;
         expect(!lite && status == OKNFCLiteSetMncStatusSNNotMatch, @"Continuation requires card identity");
     }];
-    [manager nfcSessionComplete:nil];
+    [manager nfcSessionComplete:[manager valueForKey:@"session"]];
     expect(callbacks == 1 && !unguarded.writes, @"Missing identity cannot dispatch a write");
 
     BackupCard *card = [[BackupCard alloc] initWithDelegate:nil];
