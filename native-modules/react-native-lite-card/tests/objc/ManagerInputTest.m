@@ -105,6 +105,7 @@ static void checkCardInfo(Class cardClass, OKNFCLiteStatus status, BOOL isNewCar
     expect([oldPin isEqualToString:@"synthetic-old-pin"] && [newPin isEqualToString:@"synthetic-new-pin"], @"PINs reach only the guarded operation");
     complete(self, OKNFCLiteChangePinStatusSuccess);
 }
+- (NSNumber *)readBackupStatus { return self.hasBackup; }
 @end
 
 @interface OKNFCManager (TestEntryPoints)
@@ -350,21 +351,44 @@ static void checkProtectedPIN(void) {
     }
 }
 
-static void checkInterruptedBackup(void) {
+static void checkRefusedContinuation(BOOL fresh, NSNumber *backup, BOOL failRead, NSString *serial,
+                                     OKNFCLiteSetMncStatus expected, BOOL initialized) {
     TestManager *manager = [TestManager new];
-    FakeCard *unguarded = [FakeCard new];
-    unguarded.version = OKNFCLiteVersionV2;
-    manager.card = unguarded;
-    [manager setValue:unguarded forKey:@"lite"];
+    FakeCard *card = [FakeCard new];
+    card.version = OKNFCLiteVersionV2;
+    card.SN = @"fixture-card";
+    card.status = fresh ? OKNFCLiteStatusNewCard : OKNFCLiteStatusActivated;
+    card.hasBackup = backup;
+    card.failRead = failRead;
+    manager.card = card;
+    [manager setValue:card forKey:@"lite"];
     __block NSUInteger callbacks = 0;
-    [manager setMnemonic:@"ab" withPin:@"p!N789" overwrite:YES expectedSerial:nil
+    [manager setMnemonic:@"ab" withPin:@"p!N789" overwrite:YES expectedSerial:serial
                complete:^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
         ++callbacks;
-        expect(!lite && status == OKNFCLiteSetMncStatusSNNotMatch, @"Continuation requires card identity");
+        expect(status == expected, @"Continuation error must reflect the current card state");
+        // The RN bridge maps Error with an activated card to 4001, Error without one to 2001.
+        if (status == OKNFCLiteSetMncStatusError) {
+            expect(initialized ? lite == card && lite.status == OKNFCLiteStatusActivated : lite == nil,
+                   @"Only confirmed occupied cards may report AlreadyInitialized");
+        }
     }];
     [manager nfcSessionComplete:[manager valueForKey:@"session"]];
-    expect(callbacks == 1 && !unguarded.writes, @"Missing identity cannot dispatch a write");
+    expect(callbacks == 1 && manager.ends == 1 && !card.writes, @"Refusal ends once before write dispatch");
+    if (!serial) expect(card.reads == 1, @"Omitted identity must use a fresh read");
+}
 
+static void checkInterruptedBackup(void) {
+    checkRefusedContinuation(NO, @YES, NO, nil, OKNFCLiteSetMncStatusError, YES);
+    checkRefusedContinuation(NO, @NO, NO, nil, OKNFCLiteSetMncStatusSNNotMatch, NO);
+    checkRefusedContinuation(YES, @NO, NO, nil, OKNFCLiteSetMncStatusError, NO);
+    checkRefusedContinuation(YES, @YES, NO, nil, OKNFCLiteSetMncStatusError, NO);
+    checkRefusedContinuation(NO, nil, NO, nil, OKNFCLiteSetMncStatusError, NO);
+    checkRefusedContinuation(NO, @YES, YES, nil, OKNFCLiteSetMncStatusError, NO);
+    checkRefusedContinuation(NO, @YES, NO, @"", OKNFCLiteSetMncStatusSNNotMatch, NO);
+    checkRefusedContinuation(NO, @YES, NO, @"other", OKNFCLiteSetMncStatusSNNotMatch, NO);
+
+    __block NSUInteger callbacks = 0;
     BackupCard *card = [[BackupCard alloc] initWithDelegate:nil];
     card.status = OKNFCLiteStatusNewCard;
     card.writeFailed = YES;
@@ -372,7 +396,7 @@ static void checkInterruptedBackup(void) {
         ++callbacks;
         expect(!lite && status == OKNFCLiteSetMncStatusError, @"Lost response cannot return a stale empty card");
     }];
-    expect(callbacks == 2 && card.setups == 1 && card.writes == 1, @"No automatic mutation retry");
+    expect(callbacks == 1 && card.setups == 1 && card.writes == 1, @"No automatic mutation retry");
 }
 
 static void checkV2Backup(BOOL fresh, BOOL occupied, BOOL overwrite, BOOL setupFailed, BOOL wrongPin) {

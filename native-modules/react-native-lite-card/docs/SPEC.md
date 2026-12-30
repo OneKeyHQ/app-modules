@@ -116,6 +116,10 @@ write connection. Require a successful single-byte response for each. PIN
 00/01 means set and 02 means unset. Backup 00 means empty and 02 means present.
 Unknown, inconsistent or failed reads cannot authorize a write (2001). A backup already
 present blocks both write modes before PIN verification or mutation (4001).
+A supplied serial mismatch (including an empty string) takes precedence (2003).
+If overwrite is requested without a serial, classify the current card read-only:
+an occupied card returns 4001, a PIN-only card requires identity (2003), and a
+fresh card or failed/inconsistent read returns 2001. None may verify or mutate.
 A matching serial alone does not establish that state is unchanged.
 
 - With no PIN and no backup, only `overwrite=false` can set a new PIN. Stop on

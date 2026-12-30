@@ -146,13 +146,24 @@ fun main() = runBlocking {
                 "Resume reports the remaining attempts without mutating the PIN")
         }
         expect(phases(resumed) == listOf("construct", "info", "verify", "finalize"), "Wrong PIN stops before backup")
-        val noGuard = IsoDep("missing", newCard = false)
-        expect(runCatching {
-            OneKeyLiteCard.withCardSession(noGuard) {
-                OneKeyLiteCard.setMnemonic(it, "12", "synthetic-pin", true)
-            }
-        }.exceptionOrNull() is NFCExceptions.DeviceMismatchException, "Continuation requires identity")
-        expect(phases(noGuard) == listOf("construct", "info", "finalize"), "No anonymous continuation")
+        suspend fun refusedContinuation(tag: IsoDep, serial: String? = null): Throwable? {
+            val error = runCatching {
+                OneKeyLiteCard.withCardSession(tag) {
+                    OneKeyLiteCard.setMnemonic(it, "12", "synthetic-pin", true, serial)
+                }
+            }.exceptionOrNull()
+            expect(phases(tag) == listOf("construct", "info", "finalize"), "Refusal precedes PIN and write")
+            return error
+        }
+        expect(refusedContinuation(IsoDep("missing", newCard = false)) is NFCExceptions.DeviceMismatchException,
+            "PIN-only continuation requires identity")
+        expect(refusedContinuation(IsoDep("fresh")) is NFCExceptions.ConnectionFailException,
+            "Fresh card cannot resume")
+        for (serial in listOf(null, "", "other")) {
+            val error = refusedContinuation(IsoDep("occupied", newCard = false, backedUp = true), serial)
+            expect(if (serial == null) error is NFCExceptions.InitializedException else error is NFCExceptions.DeviceMismatchException,
+                "Only an explicit mismatch takes precedence over an existing backup")
+        }
         val v1 = IsoDep("v1", newCard = false, backedUp = true, v2 = false)
         expect(OneKeyLiteCard.withCardSession(v1) {
             OneKeyLiteCard.setMnemonic(it, "1234", "synthetic-pin", true, v1.serial)

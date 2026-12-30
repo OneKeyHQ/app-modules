@@ -53,9 +53,15 @@ object NfcUtils {
 }`,
   Utils: `package com.onekeyfe.reactnativelitecard.utils
 object LogUtil { fun printLog(tag: String, message: String) {} }
+object HexUtils
 object NfcPermissionUtils {
   inline fun checkPermission(activity: android.app.Activity, doNext: () -> Unit): Int { doNext(); return 0 }
 }`,
+  // Status parsing must not need payload conversions.
+  ResponseHex: `package com.onekeyfe.reactnativelitecard.onekeyLite.entitys
+import com.onekeyfe.reactnativelitecard.utils.HexUtils
+fun HexUtils.byteArr2HexStr(value: ByteArray): String = error("Unexpected payload encoding")
+fun HexUtils.hexString2Bytes(value: String?): ByteArray = error("Unexpected payload decoding")`,
   GPChannelNatives: `package org.haobtc.onekey.card.gpchannel
 object GPChannelNatives {
   fun nativeGPCFinalize() = com.onekeyfe.reactnativelitecard.onekeyLite.nfc.Probe.finalizeCurrent()
@@ -89,7 +95,6 @@ try {
     join(source, 'onekeyLite/OnekeyLiteCard.kt'),
     join(source, 'onekeyLite/entitys/CardState.kt'),
     join(source, 'onekeyLite/entitys/SendResponse.kt'),
-    join(source, 'utils/HexUtils.java'),
     join(source, 'onekeyLite/NfcConstant.kt'),
     join(source, 'nfc/Exceptions.kt'),
     join(__dirname, 'kotlin/FakeConnection.kt'),
