@@ -86,6 +86,10 @@ data in that iOS error path. These existing differences must remain explicit.
 
 ## PIN verification and reset safety
 
+Android reads the raw certificate before opening the secure channel. Require
+9000 and a nonempty body before TLV and certificate decoding. This raw status
+alone cannot authorize a protected operation.
+
 For V1 and V2 backup, restore and PIN change, only a successfully parsed
 protected response with status 9000 and no transport error permits success.
 An authenticated empty plaintext is valid. A missing parse result, malformed
@@ -93,9 +97,10 @@ response, timeout or unexpected status stops the operation. Retry counts
 must never authorize success or a destructive command.
 
 Both platforms report a lock indication or zero remaining attempts as
-CardLock (3005). A recognized wrong PIN with 1 to 10 attempts left retains
-the existing warning and count. Android may read the V1 retry counter for
-a legacy wrong-PIN response. Failed or invalid counter reads cannot become
+CardLock (3005). Any included lock snapshot reports zero attempts left.
+A recognized wrong PIN with 1 to 10 attempts left retains the existing warning
+and count. For legacy 9B01, Android and iOS V1 PIN change may read the retry
+counter once for error reporting only. Failed or invalid reads cannot become
 success. Keep the existing Android setup failure code for new PIN failures.
 A PIN failure never triggers a wipe or reports AutoReset (3006). Only a
 separate explicit reset request can dispatch a wipe. This does not change

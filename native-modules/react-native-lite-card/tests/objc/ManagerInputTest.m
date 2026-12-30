@@ -237,10 +237,18 @@ static void checkV2Status(void) {
 @property (nonatomic, strong) NSError *error;
 @property (nonatomic) NSUInteger pins;
 @property (nonatomic) NSUInteger wipes;
+@property (nonatomic) NSUInteger retryReads;
+@property (nonatomic, strong) NSData *retryBody;
+@property (nonatomic) uint8_t retrySW2;
 @end
 @implementation PinTool
 - (void)sendCommandWithAPDU:(NFCISO7816APDU *)apdu modal:(OKLiteCommandModal *)modal
           completionHandler:(void (^)(NSData *, uint8_t, uint8_t, NSError *, NSString *))completion {
+    if (modal.command == OKLiteCommandPinRTL) {
+        ++self.retryReads;
+        completion(self.retryBody, 0x90, self.retrySW2, nil, nil);
+        return;
+    }
     expect(modal.parseResp, @"PIN and wipe commands require protected responses");
     if (modal.command == OKLiteCommandWipeCard) {
         ++self.wipes;
@@ -330,7 +338,35 @@ static void checkPinCommands(OKLiteV1 *card, uint16_t word, NSString *parsed, NS
     }
 }
 
+static void checkLegacyChange(OKLiteV1 *card, NSData *body, uint8_t sw2, OKNFCLiteChangePinStatus expected) {
+    PinTool *tool = [PinTool new];
+    tool.word = 0x9b01;
+    tool.retryBody = body;
+    tool.retrySW2 = sw2;
+    card.commandTool = tool;
+    card.status = OKNFCLiteStatusActivated;
+    card.pinRTL = 8;
+    __block NSUInteger replies = 0;
+    [card changePin:@"000000" to:@"111111" complete:^(OKLiteV1 *lite, OKNFCLiteChangePinStatus status) {
+        ++replies;
+        expect(status == expected, @"Only a valid V1 retry read can classify a legacy PIN failure");
+        if (status != OKNFCLiteChangePinStatusError) {
+            expect(lite.pinRTL == ((const uint8_t *)body.bytes)[0], @"Report the current retry count");
+        }
+    }];
+    expect(replies == 1 && tool.pins == 1 && !tool.wipes && tool.retryReads == (card.version == OKNFCLiteVersionV1),
+           @"No retry of the PIN command, wipe or V2 fallback");
+}
+
 static void checkProtectedPIN(void) {
+    NSData *seven = [NSData dataWithBytes:"\x07" length:1];
+    checkLegacyChange([[PinCardV1 alloc] initWithDelegate:nil], seven, 0, OKNFCLiteChangePinStatusPinNotMatch);
+    checkLegacyChange([[PinCardV1 alloc] initWithDelegate:nil], [NSMutableData dataWithLength:1], 0, OKNFCLiteChangePinStatusLocked);
+    checkLegacyChange([[PinCardV1 alloc] initWithDelegate:nil], seven, 1, OKNFCLiteChangePinStatusError);
+    checkLegacyChange([[BackupCard alloc] initWithDelegate:nil], seven, 0, OKNFCLiteChangePinStatusError);
+    for (NSData *invalid in @[[NSData data], [NSMutableData dataWithLength:2], [NSData dataWithBytes:"\x0b" length:1]]) {
+        checkLegacyChange([[PinCardV1 alloc] initWithDelegate:nil], invalid, 0, OKNFCLiteChangePinStatusError);
+    }
     for (Class cls in @[PinCardV1.class, BackupCard.class]) {
         for (NSNumber *word in @[@0x6983, @0x63c0]) {
             checkPinCommands([[cls alloc] initWithDelegate:nil], word.unsignedShortValue, nil, nil,

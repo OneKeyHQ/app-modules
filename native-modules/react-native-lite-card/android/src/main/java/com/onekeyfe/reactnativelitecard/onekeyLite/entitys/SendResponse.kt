@@ -13,7 +13,12 @@ data class SendResponse(
     var result: String? = null,
     var parseSuccess: Boolean = false
 ) {
-    fun isSuccess() = parseSuccess && sw1 == 0x90.toByte() && sw2 == 0x00.toByte()
+    private fun hasSuccessStatus() = sw1 == 0x90.toByte() && sw2 == 0x00.toByte()
+
+    fun isSuccess() = parseSuccess && hasSuccessStatus()
+
+    // The certificate is fetched directly before the secure channel exists.
+    internal fun rawCertificateData() = data?.takeIf { hasSuccessStatus() && it.isNotEmpty() }
 
     fun isEmptyData() = data.isNullOrEmpty()
 

@@ -343,6 +343,15 @@ private suspend fun checkPinOutcomes() {
     fun response(word: Int, parsed: Boolean = false) =
         SendResponse("", (word shr 8).toByte(), word.toByte(), parseSuccess = parsed)
 
+    val certificate = SendResponse("01029000", 0x90.toByte(), 0, "0102")
+    expect(certificate.rawCertificateData() == "0102", "Raw certificate data reaches TLV decoding before channel setup")
+    expect(!certificate.isSuccess() && certificate.pinResult { error("Unexpected retry read") } == PinResult.Failure,
+        "Raw success cannot authorize a protected command")
+    for (rejected in listOf(certificate.copy(data = null), certificate.copy(data = ""),
+        certificate.copy(sw1 = 0x6f), certificate.copy(sw2 = 1))) {
+        expect(rejected.rawCertificateData() == null, "A certificate requires data and exactly 9000")
+    }
+
     for (raw in listOf(null, "", "0b", "64", "ff", "0001", "zz", "ffffffffffff")) {
         val retry = response(0x9000, true).copy(data = raw).retryCount()
         expect(response(0x9b01).pinResult { retry } == PinResult.Failure, "Invalid retry response fails closed")
@@ -369,9 +378,12 @@ private suspend fun checkPinOutcomes() {
         for (v2 in listOf(false, true)) {
             for (operation in listOf("backup", "restore", "change")) {
                 val tag = IsoDep("pin", newCard = false, backedUp = operation != "backup" || !v2, v2 = v2)
+                lateinit var observedSession: OneKeyLiteCard.CardSession
                 val result = runCatching {
                     OneKeyLiteCard.withCardSession(tag) {
+                        it.cardState.pinRetryCount = 1
                         it.connection.verifyResult = outcome
+                        observedSession = it
                         when (operation) {
                             "backup" -> OneKeyLiteCard.setMnemonic(it, "ab", "000000", true, tag.serial)
                             "restore" -> OneKeyLiteCard.getMnemonicWithPin(it, "000000") == "synthetic-result"
@@ -388,6 +400,9 @@ private suspend fun checkPinOutcomes() {
                 expect(if (expectedCode == null) result.getOrNull() == true
                        else (result.exceptionOrNull() as? NFCExceptions)?.code == expectedCode,
                     "Backup, restore and change must agree on PIN failures")
+                if (expected == PinResult.Locked) {
+                    expect(observedSession.callbackState?.pinRetryCount == 0, "Lock clears the last attempt in callback state")
+                }
                 val commands = when {
                     operation == "change" -> listOf("change")
                     expected != PinResult.Success -> listOf("verify")

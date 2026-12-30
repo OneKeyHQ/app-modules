@@ -379,6 +379,7 @@
   if (!apdu) return OKNFCLitePINVerifyResultError;
   __block OKNFCLitePINVerifyResult result = OKNFCLitePINVerifyResultError;
   __block NSUInteger attempts = 0;
+  __block BOOL legacyChangeFailure = NO;
   dispatch_semaphore_t sema = dispatch_semaphore_create(0);
   modal.parseResp = YES;
   [self.commandTool sendCommandWithAPDU:apdu modal:modal
@@ -389,6 +390,9 @@
       if (sw1 == OKNFC_SW1_OK && sw2 == 0 && parsed != nil) {
         result = OKNFCLitePINVerifyResultPass;
         attempts = 10;
+      } else if (sw1 == 0x9b && sw2 == 0x01 && self.version == OKNFCLiteVersionV1 &&
+                 modal.command == OKLiteCommandChangePIN) {
+        legacyChangeFailure = YES;
       } else if ((sw1 == 0x69 && sw2 == 0x83) || (sw1 == 0x63 && sw2 == 0xc0)) {
         result = OKNFCLitePINVerifyResultLocked;
       } else if (sw1 == 0x63 && sw2 >= 0xc1 && sw2 <= 0xca) {
@@ -400,6 +404,21 @@
   }];
   if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC))) {
     return OKNFCLitePINVerifyResultError;
+  }
+  if (legacyChangeFailure) {
+    // V1 reports the remaining attempts separately. This read can only classify failure.
+    OKLiteCommandModal *retry = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandPinRTL version:self.version];
+    [self.commandTool sendCommandWithAPDU:[retry buildAPDU] modal:retry
+                        completionHandler:^(NSData *data, uint8_t sw1, uint8_t sw2, NSError *error, NSString *parsed) {
+      if (!error && sw1 == OKNFC_SW1_OK && sw2 == 0 && data.length == 1) {
+        attempts = ((const uint8_t *)data.bytes)[0];
+        if (attempts <= 10) result = attempts ? OKNFCLitePINVerifyResultNotMatch : OKNFCLitePINVerifyResultLocked;
+      }
+      dispatch_semaphore_signal(sema);
+    }];
+    if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC))) {
+      return OKNFCLitePINVerifyResultError;
+    }
   }
   if (result != OKNFCLitePINVerifyResultError) self.pinRTL = attempts;
   return result;

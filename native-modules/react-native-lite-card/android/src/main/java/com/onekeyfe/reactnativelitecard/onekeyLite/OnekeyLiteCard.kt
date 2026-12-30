@@ -260,7 +260,10 @@ object OneKeyLiteCard {
     private fun requirePinSuccess(cardState: CardState, result: PinResult, initializing: Boolean = false) {
         when (result) {
             PinResult.Success -> return
-            PinResult.Locked -> throw NFCExceptions.CardLockException()
+            PinResult.Locked -> {
+                cardState.pinRetryCount = 0
+                throw NFCExceptions.CardLockException()
+            }
             PinResult.Failure -> {
                 if (initializing) throw NFCExceptions.InitPasswordException()
                 throw NFCExceptions.ConnectionFailException()

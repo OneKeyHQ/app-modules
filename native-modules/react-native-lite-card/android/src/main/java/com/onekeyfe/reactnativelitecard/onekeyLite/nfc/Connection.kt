@@ -128,11 +128,8 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
             TAG,
             "<--- getDeviceCertificate end: ${rawCert.getCode()} area:${mCommandArea}"
         )
-        if (!rawCert.isSuccess() || rawCert.isEmptyData()) {
-            return null
-        }
-
-        val cert = GPChannelNatives.nativeGPCTLVDecode(rawCert.data) ?: return null
+        val payload = rawCert.rawCertificateData() ?: return null
+        val cert = GPChannelNatives.nativeGPCTLVDecode(payload) ?: return null
         val certificate = CardResponse.objectFromData(cert)?.response
         if (certificate.isNullOrEmpty()) return null
 
