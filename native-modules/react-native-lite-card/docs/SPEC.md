@@ -229,8 +229,12 @@ Only the latest accepted discovery is eligible for reuse, after it has been
 claimed and while it remains connected. Losing a newer discovery during
 passive inspection cannot restore an older connection, even if an older
 handoff completes late. A fresh discovery may connect during acquisition.
-Cancellation before acquiring a tag retains the existing null-channel
-behavior and releases the operation UI once.
+Cancellation applies to the pending acquisition, including the interval
+between the native method call and its coroutine starting. A cancelled
+request must not use the cached tag, wait for a future tap, or issue a card
+command. It closes its operation UI once without reporting a card result.
+A subsequent tap remains available to a separate request. Cancellation
+after handoff cannot roll back a command or cancel the next request.
 
 The native method adds nullable expectedSerial before callback. This changes the
 TurboModule ABI and requires generated bindings and rebuilt iOS/Android apps to

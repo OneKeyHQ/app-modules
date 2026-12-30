@@ -78,9 +78,51 @@ internal suspend fun checkModuleRetries() {
         tap(retap)
         result(null, retap.serial)
         Probe.reset()
-        val first = IsoDep("first", failStage = "status")
+        // Queue reset and cancel on the NFC dispatcher so reset cannot poll
+        // until after cancel returns. The preceding read left a connected card.
+        val dispatcher = module.coroutineContext[ContinuationInterceptor]!!
+        withContext(dispatcher) {
+            module.reset(callback)
+            module.cancel()
+        }
+        withContext(dispatcher) {}
+        val nextCard = IsoDep("next-card")
+        tap(nextCard)
+        withTimeout(3000) { module.coroutineContext[Job]!!.children.toList().joinAll() }
+        expect(Probe.events.none { it.phase == "reset" }, "Cancelled reset must never reach the next card")
+        expect(module.discoveries.tryReceive().getOrNull()?.get("serialNum") == nextCard.serial,
+            "The new tap remains available for passive discovery")
+        expect(module.ui.receive() == 1 && module.ui.receive() == 3 && module.ui.tryReceive().isFailure,
+            "Cancelled reset closes the UI once without connecting")
+        expect(replies.tryReceive().isFailure, "Cancelled reset cannot report a card result")
         module.getLiteInfo(callback)
+        result(null, nextCard.serial)
+
+        // Neither an idle cancel nor a cancel with a buffered discovery can
+        // consume the discovery or suppress a later explicitly requested reset.
+        module.cancel()
+        val buffered = IsoDep("buffered")
+        withContext(dispatcher) {
+            tap(buffered)
+            module.reset(callback)
+            module.cancel()
+        }
+        expect(module.ui.receive() == 1 && module.ui.receive() == 3,
+            "Cancellation wins before taking an already buffered tag")
+        module.getLiteInfo(callback)
+        result(null, buffered.serial)
+        expect(Probe.events.none { it.phase == "reset" }, "An unrelated read cannot trigger reset")
+        module.cancel()
+        module.reset(callback)
+        result(null, buffered.serial)
+        expect(Probe.events.filter { it.phase == "reset" }.single().connection.isoDep === buffered,
+            "A new explicit reset still runs once on the connected card")
+        println("PASS cancellation before reset acquisition and independent subsequent taps")
+
+        Probe.reset()
+        val first = IsoDep("first", failStage = "status")
         tap(first)
+        module.getLiteInfo(callback)
         result(null, first.serial)
         module.setMnemonic("ab", "000000", false, first.serial, callback)
         result(2001, null)

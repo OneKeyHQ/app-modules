@@ -110,7 +110,9 @@ private suspend fun checkTransport() = coroutineScope {
     expect(runCatching { queue.acquire {} }.exceptionOrNull() is NFCExceptions.TagUnavailableException,
         "A revoked cached tag fails the current operation explicitly")
     val waiter = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
-    expect(!waiter.isCompleted && queue.offer(null) && waiter.await() == null,
+    expect(!waiter.isCompleted, "A failed cache cannot deliver a card")
+    queue.cancel()
+    expect(waiter.await() == null,
         "Failed cache is cleared and a later wait can be cancelled")
     val expired = PendingTag(IsoDep("expired"))
     val fresh = PendingTag(IsoDep("fresh"))
@@ -426,7 +428,8 @@ fun main() = runBlocking {
             "A new tap never replaces the active operation's tag")
         expect(queue.acquire {} === following.isoDep, "Next operation gets the following tap")
         val cancelled = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
-        expect(queue.offer(null) && queue.offer(PendingTag(IsoDep("after-cancel"))),
+        queue.cancel()
+        expect(queue.offer(PendingTag(IsoDep("after-cancel"))),
             "A cancelled waiter and a subsequent tap are independent")
         expect(cancelled.await() == null && Probe.current == null, "Cancellation holds no session")
         expect(queue.acquire {}?.label == "after-cancel", "A tap after cancellation remains available")
@@ -443,6 +446,13 @@ fun main() = runBlocking {
         expect(queue.offer(replacement) && retry.await() === replacement.isoDep, "Only a fresh tap can satisfy the retry")
         replacement.isoDep.isConnected = true
         expect(queue.acquire {} === replacement.isoDep, "The connected replacement still supports same-tap reuse")
+        val beforePoll = queue.beginAcquisition()
+        queue.cancel()
+        val immediateTap = PendingTag(IsoDep("immediate-retap"))
+        expect(queue.offer(immediateTap), "A retap may arrive before the cancelled coroutine starts")
+        expect(queue.acquire(beforePoll) { error("Cancelled request cannot select a source") } == null &&
+            !immediateTap.isClaimed(), "Cancellation survives a newer discovery before poll")
+        expect(queue.acquire {} === immediateTap.isoDep, "Only the next operation can claim the retap")
         println("PASS consumed discovery and channel delivery")
 
         Probe.reset()

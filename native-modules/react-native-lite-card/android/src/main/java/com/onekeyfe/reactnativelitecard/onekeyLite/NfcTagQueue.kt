@@ -2,19 +2,32 @@ package com.onekeyfe.reactnativelitecard.onekeyLite
 
 import android.nfc.tech.IsoDep
 import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.selects.select
 
 internal class NfcTagQueue {
-    private val channel = Channel<PendingTag?>(1)
+    private val channel = Channel<PendingTag>(1)
     private var lastOffered: PendingTag? = null
 
+    private var pending: CompletableDeferred<Unit>? = null
+
+    // Register before the coroutine is scheduled. A cancel belongs to this
+    // acquisition only, never to a later tap or a subsequent operation.
     @Synchronized
-    fun offer(tag: PendingTag?): Boolean {
-        // Only replace a buffered discovery. A tag already handed to a waiter
-        // belongs to that operation, and a pending cancellation must survive.
-        if (tag != null && lastOffered != null) {
-            channel.tryReceive().getOrNull()?.claim()
-        }
+    fun beginAcquisition(): Deferred<Unit> = CompletableDeferred<Unit>().also { pending = it }
+
+    @Synchronized
+    fun cancel() {
+        pending?.complete(Unit)
+        pending = null
+    }
+
+    @Synchronized
+    fun offer(tag: PendingTag): Boolean {
+        // Only replace a buffered discovery. A direct handoff already has an owner.
+        channel.tryReceive().getOrNull()?.claim()
         if (channel.trySend(tag).isFailure) return false
         lastOffered = tag
         return true
@@ -23,7 +36,7 @@ internal class NfcTagQueue {
     @Synchronized
     fun discard(tag: PendingTag) {
         // A waiter may already own this tag. Only drain its own slot, never a
-        // subsequent discovery or cancellation sent while inspection ran.
+        // subsequent discovery sent while inspection ran.
         if (lastOffered === tag) {
             channel.tryReceive()
             lastOffered = null
@@ -49,18 +62,37 @@ internal class NfcTagQueue {
         }
     }
 
-    // Never inspect the cached connection halfway through a slot replacement.
-    @Synchronized
-    private fun poll() = channel.tryReceive()
-
-    suspend fun acquire(onSource: (String) -> Unit): IsoDep? {
-        val queued = poll()
-        if (queued.isSuccess) onSource("channel")
-        return queued.getOrNull()?.claim()
-            ?: reusableConnection()?.also { onSource("last") }
-            ?: run {
-                onSource("wait")
-                channel.receive()?.claim()
+    suspend fun acquire(
+        cancelled: Deferred<Unit> = beginAcquisition(),
+        onSource: (String) -> Unit
+    ): IsoDep? {
+        try {
+            return takeTag(cancelled, onSource)
+        } finally {
+            synchronized(this) {
+                if (pending === cancelled) pending = null
             }
+        }
+    }
+
+    private suspend fun takeTag(cancelled: Deferred<Unit>, onSource: (String) -> Unit): IsoDep? {
+        val queued = synchronized(this) {
+            if (cancelled.isCompleted) return null
+            channel.tryReceive().getOrNull()
+        }
+        if (queued != null) {
+            onSource("channel")
+            return queued.claim()
+        }
+        reusableConnection()?.let {
+            if (cancelled.isCompleted) return null
+            onSource("last")
+            return it
+        }
+        onSource("wait")
+        return select {
+            cancelled.onAwait { null }
+            channel.onReceive { it.claim() }
+        }
     }
 }

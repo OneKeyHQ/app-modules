@@ -138,7 +138,7 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
   }
 
   @Throws(NFCExceptions::class)
-  private suspend fun acquireDevice(): IsoDep? {
+  private suspend fun acquireDevice(cancelled: Deferred<Unit>): IsoDep? {
     val acquireID = diagnosticSequence.incrementAndGet()
     OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_begin wallTimeMs=${System.currentTimeMillis()}")
     // 展示连接 ui
@@ -147,14 +147,24 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
       it.putString("message", "show_connect_ui")
     }.copy())
     mShowDialogNumber.incrementAndGet()
-    val receiveIsoDep = tags.acquire { source ->
+    val receiveIsoDep = tags.acquire(cancelled) { source ->
       OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_source source=$source")
     }
     OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_result available=${receiveIsoDep != null}")
     return receiveIsoDep
   }
 
+  private fun <T> launchOperation(
+    callback: Callback?,
+    operation: String,
+    execute: (OneKeyLiteCard.CardSession) -> T
+  ) {
+    val cancelled = tags.beginAcquisition()
+    launch { handleOperation(cancelled, callback, operation, execute) }
+  }
+
   private suspend fun <T> handleOperation(
+    cancelled: Deferred<Unit>,
     callback: Callback?,
     operation: String,
     execute: (session: OneKeyLiteCard.CardSession) -> T
@@ -171,7 +181,7 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
       var acquired: IsoDep? = null
       try {
         OneKeyLog.debug("LiteCard","NFC permission check success")
-        val isoDep = acquireDevice() ?: return
+        val isoDep = acquireDevice(cancelled) ?: return
         acquired = isoDep
         val executeResult = OneKeyLiteCard.withCardSession(isoDep) { session ->
           OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=card_state isNewCard=${session.cardState.isNewCard} hasBackup=${session.cardState.hasBackup}")
@@ -222,14 +232,11 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
   }
 
   override fun getLiteInfo(callback: Callback?) {
-    launch {
-      OneKeyLog.debug("LiteCard","getLiteInfo")
-      handleOperation<Any>(callback, "getLiteInfo") { session ->
-        OneKeyLog.debug("LiteCard","getLiteInfo Obtain the device")
-        val cardInfo = OneKeyLiteCard.getCardInfo(session)
-        OneKeyLog.debug("LiteCard","getLiteInfo result obtained")
-        cardInfo.createArguments()
-      }
+    launchOperation<Any>(callback, "getLiteInfo") { session ->
+      OneKeyLog.debug("LiteCard","getLiteInfo Obtain the device")
+      val cardInfo = OneKeyLiteCard.getCardInfo(session)
+      OneKeyLog.debug("LiteCard","getLiteInfo result obtained")
+      cardInfo.createArguments()
     }
   }
 
@@ -278,21 +285,19 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
       callback?.invoke(NFCExceptions.ExecFailureException().createArguments(), null, null)
       return
     }
-    launch {
-      handleOperation(callback, "setMnemonic") { session ->
-        OneKeyLog.debug("LiteCard","setMnemonic Obtain the device")
-        val isSuccess =
-          OneKeyLiteCard.setMnemonic(
-            session,
-            mnemonic,
-            pwd,
-            overwrite,
-            expectedSerial
-          )
-        if (!isSuccess) throw NFCExceptions.ExecFailureException()
-        OneKeyLog.debug("LiteCard","setMnemonic result success")
-        true
-      }
+    launchOperation(callback, "setMnemonic") { session ->
+      OneKeyLog.debug("LiteCard","setMnemonic Obtain the device")
+      val isSuccess =
+        OneKeyLiteCard.setMnemonic(
+          session,
+          mnemonic,
+          pwd,
+          overwrite,
+          expectedSerial
+        )
+      if (!isSuccess) throw NFCExceptions.ExecFailureException()
+      OneKeyLog.debug("LiteCard","setMnemonic result success")
+      true
     }
   }
 
@@ -304,12 +309,9 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
       callback?.invoke(NFCExceptions.InputPasswordEmptyException().createArguments(), null, null)
       return
     }
-    launch {
-      OneKeyLog.debug("LiteCard","getMnemonicWithPin")
-      handleOperation(callback, "getMnemonicWithPin") { session ->
-        OneKeyLog.debug("LiteCard","getMnemonicWithPin Obtain the device")
-        OneKeyLiteCard.getMnemonicWithPin(session, pwd)
-      }
+    launchOperation(callback, "getMnemonicWithPin") { session ->
+      OneKeyLog.debug("LiteCard","getMnemonicWithPin Obtain the device")
+      OneKeyLiteCard.getMnemonicWithPin(session, pwd)
     }
   }
 
@@ -319,30 +321,24 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
     expectedSerial: String?,
     callback: Callback?
   ) {
-    launch {
-      OneKeyLog.debug("LiteCard","changePin")
-      handleOperation(callback, "changePin") { session ->
-        OneKeyLog.debug("LiteCard","changePin Obtain the device")
-        OneKeyLiteCard.changPin(session, oldPin, newPin, expectedSerial)
-      }
+    launchOperation(callback, "changePin") { session ->
+      OneKeyLog.debug("LiteCard","changePin Obtain the device")
+      OneKeyLiteCard.changPin(session, oldPin, newPin, expectedSerial)
     }
   }
 
   override fun reset(callback: Callback?) {
-    launch {
-      OneKeyLog.debug("LiteCard","reset")
-      handleOperation(callback, "reset") { session ->
-        OneKeyLog.debug("LiteCard","reset Obtain the device")
-        val isSuccess = OneKeyLiteCard.reset(session)
-        if (!isSuccess) throw NFCExceptions.ExecFailureException()
-        OneKeyLog.debug("LiteCard","reset result success")
-        true
-      }
+    launchOperation(callback, "reset") { session ->
+      OneKeyLog.debug("LiteCard","reset Obtain the device")
+      val isSuccess = OneKeyLiteCard.reset(session)
+      if (!isSuccess) throw NFCExceptions.ExecFailureException()
+      OneKeyLog.debug("LiteCard","reset result success")
+      true
     }
   }
 
   override fun cancel() {
-    tags.offer(null)
+    tags.cancel()
   }
 
   override fun intoSetting() {
