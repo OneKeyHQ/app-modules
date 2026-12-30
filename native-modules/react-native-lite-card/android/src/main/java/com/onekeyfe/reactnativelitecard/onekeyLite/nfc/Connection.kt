@@ -1,6 +1,5 @@
 package com.onekeyfe.reactnativelitecard.onekeyLite.nfc
 
-import android.nfc.TagLostException
 import com.margelo.nitro.nativelogger.OneKeyLog
 import android.nfc.tech.IsoDep
 import org.haobtc.onekey.card.gpchannel.GPChannelNatives
@@ -23,23 +22,9 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         private const val TAG = "Connection"
 
         @JvmStatic
-        private fun connect(isoDep: IsoDep?) {
-            val isConnected: Boolean = try {
-                isoDep?.isConnected ?: false
-            } catch (e: Exception) {
-                false
-            }
-            if (isConnected == false) {
-                isoDep?.connect()
-                isoDep?.timeout = 15000
-            }
-        }
-
-        @JvmStatic
         fun send(isoDep: IsoDep, request: String?): SendResponse {
             try {
-                connect(isoDep)
-                val response = isoDep.transceive(hexString2Bytes(request)) ?: byteArrayOf(
+                val response = isoDep.exchange(hexString2Bytes(request)) ?: byteArrayOf(
                     0xFF.toByte(), 0xFF.toByte()
                 )
                 val resp: ByteArray = if (response.size > 2) {
@@ -49,10 +34,6 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
                 val sw2 = response[response.size - 1]
 
                 return SendResponse(byteArr2HexStr(response), sw1, sw2, byteArr2HexStr(resp))
-            } catch (e: TagLostException) {
-                OneKeyLog.info("LiteCard", "stage=transport_failure type=tag_lost")
-                // throw NFCExceptions.InterruptException()
-                return SendResponse("0xFFFF", 0xFF.toByte(), 0xFF.toByte())
             } catch (e: IOException) {
                 OneKeyLog.info("LiteCard", "stage=transport_failure type=io")
                 // e.printStackTrace()
@@ -128,11 +109,8 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
             TAG,
             "<--- getDeviceCertificate end: ${rawCert.getCode()} area:${mCommandArea}"
         )
-        if (!rawCert.isSuccess() || rawCert.isEmptyData()) {
-            return null
-        }
-
-        val cert = GPChannelNatives.nativeGPCTLVDecode(rawCert.data) ?: return null
+        val payload = rawCert.rawCertificateData() ?: return null
+        val cert = GPChannelNatives.nativeGPCTLVDecode(payload) ?: return null
         val certificate = CardResponse.objectFromData(cert)?.response
         if (certificate.isNullOrEmpty()) return null
 
@@ -226,14 +204,15 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         )
         val res = command.send(this)
         printLog(TAG, "<--- getBackupStatus end: ${res.getCode()} area:${mCommandArea}")
-        backupStatusValid = res.isSuccess() && !res.isEmptyData()
+        val backup = v2HasBackup(res.data)
+        backupStatusValid = res.isSuccess() && backup != null
         OneKeyLog.info("LiteCard", "stage=backup_state_read readSucceeded=$backupStatusValid hasBackup=${res.isSuccess() && res.data == "02"}")
 
         if (!backupStatusValid) {
             return false
         }
 
-        return (res.data == "02").also { hasBackup = it }
+        return (backup == true).also { hasBackup = it }
     }
 
     private fun loadPinStatus(): Boolean {
@@ -243,7 +222,9 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         )
         val res = command.send(this)
         printLog(TAG, "<--- getPinStatus end: ${res.getCode()} area:${mCommandArea}")
-        pinStatusValid = res.isSuccess() && !res.isEmptyData()
+        pinStatusValid = res.isSuccess() && if (mCardType == AppleCardType.V2) {
+            v2HasPin(res.data) != null
+        } else !res.isEmptyData()
         OneKeyLog.info("LiteCard", "stage=pin_state_read readSucceeded=$pinStatusValid isNewCard=${res.isSuccess() && res.data == "02"}")
 
         if (!pinStatusValid) {
@@ -281,10 +262,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
 
         printLog(TAG, "<--- getRetryNum end: ${res.getCode()} area:${mCommandArea}")
 
-        if (res.isEmptyData() || !res.isSuccess()) {
-            return NfcConstant.GET_RETRY_NUM_INTERRUPT_STATUS
-        }
-        return res.data?.toInt(16) ?: NfcConstant.GET_RETRY_NUM_INTERRUPT_STATUS
+        return res.retryCount()
     }
 
     private fun readCardInfo() {
@@ -299,7 +277,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
                     break
                 }
             }
-        } catch (e: NFCExceptions) {
+        } catch (e: NFCExceptions.InterruptException) {
             printLog(TAG, "stage=init_channel_failure type=nfc")
         }
 
@@ -307,7 +285,9 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         if (!pinStatusValid) throw NFCExceptions.ConnectionFailException()
         if (mCardType == AppleCardType.V2) {
             loadBackupStatus()
-            if (!backupStatusValid) throw NFCExceptions.ConnectionFailException()
+            if (!backupStatusValid || (hasBackup && !hasSetupPin)) {
+                throw NFCExceptions.ConnectionFailException()
+            }
         } else {
             hasBackup = hasSetupPin
         }
@@ -316,7 +296,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
 
     fun getCardInfo(): CardState {
         val retryCount = getRetryCount()
-        return CardState(hasBackup, !hasSetupPin, mCardSerialNumber, retryCount)
+        return CardState(hasBackup, !hasSetupPin, mCardSerialNumber, retryCount, if (mCardType == AppleCardType.V2) 2 else 1)
     }
 
     fun getSerialNumber() = mCardSerialNumber
@@ -337,7 +317,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         return true
     }
 
-    fun changePin(oldPin: String, newPin: String?): Int {
+    internal fun changePin(oldPin: String, newPin: String?): PinResult {
         printLog(TAG, "---> changePin begin")
         val oldPinHex = HexUtils.stringToHexString(oldPin)
         val newPinHex = HexUtils.stringToHexString(newPin)
@@ -353,28 +333,10 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
 
         printLog(TAG, "<--- changePin end: ${res.getCode()} area:${mCommandArea}")
 
-        return if (res.isConnectFailure() || (!res.parseSuccess && res.sw1 == 0x90.toByte() && res.sw2 == 0x00.toByte())) {
-            NfcConstant.INTERRUPT_STATUS
-        } else if (res.isSuccess()) {
-            printLog(TAG, "--- verify success")
-            NfcConstant.CHANGE_PIN_SUCCESS
-        } else if (res.getCode() == "9B01") {
-            // V1 Lite Pin error
-            printLog(TAG, "--- verify error")
-            retryNumCommandAndReset()
-        } else if (res.getCode() == "6983") {
-            // V2 Lite Locked
-            printLog(TAG, "--- verify Too many errors, Locked")
-            resetCard()
-        } else {
-            if (res.getCode().startsWith("63C")) {
-                return res.sw2.toInt() and 0x0F
-            }
-            retryNumCommandAndReset()
-        }
+        return res.pinResult(::getRetryCount)
     }
 
-    fun startVerifyPin(pin: String): Int {
+    internal fun startVerifyPin(pin: String): PinResult {
         printLog(TAG, "---> startVerifyPin begin")
         val pinHex = HexUtils.stringToHexString(pin)
         val command = mCommandGenerator.generalCommand(
@@ -383,25 +345,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         val res = command.send(this)
         printLog(TAG, "<--- startVerifyPin end: ${res.getCode()} area:${mCommandArea}")
 
-        return if (res.isConnectFailure() || (!res.parseSuccess && res.sw1 == 0x90.toByte() && res.sw2 == 0x00.toByte())) {
-            NfcConstant.INTERRUPT_STATUS
-        } else if (res.isSuccess()) {
-            printLog(TAG, "--- verify success")
-            NfcConstant.VERIFY_SUCCESS
-        } else if (res.getCode() == "9B01") {
-            // V1 Lite Pin error
-            printLog(TAG, "--- verify error")
-            retryNumCommandAndReset()
-        } else if (res.getCode() == "6983") {
-            // V2 Lite Locked
-            printLog(TAG, "--- verify Too many errors, Locked")
-            resetCard()
-        } else {
-            if (res.getCode().startsWith("63C")) {
-                return res.sw2.toInt() and 0x0F
-            }
-            retryNumCommandAndReset()
-        }
+        return res.pinResult(::getRetryCount)
     }
 
     fun backupData(mnemonic: String): Boolean {
@@ -437,15 +381,6 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         }
 
         return res.result
-    }
-
-    private fun retryNumCommandAndReset(): Int {
-        val leftRetryNum = getRetryCount()
-        return if (leftRetryNum == 0) {
-            resetCard()
-        } else {
-            leftRetryNum
-        }
     }
 
     fun resetCard(): Int {

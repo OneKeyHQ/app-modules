@@ -30,6 +30,32 @@ send the OCE certificate, mutual authenticate, open, exchange paired safe
 command/response calls, finalize. Finalize on disconnect, SELECT or cancellation
 and reopen before another secure operation. No persistent cache or migration.
 
+## Android NFC lifecycle and tag failures
+
+Status: Implemented in source. Physical Android acceptance remains open.
+
+Foreground dispatch follows the React host. On resume (including a module
+attached to an already resumed host) and NFC-on broadcasts, only a live,
+resumed FragmentActivity may enable dispatch on the main thread. A missing,
+paused, finishing, destroyed or non-fragment host such as a launcher alias
+is skipped. Pause, destruction and module invalidation stop dispatch on its
+owner and remove the receiver. A later valid resume can start again.
+
+An Android TagLostException or a SecurityException from IsoDep status,
+connect, timeout setup or transceive terminates the exchange. Active operations
+return the existing connection failure (2001) once, release session ownership
+and close the operation UI.
+No automatic command retry or card-version fallback follows this failure.
+Passive inspection retains the unknown-device event for unclaimed failures.
+Revocation or explicit tag loss evicts only the affected discovery or cached
+connection. After passive loss the next operation waits for a new tap.
+An ordinary failed state read also returns 2001 but preserves the tag for
+explicit retry, subject to the existing connection check for cached tags.
+Before a session supplies card state, the third callback argument is null,
+never an empty object that callers could mistake for a different serial.
+A fresh tap must repeat normal initialization and all applicable checks.
+Never expose tag identifiers or platform exception details in logs or errors.
+
 ## Failure and safety
 
 Command input compatibility (Implemented in source; physical-card acceptance
@@ -84,6 +110,64 @@ rejects 1-5-byte plain payloads, uses an 8-bit ICV counter and advances the coun
 without protected-payload verification for non-success SW; recovery returns empty
 data in that iOS error path. These existing differences must remain explicit.
 
+## PIN verification and reset safety
+
+Android reads the raw certificate before opening the secure channel. Require
+9000 and a nonempty body before TLV and certificate decoding. This raw status
+alone cannot authorize a protected operation.
+
+For V1 and V2 backup, restore and PIN change, only a successfully parsed
+protected response with status 9000 and no transport error permits success.
+An authenticated empty plaintext is valid. A missing parse result, malformed
+response, timeout or unexpected status stops the operation. Retry counts
+must never authorize success or a destructive command.
+
+Both platforms report a lock indication or zero remaining attempts as
+CardLock (3005). Any included lock snapshot reports zero attempts left.
+A recognized wrong PIN with 1 to 10 attempts left retains the existing warning
+and count. For legacy 9B01, Android and iOS V1 PIN change may read the retry
+counter once for error reporting only. Failed or invalid reads cannot become
+success. Keep the existing Android setup failure code for new PIN failures.
+A PIN failure never triggers a wipe or reports AutoReset (3006). Only a
+separate explicit reset request can dispatch a wipe. This does not change
+the card firmware's own lockout policy or add an automatic retry.
+
+The host suites exercise both card versions, including protected-response
+failures, retry bounds, lock indications and explicit reset with fake I/O.
+Physical NFC testing remains open.
+
+## V2 backup safety
+
+Status: Implemented in source. Native card info adds optional numeric `cardVersion` (1 or 2).
+Older binaries omit it. The callback shape and method signatures stay compatible.
+Never infer permission to overwrite from a missing version or unknown state.
+
+On both platforms read V2 PIN and backup status on discovery and on the actual
+write connection. Require a successful single-byte response for each. PIN
+00/01 means set and 02 means unset. Backup 00 means empty and 02 means present.
+Unknown, inconsistent or failed reads cannot authorize a write (2001). A backup already
+present blocks both write modes before PIN verification or mutation (4001).
+A supplied serial mismatch (including an empty string) takes precedence (2003).
+If overwrite is requested without a serial, classify the current card read-only:
+an occupied card returns 4001, a PIN-only card requires identity (2003), and a
+fresh card or failed/inconsistent read returns 2001. None may verify or mutate.
+A matching serial alone does not establish that state is unchanged.
+
+- With no PIN and no backup, only `overwrite=false` can set a new PIN. Stop on
+  setup failure. Verify the PIN and write through the same connection.
+- With a PIN and no backup, `overwrite=true` now requests continuation with
+  the existing PIN and a matching expected serial. Verify once and write
+  without setting the PIN again. This flag never permits replacing V2 data.
+- An interrupted write requires a fresh state read. Do not retry a mutation
+  automatically or treat an uncertain response as success. Successful writes
+  report an activated card with a backup. V1 retains its overwrite flow.
+- The JS caller must gate continuation on the new native version field. Deploy
+  rebuilt binaries for native protection. A JS update alone cannot protect
+  older native clients.
+
+Host tests cover dispatch, status decoding and interrupted writes. Physical
+card validation and read-back verification remain separate.
+
 ## Write identity and state reads
 
 Card information crosses the React Native boundary with `isNewCard` as a
@@ -137,9 +221,23 @@ Passive Android discovery shares the same mutex, skips a busy context without
 queuing an old discovery, and never replaces an operation's connection. Only a
 successfully queued tag may be inspected. Consumed tags are marked before active
 acquisition; passive inspection and its event discard consumed discoveries.
-Freshly delivered tags may connect during acquisition; only reuse of the previous
-tag requires an existing connection. Cancellation before acquiring a tag retains
-the existing null-channel behavior and releases the operation UI once.
+The Android queue holds one unconsumed discovery. A newer discovery replaces
+a buffered one and suppresses its passive result. Replacement and late
+failure cleanup must not evict the newer tag, overwrite a cancellation
+signal or switch a tag already delivered to an active operation.
+Only the latest accepted discovery is eligible for reuse, after it has been
+claimed and while it remains connected. Losing a newer discovery during
+passive inspection cannot restore an older connection, even if an older
+handoff completes late. A fresh discovery may connect during acquisition.
+Cancellation applies to the pending acquisition, including the interval
+between the native method call and its coroutine starting. A cancelled
+request must not use the cached tag, wait for a future tap, or issue a card
+command. It closes its operation UI once without reporting a card result.
+A subsequent tap remains available to a separate request. Cancellation
+after handoff cannot roll back a command or cancel the next request.
+If acquisitions overlap, each cancel addresses the most recently registered
+pending acquisition. Cancelling each outstanding call during screen teardown
+must leave no earlier waiter able to acquire a card.
 
 The native method adds nullable expectedSerial before callback. This changes the
 TurboModule ABI and requires generated bindings and rebuilt iOS/Android apps to
@@ -160,6 +258,29 @@ retains the existing unguarded API behavior. This
 also changes the TurboModule ABI and requires native rebuilds. Host regressions
 exercise production operation code with fake card/transport adapters; real NFC
 and physical-card acceptance remain open.
+
+## iOS NFC session completion
+
+Status: Implemented. Each React Native NFC request uses its own manager
+and Core NFC session. Only the current session may finish a pending request. External
+invalidation completes it once, preserving existing cancellation mappings
+for codes 200 and 6. Timeout, unexpected termination, system busy and other
+failures return the existing connection error without card data. An explicit
+retry starts a fresh session. App-initiated invalidation must preserve the
+operation result. Reset remains pending after asynchronous wipe dispatch.
+Invalidation and the card response compete for one completion. A late connection
+must not dispatch another wipe, and timeout cannot establish whether the card
+was wiped.
+
+For both backup modes, cancellation or failure before write dispatch, including
+during the serial check, discards retained inputs and prevents a late connection
+from writing. Once the write has claimed the completion, the operation owns
+its result, as for PIN changes. An interrupted PIN verification during a
+dispatched overwrite returns a connection failure without the activated
+card snapshot. Only a confirmed occupied slot may produce 4001 for a V2
+continuation. No automatic write retry or rollback is implied.
+`node tests/ios-input.cjs` exercises the manager with fake sessions and cards.
+Physical-card timing and React Native integration remain unverified.
 
 ## Native diagnostic logging
 
@@ -208,12 +329,11 @@ reviewed; a minified Android application logging run remains unverified.
 
 ### API, lifecycle, and compatibility
 
-Except for command input compatibility/preflight, the identity guard, fail-closed
-state reads, card-info boolean correction and Android operation ownership above,
-card commands, callback payloads, validation, operation ordering, cancellation,
-retry and timeout behavior
-remain unchanged. No server logs, new
-dependencies, or cross-layer correlation parameters are added.
+Logging preserves the contract above, including Android NFC lifecycle,
+failure handling and operation ownership, iOS session completion, and V2
+backup and PIN safety. Logging itself does not change commands, callback
+payloads, validation, operation ordering, cancellation, retries or timeouts.
+It adds no server logs, dependencies or cross-layer correlation parameters.
 
 - iOS records native method entry, SDK checks, callback error codes and elapsed
   time through LCLogger / OneKeyLog. Manager/session lifecycle records begin,
@@ -259,6 +379,13 @@ identity guard and operation methods against fake transport/lifecycle adapters.
 It covers all write phases sharing one connection, two clients sharing the
 process gate, busy/consumed passive discoveries, unconnected tag delivery,
 cancelled waiters, initialization/command failure cleanup and completion reentry.
+The same runner exercises production foreground dispatch, tag queue and
+IsoDep exchange with simulated host transitions, NFC-on, delayed start,
+revocation at each transport call, passive and active tag loss, cleanup and a
+fresh tap. It uses a fake
+Connection for session orchestration. The production Android module runs with
+fake React Native adapters for missing card info, ordinary read retries,
+rapid taps, identity mismatch and callback/UI cleanup.
 The fake transport does not prove Android NFC, React Native event delivery,
 module lifecycle or physical-card behavior. The module keeps tag waits outside
 ownership and terminal UI cleanup in its single operation `finally`.

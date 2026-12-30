@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
 import com.onekeyfe.reactnativelitecard.nfc.NfcUtils
 import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.CardState
+import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.PinResult
 import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.AppleCardType
 import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.Connection
 import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.CommandGenerator
@@ -44,38 +45,37 @@ object OneKeyLiteCard {
     internal class CardSession internal constructor(
         internal val connection: Connection,
         val cardState: CardState
-    )
+    ) {
+        // Never send a pre-write snapshot after an uncertain V2 mutation.
+        var callbackState: CardState? = cardState
+    }
 
     suspend fun startNfc(activity: FragmentActivity, callback: ((Boolean) -> Unit)? = null) =
         withContext(Dispatchers.Main) {
-            if (NfcUtils.isNfcExits(activity)) {
-                val adapter = NfcUtils.init(activity)
-                if (adapter == null) {
-                    printLog(TAG, "startNfc: NfcAdapter is null")
-                    callback?.invoke(false)
-                    return@withContext
-                }
-            }
-            printLog(TAG, "startNfc: ${NfcUtils.isNfcExits(activity)}")
-
-            NfcPermissionUtils.checkPermission(activity) {
-                printLog(TAG, "startNfc Have permission")
-                if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                    return@checkPermission
-                }
-
-                NfcUtils.mNfcAdapter?.enableForegroundDispatch(
-                    activity, NfcUtils.mPendingIntent, NfcUtils.mIntentFilter, NfcUtils.mTechList
-                )
-
-                printLog(TAG, "startNfc: enableForegroundDispatch")
-
-                callback?.invoke(true)
-                return@withContext
-            }
-            OneKeyLog.error("LiteCard","startNfc Not NFC permission")
-            callback?.invoke(false)
+            startNfcOnMain(activity, callback)
         }
+
+    internal fun startNfcOnMain(activity: FragmentActivity, callback: ((Boolean) -> Unit)?) {
+        val adapter = NfcUtils.init(activity)
+        if (adapter == null) {
+            callback?.invoke(false)
+            return
+        }
+        NfcPermissionUtils.checkPermission(activity) {
+            printLog(TAG, "startNfc Have permission")
+            if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                return@checkPermission
+            }
+            adapter.enableForegroundDispatch(
+                activity, NfcUtils.mPendingIntent, NfcUtils.mIntentFilter, NfcUtils.mTechList
+            )
+            printLog(TAG, "startNfc: enableForegroundDispatch")
+            callback?.invoke(true)
+            return
+        }
+        OneKeyLog.error("LiteCard","startNfc Not NFC permission")
+        callback?.invoke(false)
+    }
 
     fun stopNfc(activity: Activity) {
         NfcUtils.mNfcAdapter?.disableForegroundDispatch(activity)
@@ -119,7 +119,7 @@ object OneKeyLiteCard {
     }
 
     @Throws(NFCExceptions::class)
-    private fun changePinRequest(session: CardSession, oldPwd: String?, newPwd: String?): Int {
+    private fun changePinRequest(session: CardSession, oldPwd: String?, newPwd: String?): PinResult {
         if (oldPwd.isNullOrEmpty()) {
             throw NFCExceptions.InputPasswordEmptyException()
         }
@@ -127,7 +127,7 @@ object OneKeyLiteCard {
     }
 
     @Throws(NFCExceptions::class)
-    private fun verifyPinBackupRequest(session: CardSession, verifyPin: String?): Int {
+    private fun verifyPinBackupRequest(session: CardSession, verifyPin: String?): PinResult {
         if (verifyPin.isNullOrEmpty()) {
             throw NFCExceptions.InputPasswordEmptyException()
         }
@@ -176,30 +176,20 @@ object OneKeyLiteCard {
 
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=card_state isNewCard=${cardState.isNewCard} hasBackup=${cardState.hasBackup} overwrite=$overwrite wallTimeMs=${System.currentTimeMillis()}")
 
-        if (!overwrite) {
-            // 不是覆写要验证是否已经已经存有备份
-            if (!cardState.isNewCard || cardState.hasBackup) {
-                OneKeyLog.info("LiteCard", "operation=setMnemonic stage=already_initialized")
-                throw NFCExceptions.InitializedException()
-            }
-        }
-
-        if (overwrite && session.connection.getCardType() == AppleCardType.V2) {
-            // Verify the password before clearing the card
-            OneKeyLog.info("LiteCard", "operation=setMnemonic stage=overwrite_verify_begin")
-            val verifyPin = verifyPinBackupRequest(session, pwd)
-            OneKeyLog.info("LiteCard", "operation=setMnemonic stage=overwrite_verify_result success=${verifyPin == NfcConstant.VERIFY_SUCCESS}")
-            if (verifyPin != NfcConstant.VERIFY_SUCCESS) {
-                handlerVerifyPinError(cardState, verifyPin)
-            }
-
-            // 如果是覆写,并且是V2卡,直接使用 setupNewPinRequest 清空卡片
-            cardState.isNewCard = true
+        if (version == 2) {
+            // V2 PIN setup erases the existing backup. Never turn an activated
+            // card into a new one, even when an older JS caller requests overwrite.
+            if (cardState.hasBackup) throw NFCExceptions.InitializedException()
+            if (overwrite == cardState.isNewCard) throw NFCExceptions.ConnectionFailException()
+            if (overwrite && expectedSerial == null) throw NFCExceptions.DeviceMismatchException()
+        } else if (!overwrite && (!cardState.isNewCard || cardState.hasBackup)) {
+            throw NFCExceptions.InitializedException()
         }
 
         if (cardState.isNewCard) {
             // 如果是新卡设置密码
             OneKeyLog.info("LiteCard", "operation=setMnemonic stage=set_pin_begin")
+            if (version == 2) session.callbackState = null
             val setupSuccess = setupNewPinRequest(session, pwd)
             OneKeyLog.info("LiteCard", "operation=setMnemonic stage=set_pin_result success=$setupSuccess")
             if (!setupSuccess) {
@@ -209,18 +199,18 @@ object OneKeyLiteCard {
 
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=verify_pin_begin")
         val verifyPin = verifyPinBackupRequest(session, pwd)
-        OneKeyLog.info("LiteCard", "operation=setMnemonic stage=verify_pin_result success=${verifyPin == NfcConstant.VERIFY_SUCCESS}")
-        if (verifyPin != NfcConstant.VERIFY_SUCCESS) {
-            if (overwrite) {
-                handlerVerifyPinError(cardState, verifyPin)
-            } else {
-                throw NFCExceptions.InitPasswordException()
-            }
-        }
+        OneKeyLog.info("LiteCard", "operation=setMnemonic stage=verify_pin_result success=${verifyPin == PinResult.Success}")
+        requirePinSuccess(cardState, verifyPin, initializing = !overwrite)
 
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=backup_begin")
+        if (version == 2) session.callbackState = null
         val backupSuccess = session.connection.backupData(mnemonic)
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=backup_result success=$backupSuccess")
+        if (backupSuccess && version == 2) {
+            cardState.isNewCard = false
+            cardState.hasBackup = true
+            session.callbackState = cardState
+        }
         return backupSuccess
     }
 
@@ -232,10 +222,7 @@ object OneKeyLiteCard {
             throw NFCExceptions.NotInitializedException()
         }
 
-        val verifyPin = verifyPinBackupRequest(session, pwd)
-        if (verifyPin != NfcConstant.VERIFY_SUCCESS) {
-            handlerVerifyPinError(cardState, verifyPin)
-        }
+        requirePinSuccess(cardState, verifyPinBackupRequest(session, pwd))
 
         val result = session.connection.exportData()
 
@@ -258,58 +245,29 @@ object OneKeyLiteCard {
             throw NFCExceptions.NotInitializedException()
         }
 
-        val result = changePinRequest(session, oldPwd, newPwd)
-        handlerVerifyPinError(cardState, result, true)
-
-        return when (result) {
-            NfcConstant.CHANGE_PIN_SUCCESS -> {
-                true
-            }
-            NfcConstant.CHANGE_PIN_ERROR -> {
-                false
-            }
-            else -> {
-                // 密码错误
-                cardState.pinRetryCount = result
-                throw NFCExceptions.PasswordWrongException()
-            }
-        }
+        requirePinSuccess(cardState, changePinRequest(session, oldPwd, newPwd))
+        return true
     }
 
     internal fun reset(session: CardSession): Boolean {
         return session.connection.resetCard() == NfcConstant.RESET_PIN_SUCCESS
     }
 
-    private fun handlerVerifyPinError(
-        cardState: CardState, status: Int, ignoreDefault: Boolean = false
-    ) {
-        when (status) {
-            NfcConstant.RESET_INTERRUPT_STATUS -> {
-                // Reset 卡片错误,已经锁定
+    private fun requirePinSuccess(cardState: CardState, result: PinResult, initializing: Boolean = false) {
+        when (result) {
+            PinResult.Success -> return
+            PinResult.Locked -> {
+                cardState.pinRetryCount = 0
                 throw NFCExceptions.CardLockException()
             }
-            NfcConstant.GET_RETRY_NUM_INTERRUPT_STATUS -> {
-                // 密码错误
-                cardState.pinRetryCount = cardState.pinRetryCount - 1
-                if (cardState.pinRetryCount <= 0) {
-                    throw NFCExceptions.CardLockException()
-                } else {
-                    throw NFCExceptions.PasswordWrongException()
-                }
-            }
-            NfcConstant.RESET_PIN_SUCCESS -> {
-                // Reset 卡片成功
-                throw NFCExceptions.UpperErrorAutoResetException()
-            }
-            NfcConstant.INTERRUPT_STATUS -> {
+            PinResult.Failure -> {
+                if (initializing) throw NFCExceptions.InitPasswordException()
                 throw NFCExceptions.ConnectionFailException()
             }
-            else -> {
-                if (!ignoreDefault) {
-                    // 密码错误
-                    cardState.pinRetryCount = status
-                    throw NFCExceptions.PasswordWrongException()
-                }
+            is PinResult.Wrong -> {
+                if (initializing) throw NFCExceptions.InitPasswordException()
+                cardState.pinRetryCount = result.remaining
+                throw NFCExceptions.PasswordWrongException()
             }
         }
     }

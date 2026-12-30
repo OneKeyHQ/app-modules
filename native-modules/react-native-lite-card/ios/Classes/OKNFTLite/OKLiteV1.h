@@ -19,11 +19,14 @@
 @property (nonatomic, assign) OKNFCLiteStatus status;
 
 @property (nonatomic, assign) OKNFCLiteVersion version;
+@property (nonatomic, strong, nullable) NSNumber *hasBackup;
 @property (nonatomic, weak) id<OKNFCManagerDelegate> delegate;
 @property (nonatomic, strong) OKLiteCommandTool *commandTool;
 
 
 - (instancetype)initWithDelegate:(id<OKNFCManagerDelegate>)delegate;
+
+- (nullable NSNumber *)readBackupStatus;
 
 - (BOOL)openSecureChannel;
 

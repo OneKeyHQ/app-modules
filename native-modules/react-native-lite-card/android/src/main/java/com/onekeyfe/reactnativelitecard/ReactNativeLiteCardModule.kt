@@ -6,15 +6,14 @@ import android.nfc.Tag
 import android.nfc.tech.IsoDep
 import android.os.SystemClock
 import com.margelo.nitro.nativelogger.OneKeyLog
-import androidx.annotation.IntDef
-import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import com.facebook.react.bridge.Callback
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.module.annotations.ReactModule
 import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
+import com.onekeyfe.reactnativelitecard.nfc.NfcForegroundDispatch
 import com.onekeyfe.reactnativelitecard.nfc.NfcUtils
+import com.onekeyfe.reactnativelitecard.onekeyLite.NfcTagQueue
 import com.onekeyfe.reactnativelitecard.onekeyLite.OneKeyLiteCard
 import com.onekeyfe.reactnativelitecard.onekeyLite.PendingTag
 import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.CardState
@@ -23,9 +22,7 @@ import com.onekeyfe.reactnativelitecard.utils.Utils
 import java.util.concurrent.atomic.AtomicInteger
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.BaseActivityEventListener
-import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.WritableMap
-import com.onekeyfe.reactnativelitecard.nfc.broadcast.NfcStatusChangeBroadcastReceiver
 import java.util.concurrent.Executors.newFixedThreadPool
 
 private val NFCDispatcher = newFixedThreadPool(1).asCoroutineDispatcher()
@@ -33,19 +30,10 @@ public fun NFCScope(): CoroutineScope = CoroutineScope(SupervisorJob() + NFCDisp
 
 @ReactModule(name = ReactNativeLiteCardModule.NAME)
 class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
-  NativeReactNativeLiteCardSpec(reactContext), LifecycleEventListener, CoroutineScope by NFCScope() {
+  NativeReactNativeLiteCardSpec(reactContext), CoroutineScope by NFCScope() {
 
   companion object {
     const val NAME = "ReactNativeLiteCard"
-    private val TAG = ReactNativeLiteCardModule::class.simpleName
-  }
-
-  @IntDef(NFCState.Dead, NFCState.Started)
-  annotation class NFCState {
-    companion object {
-      const val Dead = -1
-      const val Started = 0
-    }
   }
 
   override fun getName(): String {
@@ -55,22 +43,20 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
   override fun initialize() {
     super.initialize()
     Utils.init(reactContext)
-    Utils.getActivityLifecycle()
-    Utils.getTopActivity()?.registerReceiver(
-        mNfcStateBroadcastReceiver,
-        NfcStatusChangeBroadcastReceiver.nfcBroadcastReceiverIntentFilter
-    )
-    Utils.getTopActivity()?.let {
-        launch(Dispatchers.IO) {
-            OneKeyLiteCard.startNfc(it as FragmentActivity) {}
-        }
-    }
-}
+    // React also delivers onHostResume to listeners added to a resumed host.
+    reactContext.addLifecycleEventListener(foregroundDispatch)
+    reactContext.addActivityEventListener(mActivityEventListener)
+  }
 
-  private val mNFCConnectedChannel = Channel<PendingTag?>(1)
-  private var lastIsoDep: IsoDep? = null
+  override fun invalidate() {
+    foregroundDispatch.dispose()
+    reactContext.removeActivityEventListener(mActivityEventListener)
+    super.invalidate()
+  }
+
+  private val foregroundDispatch = NfcForegroundDispatch(reactContext)
+  private val tags = NfcTagQueue()
   private val diagnosticSequence = AtomicInteger(0)
-  private val mNFCState = AtomicInteger(NFCState.Dead)
   private val mShowDialogNumber = AtomicInteger(0)
 
   private val mActivityEventListener = object : BaseActivityEventListener() {
@@ -84,8 +70,8 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
         || action == NfcAdapter.ACTION_TECH_DISCOVERED
         || action == NfcAdapter.ACTION_TAG_DISCOVERED
       ) {
-        val tags = intent.getParcelableExtra<Tag>(NfcAdapter.EXTRA_TAG)
-        val isoDep: IsoDep? = IsoDep.get(tags)
+        val tag = intent.getParcelableExtra<Tag>(NfcAdapter.EXTRA_TAG)
+        val isoDep: IsoDep? = IsoDep.get(tag)
         if (isoDep == null) {
           // 未知设备
           val dataMap = Arguments.createMap().apply {
@@ -98,7 +84,7 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
 
         OneKeyLog.info("LiteCard", "stage=tag_received wallTimeMs=${System.currentTimeMillis()}")
         val pendingTag = PendingTag(isoDep)
-        if (mNFCConnectedChannel.trySend(pendingTag).isFailure) return
+        if (!tags.offer(pendingTag)) return
         launch(Dispatchers.IO) {
           try {
             // 处理主动触发 NFC
@@ -116,6 +102,7 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
             }
           } catch (e: Exception) {
             OneKeyLog.error("LiteCard", "stage=connection_failure type=${if (e is NFCExceptions) "nfc" else "other"}")
+            if (e is NFCExceptions.TagUnavailableException) tags.discard(pendingTag)
             if (pendingTag.isClaimed()) return@launch
             // 未知设备或连接失败
             val dataMap = Arguments.createMap().apply {
@@ -127,11 +114,6 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
         }
       }
     }
-  }
-
-  init {
-    reactContext.addLifecycleEventListener(this)
-    reactContext.addActivityEventListener(mActivityEventListener)
   }
 
   private fun releaseDevice() {
@@ -156,7 +138,7 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
   }
 
   @Throws(NFCExceptions::class)
-  private suspend fun acquireDevice(): IsoDep? {
+  private suspend fun acquireDevice(cancelled: Deferred<Unit>): IsoDep? {
     val acquireID = diagnosticSequence.incrementAndGet()
     OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_begin wallTimeMs=${System.currentTimeMillis()}")
     // 展示连接 ui
@@ -165,33 +147,26 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
       it.putString("message", "show_connect_ui")
     }.copy())
     mShowDialogNumber.incrementAndGet()
-    val tryReceiveResult = mNFCConnectedChannel.tryReceive()
-
-    fun IsoDep?.isSafeConnected(): Boolean {
-      return runCatching { this?.isConnected ?: false }.getOrDefault(false)
+    val receiveIsoDep = tags.acquire(cancelled) { source ->
+      OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_source source=$source")
     }
-    var receiveIsoDep: IsoDep? = null
-
-    if (tryReceiveResult.isSuccess) {
-      receiveIsoDep = tryReceiveResult.getOrNull()?.claim()
-      OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_source source=channel connected=${receiveIsoDep.isSafeConnected()}")
-    }
-
-    if (receiveIsoDep == null && lastIsoDep.isSafeConnected()) {
-      OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_source source=last connected=true")
-      receiveIsoDep = lastIsoDep
-    }
-    if (receiveIsoDep == null) {
-      OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_source source=wait")
-      receiveIsoDep = mNFCConnectedChannel.receive()?.claim()
-    }
-
-    OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_result available=${receiveIsoDep != null} connected=${receiveIsoDep.isSafeConnected()}")
-    lastIsoDep = receiveIsoDep
+    OneKeyLog.info("LiteCard", "acquireID=$acquireID stage=acquire_result available=${receiveIsoDep != null}")
     return receiveIsoDep
   }
 
+  private fun <T> launchOperation(
+    callback: Callback?,
+    operation: String,
+    execute: (OneKeyLiteCard.CardSession) -> T
+  ) {
+    val cancelled = tags.beginAcquisition()
+    launch { handleOperation(cancelled, callback, operation, execute) }
+      // Also release registrations when activity or permission checks exit before acquisition.
+      .invokeOnCompletion { tags.endAcquisition(cancelled) }
+  }
+
   private suspend fun <T> handleOperation(
+    cancelled: Deferred<Unit>,
     callback: Callback?,
     operation: String,
     execute: (session: OneKeyLiteCard.CardSession) -> T
@@ -205,24 +180,30 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
     }
     NfcPermissionUtils.checkPermission(topActivity) {
       var cardState: CardState? = null
+      var acquired: IsoDep? = null
       try {
         OneKeyLog.debug("LiteCard","NFC permission check success")
-        val isoDep = acquireDevice() ?: return
+        val isoDep = acquireDevice(cancelled) ?: return
+        acquired = isoDep
         val executeResult = OneKeyLiteCard.withCardSession(isoDep) { session ->
-          cardState = session.cardState
           OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=card_state isNewCard=${session.cardState.isNewCard} hasBackup=${session.cardState.hasBackup}")
           // This queues a React Native event; completion callbacks stay outside ownership.
           emitOnNFCUIEvent(Arguments.createMap().also {
             it.putInt("code", 2)
             it.putString("message", "connected")
           }.copy())
-          execute(session)
+          try {
+            execute(session)
+          } finally {
+            cardState = session.callbackState
+          }
         }
         OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=callback code=0 elapsedMs=${SystemClock.elapsedRealtime() - started}")
-        callback?.invoke(null, executeResult, cardState.createArguments())
+        callback?.invoke(null, executeResult, cardState?.createArguments())
       } catch (e: NFCExceptions) {
+        if (e is NFCExceptions.TagUnavailableException) acquired?.let(tags::forget)
         OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=callback code=${e.code} elapsedMs=${SystemClock.elapsedRealtime() - started}")
-        callback?.invoke(e.createArguments(), null, cardState.createArguments())
+        callback?.invoke(e.createArguments(), null, cardState?.createArguments())
       } finally {
         releaseDevice()
       }
@@ -234,13 +215,13 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
     callback?.invoke(NFCExceptions.NotNFCPermission().createArguments(), null, null)
   }
 
-  private fun CardState?.createArguments(): WritableMap {
+  private fun CardState.createArguments(): WritableMap {
     val map = Arguments.createMap()
-    if (this == null) return map
     map.putBoolean("hasBackup", this.hasBackup)
     map.putBoolean("isNewCard", this.isNewCard)
     map.putString("serialNum", this.serialNum)
     map.putInt("pinRetryCount", this.pinRetryCount)
+    map.putInt("cardVersion", this.cardVersion)
     return map.copy()
   }
 
@@ -253,14 +234,11 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
   }
 
   override fun getLiteInfo(callback: Callback?) {
-    launch {
-      OneKeyLog.debug("LiteCard","getLiteInfo")
-      handleOperation<Any>(callback, "getLiteInfo") { session ->
-        OneKeyLog.debug("LiteCard","getLiteInfo Obtain the device")
-        val cardInfo = OneKeyLiteCard.getCardInfo(session)
-        OneKeyLog.debug("LiteCard","getLiteInfo result obtained")
-        cardInfo.createArguments()
-      }
+    launchOperation<Any>(callback, "getLiteInfo") { session ->
+      OneKeyLog.debug("LiteCard","getLiteInfo Obtain the device")
+      val cardInfo = OneKeyLiteCard.getCardInfo(session)
+      OneKeyLog.debug("LiteCard","getLiteInfo result obtained")
+      cardInfo.createArguments()
     }
   }
 
@@ -309,21 +287,19 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
       callback?.invoke(NFCExceptions.ExecFailureException().createArguments(), null, null)
       return
     }
-    launch {
-      handleOperation(callback, "setMnemonic") { session ->
-        OneKeyLog.debug("LiteCard","setMnemonic Obtain the device")
-        val isSuccess =
-          OneKeyLiteCard.setMnemonic(
-            session,
-            mnemonic,
-            pwd,
-            overwrite,
-            expectedSerial
-          )
-        if (!isSuccess) throw NFCExceptions.ExecFailureException()
-        OneKeyLog.debug("LiteCard","setMnemonic result success")
-        true
-      }
+    launchOperation(callback, "setMnemonic") { session ->
+      OneKeyLog.debug("LiteCard","setMnemonic Obtain the device")
+      val isSuccess =
+        OneKeyLiteCard.setMnemonic(
+          session,
+          mnemonic,
+          pwd,
+          overwrite,
+          expectedSerial
+        )
+      if (!isSuccess) throw NFCExceptions.ExecFailureException()
+      OneKeyLog.debug("LiteCard","setMnemonic result success")
+      true
     }
   }
 
@@ -335,12 +311,9 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
       callback?.invoke(NFCExceptions.InputPasswordEmptyException().createArguments(), null, null)
       return
     }
-    launch {
-      OneKeyLog.debug("LiteCard","getMnemonicWithPin")
-      handleOperation(callback, "getMnemonicWithPin") { session ->
-        OneKeyLog.debug("LiteCard","getMnemonicWithPin Obtain the device")
-        OneKeyLiteCard.getMnemonicWithPin(session, pwd)
-      }
+    launchOperation(callback, "getMnemonicWithPin") { session ->
+      OneKeyLog.debug("LiteCard","getMnemonicWithPin Obtain the device")
+      OneKeyLiteCard.getMnemonicWithPin(session, pwd)
     }
   }
 
@@ -350,32 +323,24 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
     expectedSerial: String?,
     callback: Callback?
   ) {
-    launch {
-      OneKeyLog.debug("LiteCard","changePin")
-      handleOperation(callback, "changePin") { session ->
-        OneKeyLog.debug("LiteCard","changePin Obtain the device")
-        OneKeyLiteCard.changPin(session, oldPin, newPin, expectedSerial)
-      }
+    launchOperation(callback, "changePin") { session ->
+      OneKeyLog.debug("LiteCard","changePin Obtain the device")
+      OneKeyLiteCard.changPin(session, oldPin, newPin, expectedSerial)
     }
   }
 
   override fun reset(callback: Callback?) {
-    launch {
-      OneKeyLog.debug("LiteCard","reset")
-      handleOperation(callback, "reset") { session ->
-        OneKeyLog.debug("LiteCard","reset Obtain the device")
-        val isSuccess = OneKeyLiteCard.reset(session)
-        if (!isSuccess) throw NFCExceptions.ExecFailureException()
-        OneKeyLog.debug("LiteCard","reset result success")
-        true
-      }
+    launchOperation(callback, "reset") { session ->
+      OneKeyLog.debug("LiteCard","reset Obtain the device")
+      val isSuccess = OneKeyLiteCard.reset(session)
+      if (!isSuccess) throw NFCExceptions.ExecFailureException()
+      OneKeyLog.debug("LiteCard","reset result success")
+      true
     }
   }
 
   override fun cancel() {
-    if (mNFCConnectedChannel.isEmpty) {
-      mNFCConnectedChannel.trySend(null)
-    }
+    tags.cancel()
   }
 
   override fun intoSetting() {
@@ -384,73 +349,6 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
       Utils.getTopActivity()?.let {
         NfcUtils.intentToNfcSetting(it)
       }
-    }
-  }
-
-  private val mNfcStateBroadcastReceiver by lazy {
-    object : NfcStatusChangeBroadcastReceiver() {
-      override fun onCardPayMode() {
-        super.onCardPayMode()
-      }
-
-      override fun onNfcOff() {
-        super.onNfcOff()
-      }
-
-      override fun onNfcOn() {
-        super.onNfcOn()
-        Utils.getTopActivity()?.let {
-          launch(Dispatchers.IO) {
-            OneKeyLiteCard.startNfc(it as FragmentActivity) {}
-          }
-        }
-      }
-
-      override fun onNfcTurningOff() {
-        super.onNfcTurningOff()
-      }
-
-      override fun onNfcTurningOn() {
-        super.onNfcTurningOn()
-      }
-    }
-  }
-
-
-  override fun onHostResume() {
-    Utils.getTopActivity()?.let {
-      launch(Dispatchers.IO) {
-        if (it !is FragmentActivity) return@launch
-        try {
-          OneKeyLiteCard.startNfc(it) {
-            mNFCState.set(NFCState.Started)
-            OneKeyLog.debug("LiteCard","NFC starting success")
-          }
-        } catch (e: Exception) {
-          OneKeyLog.error("LiteCard", "stage=start_nfc_failure")
-        }
-      }
-    }
-  }
-
-  override fun onHostPause() {
-    Utils.getTopActivity()?.let {
-      launch(Dispatchers.IO) {
-        try {
-          OneKeyLiteCard.stopNfc(it as FragmentActivity)
-          mNFCState.set(NFCState.Dead)
-          OneKeyLog.debug("LiteCard","NFC 已关闭")
-        } catch (e: Exception) {
-          OneKeyLog.error("LiteCard", "stage=stop_nfc_failure")
-        }
-      }
-    }
-  }
-
-  override fun onHostDestroy() {
-    try {
-      Utils.getTopActivity()?.unregisterReceiver(mNfcStateBroadcastReceiver)
-    } catch (ignore: Exception) {
     }
   }
 }

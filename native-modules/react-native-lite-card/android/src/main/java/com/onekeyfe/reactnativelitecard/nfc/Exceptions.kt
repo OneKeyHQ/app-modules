@@ -18,7 +18,10 @@ sealed class NFCExceptions(val code: Int, override val message: String? = null) 
     class NotNFCPermission(message: String? = null) : NFCExceptions(1003, message)
 
     // 连接失败
-    class ConnectionFailException(message: String? = null) : NFCExceptions(2001, message)
+    open class ConnectionFailException(message: String? = null) : NFCExceptions(2001, message)
+
+    // Lost and revoked tags cannot be retried. Keep the public connection error.
+    internal class TagUnavailableException : ConnectionFailException()
 
     // 操作中断（可能是连接问题）
     class InterruptException(message: String? = null) : NFCExceptions(2002, message)

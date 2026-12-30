@@ -42,7 +42,8 @@
 - (id)cardInfo {
    if (_SN && _pinRTL && _status) {
      return @{
-       @"hasBackup":[NSNull null],
+       @"cardVersion":@(_version == OKNFCLiteVersionV2 ? 2 : 1),
+       @"hasBackup":_hasBackup ?: (id)[NSNull null],
        @"pinRetryCount":@(_pinRTL),
        @"isNewCard":@((BOOL)(_status == OKNFCLiteStatusNewCard)),
        @"serialNum":_SN
@@ -92,6 +93,12 @@
   self.status = status;
   self.pinRTL = PinStatus == OKNFC_PIN_UNSET ? 10 : PinStatus;
 
+  if (self.version == OKNFCLiteVersionV2) {
+    self.hasBackup = [self readBackupStatus];
+    if (!self.hasBackup || (self.hasBackup.boolValue && status == OKNFCLiteStatusNewCard)) {
+      self.status = status = OKNFCLiteStatusError;
+    }
+  }
   [self.delegate endNFCSessionWithError:status == OKNFCLiteStatusError];
   callback(self,status);
 }
@@ -99,6 +106,7 @@
 - (BOOL)syncLiteInfo {
 
   self.status = OKNFCLiteStatusError;
+  self.hasBackup = nil;
   OKNFCLiteStatus status = OKNFCLiteStatusError;
   self.pinRTL = 0;
   NSUInteger PinStatus = OKNFC_PIN_ERROR;
@@ -161,19 +169,15 @@
       status = setMncSuccess ? OKNFCLiteSetMncStatusSuccess : OKNFCLiteSetMncStatusError;
     } else if (verifyResult == OKNFCLitePINVerifyResultNotMatch) {
       status = OKNFCLiteSetMncStatusPinNotMatch;
-      if (self.pinRTL <= 0) {
-        BOOL restSeccuss = [self resetSync];
-        status = restSeccuss ? OKNFCLiteSetMncStatusWiped : OKNFCLiteSetMncStatusError;
-      }
+    } else if (verifyResult == OKNFCLitePINVerifyResultLocked) {
+      status = OKNFCLiteSetMncStatusLocked;
     }
   }
   if (status == OKNFCLiteSetMncStatusSuccess) {
     self.status = OKNFCLiteStatusActivated;
-  } else if (status == OKNFCLiteSetMncStatusWiped) {
-    self.status = OKNFCLiteStatusNewCard;
   }
   [self.delegate endNFCSessionWithError:status != OKNFCLiteSetMncStatusSuccess];
-  callBack(self,status);
+  callBack(status == OKNFCLiteSetMncStatusError ? nil : self, status);
 }
 
 
@@ -201,28 +205,6 @@
       callBack(self,sw1 == OKNFC_SW1_OK,nil);
     }
   }];
-}
-
-- (BOOL)resetSync {
-  __block BOOL success = NO;
-  dispatch_semaphore_t sema = dispatch_semaphore_create(0);
-
-  [self selectNFCAppWith:OKLiteCommandWipeCard];
-
-  if (!self.certVerified) {
-    self.SN = [self getSN];
-    [self verifyCert];
-  }
-  [self openSecureChannel];
-  OKLiteCommandModal *modal = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandWipeCard version:self.version];
-  modal.parseResp = true;
-  [self.commandTool sendCommandWithAPDU:[modal buildAPDU] modal:modal completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString * _Nonnull parseRespon) {
-    success = sw1 == OKNFC_SW1_OK;
-    dispatch_semaphore_signal(sema);
-  }];
-
-  dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-  return success;
 }
 
 #pragma mark - getMnemonic
@@ -257,17 +239,11 @@
       status = OKNFCLiteGetMncStatusSuccess;
     }
   } else if (verifyResult == OKNFCLitePINVerifyResultNotMatch) {
-    if (self.pinRTL <= 0) {
-      BOOL restSeccuss = [self resetSync];
-      status = restSeccuss ? OKNFCLiteGetMncStatusWiped : OKNFCLiteGetMncStatusError;
-    } else {
-      status = OKNFCLiteGetMncStatusPinNotMatch;
-    }
+    status = OKNFCLiteGetMncStatusPinNotMatch;
+  } else if (verifyResult == OKNFCLitePINVerifyResultLocked) {
+    status = OKNFCLiteGetMncStatusLocked;
   }
-  if (status == OKNFCLiteGetMncStatusWiped) {
-    self.status = OKNFCLiteStatusNewCard;
-  }
-  [self.delegate endNFCSessionWithError:status == OKNFCLiteGetMncStatusError || status == OKNFCLiteGetMncStatusPinNotMatch || status == OKNFCLiteGetMncStatusWiped];
+  [self.delegate endNFCSessionWithError:status != OKNFCLiteGetMncStatusSuccess];
   callback(self,mnc,status);
 }
 
@@ -292,23 +268,17 @@
     return;
   };
 
-  OKNFCLiteChangePinResult changePinResult = [self setNewPin:newPin withOldPin:oldPin];
-  if (changePinResult == OKNFCLiteChangePinResultError) {
-    if ([self syncLiteInfo]) {
-      callback(self,self.pinRTL == 10 ? OKNFCLiteChangePinStatusWiped:OKNFCLiteChangePinStatusPinNotMatch);
-    } else {
-      callback(self,OKNFCLiteChangePinStatusError);
-    }
-    [self.delegate endNFCSessionWithError:YES];
-    return;
-  } else if (changePinResult == OKNFCLiteChangePinResultWiped) {
-    [self.delegate endNFCSessionWithError:YES];
-    callback(self,OKNFCLiteChangePinStatusWiped);
-    return;
+  OKLiteCommandModal *modal = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandChangePIN version:self.version];
+  OKNFCLitePINVerifyResult result = [self performPINCommand:modal apdu:[modal changePIN:oldPin newPin:newPin]];
+  OKNFCLiteChangePinStatus status = OKNFCLiteChangePinStatusError;
+  switch (result) {
+    case OKNFCLitePINVerifyResultPass: status = OKNFCLiteChangePinStatusSuccess; break;
+    case OKNFCLitePINVerifyResultNotMatch: status = OKNFCLiteChangePinStatusPinNotMatch; break;
+    case OKNFCLitePINVerifyResultLocked: status = OKNFCLiteChangePinStatusLocked; break;
+    case OKNFCLitePINVerifyResultError: break;
   }
-
-  [self.delegate endNFCSessionWithError:NO];
-  callback(self,OKNFCLiteChangePinStatusSuccess);
+  [self.delegate endNFCSessionWithError:status != OKNFCLiteChangePinStatusSuccess];
+  callback(self, status);
 }
 
 
@@ -401,45 +371,59 @@
 }
 
 - (OKNFCLitePINVerifyResult)verifyPin:(NSString *)pin {
-
-  static const u_int8_t AuthenticationLockCode = 0x69;
-  static const u_int8_t FailedVerificationCode = 0x63;
-  static const u_int8_t PinRTLBitMask = 0x0f;
-
-  __block OKNFCLitePINVerifyResult result = OKNFCLitePINVerifyResultError;
-  dispatch_semaphore_t sema = dispatch_semaphore_create(0);
   OKLiteCommandModal *modal = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandVerifyPIN version:self.version];
-  modal.parseResp = true;
-  [self.commandTool sendCommandWithAPDU:[modal verifyPIN:pin]
-                                  modal:modal
-                      completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString *parseRespon) {
-    if (error) {
-      result = OKNFCLitePINVerifyResultError;
-      dispatch_semaphore_signal(sema);
-      return;
-    }
-    if (sw1 != OKNFC_SW1_OK) {
-      if (sw1 == FailedVerificationCode) {
-        self.pinRTL = sw2 & PinRTLBitMask;
+  return [self performPINCommand:modal apdu:[modal verifyPIN:pin]];
+}
+
+- (OKNFCLitePINVerifyResult)performPINCommand:(OKLiteCommandModal *)modal apdu:(NFCISO7816APDU *)apdu {
+  if (!apdu) return OKNFCLitePINVerifyResultError;
+  __block OKNFCLitePINVerifyResult result = OKNFCLitePINVerifyResultError;
+  __block NSUInteger attempts = 0;
+  __block BOOL legacyChangeFailure = NO;
+  dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+  modal.parseResp = YES;
+  [self.commandTool sendCommandWithAPDU:apdu modal:modal
+                      completionHandler:^(NSData *data, uint8_t sw1, uint8_t sw2, NSError *error, NSString *parsed) {
+    // Only a protected success can authorize the next operation. Failure
+    // status words are hints for the UI and cannot authorize a wipe.
+    if (!error) {
+      if (sw1 == OKNFC_SW1_OK && sw2 == 0 && parsed != nil) {
+        result = OKNFCLitePINVerifyResultPass;
+        attempts = 10;
+      } else if (sw1 == 0x9b && sw2 == 0x01 && self.version == OKNFCLiteVersionV1 &&
+                 modal.command == OKLiteCommandChangePIN) {
+        legacyChangeFailure = YES;
+      } else if ((sw1 == 0x69 && sw2 == 0x83) || (sw1 == 0x63 && sw2 == 0xc0)) {
+        result = OKNFCLitePINVerifyResultLocked;
+      } else if (sw1 == 0x63 && sw2 >= 0xc1 && sw2 <= 0xca) {
+        attempts = sw2 & 0x0f;
         result = OKNFCLitePINVerifyResultNotMatch;
-      } else if (sw1 == AuthenticationLockCode) {
-        self.pinRTL = 0;
-        result = OKNFCLitePINVerifyResultNotMatch;
-      } else {
-        result = OKNFCLitePINVerifyResultError;
       }
-      dispatch_semaphore_signal(sema);
-      return;
     }
-    self.pinRTL = 10;
-    result = OKNFCLitePINVerifyResultPass;
     dispatch_semaphore_signal(sema);
   }];
-  dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+  if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC))) {
+    return OKNFCLitePINVerifyResultError;
+  }
+  if (legacyChangeFailure) {
+    // V1 reports the remaining attempts separately. This read can only classify failure.
+    OKLiteCommandModal *retry = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandPinRTL version:self.version];
+    [self.commandTool sendCommandWithAPDU:[retry buildAPDU] modal:retry
+                        completionHandler:^(NSData *data, uint8_t sw1, uint8_t sw2, NSError *error, NSString *parsed) {
+      if (!error && sw1 == OKNFC_SW1_OK && sw2 == 0 && data.length == 1) {
+        attempts = ((const uint8_t *)data.bytes)[0];
+        if (attempts <= 10) result = attempts ? OKNFCLitePINVerifyResultNotMatch : OKNFCLitePINVerifyResultLocked;
+      }
+      dispatch_semaphore_signal(sema);
+    }];
+    if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC))) {
+      return OKNFCLitePINVerifyResultError;
+    }
+  }
+  if (result != OKNFCLitePINVerifyResultError) self.pinRTL = attempts;
   return result;
 }
 
-//// 获取证书 & 验证证书 & 初始化安全通道
 - (BOOL)verifyCert {
   if (self.certVerified) {
     return true;
@@ -485,6 +469,23 @@
   return isVerificationPass;
 }
 
+- (NSNumber *)readBackupStatus {
+  if (self.version != OKNFCLiteVersionV2) return nil;
+  __block NSNumber *flag = nil;
+  dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+  OKLiteCommandModal *modal = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandGetBackupStatus version:self.version];
+  [self.commandTool sendCommandWithAPDU:[modal buildAPDU] modal:modal
+                     completionHandler:^(NSData *data, uint8_t sw1, uint8_t sw2, NSError *error, NSString *parsed) {
+    if (!error && sw1 == OKNFC_SW1_OK && sw2 == 0 && data.length == 1) {
+      uint8_t value = ((const uint8_t *)data.bytes)[0];
+      if (value == 0 || value == 2) flag = @((BOOL)(value == 2));
+    }
+    dispatch_semaphore_signal(sema);
+  }];
+  if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC))) return nil;
+  return flag;
+}
+
 // 获取 PIN 状态，-1: 无pin，0~10: 剩余次数
 - (NSInteger)getPINStatus {
 
@@ -497,6 +498,11 @@
                       completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString * _Nonnull parseRespon) {
     if (error != nil || sw1 != OKNFC_SW1_OK || responseData.length == 0) {
       [LCLogger error:@"获取 PIN 状态失败"];
+      dispatch_semaphore_signal(sema);
+      return;
+    }
+    if (self.version == OKNFCLiteVersionV2 &&
+        (sw2 != 0 || responseData.length != 1 || ((const uint8_t *)responseData.bytes)[0] > 2)) {
       dispatch_semaphore_signal(sema);
       return;
     }
@@ -530,7 +536,7 @@
   OKLiteCommandModal *modal = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandImportMnemonic version:self.version];
   modal.parseResp = self.version == OKNFCLiteVersionV2;
   [self.commandTool sendCommandWithAPDU:[modal importMnemonic:mnc] modal:modal completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString * _Nonnull parseRespon) {
-    if (sw1 != OKNFC_SW1_OK) {
+    if (sw1 != OKNFC_SW1_OK || (self.version == OKNFCLiteVersionV2 && (error || sw2 != 0))) {
       dispatch_semaphore_signal(sema);
       return;
     }
@@ -574,7 +580,7 @@
   modal.parseResp = self.version == OKNFCLiteVersionV2;
 
   [self.commandTool sendCommandWithAPDU:[modal setPIN:pin] modal:modal completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString * _Nonnull parseRespon) {
-    if (sw1 != OKNFC_SW1_OK) {
+    if (sw1 != OKNFC_SW1_OK || (self.version == OKNFCLiteVersionV2 && (error || sw2 != 0))) {
       dispatch_semaphore_signal(sema);
       return;
     }
@@ -587,34 +593,4 @@
   return success;
 }
 
-- (OKNFCLiteChangePinResult)setNewPin:(NSString *)newPin withOldPin:(NSString *)oldPin {
-  static const u_int8_t AuthenticationLockCode = 0x69;
-  static const u_int8_t AuthenticationLockSw2Code = 0x83;
-  static const u_int8_t FailedVerificationCode = 0x63;
-  static const u_int8_t PinRTLBitMask = 0x0f;
-  __block OKNFCLiteChangePinResult result = OKNFCLiteChangePinResultError;
-  dispatch_semaphore_t sema = dispatch_semaphore_create(0);
-  OKLiteCommandModal *modal = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandChangePIN version:self.version];
-  modal.parseResp = true;
-  [self.commandTool sendCommandWithAPDU:[modal changePIN:oldPin newPin:newPin] modal:modal completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString * _Nonnull parseRespon) {
-    if (sw1 != OKNFC_SW1_OK) {
-      if (sw1 == FailedVerificationCode) {
-        self.pinRTL = sw2 & PinRTLBitMask;
-      } else if (sw1 == AuthenticationLockCode && sw2 == AuthenticationLockSw2Code) {
-        self.pinRTL = 0;
-        result = OKNFCLiteChangePinResultWiped;
-      }
-      dispatch_semaphore_signal(sema);
-      return;
-    }
-    result = OKNFCLiteChangePinResultPass;
-    [LCLogger debug:@"成功修改 PIN"];
-    dispatch_semaphore_signal(sema);
-  }];
-
-  dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-  return result;
-}
-
 @end
-

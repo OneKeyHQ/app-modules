@@ -24,8 +24,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)reset:(ResetCallback)callBack;
 
-- (BOOL)resetSync;
-
 - (void)getMnemonicWithPin:(NSString *)pin complete:(GetMnemonicCallback)complete;
 
 - (void)changePin:(NSString *)oldPin to:(NSString *)newPin complete:(ChangePinCallback)complete;

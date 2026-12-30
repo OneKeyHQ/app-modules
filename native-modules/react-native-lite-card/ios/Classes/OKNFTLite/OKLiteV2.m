@@ -26,115 +26,59 @@
 
 - (void)setMnemonic:(NSString *)mnemonic
             withPin:(NSString *)pin
-           complete:(SetMnemonicCallback)callBack {
-
-    OKNFCLiteSetMncStatus status = OKNFCLiteSetMncStatusError;
-    BOOL selectNFCAppSuccess = [self selectNFCAppWith:OKLiteCommandImportMnemonic];
-    [self openSecureChannel];
-
-    if (self.status == OKNFCLiteStatusActivated) {
-        [self.delegate endNFCSessionWithError:YES];
-        callBack(self,status);
-        return;
-    }
-
-    if (self.status == OKNFCLiteStatusNewCard) {
-        [self setPin:pin];
-    }
-
-
-    if (selectNFCAppSuccess) {
-        OKNFCLitePINVerifyResult verifyResult = [self verifyPin:pin];
-        if (verifyResult == OKNFCLitePINVerifyResultPass) {
-            BOOL setMncSuccess = [self setMnc:mnemonic];
-            status = setMncSuccess ? OKNFCLiteSetMncStatusSuccess : OKNFCLiteSetMncStatusError;
-        } else if (verifyResult == OKNFCLitePINVerifyResultNotMatch) {
-            status = OKNFCLiteSetMncStatusPinNotMatch;
-            if (self.pinRTL <= 0) {
-                BOOL restSeccuss = [self resetSync];
-                status = restSeccuss ? OKNFCLiteSetMncStatusWiped : OKNFCLiteSetMncStatusError;
-            }
-        }
-    }
-    if (status == OKNFCLiteSetMncStatusSuccess) {
-        self.status = OKNFCLiteStatusActivated;
-    } else if (status == OKNFCLiteSetMncStatusWiped) {
-        self.status = OKNFCLiteStatusNewCard;
-    }
-    [self.delegate endNFCSessionWithError:status != OKNFCLiteSetMncStatusSuccess];
-    callBack(self,status);
-}
-
-
-- (void)setMnemonicOverWrite:(NSString *)mnemonic
-            withPin:(NSString *)pin
-           complete:(SetMnemonicCallback)callBack {
-    OKNFCLiteSetMncStatus status = OKNFCLiteSetMncStatusError;
-
-    BOOL selectNFCAppSuccess = [self selectNFCAppWith:OKLiteCommandImportMnemonic];
-    BOOL openSecureChannelSuccess = [self openSecureChannel];
-    if (selectNFCAppSuccess && openSecureChannelSuccess) {
-        if (self.status == OKNFCLiteStatusNewCard) {
-            [self setPin:pin];
-        } else {
-            OKNFCLitePINVerifyResult oldPinVerifyResult = [self verifyPin:pin];
-            if (oldPinVerifyResult == OKNFCLitePINVerifyResultPass) {
-                [self setPin:pin];
-            } else {
-                if (oldPinVerifyResult == OKNFCLitePINVerifyResultNotMatch) {
-                    status = OKNFCLiteSetMncStatusPinNotMatch;
-                    if (self.pinRTL <= 0) {
-                        BOOL restSeccuss = [self resetSync];
-                        status = restSeccuss ? OKNFCLiteSetMncStatusWiped : OKNFCLiteSetMncStatusError;
-                    }
-                }
-                if (status == OKNFCLiteSetMncStatusWiped) {
-                    self.status = OKNFCLiteStatusNewCard;
-                }
-                [self.delegate endNFCSessionWithError:YES];
-                callBack(self,status);
-                return;
-            }
-        }
-
-        OKNFCLitePINVerifyResult verifyResult = [self verifyPin:pin];
-        if (verifyResult == OKNFCLitePINVerifyResultPass) {
-            BOOL setMncSuccess = [self setMnc:mnemonic];
-            status = setMncSuccess ? OKNFCLiteSetMncStatusSuccess : OKNFCLiteSetMncStatusError;
-        } else if (verifyResult == OKNFCLitePINVerifyResultNotMatch) {
-            status = OKNFCLiteSetMncStatusPinNotMatch;
-            if (self.pinRTL <= 0) {
-                BOOL restSeccuss = [self resetSync];
-                status = restSeccuss ? OKNFCLiteSetMncStatusWiped : OKNFCLiteSetMncStatusError;
-            }
-        }
-    }
-    if (status == OKNFCLiteSetMncStatusSuccess) {
-        self.status = OKNFCLiteStatusActivated;
-    } else if (status == OKNFCLiteSetMncStatusWiped) {
-        self.status = OKNFCLiteStatusNewCard;
-    }
-    [self.delegate endNFCSessionWithError:status != OKNFCLiteSetMncStatusSuccess];
-    callBack(self,status);
-}
-
-
-- (void)setMnemonic:(NSString *)mnemonic
-            withPin:(NSString *)pin
           overwrite:(BOOL)overwrite
            complete:(SetMnemonicCallback)callBack {
-
+    // The manager has already checked the expected serial for guarded writes.
+    NSString *checkedSerial = self.SN;
     if (![self syncLiteInfo]) {
         [self.delegate endNFCSessionWithError:YES];
-        callBack(self,OKNFCLiteSetMncStatusError);
+        callBack(nil, OKNFCLiteSetMncStatusError);
+        return;
+    }
+    if (checkedSerial && ![checkedSerial isEqualToString:self.SN]) {
+        [self.delegate endNFCSessionWithError:YES];
+        callBack(self, OKNFCLiteSetMncStatusSNNotMatch);
         return;
     }
 
-    if (!overwrite) {
-        [self setMnemonic:mnemonic withPin:pin complete:callBack];
-    } else {
-        [self setMnemonicOverWrite:mnemonic withPin:pin complete:callBack];
+    self.hasBackup = [self readBackupStatus];
+    BOOL fresh = self.status == OKNFCLiteStatusNewCard;
+    if (!self.hasBackup || (fresh && self.hasBackup.boolValue) ||
+        (!fresh && self.status != OKNFCLiteStatusActivated)) {
+        [self.delegate endNFCSessionWithError:YES];
+        callBack(nil, OKNFCLiteSetMncStatusError);
+        return;
     }
+    if (self.hasBackup.boolValue || overwrite == fresh) {
+        [self.delegate endNFCSessionWithError:YES];
+        // Only an occupied card maps to AlreadyInitialized in the bridge.
+        callBack(self.hasBackup.boolValue ? self : nil, OKNFCLiteSetMncStatusError);
+        return;
+    }
+
+    // Setting a V2 PIN also erases the backup. Resume with the existing PIN.
+    if (![self selectNFCAppWith:OKLiteCommandImportMnemonic] ||
+        ![self openSecureChannel] || (fresh && ![self setPin:pin])) {
+        [self.delegate endNFCSessionWithError:YES];
+        callBack(nil, OKNFCLiteSetMncStatusError);
+        return;
+    }
+
+    OKNFCLiteSetMncStatus status = OKNFCLiteSetMncStatusError;
+    OKNFCLitePINVerifyResult verifyResult = [self verifyPin:pin];
+    if (verifyResult == OKNFCLitePINVerifyResultPass) {
+        if ([self setMnc:mnemonic]) {
+            self.status = OKNFCLiteStatusActivated;
+            self.hasBackup = @YES;
+            status = OKNFCLiteSetMncStatusSuccess;
+        }
+    } else if (verifyResult == OKNFCLitePINVerifyResultNotMatch) {
+        status = OKNFCLiteSetMncStatusPinNotMatch;
+    } else if (verifyResult == OKNFCLitePINVerifyResultLocked) {
+        status = OKNFCLiteSetMncStatusLocked;
+    }
+    [self.delegate endNFCSessionWithError:status != OKNFCLiteSetMncStatusSuccess];
+    callBack(status == OKNFCLiteSetMncStatusError ? nil : self, status);
 }
 
 @end
