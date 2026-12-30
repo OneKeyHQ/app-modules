@@ -284,10 +284,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
 
         printLog(TAG, "<--- getRetryNum end: ${res.getCode()} area:${mCommandArea}")
 
-        if (res.isEmptyData() || !res.isSuccess()) {
-            return NfcConstant.GET_RETRY_NUM_INTERRUPT_STATUS
-        }
-        return res.data?.toInt(16) ?: NfcConstant.GET_RETRY_NUM_INTERRUPT_STATUS
+        return res.retryCount()
     }
 
     private fun readCardInfo() {
@@ -342,7 +339,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         return true
     }
 
-    fun changePin(oldPin: String, newPin: String?): Int {
+    internal fun changePin(oldPin: String, newPin: String?): PinResult {
         printLog(TAG, "---> changePin begin")
         val oldPinHex = HexUtils.stringToHexString(oldPin)
         val newPinHex = HexUtils.stringToHexString(newPin)
@@ -358,28 +355,10 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
 
         printLog(TAG, "<--- changePin end: ${res.getCode()} area:${mCommandArea}")
 
-        return if (res.isConnectFailure() || (!res.parseSuccess && res.sw1 == 0x90.toByte() && res.sw2 == 0x00.toByte())) {
-            NfcConstant.INTERRUPT_STATUS
-        } else if (res.isSuccess()) {
-            printLog(TAG, "--- verify success")
-            NfcConstant.CHANGE_PIN_SUCCESS
-        } else if (res.getCode() == "9B01") {
-            // V1 Lite Pin error
-            printLog(TAG, "--- verify error")
-            retryNumCommandAndReset()
-        } else if (res.getCode() == "6983") {
-            // V2 Lite Locked
-            printLog(TAG, "--- verify Too many errors, Locked")
-            resetCard()
-        } else {
-            if (res.getCode().startsWith("63C")) {
-                return res.sw2.toInt() and 0x0F
-            }
-            retryNumCommandAndReset()
-        }
+        return res.pinResult(::getRetryCount)
     }
 
-    fun startVerifyPin(pin: String): Int {
+    internal fun startVerifyPin(pin: String): PinResult {
         printLog(TAG, "---> startVerifyPin begin")
         val pinHex = HexUtils.stringToHexString(pin)
         val command = mCommandGenerator.generalCommand(
@@ -388,25 +367,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         val res = command.send(this)
         printLog(TAG, "<--- startVerifyPin end: ${res.getCode()} area:${mCommandArea}")
 
-        return if (res.isConnectFailure() || (!res.parseSuccess && res.sw1 == 0x90.toByte() && res.sw2 == 0x00.toByte())) {
-            NfcConstant.INTERRUPT_STATUS
-        } else if (res.isSuccess()) {
-            printLog(TAG, "--- verify success")
-            NfcConstant.VERIFY_SUCCESS
-        } else if (res.getCode() == "9B01") {
-            // V1 Lite Pin error
-            printLog(TAG, "--- verify error")
-            retryNumCommandAndReset()
-        } else if (res.getCode() == "6983") {
-            // V2 Lite Locked
-            printLog(TAG, "--- verify Too many errors, Locked")
-            resetCard()
-        } else {
-            if (res.getCode().startsWith("63C")) {
-                return res.sw2.toInt() and 0x0F
-            }
-            retryNumCommandAndReset()
-        }
+        return res.pinResult(::getRetryCount)
     }
 
     fun backupData(mnemonic: String): Boolean {
@@ -442,15 +403,6 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         }
 
         return res.result
-    }
-
-    private fun retryNumCommandAndReset(): Int {
-        val leftRetryNum = getRetryCount()
-        return if (leftRetryNum == 0) {
-            resetCard()
-        } else {
-            leftRetryNum
-        }
     }
 
     fun resetCard(): Int {

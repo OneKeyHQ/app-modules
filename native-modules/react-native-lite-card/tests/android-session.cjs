@@ -53,7 +53,6 @@ object NfcUtils {
 }`,
   Utils: `package com.onekeyfe.reactnativelitecard.utils
 object LogUtil { fun printLog(tag: String, message: String) {} }
-object HexUtils
 object NfcPermissionUtils {
   inline fun checkPermission(activity: android.app.Activity, doNext: () -> Unit): Int { doNext(); return 0 }
 }`,
@@ -63,6 +62,15 @@ object GPChannelNatives {
 }`,
 };
 try {
+  const commands = require('../android/src/main/assets/config/command.json');
+  for (const name of ['verify_pin', 'change_pin']) {
+    for (const version of ['v1', 'v2']) {
+      const command = commands[name][version];
+      if (!command.useSafeChannel || command.ignoreSafeChannel) {
+        throw new Error(`Expected protected ${name} for ${version}`);
+      }
+    }
+  }
   const compiler = run('which', ['kotlinc'], true);
   const kotlinRoot = dirname(dirname(realpathSync(compiler)));
   const coroutineJar = ['lib', 'libexec/lib']
@@ -80,6 +88,8 @@ try {
     ...fixtures,
     join(source, 'onekeyLite/OnekeyLiteCard.kt'),
     join(source, 'onekeyLite/entitys/CardState.kt'),
+    join(source, 'onekeyLite/entitys/SendResponse.kt'),
+    join(source, 'utils/HexUtils.java'),
     join(source, 'onekeyLite/NfcConstant.kt'),
     join(source, 'nfc/Exceptions.kt'),
     join(__dirname, 'kotlin/FakeConnection.kt'),

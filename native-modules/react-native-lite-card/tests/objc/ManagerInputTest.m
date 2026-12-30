@@ -56,9 +56,11 @@ static void expect(BOOL value, NSString *scenario) {
     if (self) self.command = command;
     return self;
 }
+- (NFCISO7816APDU *)verifyPIN:(NSString *)pin { return [NFCISO7816APDU new]; }
+- (NFCISO7816APDU *)changePIN:(NSString *)oldPin newPin:(NSString *)newPin { return [NFCISO7816APDU new]; }
 - (NFCISO7816APDU *)buildAPDU {
     if (self.command != OKLiteCommandGetBackupStatus && self.command != OKLiteCommandGetPINStatus &&
-        self.command != OKLiteCommandPinRTL) abort();
+        self.command != OKLiteCommandPinRTL && self.command != OKLiteCommandWipeCard) abort();
     return [NFCISO7816APDU new];
 }
 @end
@@ -227,6 +229,28 @@ static void checkV2Status(void) {
     expect(![card readBackupStatus] && [card getPINStatus] == OKNFC_PIN_ERROR, @"Transport failure is not an empty card");
 }
 
+// Use the real PIN dispatchers and card operations, with deterministic transport.
+@interface PinTool : OKLiteCommandTool
+@property (nonatomic) uint16_t word;
+@property (nonatomic, copy) NSString *parsed;
+@property (nonatomic, strong) NSError *error;
+@property (nonatomic) NSUInteger pins;
+@property (nonatomic) NSUInteger wipes;
+@end
+@implementation PinTool
+- (void)sendCommandWithAPDU:(NFCISO7816APDU *)apdu modal:(OKLiteCommandModal *)modal
+          completionHandler:(void (^)(NSData *, uint8_t, uint8_t, NSError *, NSString *))completion {
+    expect(modal.parseResp, @"PIN and wipe commands require protected responses");
+    if (modal.command == OKLiteCommandWipeCard) {
+        ++self.wipes;
+    } else {
+        expect(modal.command == OKLiteCommandVerifyPIN || modal.command == OKLiteCommandChangePIN, @"Expected a PIN operation");
+        ++self.pins;
+    }
+    completion([NSData data], self.word >> 8, self.word & 0xff, self.error, self.parsed);
+}
+@end
+
 // Exercise the actual V2 write policy with deterministic command outcomes.
 @interface BackupCard : OKLiteV2
 @property (nonatomic) BOOL occupied;
@@ -238,6 +262,7 @@ static void checkV2Status(void) {
 @property (nonatomic) NSUInteger writes;
 @end
 @implementation BackupCard
+- (BOOL)verifyCert { return YES; }
 - (NSNumber *)readBackupStatus { return @(self.occupied); }
 - (BOOL)syncLiteInfo { return YES; }
 - (BOOL)selectNFCAppWith:(OKLiteCommand)command { return YES; }
@@ -246,10 +271,84 @@ static void checkV2Status(void) {
 - (BOOL)setMnc:(NSString *)input { ++self.writes; return !self.writeFailed; }
 - (NSString *)getMnc { return self.occupied ? @"synthetic-result" : nil; }
 - (OKNFCLitePINVerifyResult)verifyPin:(NSString *)pin {
+    if ([self.commandTool isKindOfClass:PinTool.class]) return [super verifyPin:pin];
     ++self.verifies;
     return self.wrongPin ? OKNFCLitePINVerifyResultNotMatch : OKNFCLitePINVerifyResultPass;
 }
 @end
+
+@interface PinCardV1 : OKLiteV1
+@end
+@implementation PinCardV1
+- (BOOL)syncLiteInfo { return YES; }
+- (BOOL)selectNFCAppWith:(OKLiteCommand)command { return YES; }
+- (BOOL)openSecureChannel { return YES; }
+- (BOOL)verifyCert { return YES; }
+- (BOOL)setMnc:(NSString *)input { return YES; }
+- (NSString *)getMnc { return @"synthetic-result"; }
+@end
+
+static void checkPinCommands(OKLiteV1 *card, uint16_t word, NSString *parsed, NSError *error,
+                             OKNFCLiteSetMncStatus write, OKNFCLiteGetMncStatus read, OKNFCLiteChangePinStatus change) {
+    PinTool *tool = [PinTool new];
+    tool.word = word;
+    tool.parsed = parsed;
+    tool.error = error;
+    card.commandTool = tool;
+    card.SN = @"fixture-card";
+    card.status = OKNFCLiteStatusActivated;
+    card.pinRTL = 10;
+    [card setValue:@YES forKey:@"certVerified"];
+    __block NSUInteger replies = 0;
+    [card setMnemonic:@"ab" withPin:@"000000" overwrite:YES complete:^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
+        ++replies;
+        expect(status == write, @"Backup honors protected PIN status");
+    }];
+    if ([card isKindOfClass:BackupCard.class]) {
+        BackupCard *backup = (BackupCard *)card;
+        expect(!backup.setups && backup.writes == (write == OKNFCLiteSetMncStatusSuccess), @"Only a verified continuation writes");
+        backup.occupied = YES;
+    }
+    [card getMnemonicWithPin:@"000000" complete:^(OKLiteV1 *lite, NSString *data, OKNFCLiteGetMncStatus status) {
+        ++replies;
+        expect(status == read && (data != nil) == (read == OKNFCLiteGetMncStatusSuccess), @"Restore honors protected PIN status");
+    }];
+    [card changePin:@"000000" to:@"111111" complete:^(OKLiteV1 *lite, OKNFCLiteChangePinStatus status) {
+        ++replies;
+        expect(status == change, @"PIN change honors protected PIN status");
+    }];
+    expect(replies == 3 && tool.pins == 3 && !tool.wipes && card.status == OKNFCLiteStatusActivated,
+           @"PIN outcomes never wipe, mark fresh or trigger a second command");
+    if (word == 0x63c7) expect(card.pinRTL == 7, @"Remaining PIN attempts preserved");
+    if (write == OKNFCLiteSetMncStatusSuccess) {
+        [card reset:^(OKLiteV1 *lite, BOOL success, NSError *failure) {
+            ++replies;
+            expect(success && !failure, @"Explicit reset still succeeds");
+        }];
+        expect(tool.wipes == 1 && replies == 4, @"Only explicit reset sends the wipe");
+    }
+}
+
+static void checkProtectedPIN(void) {
+    for (Class cls in @[PinCardV1.class, BackupCard.class]) {
+        for (NSNumber *word in @[@0x6983, @0x63c0]) {
+            checkPinCommands([[cls alloc] initWithDelegate:nil], word.unsignedShortValue, nil, nil,
+                OKNFCLiteSetMncStatusLocked, OKNFCLiteGetMncStatusLocked, OKNFCLiteChangePinStatusLocked);
+        }
+        for (NSNumber *word in @[@0x9001, @0x6f00, @0x6982, @0x63cf, @0x6307]) {
+            checkPinCommands([[cls alloc] initWithDelegate:nil], word.unsignedShortValue, @"", nil,
+                OKNFCLiteSetMncStatusError, OKNFCLiteGetMncStatusError, OKNFCLiteChangePinStatusError);
+        }
+        checkPinCommands([[cls alloc] initWithDelegate:nil], 0x9000, nil, nil,
+            OKNFCLiteSetMncStatusError, OKNFCLiteGetMncStatusError, OKNFCLiteChangePinStatusError);
+        checkPinCommands([[cls alloc] initWithDelegate:nil], 0x9000, @"", [NSError errorWithDomain:NFCErrorDomain code:1 userInfo:nil],
+            OKNFCLiteSetMncStatusError, OKNFCLiteGetMncStatusError, OKNFCLiteChangePinStatusError);
+        checkPinCommands([[cls alloc] initWithDelegate:nil], 0x9000, @"", nil,
+            OKNFCLiteSetMncStatusSuccess, OKNFCLiteGetMncStatusSuccess, OKNFCLiteChangePinStatusSuccess);
+        checkPinCommands([[cls alloc] initWithDelegate:nil], 0x63c7, nil, nil,
+            OKNFCLiteSetMncStatusPinNotMatch, OKNFCLiteGetMncStatusPinNotMatch, OKNFCLiteChangePinStatusPinNotMatch);
+    }
+}
 
 static void checkInterruptedBackup(void) {
     TestManager *manager = [TestManager new];
@@ -326,6 +425,7 @@ int main(int argc, const char *argv[]) {
             checkPinIdentity(v2.boolValue, nil, @"other-card", NO, NO);
             checkPinIdentity(v2.boolValue, @"verified-card", @"verified-card", NO, YES);
         }
+        checkProtectedPIN();
         checkV2Status();
         checkInterruptedBackup();
         for (NSNumber *fresh in @[@NO, @YES])

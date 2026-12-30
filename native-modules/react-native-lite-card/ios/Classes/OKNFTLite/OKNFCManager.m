@@ -456,10 +456,6 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
     }];
 }
 
-- (BOOL)_resetSync {
-    return [self.lite resetSync];
-}
-
 
 #pragma mark - CheckLiteVersion
 

@@ -4,6 +4,7 @@ import android.nfc.tech.IsoDep
 import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
 import com.onekeyfe.reactnativelitecard.onekeyLite.NfcConstant
 import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.CardState
+import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.PinResult
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -55,10 +56,10 @@ class Connection(val isoDep: IsoDep, generator: CommandGenerator) {
 
     fun getCardType() = if (isoDep.v2) AppleCardType.V2 else AppleCardType.V1
     fun setupNewPin(pin: String): Boolean { Probe.record(this, "setup"); return true }
-    var verifyResult = NfcConstant.VERIFY_SUCCESS
-    fun startVerifyPin(pin: String): Int { Probe.record(this, "verify"); return verifyResult }
+    internal var verifyResult: PinResult = PinResult.Success
+    internal fun startVerifyPin(pin: String): PinResult { Probe.record(this, "verify"); return verifyResult }
     fun backupData(data: String): Boolean { Probe.record(this, "backup"); return true }
     fun exportData(): String { Probe.record(this, "export"); return "synthetic-result" }
-    fun changePin(old: String, new: String?): Int { Probe.record(this, "change"); return NfcConstant.CHANGE_PIN_SUCCESS }
+    internal fun changePin(old: String, new: String?): PinResult { Probe.record(this, "change"); return verifyResult }
     fun resetCard(): Int { Probe.record(this, "reset"); return NfcConstant.RESET_PIN_SUCCESS }
 }

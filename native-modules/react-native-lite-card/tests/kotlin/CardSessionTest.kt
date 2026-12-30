@@ -5,6 +5,10 @@ import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
 import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.Probe
 import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.v2HasBackup
 import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.v2HasPin
+import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.SendResponse
+import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.PinResult
+import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.pinResult
+import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.retryCount
 import com.margelo.nitro.nativelogger.OneKeyLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -118,6 +122,8 @@ fun main() = runBlocking {
         for (flag in listOf(null, "", "03", "FF", "0000", "0200")) {
             expect(v2HasBackup(flag) == null && v2HasPin(flag) == null, "Malformed status fails closed")
         }
+        checkPinOutcomes()
+        expect(!SendResponse("", 0x90.toByte(), 0).isSuccess(), "An unparsed status cannot prove PIN success")
         val occupied = IsoDep("occupied", newCard = false, backedUp = true)
         expect(runCatching {
             OneKeyLiteCard.withCardSession(occupied) {
@@ -132,7 +138,7 @@ fun main() = runBlocking {
 
         val resumed = IsoDep("resumed", newCard = false)
         OneKeyLiteCard.withCardSession(resumed) {
-            it.connection.verifyResult = 7
+            it.connection.verifyResult = PinResult.Wrong(7)
             val error = runCatching {
                 OneKeyLiteCard.setMnemonic(it, "12", "synthetic-pin", true, resumed.serial)
             }.exceptionOrNull()
@@ -320,4 +326,69 @@ fun main() = runBlocking {
         println("PASS completion reentry with local state")
     }
     println("CardSession: $assertions assertions passed")
+}
+
+private suspend fun checkPinOutcomes() {
+    fun response(word: Int, parsed: Boolean = false) =
+        SendResponse("", (word shr 8).toByte(), word.toByte(), parseSuccess = parsed)
+
+    for (raw in listOf(null, "", "0b", "64", "ff", "0001", "zz", "ffffffffffff")) {
+        val retry = response(0x9000, true).copy(data = raw).retryCount()
+        expect(response(0x9b01).pinResult { retry } == PinResult.Failure, "Invalid retry response fails closed")
+    }
+    expect(response(0x9000).copy(data = "03").retryCount() == NfcConstant.GET_RETRY_NUM_INTERRUPT_STATUS,
+        "An unparsed retry response is unusable")
+    expect(response(0x9000, true).copy(data = "0A").retryCount() == 10, "Valid retry response")
+    for ((count, expected) in listOf(
+        0 to PinResult.Locked, 1 to PinResult.Wrong(1), 10 to PinResult.Wrong(10),
+        11 to PinResult.Failure, 100 to PinResult.Failure, -1 to PinResult.Failure,
+        NfcConstant.GET_RETRY_NUM_INTERRUPT_STATUS to PinResult.Failure
+    )) {
+        expect(response(0x9b01).pinResult { count } == expected, "A retry count can only describe a failure")
+    }
+    for ((reply, expected) in listOf(
+        response(0x9000, true) to PinResult.Success, response(0x9000) to PinResult.Failure,
+        response(0x9001, true) to PinResult.Failure, response(0x6983) to PinResult.Locked,
+        response(0x63c0) to PinResult.Locked, response(0x63c7) to PinResult.Wrong(7),
+        response(0x63cf) to PinResult.Failure, response(0x6f00) to PinResult.Failure,
+        response(0x6982) to PinResult.Failure
+    )) {
+        val outcome = reply.pinResult { error("Unexpected retry read") }
+        expect(outcome == expected, "Protected PIN outcome must match the full status and parser result")
+        for (v2 in listOf(false, true)) {
+            for (operation in listOf("backup", "restore", "change")) {
+                val tag = IsoDep("pin", newCard = false, backedUp = operation != "backup" || !v2, v2 = v2)
+                val result = runCatching {
+                    OneKeyLiteCard.withCardSession(tag) {
+                        it.connection.verifyResult = outcome
+                        when (operation) {
+                            "backup" -> OneKeyLiteCard.setMnemonic(it, "ab", "000000", true, tag.serial)
+                            "restore" -> OneKeyLiteCard.getMnemonicWithPin(it, "000000") == "synthetic-result"
+                            else -> OneKeyLiteCard.changPin(it, "000000", "111111", tag.serial)
+                        }
+                    }
+                }
+                val expectedCode = when (expected) {
+                    PinResult.Success -> null
+                    PinResult.Locked -> 3005
+                    PinResult.Failure -> 2001
+                    is PinResult.Wrong -> 3001
+                }
+                expect(if (expectedCode == null) result.getOrNull() == true
+                       else (result.exceptionOrNull() as? NFCExceptions)?.code == expectedCode,
+                    "Backup, restore and change must agree on PIN failures")
+                val commands = when {
+                    operation == "change" -> listOf("change")
+                    expected != PinResult.Success -> listOf("verify")
+                    else -> listOf("verify", if (operation == "backup") "backup" else "export")
+                }
+                expect(phases(tag) == listOf("construct", "info") + commands + "finalize",
+                    "PIN failure must not dispatch data, reset or retry")
+            }
+        }
+    }
+    val tag = IsoDep("reset", newCard = false, backedUp = true)
+    expect(OneKeyLiteCard.withCardSession(tag) { OneKeyLiteCard.reset(it) }, "Explicit reset remains available")
+    expect(phases(tag) == listOf("construct", "info", "reset", "finalize"), "Explicit reset runs once")
+    println("PASS protected PIN dispatch, retry bounds and explicit reset")
 }

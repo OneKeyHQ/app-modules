@@ -84,6 +84,27 @@ rejects 1-5-byte plain payloads, uses an 8-bit ICV counter and advances the coun
 without protected-payload verification for non-success SW; recovery returns empty
 data in that iOS error path. These existing differences must remain explicit.
 
+## PIN verification and reset safety
+
+For V1 and V2 backup, restore and PIN change, only a successfully parsed
+protected response with status 9000 and no transport error permits success.
+An authenticated empty plaintext is valid. A missing parse result, malformed
+response, timeout or unexpected status stops the operation. Retry counts
+must never authorize success or a destructive command.
+
+Both platforms report a lock indication or zero remaining attempts as
+CardLock (3005). A recognized wrong PIN with 1 to 10 attempts left retains
+the existing warning and count. Android may read the V1 retry counter for
+a legacy wrong-PIN response. Failed or invalid counter reads cannot become
+success. Keep the existing Android setup failure code for new PIN failures.
+A PIN failure never triggers a wipe or reports AutoReset (3006). Only a
+separate explicit reset request can dispatch a wipe. This does not change
+the card firmware's own lockout policy or add an automatic retry.
+
+The host suites exercise both card versions, including protected-response
+failures, retry bounds, lock indications and explicit reset with fake I/O.
+Physical NFC testing remains open.
+
 ## V2 backup safety
 
 Status: Implemented in source. Native card info adds optional numeric `cardVersion` (1 or 2).

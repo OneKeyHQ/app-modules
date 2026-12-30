@@ -50,7 +50,7 @@ typedef NS_ENUM(NSInteger, OKNFCLiteSetMncStatus) {
     OKNFCLiteSetMncStatusSuccess = 0,
     OKNFCLiteSetMncStatusSNNotMatch,
     OKNFCLiteSetMncStatusPinNotMatch,
-    OKNFCLiteSetMncStatusWiped,
+    OKNFCLiteSetMncStatusLocked,
     OKNFCLiteSetMncStatusCancel
 };
 
@@ -59,7 +59,7 @@ typedef NS_ENUM(NSInteger, OKNFCLiteGetMncStatus) {
     OKNFCLiteGetMncStatusSuccess = 0,
     OKNFCLiteGetMncStatusSNNotMatch,
     OKNFCLiteGetMncStatusPinNotMatch,
-    OKNFCLiteGetMncStatusWiped,
+    OKNFCLiteGetMncStatusLocked,
     OKNFCLiteGetMncStatusCancel,
 };
 
@@ -68,7 +68,7 @@ typedef NS_ENUM(NSInteger, OKNFCLiteChangePinStatus) {
     OKNFCLiteChangePinStatusSuccess = 0,
     OKNFCLiteChangePinStatusSNNotMatch,
     OKNFCLiteChangePinStatusPinNotMatch,
-    OKNFCLiteChangePinStatusWiped,
+    OKNFCLiteChangePinStatusLocked,
     OKNFCLiteChangePinStatusCancel,
 };
 
@@ -93,12 +93,7 @@ typedef NS_ENUM(NSInteger, OKNFCLitePINVerifyResult) {
     OKNFCLitePINVerifyResultError = -1,
     OKNFCLitePINVerifyResultPass = 0,
     OKNFCLitePINVerifyResultNotMatch,
-};
-
-typedef NS_ENUM(NSInteger, OKNFCLiteChangePinResult) {
-    OKNFCLiteChangePinResultError = -1,
-    OKNFCLiteChangePinResultPass = 0,
-    OKNFCLiteChangePinResultWiped,
+    OKNFCLitePINVerifyResultLocked,
 };
 
 typedef NS_ENUM(NSInteger, OKNFCLiteVersion) {

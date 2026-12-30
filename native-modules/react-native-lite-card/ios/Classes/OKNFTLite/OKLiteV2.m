@@ -74,10 +74,8 @@
         }
     } else if (verifyResult == OKNFCLitePINVerifyResultNotMatch) {
         status = OKNFCLiteSetMncStatusPinNotMatch;
-        if (self.pinRTL == 0) {
-            status = [self resetSync] ? OKNFCLiteSetMncStatusWiped : OKNFCLiteSetMncStatusError;
-            if (status == OKNFCLiteSetMncStatusWiped) self.status = OKNFCLiteStatusNewCard;
-        }
+    } else if (verifyResult == OKNFCLitePINVerifyResultLocked) {
+        status = OKNFCLiteSetMncStatusLocked;
     }
     [self.delegate endNFCSessionWithError:status != OKNFCLiteSetMncStatusSuccess];
     callBack(status == OKNFCLiteSetMncStatusError ? nil : self, status);

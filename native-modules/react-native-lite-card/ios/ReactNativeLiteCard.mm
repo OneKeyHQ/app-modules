@@ -121,8 +121,8 @@ static RCTResponseSenderBlock OKLiteCallbackOnce(NSString *operation, RCTRespons
         case OKNFCLiteSetMncStatusPinNotMatch:
           callBack(@[@{@"code":@(NFCLiteExceptionsPasswordWrong),@"message":@""},[NSNull null],cardInfo]);
           break;
-        case OKNFCLiteSetMncStatusWiped:
-          callBack(@[@{@"code":@(NFCLiteExceptionsAutoReset),@"message":@""},[NSNull null],[NSNull null]]);
+        case OKNFCLiteSetMncStatusLocked:
+          callBack(@[@{@"code":@(NFCLiteExceptionsCardLock),@"message":@""},[NSNull null],[NSNull null]]);
           break;
         case OKNFCLiteSetMncStatusCancel:
           callBack(@[@{@"code":@(NFCLiteExceptionsUserCancel),@"message":@""},[NSNull null],[NSNull null]]);
@@ -161,8 +161,8 @@ static RCTResponseSenderBlock OKLiteCallbackOnce(NSString *operation, RCTRespons
         case OKNFCLiteGetMncStatusPinNotMatch:
           callBack(@[@{@"code":@(NFCLiteExceptionsPasswordWrong),@"message":@""},[NSNull null],cardInfo]);
           break;
-        case OKNFCLiteGetMncStatusWiped:
-          callBack(@[@{@"code":@(NFCLiteExceptionsAutoReset),@"message":@""},[NSNull null],[NSNull null]]);
+        case OKNFCLiteGetMncStatusLocked:
+          callBack(@[@{@"code":@(NFCLiteExceptionsCardLock),@"message":@""},[NSNull null],[NSNull null]]);
           break;
         case OKNFCLiteGetMncStatusCancel:
           callBack(@[@{@"code":@(NFCLiteExceptionsUserCancel),@"message":@""},[NSNull null],[NSNull null]]);
@@ -189,8 +189,8 @@ static RCTResponseSenderBlock OKLiteCallbackOnce(NSString *operation, RCTRespons
         case OKNFCLiteChangePinStatusSNNotMatch: {
           callBack(@[@{@"code":@(NFCLiteExceptionsDeviceMismatch),@"message":@""},[NSNull null],[NSNull null]]);
         } break;
-        case OKNFCLiteChangePinStatusWiped: {
-          callBack(@[@{@"code":@(NFCLiteExceptionsAutoReset),@"message":@""},[NSNull null],[NSNull null]]);
+        case OKNFCLiteChangePinStatusLocked: {
+          callBack(@[@{@"code":@(NFCLiteExceptionsCardLock),@"message":@""},[NSNull null],[NSNull null]]);
         } break;
         case OKNFCLiteChangePinStatusPinNotMatch: {
           callBack(@[@{@"code":@(NFCLiteExceptionsPasswordWrong),@"message":@""},[NSNull null],cardInfo]);
