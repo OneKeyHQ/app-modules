@@ -44,7 +44,10 @@ object OneKeyLiteCard {
     internal class CardSession internal constructor(
         internal val connection: Connection,
         val cardState: CardState
-    )
+    ) {
+        // Never send a pre-write snapshot after an uncertain V2 mutation.
+        var callbackState: CardState? = cardState
+    }
 
     suspend fun startNfc(activity: FragmentActivity, callback: ((Boolean) -> Unit)? = null) =
         withContext(Dispatchers.Main) {
@@ -189,6 +192,7 @@ object OneKeyLiteCard {
         if (cardState.isNewCard) {
             // 如果是新卡设置密码
             OneKeyLog.info("LiteCard", "operation=setMnemonic stage=set_pin_begin")
+            if (version == 2) session.callbackState = null
             val setupSuccess = setupNewPinRequest(session, pwd)
             OneKeyLog.info("LiteCard", "operation=setMnemonic stage=set_pin_result success=$setupSuccess")
             if (!setupSuccess) {
@@ -208,11 +212,13 @@ object OneKeyLiteCard {
         }
 
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=backup_begin")
+        if (version == 2) session.callbackState = null
         val backupSuccess = session.connection.backupData(mnemonic)
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=backup_result success=$backupSuccess")
         if (backupSuccess && version == 2) {
             cardState.isNewCard = false
             cardState.hasBackup = true
+            session.callbackState = cardState
         }
         return backupSuccess
     }

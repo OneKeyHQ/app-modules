@@ -77,7 +77,11 @@ fun main() = runBlocking {
         )) {
             Probe.reset()
             val tag = IsoDep("guard-case", serial)
-            val result = runCatching { OneKeyLiteCard.withCardSession(tag) { write(it, expected) } }
+            val result = runCatching { OneKeyLiteCard.withCardSession(tag) {
+                try { write(it, expected) } finally {
+                    expect(it.callbackState?.serialNum == serial, "Mismatch preserves the checked card for retap")
+                }
+            } }
             expect((result.exceptionOrNull() as? NFCExceptions)?.code == 2003, "Mismatch and unavailable identity return existing error")
             expect(phases(tag) == listOf("construct", "info", "finalize"), "Mismatch performs no PIN or backup phase")
             expect(Probe.finalized.get() == 1, "Mismatch finalizes once")
@@ -92,7 +96,7 @@ fun main() = runBlocking {
                     val result = runCatching {
                         OneKeyLiteCard.withCardSession(tag) {
                             val written = OneKeyLiteCard.setMnemonic(it, "1234", "synthetic-pin", overwrite, tag.serial)
-                            expect(it.cardState.hasBackup && !it.cardState.isNewCard, "Successful V2 write reports current state")
+                            expect(it.callbackState?.hasBackup == true && !it.cardState.isNewCard, "Successful V2 write reports current state")
                             written
                         }
                     }
@@ -231,7 +235,11 @@ fun main() = runBlocking {
         for (failure in listOf("construct", "info", "setup", "verify", "backup")) {
             Probe.reset()
             val failed = IsoDep("failure-case", failStage = failure)
-            val result = runCatching { OneKeyLiteCard.withCardSession(failed) { write(it) } }
+            val result = runCatching { OneKeyLiteCard.withCardSession(failed) {
+                try { write(it) } finally {
+                    expect(it.callbackState == null, "Interrupted setup or write cannot report the old empty state")
+                }
+            } }
             expect((result.exceptionOrNull() as? NFCExceptions)?.code == 2001, "Native failure is preserved")
             expect(Probe.finalized.get() == 1 && Probe.current == null, "Every failure releases and finalizes once")
             val next = IsoDep("after-failure")

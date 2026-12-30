@@ -231,6 +231,7 @@ static void checkV2Status(void) {
 @interface BackupCard : OKLiteV2
 @property (nonatomic) BOOL occupied;
 @property (nonatomic) BOOL setupFailed;
+@property (nonatomic) BOOL writeFailed;
 @property (nonatomic) BOOL wrongPin;
 @property (nonatomic) NSUInteger setups;
 @property (nonatomic) NSUInteger verifies;
@@ -242,12 +243,37 @@ static void checkV2Status(void) {
 - (BOOL)selectNFCAppWith:(OKLiteCommand)command { return YES; }
 - (BOOL)openSecureChannel { return YES; }
 - (BOOL)setPin:(NSString *)pin { ++self.setups; return !self.setupFailed; }
-- (BOOL)setMnc:(NSString *)input { ++self.writes; return YES; }
+- (BOOL)setMnc:(NSString *)input { ++self.writes; return !self.writeFailed; }
 - (OKNFCLitePINVerifyResult)verifyPin:(NSString *)pin {
     ++self.verifies;
     return self.wrongPin ? OKNFCLitePINVerifyResultNotMatch : OKNFCLitePINVerifyResultPass;
 }
 @end
+
+static void checkInterruptedBackup(void) {
+    TestManager *manager = [TestManager new];
+    FakeCard *unguarded = [FakeCard new];
+    unguarded.version = OKNFCLiteVersionV2;
+    manager.card = unguarded;
+    [manager setValue:unguarded forKey:@"lite"];
+    __block NSUInteger callbacks = 0;
+    [manager setMnemonic:@"ab" withPin:@"p!N789" overwrite:YES expectedSerial:nil
+               complete:^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
+        ++callbacks;
+        expect(!lite && status == OKNFCLiteSetMncStatusSNNotMatch, @"Continuation requires card identity");
+    }];
+    [manager nfcSessionComplete:nil];
+    expect(callbacks == 1 && !unguarded.writes, @"Missing identity cannot dispatch a write");
+
+    BackupCard *card = [[BackupCard alloc] initWithDelegate:nil];
+    card.status = OKNFCLiteStatusNewCard;
+    card.writeFailed = YES;
+    [card setMnemonic:@"ab" withPin:@"p!N789" overwrite:NO complete:^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
+        ++callbacks;
+        expect(!lite && status == OKNFCLiteSetMncStatusError, @"Lost response cannot return a stale empty card");
+    }];
+    expect(callbacks == 2 && card.setups == 1 && card.writes == 1, @"No automatic mutation retry");
+}
 
 static void checkV2Backup(BOOL fresh, BOOL occupied, BOOL overwrite, BOOL setupFailed, BOOL wrongPin) {
     BackupCard *card = [[BackupCard alloc] initWithDelegate:nil];
@@ -291,6 +317,7 @@ int main(int argc, const char *argv[]) {
             checkPinIdentity(v2.boolValue, @"verified-card", @"verified-card", NO, YES);
         }
         checkV2Status();
+        checkInterruptedBackup();
         for (NSNumber *fresh in @[@NO, @YES])
             for (NSNumber *occupied in @[@NO, @YES])
                 for (NSNumber *overwrite in @[@NO, @YES])

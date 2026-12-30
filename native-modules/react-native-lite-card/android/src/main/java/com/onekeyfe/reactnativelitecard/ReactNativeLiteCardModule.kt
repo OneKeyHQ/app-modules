@@ -209,7 +209,6 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
         OneKeyLog.debug("LiteCard","NFC permission check success")
         val isoDep = acquireDevice() ?: return
         val executeResult = OneKeyLiteCard.withCardSession(isoDep) { session ->
-          cardState = session.cardState
           OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=card_state isNewCard=${session.cardState.isNewCard} hasBackup=${session.cardState.hasBackup}")
           // This queues a React Native event; completion callbacks stay outside ownership.
           emitOnNFCUIEvent(Arguments.createMap().also {
@@ -218,14 +217,8 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
           }.copy())
           try {
             execute(session)
-          } catch (e: NFCExceptions) {
-            // A dropped write response leaves the card state unknown. Keep
-            // the retry counter for wrong PIN warnings.
-            if (operation == "setMnemonic" && session.cardState.cardVersion == 2 &&
-              e !is NFCExceptions.PasswordWrongException) {
-              cardState = null
-            }
-            throw e
+          } finally {
+            cardState = session.callbackState
           }
         }
         OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=callback code=0 elapsedMs=${SystemClock.elapsedRealtime() - started}")

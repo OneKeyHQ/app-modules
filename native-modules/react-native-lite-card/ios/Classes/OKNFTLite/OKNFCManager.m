@@ -347,8 +347,9 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
     }
     if (force && self.lite.version == OKNFCLiteVersionV2 && !expectedSerial.length) {
         SetMnemonicCallback callback = [self takeCompletionForKey:kSetMnemonicBlock];
+        if (!callback) return;
         [self endNFCSessionWithError:YES];
-        if (callback) callback(nil, OKNFCLiteSetMncStatusSNNotMatch);
+        callback(nil, OKNFCLiteSetMncStatusSNNotMatch);
         return;
     }
     if (expectedSerial != nil) {
