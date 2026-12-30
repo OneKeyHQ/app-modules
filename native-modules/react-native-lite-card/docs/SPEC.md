@@ -161,6 +161,23 @@ also changes the TurboModule ABI and requires native rebuilds. Host regressions
 exercise production operation code with fake card/transport adapters; real NFC
 and physical-card acceptance remain open.
 
+## iOS NFC session completion
+
+Status: Implemented. Each React Native NFC request uses its own manager
+and Core NFC session. Only the current session may finish a pending request. External
+invalidation completes it once, preserving existing cancellation mappings
+for codes 200 and 6. Timeout, unexpected termination, system busy and other
+failures return the existing connection error without card data. An explicit
+retry starts a fresh session. App-initiated invalidation must preserve the
+operation result.
+
+For both backup modes, cancellation or failure before write dispatch, including
+during the serial check, discards retained inputs and prevents a late connection
+from writing. Once the write has claimed the completion, the operation owns
+its result, as for PIN changes. No automatic write retry or rollback is implied.
+`node tests/ios-input.cjs` exercises the manager with fake sessions and cards.
+Physical-card timing and React Native integration remain unverified.
+
 ## Native diagnostic logging
 
 Status: Implemented in source; native build and physical-card acceptance are
@@ -209,10 +226,10 @@ reviewed; a minified Android application logging run remains unverified.
 ### API, lifecycle, and compatibility
 
 Except for command input compatibility/preflight, the identity guard, fail-closed
-state reads, card-info boolean correction and Android operation ownership above,
-card commands, callback payloads, validation, operation ordering, cancellation,
-retry and timeout behavior
-remain unchanged. No server logs, new
+state reads, card-info boolean correction, Android operation ownership and
+iOS NFC session completion above, card commands, callback payloads, validation,
+operation ordering, cancellation, retry and timeout behavior remain unchanged.
+No server logs, new
 dependencies, or cross-layer correlation parameters are added.
 
 - iOS records native method entry, SDK checks, callback error codes and elapsed
