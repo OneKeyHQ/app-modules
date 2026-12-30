@@ -118,6 +118,28 @@ fun main() = runBlocking {
         for (flag in listOf(null, "", "03", "FF", "0000", "0200")) {
             expect(v2HasBackup(flag) == null && v2HasPin(flag) == null, "Malformed status fails closed")
         }
+        val occupied = IsoDep("occupied", newCard = false, backedUp = true)
+        expect(runCatching {
+            OneKeyLiteCard.withCardSession(occupied) {
+                OneKeyLiteCard.setMnemonic(it, "12", "synthetic-pin", true, occupied.serial)
+            }
+        }.exceptionOrNull() is NFCExceptions.InitializedException, "Occupied V2 reports an existing backup")
+        expect(OneKeyLiteCard.withCardSession(occupied) {
+            OneKeyLiteCard.getMnemonicWithPin(it, "synthetic-pin")
+        } == "synthetic-result", "Refused overwrite leaves import available")
+        expect(phases(occupied) == listOf("construct", "info", "finalize", "construct", "info", "verify", "export", "finalize"),
+            "Only import may verify the existing backup")
+
+        val resumed = IsoDep("resumed", newCard = false)
+        OneKeyLiteCard.withCardSession(resumed) {
+            it.connection.verifyResult = 7
+            val error = runCatching {
+                OneKeyLiteCard.setMnemonic(it, "12", "synthetic-pin", true, resumed.serial)
+            }.exceptionOrNull()
+            expect(error is NFCExceptions.PasswordWrongException && it.callbackState?.pinRetryCount == 7,
+                "Resume reports the remaining attempts without mutating the PIN")
+        }
+        expect(phases(resumed) == listOf("construct", "info", "verify", "finalize"), "Wrong PIN stops before backup")
         val noGuard = IsoDep("missing", newCard = false)
         expect(runCatching {
             OneKeyLiteCard.withCardSession(noGuard) {

@@ -55,7 +55,8 @@ class Connection(val isoDep: IsoDep, generator: CommandGenerator) {
 
     fun getCardType() = if (isoDep.v2) AppleCardType.V2 else AppleCardType.V1
     fun setupNewPin(pin: String): Boolean { Probe.record(this, "setup"); return true }
-    fun startVerifyPin(pin: String): Int { Probe.record(this, "verify"); return NfcConstant.VERIFY_SUCCESS }
+    var verifyResult = NfcConstant.VERIFY_SUCCESS
+    fun startVerifyPin(pin: String): Int { Probe.record(this, "verify"); return verifyResult }
     fun backupData(data: String): Boolean { Probe.record(this, "backup"); return true }
     fun exportData(): String { Probe.record(this, "export"); return "synthetic-result" }
     fun changePin(old: String, new: String?): Int { Probe.record(this, "change"); return NfcConstant.CHANGE_PIN_SUCCESS }

@@ -244,6 +244,7 @@ static void checkV2Status(void) {
 - (BOOL)openSecureChannel { return YES; }
 - (BOOL)setPin:(NSString *)pin { ++self.setups; return !self.setupFailed; }
 - (BOOL)setMnc:(NSString *)input { ++self.writes; return !self.writeFailed; }
+- (NSString *)getMnc { return self.occupied ? @"synthetic-result" : nil; }
 - (OKNFCLitePINVerifyResult)verifyPin:(NSString *)pin {
     ++self.verifies;
     return self.wrongPin ? OKNFCLitePINVerifyResultNotMatch : OKNFCLitePINVerifyResultPass;
@@ -297,6 +298,15 @@ static void checkV2Backup(BOOL fresh, BOOL occupied, BOOL overwrite, BOOL setupF
     if (write) expect(card.hasBackup.boolValue && card.status == OKNFCLiteStatusActivated, @"Success returns the new state");
     if (wrongPin) expect(result == OKNFCLiteSetMncStatusPinNotMatch, @"Existing PIN failure retains retry semantics");
     expect(callbacks == 1 && (result == OKNFCLiteSetMncStatusSuccess) == write, @"V2 backup reports one result");
+    if (occupied && !fresh && overwrite) {
+        [card getMnemonicWithPin:@"p!N789" complete:^(OKLiteV1 *lite, NSString *data, OKNFCLiteGetMncStatus status) {
+            ++callbacks;
+            expect(status == OKNFCLiteGetMncStatusSuccess && [data isEqualToString:@"synthetic-result"],
+                   @"Refused overwrite leaves import available");
+        }];
+        expect(callbacks == 2 && card.verifies == 1 && !card.setups && !card.writes,
+               @"Only import may verify the existing backup");
+    }
 }
 
 int main(int argc, const char *argv[]) {
