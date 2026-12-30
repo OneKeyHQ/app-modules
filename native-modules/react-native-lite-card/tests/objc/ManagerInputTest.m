@@ -79,8 +79,13 @@ static void checkCardInfo(Class cardClass, OKNFCLiteStatus status, BOOL isNewCar
 @property (nonatomic, copy) NSString *readSerial;
 @property (nonatomic, copy) dispatch_block_t onRead;
 @property (nonatomic, copy) dispatch_block_t onWrite;
+@property (nonatomic, copy) ResetCallback resetReply;
 @end
 @implementation FakeCard
+- (void)reset:(ResetCallback)callback {
+    ++self.writes;
+    self.resetReply = callback;
+}
 - (void)getLiteInfo:(GetLiteInfoCallback)callback {
     if (self.onRead) self.onRead();
     callback(self, self.status);
@@ -164,6 +169,30 @@ static void checkInvalidation(NSInteger code, BOOL cancel) {
     }];
     invalidate(manager, manager.session, code);
     expect(callbacks == 4, @"Invalidation completes reset");
+}
+
+static void checkDeferredReset(BOOL timeoutFirst) {
+    TestManager *manager = [TestManager new];
+    FakeCard *card = [FakeCard new];
+    manager.card = card;
+    __block NSUInteger callbacks = 0;
+    [manager reset:^(OKLiteV1 *lite, BOOL success, NSError *error) {
+        ++callbacks;
+        expect(timeoutFirst ? (!success && !lite && error.code == 201) : (success && lite == card && !error),
+               @"First terminal reset event determines the result");
+    }];
+    NFCTagReaderSession *session = manager.session;
+    [manager nfcSessionComplete:session];
+    [manager nfcSessionComplete:session];
+    expect(!callbacks && card.writes == 1 && card.resetReply, @"Only one wipe may be in flight");
+    if (timeoutFirst) {
+        invalidate(manager, session, 201);
+        expect(callbacks == 1, @"Invalidation settles reset before the delayed response");
+    }
+    card.resetReply(card, YES, nil);
+    card.resetReply = nil;
+    invalidate(manager, session, 201);
+    expect(callbacks == 1, @"A late reset response or invalidation is ignored");
 }
 
 static void checkBackupSession(BOOL overwrite, NSInteger code) {
@@ -324,6 +353,8 @@ int main(int argc, const char *argv[]) {
             checkBackupSession(NO, code.integerValue);
             checkBackupSession(YES, code.integerValue);
         }
+        checkDeferredReset(YES);
+        checkDeferredReset(NO);
         checkReadOrdering(YES);
         checkReadOrdering(NO);
         checkBackupOrdering(YES, 200);

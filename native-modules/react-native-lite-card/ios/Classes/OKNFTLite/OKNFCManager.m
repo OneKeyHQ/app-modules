@@ -51,6 +51,7 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
 
 @interface OKNFCManager() <NFCTagReaderSessionDelegate,OKNFCManagerDelegate>
 @property (atomic, strong) NFCTagReaderSession *session;
+@property (nonatomic, weak) NFCTagReaderSession *processingSession;
 @property (nonatomic, assign) NSUInteger diagnosticID;
 @property (nonatomic, assign) NSUInteger diagnosticSessionID;
 @property (nonatomic, copy) NSString *pin;
@@ -198,9 +199,9 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
     [self.session beginSession];
 }
 
-- (BOOL)hasPendingRequestForSession:(NFCTagReaderSession *)session {
+- (BOOL)canStartCardOperation:(NFCTagReaderSession *)session {
     @synchronized (self) {
-        return session == self.session && _completionBlocks.count > 0;
+        return session == self.session && session != self.processingSession && _completionBlocks.count > 0;
     }
 }
 
@@ -209,12 +210,12 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
 - (void)tagReaderSession:(NFCTagReaderSession *)session didDetectTags:(NSArray<__kindof id<NFCTag>> *)tags {
     [self logSessionStage:@"detect" details:[NSString stringWithFormat:@"tagCount=%lu currentSession=%d", (unsigned long)tags.count, session == self.session]];
 
-    if (![self hasPendingRequestForSession:session]) return;
+    if (![self canStartCardOperation:session]) return;
     id<NFCISO7816Tag> tag = [tags.firstObject asNFCISO7816Tag];
     if (!tag) { return; }
 
     [session connectToTag:tag completionHandler:^(NSError * _Nullable error) {
-        if (![self hasPendingRequestForSession:session]) return;
+        if (![self canStartCardOperation:session]) return;
         if (error) {
             [self logSessionStage:@"connect_failure" details:[NSString stringWithFormat:@"code=%ld coreNFCDomain=%d", (long)error.code, [error.domain isEqualToString:NFCErrorDomain]]];
             [self endNFCSessionWithError:YES];
@@ -242,9 +243,16 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
 #pragma mark - Tasks
 
 - (void)nfcSessionComplete:(NFCTagReaderSession *)session {
-    if (![self hasPendingRequestForSession:session]) return;
+    // A reset returns before its response. Claim dispatch once, but keep
+    // the request type available for invalidation until completion.
+    @synchronized (self) {
+        if (![self canStartCardOperation:session]) return;
+        self.processingSession = session;
+    }
     BOOL detected = [self checkLiteVersion];
-    if (![self hasPendingRequestForSession:session]) return;
+    @synchronized (self) {
+        if (session != self.session || !_completionBlocks.count) return;
+    }
     if (!detected) {
         [self endNFCSessionWithError:YES];
         [self finishPendingRequestAsCancel:NO sessionError:nil];
@@ -274,7 +282,6 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
         default:
             break;
     }
-    self.sessionType = OKNFCLiteSessionTypeNone;
 }
 
 

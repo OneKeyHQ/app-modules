@@ -169,7 +169,10 @@ invalidation completes it once, preserving existing cancellation mappings
 for codes 200 and 6. Timeout, unexpected termination, system busy and other
 failures return the existing connection error without card data. An explicit
 retry starts a fresh session. App-initiated invalidation must preserve the
-operation result.
+operation result. Reset remains pending after asynchronous wipe dispatch.
+Invalidation and the card response compete for one completion. A late connection
+must not dispatch another wipe, and timeout cannot establish whether the card
+was wiped.
 
 For both backup modes, cancellation or failure before write dispatch, including
 during the serial check, discards retained inputs and prevents a late connection
