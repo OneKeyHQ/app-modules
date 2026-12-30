@@ -30,6 +30,30 @@ send the OCE certificate, mutual authenticate, open, exchange paired safe
 command/response calls, finalize. Finalize on disconnect, SELECT or cancellation
 and reopen before another secure operation. No persistent cache or migration.
 
+## Android NFC lifecycle and tag failures
+
+Status: Implemented in source. Physical Android acceptance remains open.
+
+Foreground dispatch follows the React host. On resume (including a module
+attached to an already resumed host) and NFC-on broadcasts, only a live,
+resumed FragmentActivity may enable dispatch on the main thread. A missing,
+paused, finishing, destroyed or non-fragment host such as a launcher alias
+is skipped. Pause, destruction and module invalidation stop dispatch on its
+owner and remove the receiver. A later valid resume can start again.
+
+A SecurityException from IsoDep status, connect, timeout setup or transceive
+terminates the exchange. Active operations return the existing connection
+failure (2001) once, release session ownership and close the operation UI.
+No automatic command retry or card-version fallback follows this failure.
+Passive inspection retains the unknown-device event for unclaimed failures.
+Only revocation evicts the affected discovery or cached connection on error.
+An ordinary failed state read also returns 2001 but preserves the tag for
+explicit retry, subject to the existing connection check for cached tags.
+Before a session supplies card state, the third callback argument is null,
+never an empty object that callers could mistake for a different serial.
+A fresh tap must repeat normal initialization and all applicable checks.
+Never expose tag identifiers or platform exception details in logs or errors.
+
 ## Failure and safety
 
 Command input compatibility (Implemented in source; physical-card acceptance
@@ -195,6 +219,10 @@ Passive Android discovery shares the same mutex, skips a busy context without
 queuing an old discovery, and never replaces an operation's connection. Only a
 successfully queued tag may be inspected. Consumed tags are marked before active
 acquisition; passive inspection and its event discard consumed discoveries.
+The Android queue holds one unconsumed discovery. A newer discovery replaces
+a buffered one and suppresses its passive result. Replacement and late
+failure cleanup must not evict the newer tag, overwrite a cancellation
+signal or switch a tag already delivered to an active operation.
 Freshly delivered tags may connect during acquisition; only reuse of the previous
 tag requires an existing connection. Cancellation before acquiring a tag retains
 the existing null-channel behavior and releases the operation UI once.
@@ -270,7 +298,8 @@ This section describes the logging change only. The V2 backup policy above
 takes precedence for writes and card state.
 
 Except for command input compatibility/preflight, the identity guard, fail-closed
-state reads, card-info boolean correction and Android operation ownership above,
+state reads, card-info boolean correction and Android NFC lifecycle, failure
+handling and operation ownership above,
 card commands, callback payloads, validation, operation ordering, cancellation,
 retry and timeout behavior
 remain unchanged. No server logs, new
@@ -320,6 +349,12 @@ identity guard and operation methods against fake transport/lifecycle adapters.
 It covers all write phases sharing one connection, two clients sharing the
 process gate, busy/consumed passive discoveries, unconnected tag delivery,
 cancelled waiters, initialization/command failure cleanup and completion reentry.
+The same runner exercises production foreground dispatch, tag queue and
+IsoDep exchange with simulated host transitions, NFC-on, delayed start,
+revocation at each transport call, cleanup and a fresh tap. It uses a fake
+Connection for session orchestration. The production Android module runs with
+fake React Native adapters for missing card info, ordinary read retries,
+rapid taps, identity mismatch and callback/UI cleanup.
 The fake transport does not prove Android NFC, React Native event delivery,
 module lifecycle or physical-card behavior. The module keeps tag waits outside
 ownership and terminal UI cleanup in its single operation `finally`.

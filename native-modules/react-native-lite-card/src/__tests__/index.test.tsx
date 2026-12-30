@@ -120,3 +120,24 @@ it('preserves PIN change mismatch errors without an unguarded retry', async () =
   ).resolves.toEqual({ error, data: null, cardInfo: null });
   expect(changePin).toHaveBeenCalledTimes(1);
 });
+
+it('keeps missing card info null on connection failure before a guarded write', async () => {
+  const error = { code: 2001, message: null };
+  setMnemonic.mockImplementation(
+    (_mnemonic, _pwd, _overwrite, _serial, callback) => {
+      callback(error, null, null);
+    }
+  );
+  changePin.mockImplementation((_oldPin, _newPin, _serial, callback) => {
+    callback(error, null, null);
+  });
+  const failure = { error, data: null, cardInfo: null };
+  await expect(
+    liteCard.setMnemonic('test-backup', '000000', false, 'first')
+  ).resolves.toEqual(failure);
+  await expect(
+    liteCard.changePin('000000', '111111', 'first')
+  ).resolves.toEqual(failure);
+  expect(setMnemonic).toHaveBeenCalledTimes(1);
+  expect(changePin).toHaveBeenCalledTimes(1);
+});

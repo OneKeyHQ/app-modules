@@ -52,34 +52,30 @@ object OneKeyLiteCard {
 
     suspend fun startNfc(activity: FragmentActivity, callback: ((Boolean) -> Unit)? = null) =
         withContext(Dispatchers.Main) {
-            if (NfcUtils.isNfcExits(activity)) {
-                val adapter = NfcUtils.init(activity)
-                if (adapter == null) {
-                    printLog(TAG, "startNfc: NfcAdapter is null")
-                    callback?.invoke(false)
-                    return@withContext
-                }
-            }
-            printLog(TAG, "startNfc: ${NfcUtils.isNfcExits(activity)}")
-
-            NfcPermissionUtils.checkPermission(activity) {
-                printLog(TAG, "startNfc Have permission")
-                if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                    return@checkPermission
-                }
-
-                NfcUtils.mNfcAdapter?.enableForegroundDispatch(
-                    activity, NfcUtils.mPendingIntent, NfcUtils.mIntentFilter, NfcUtils.mTechList
-                )
-
-                printLog(TAG, "startNfc: enableForegroundDispatch")
-
-                callback?.invoke(true)
-                return@withContext
-            }
-            OneKeyLog.error("LiteCard","startNfc Not NFC permission")
-            callback?.invoke(false)
+            startNfcOnMain(activity, callback)
         }
+
+    internal fun startNfcOnMain(activity: FragmentActivity, callback: ((Boolean) -> Unit)?) {
+        val adapter = NfcUtils.init(activity)
+        if (adapter == null) {
+            callback?.invoke(false)
+            return
+        }
+        NfcPermissionUtils.checkPermission(activity) {
+            printLog(TAG, "startNfc Have permission")
+            if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                return@checkPermission
+            }
+            adapter.enableForegroundDispatch(
+                activity, NfcUtils.mPendingIntent, NfcUtils.mIntentFilter, NfcUtils.mTechList
+            )
+            printLog(TAG, "startNfc: enableForegroundDispatch")
+            callback?.invoke(true)
+            return
+        }
+        OneKeyLog.error("LiteCard","startNfc Not NFC permission")
+        callback?.invoke(false)
+    }
 
     fun stopNfc(activity: Activity) {
         NfcUtils.mNfcAdapter?.disableForegroundDispatch(activity)

@@ -1,0 +1,110 @@
+package com.onekeyfe.reactnativelitecard.onekeyLite
+
+import android.content.Intent
+import android.nfc.Tag
+import android.nfc.tech.IsoDep
+import com.facebook.react.bridge.Callback
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.WritableMap
+import com.onekeyfe.reactnativelitecard.ReactNativeLiteCardModule
+import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
+import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.Probe
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.ContinuationInterceptor
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeout
+
+internal suspend fun checkModuleRetries() {
+    val context = ReactApplicationContext()
+    val module = ReactNativeLiteCardModule(context)
+    module.initialize()
+    val replies = Channel<Array<out Any?>>(Channel.UNLIMITED)
+    val callback = Callback { replies.trySend(it) }
+    fun tap(tag: IsoDep) = context.listener.onNewIntent(Intent(Tag(tag)))
+
+    suspend fun result(code: Int?, serial: String?) = withTimeout(3000) {
+        val (error, data, info) = replies.receive()
+        expect((error as WritableMap?)?.get("code") == code, "Expected callback code $code")
+        expect(if (serial == null) info == null else (info as WritableMap)["serialNum"] == serial,
+            "Only a session with card state supplies card info")
+        expect((data != null) == (code == null), "Failed operations never return success data")
+        expect(module.ui.receive() == 1, "Each operation opens the NFC UI")
+        if (serial != null) expect(module.ui.receive() == 2, "Only initialized sessions signal connected")
+        expect(module.ui.receive() == 3 && replies.tryReceive().isFailure, "One callback and UI cleanup")
+    }
+
+    try {
+        Probe.reset()
+        val first = IsoDep("first", failStage = "status")
+        module.getLiteInfo(callback)
+        tap(first)
+        result(null, first.serial)
+        module.setMnemonic("ab", "000000", false, first.serial, callback)
+        result(2001, null)
+        expect(Probe.finalized.get() == 1, "A revoked cached tag fails before another session")
+        val other = IsoDep("other")
+        module.setMnemonic("ab", "000000", false, first.serial, callback)
+        tap(other)
+        result(2003, other.serial)
+        expect(Probe.events.none { it.phase == "setup" }, "Retap must still check the original serial")
+        tap(IsoDep(first.label))
+        module.setMnemonic("ab", "000000", false, first.serial, callback)
+        result(null, first.serial)
+        expect(Probe.events.count { it.phase == "backup" } == 1, "Only the matching retry writes once")
+
+        for (passive in listOf(false, true)) {
+            Probe.reset()
+            val card = IsoDep("still-connected")
+            Probe.hook = { _, phase ->
+                if (phase == "info") throw NFCExceptions.ConnectionFailException()
+            }
+            if (!passive) module.getLiteInfo(callback)
+            tap(card)
+            if (passive) {
+                expect(module.discoveries.receive()["type"] == "unknown", "Failed passive inspection reports unknown")
+            } else {
+                result(2001, null)
+            }
+            Probe.hook = { _, _ -> }
+            module.getLiteInfo(callback)
+            result(null, card.serial)
+            expect(Probe.finalized.get() == 2, "Ordinary failure allows explicit same-tap retry in a new session")
+        }
+        Probe.reset()
+        val old = IsoDep("old")
+        val fresh = IsoDep("fresh")
+        val inspecting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        Probe.hook = { connection, phase ->
+            if (connection.isoDep === old && phase == "info") {
+                inspecting.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+                throw NFCExceptions.TagRevokedException()
+            }
+        }
+        tap(old)
+        try {
+            expect(inspecting.await(3, TimeUnit.SECONDS), "Old tag inspection started")
+            tap(fresh)
+        } finally {
+            release.countDown()
+        }
+        withTimeout(3000) {
+            module.coroutineContext[Job]!!.children.toList().joinAll()
+        }
+        module.getLiteInfo(callback)
+        result(null, fresh.serial)
+        expect(module.discoveries.tryReceive().getOrNull()?.get("type") != "unknown",
+            "Late failure of a superseded passive discovery cannot report an unknown card")
+        println("PASS Android module retry callbacks, identity and connected card reuse")
+    } finally {
+        module.invalidate()
+        module.cancel("test finished")
+        (module.coroutineContext[ContinuationInterceptor] as ExecutorCoroutineDispatcher).close()
+    }
+}

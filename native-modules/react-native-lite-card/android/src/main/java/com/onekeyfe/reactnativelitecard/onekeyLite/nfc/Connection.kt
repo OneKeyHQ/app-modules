@@ -23,23 +23,9 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         private const val TAG = "Connection"
 
         @JvmStatic
-        private fun connect(isoDep: IsoDep?) {
-            val isConnected: Boolean = try {
-                isoDep?.isConnected ?: false
-            } catch (e: Exception) {
-                false
-            }
-            if (isConnected == false) {
-                isoDep?.connect()
-                isoDep?.timeout = 15000
-            }
-        }
-
-        @JvmStatic
         fun send(isoDep: IsoDep, request: String?): SendResponse {
             try {
-                connect(isoDep)
-                val response = isoDep.transceive(hexString2Bytes(request)) ?: byteArrayOf(
+                val response = isoDep.exchange(hexString2Bytes(request)) ?: byteArrayOf(
                     0xFF.toByte(), 0xFF.toByte()
                 )
                 val resp: ByteArray = if (response.size > 2) {
@@ -296,7 +282,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
                     break
                 }
             }
-        } catch (e: NFCExceptions) {
+        } catch (e: NFCExceptions.InterruptException) {
             printLog(TAG, "stage=init_channel_failure type=nfc")
         }
 

@@ -1,6 +1,14 @@
 package com.onekeyfe.reactnativelitecard.onekeyLite
 
+import android.app.Activity
 import android.nfc.tech.IsoDep
+import android.os.Handler
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import com.facebook.react.bridge.ReactApplicationContext
+import com.onekeyfe.reactnativelitecard.nfc.NfcForegroundDispatch
+import com.onekeyfe.reactnativelitecard.nfc.NfcUtils
+import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.exchange
 import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
 import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.Probe
 import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.v2HasBackup
@@ -13,10 +21,9 @@ import com.margelo.nitro.nativelogger.OneKeyLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 
 private var assertions = 0
-private fun expect(value: Boolean, scenario: String) {
+internal fun expect(value: Boolean, scenario: String) {
     check(value) { scenario }
     assertions++
 }
@@ -27,8 +34,98 @@ private fun write(session: OneKeyLiteCard.CardSession, expected: String? = sessi
     OneKeyLiteCard.setMnemonic(session, "12345678901234567890123456789012345678900000001", "synthetic-pin", false, expected)
 private fun phases(tag: IsoDep) = Probe.events.filter { it.connection.isoDep === tag }.map { it.phase }
 
+private fun checkDispatch() {
+    val host = ReactApplicationContext()
+    val dispatch = NfcForegroundDispatch(host)
+    val alias = Activity()
+    val activity = FragmentActivity()
+    host.currentActivity = alias
+    dispatch.onHostResume()
+    Handler.drain()
+    for (invalid in listOf(null, alias, FragmentActivity().apply { isFinishing = true },
+        FragmentActivity().apply { isDestroyed = true },
+        FragmentActivity().apply { lifecycle.currentState = Lifecycle.State.STARTED })) {
+        host.currentActivity = invalid
+        checkNotNull(host.receiver).broadcastOn()
+        Handler.drain()
+        expect(NfcUtils.dispatches.isEmpty(), "Invalid host never enables foreground dispatch")
+    }
+    dispatch.onHostPause()
+    host.currentActivity = activity
+    activity.lifecycle.currentState = Lifecycle.State.STARTED
+    dispatch.onHostResume()
+    activity.lifecycle.currentState = Lifecycle.State.RESUMED
+    Handler.drain()
+    checkNotNull(host.receiver).broadcastOn()
+    Handler.drain()
+    expect(NfcUtils.dispatches == listOf("start" to activity, "start" to activity),
+        "Resume and NFC-on both enable dispatch on a resumed host")
+    checkNotNull(host.receiver).broadcastOn()
+    host.currentActivity = alias
+    dispatch.onHostPause()
+    dispatch.onHostDestroy()
+    Handler.drain()
+    expect(host.receiver == null && NfcUtils.dispatches.drop(2) == listOf("stop" to activity),
+        "Pause stops the original owner once and removes pending starts and the receiver")
+    host.currentActivity = activity
+    dispatch.onHostResume()
+    dispatch.dispose()
+    Handler.drain()
+    expect(host.receiver == null && NfcUtils.dispatches.size == 3, "Disposal cancels a queued resume")
+    println("PASS foreground dispatch host changes and receiver cleanup")
+}
+
+private suspend fun checkTransport() = coroutineScope {
+    val queue = NfcTagQueue()
+    val stages = listOf("status", "connect", "timeout", "transceive")
+    for ((index, stage) in stages.withIndex()) {
+        Probe.reset()
+        val tag = IsoDep("expired", failStage = stage)
+        val pending = PendingTag(tag)
+        expect(queue.offer(pending), "A fresh discovery can be queued")
+        expect(queue.acquire {} === tag, "An unconnected discovery can be acquired")
+        Probe.hook = { _, phase ->
+            if (phase == "construct") {
+                tag.isConnected = false
+                tag.exchange(byteArrayOf(1))
+            }
+        }
+        val error = runCatching { OneKeyLiteCard.withCardSession(tag) { write(it) } }.exceptionOrNull()
+        expect(error is NFCExceptions.TagRevokedException && error.code == 2001 &&
+            error.message == null && error.cause == null, "Revocation returns only the connection error")
+        expect(tag.calls == stages.take(index + 1), "No further transport calls after revocation")
+        expect(phases(tag) == listOf("construct", "finalize"), "No card operation after revocation")
+        queue.forget(tag)
+        val next = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+        expect(!next.isCompleted, "Never reuse a failed connection even if it still reports connected")
+        val fresh = IsoDep("fresh")
+        expect(queue.offer(PendingTag(fresh)) && next.await() === fresh, "A new tap unblocks acquisition")
+        Probe.hook = { _, _ -> }
+        expect(fresh.exchange(byteArrayOf(1))!!.contentEquals(byteArrayOf(1)) && fresh.timeout == 15000,
+            "Fresh connection keeps timeout and response")
+        expect(OneKeyLiteCard.withCardSession(fresh) { write(it) }, "Fresh session succeeds after failure")
+    }
+    val cached = IsoDep("cached", failStage = "status")
+    expect(queue.offer(PendingTag(cached)) && queue.acquire {} === cached, "Fresh tag does not require a status probe")
+    expect(runCatching { queue.acquire {} }.exceptionOrNull() is NFCExceptions.TagRevokedException,
+        "A revoked cached tag fails the current operation explicitly")
+    val waiter = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+    expect(!waiter.isCompleted && queue.offer(null) && waiter.await() == null,
+        "Failed cache is cleared and a later wait can be cancelled")
+    val expired = PendingTag(IsoDep("expired"))
+    val fresh = PendingTag(IsoDep("fresh"))
+    expect(queue.offer(expired), "Passive discovery queued")
+    queue.discard(expired)
+    expect(queue.offer(fresh), "Discarded passive failure frees the slot")
+    queue.discard(expired)
+    expect(queue.acquire {} === fresh.isoDep, "Late discard cannot remove a newer tap")
+    println("PASS revoked tag boundaries, cleanup and rediscovery")
+}
+
 fun main() = runBlocking {
     withTimeout(20_000) {
+        checkDispatch()
+        checkTransport()
         Probe.reset()
         val active = IsoDep("active")
         val passive = PendingTag(IsoDep("passive"))
@@ -308,23 +405,31 @@ fun main() = runBlocking {
         expect(Probe.current == null && Probe.finalized.get() == 1, "Consumed passive owner still releases")
         Probe.hook = { _, _ -> }
 
-        val channel = Channel<PendingTag?>(1)
+        val queue = NfcTagQueue()
         val queued = PendingTag(IsoDep("queued"))
-        val overflow = PendingTag(IsoDep("overflow"))
-        expect(channel.trySend(queued).isSuccess, "Fresh discovery can be queued")
-        expect(channel.trySend(overflow).isFailure, "Full channel rejects another passive candidate")
-        expect(phases(overflow.isoDep).isEmpty(), "Rejected candidate has no transport work")
-        val acquired = channel.receive()!!.claim()
-        expect(acquired === queued.isoDep && queued.isClaimed(), "Consumption claims the queued token")
-        expect(OneKeyLiteCard.tryDiscover(queued) == null, "Queued discovery becomes stale after consumption")
+        val newer = PendingTag(IsoDep("newer"))
+        expect(queue.offer(queued), "Fresh discovery can be queued")
+        expect(queue.offer(newer), "A rapid retap replaces a buffered discovery")
+        expect(queued.isClaimed() && OneKeyLiteCard.tryDiscover(queued) == null,
+            "The displaced discovery no longer triggers passive work")
+        queue.discard(queued)
+        val acquired = queue.acquire {}
+        expect(acquired === newer.isoDep && newer.isClaimed(), "Late cleanup preserves the latest discovery")
+        expect(OneKeyLiteCard.tryDiscover(newer) == null, "Consumed discovery becomes stale")
         val waiting = async(start = CoroutineStart.UNDISPATCHED) {
-            channel.receive()?.claim()?.let { tag -> OneKeyLiteCard.withCardSession(tag) { write(it) } }
+            queue.acquire {}?.let { tag -> OneKeyLiteCard.withCardSession(tag) { write(it) } }
         }
         val delivered = PendingTag(IsoDep("delivered-to-waiter"))
-        expect(channel.trySend(delivered).isSuccess, "Waiting for a tag does not block discovery delivery")
-        expect(waiting.await() == true, "Delivered unconnected tag completes active operation")
-        channel.send(null)
-        expect(channel.receive() == null && Probe.current == null, "Null acquisition cancellation holds no session")
+        val following = PendingTag(IsoDep("following"))
+        expect(queue.offer(delivered) && queue.offer(following), "A direct handoff leaves room for the next tap")
+        expect(waiting.await() == true && phases(delivered.isoDep).contains("backup"),
+            "A new tap never replaces the active operation's tag")
+        expect(queue.acquire {} === following.isoDep, "Next operation gets the following tap")
+        val cancelled = async(start = CoroutineStart.UNDISPATCHED) { queue.acquire {} }
+        expect(queue.offer(null) && queue.offer(PendingTag(IsoDep("after-cancel"))),
+            "A cancelled waiter and a subsequent tap are independent")
+        expect(cancelled.await() == null && Probe.current == null, "Cancellation holds no session")
+        expect(queue.acquire {}?.label == "after-cancel", "A tap after cancellation remains available")
         println("PASS consumed discovery and channel delivery")
 
         Probe.reset()
@@ -335,6 +440,7 @@ fun main() = runBlocking {
         expect(callbackResult && callbackState.serialNum == "callback-owner", "Callback reentry uses a new owner and preserves earlier state")
         expect(Probe.finalized.get() == 2, "Reentrant completions each finalize once")
         println("PASS completion reentry with local state")
+        checkModuleRetries()
     }
     println("CardSession: $assertions assertions passed")
 }
