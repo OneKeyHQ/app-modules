@@ -50,7 +50,7 @@ class Connection(val isoDep: IsoDep, generator: CommandGenerator) {
 
     fun getCardInfo(): CardState {
         Probe.record(this, "info")
-        return CardState(isoDep.backedUp, isoDep.newCard, isoDep.serial, 10)
+        return CardState(isoDep.backedUp, isoDep.newCard, isoDep.serial, 10, if (isoDep.v2) 2 else 1)
     }
 
     fun getCardType() = if (isoDep.v2) AppleCardType.V2 else AppleCardType.V1

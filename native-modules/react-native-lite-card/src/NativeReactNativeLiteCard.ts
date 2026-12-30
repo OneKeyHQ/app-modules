@@ -7,6 +7,7 @@ import {
 export type CallbackError = { code: number; message: string | null } | null;
 
 export type CardInfo = {
+  cardVersion?: number;
   hasBackup: boolean | null;
   isNewCard: boolean;
   serialNum: string;

@@ -51,8 +51,16 @@ static void expect(BOOL value, NSString *scenario) {
 + (void)logAPDU:(NSString *)name response:(NSData *)responseData sw1:(uint8_t)sw1 sw2:(uint8_t)sw2 error:(NSError *)error {}
 @end
 @implementation OKLiteCommandModal
-- (instancetype)initWithCommand:(OKLiteCommand)command version:(OKNFCLiteVersion)version { return [super init]; }
-- (NFCISO7816APDU *)buildAPDU { abort(); }
+- (instancetype)initWithCommand:(OKLiteCommand)command version:(OKNFCLiteVersion)version {
+    self = [super init];
+    if (self) self.command = command;
+    return self;
+}
+- (NFCISO7816APDU *)buildAPDU {
+    if (self.command != OKLiteCommandGetBackupStatus && self.command != OKLiteCommandGetPINStatus &&
+        self.command != OKLiteCommandPinRTL) abort();
+    return [NFCISO7816APDU new];
+}
 @end
 @implementation OKLiteCommandTool
 - (void)sendCommandWithAPDU:(NFCISO7816APDU *)apdu modal:(OKLiteCommandModal *)modal
@@ -66,6 +74,7 @@ static void checkCardInfo(Class cardClass, OKNFCLiteStatus status, BOOL isNewCar
     card.status = status;
     NSDictionary *info = [card cardInfo];
     // React Native maps NSNumber instances of the @YES class to JS booleans.
+    expect([info[@"cardVersion"] integerValue] == (cardClass == OKLiteV2.class ? 2 : 1), @"Expose the detected version");
     expect([info[@"isNewCard"] isKindOfClass:[@YES class]], @"Card info exposes a boolean instead of numeric 0/1");
     expect([info[@"isNewCard"] boolValue] == isNewCard, @"New and activated card states retain their values");
     expect([info[@"serialNum"] isEqualToString:card.SN], @"Card info preserves the serial for identity checks");
@@ -179,6 +188,91 @@ static void checkInput(NSString *input, BOOL v2, BOOL overwrite, BOOL valid, BOO
     }
 }
 
+@interface OKLiteV1 (StateTests)
+- (NSInteger)getPINStatus;
+@end
+@interface StatusTool : OKLiteCommandTool
+@property (nonatomic, strong) NSData *body;
+@property (nonatomic) uint8_t sw2;
+@property (nonatomic, strong) NSError *error;
+@end
+@implementation StatusTool
+- (void)sendCommandWithAPDU:(NFCISO7816APDU *)apdu modal:(OKLiteCommandModal *)modal
+         completionHandler:(void (^)(NSData *, uint8_t, uint8_t, NSError *, NSString *))completion {
+    NSData *retry = [NSData dataWithBytes:(uint8_t[]){10} length:1];
+    completion(modal.command == OKLiteCommandPinRTL ? retry : self.body, 0x90, self.sw2, self.error, nil);
+}
+@end
+
+static void checkV2Status(void) {
+    OKLiteV2 *card = [[OKLiteV2 alloc] initWithDelegate:nil];
+    StatusTool *tool = [StatusTool new];
+    card.commandTool = tool;
+    for (NSNumber *value in @[@0, @1, @2, @3, @255]) {
+        uint8_t byte = value.unsignedCharValue;
+        tool.body = [NSData dataWithBytes:&byte length:1];
+        NSNumber *flag = [card readBackupStatus];
+        expect(byte == 0 ? [flag isEqual:@NO] : byte == 2 ? [flag isEqual:@YES] : !flag, @"Only known V2 backup states are accepted");
+        expect([card getPINStatus] == (byte < 2 ? 10 : byte == 2 ? OKNFC_PIN_UNSET : OKNFC_PIN_ERROR), @"Unknown PIN state fails closed");
+    }
+    for (NSUInteger size = 0; size <= 2; size += 2) {
+        tool.body = [NSMutableData dataWithLength:size];
+        expect(![card readBackupStatus] && [card getPINStatus] == OKNFC_PIN_ERROR, @"Require exactly one status byte");
+    }
+    tool.body = [NSMutableData dataWithLength:1];
+    tool.sw2 = 1;
+    expect(![card readBackupStatus] && [card getPINStatus] == OKNFC_PIN_ERROR, @"Reject unsuccessful status words");
+    tool.sw2 = 0;
+    tool.error = [NSError errorWithDomain:NFCErrorDomain code:100 userInfo:nil];
+    expect(![card readBackupStatus] && [card getPINStatus] == OKNFC_PIN_ERROR, @"Transport failure is not an empty card");
+}
+
+// Exercise the actual V2 write policy with deterministic command outcomes.
+@interface BackupCard : OKLiteV2
+@property (nonatomic) BOOL occupied;
+@property (nonatomic) BOOL setupFailed;
+@property (nonatomic) BOOL wrongPin;
+@property (nonatomic) NSUInteger setups;
+@property (nonatomic) NSUInteger verifies;
+@property (nonatomic) NSUInteger writes;
+@end
+@implementation BackupCard
+- (NSNumber *)readBackupStatus { return @(self.occupied); }
+- (BOOL)syncLiteInfo { return YES; }
+- (BOOL)selectNFCAppWith:(OKLiteCommand)command { return YES; }
+- (BOOL)openSecureChannel { return YES; }
+- (BOOL)setPin:(NSString *)pin { ++self.setups; return !self.setupFailed; }
+- (BOOL)setMnc:(NSString *)input { ++self.writes; return YES; }
+- (OKNFCLitePINVerifyResult)verifyPin:(NSString *)pin {
+    ++self.verifies;
+    return self.wrongPin ? OKNFCLitePINVerifyResultNotMatch : OKNFCLitePINVerifyResultPass;
+}
+@end
+
+static void checkV2Backup(BOOL fresh, BOOL occupied, BOOL overwrite, BOOL setupFailed, BOOL wrongPin) {
+    BackupCard *card = [[BackupCard alloc] initWithDelegate:nil];
+    card.SN = @"fixture-card";
+    card.pinRTL = 10;
+    card.status = fresh ? OKNFCLiteStatusNewCard : OKNFCLiteStatusActivated;
+    card.occupied = occupied;
+    card.setupFailed = setupFailed;
+    card.wrongPin = wrongPin;
+    __block NSUInteger callbacks = 0;
+    __block OKNFCLiteSetMncStatus result = OKNFCLiteSetMncStatusError;
+    [card setMnemonic:@"ab" withPin:@"p!N789" overwrite:overwrite complete:^(OKLiteV1 *lite, OKNFCLiteSetMncStatus status) {
+        ++callbacks;
+        result = status;
+    }];
+    BOOL allowed = !occupied && fresh != overwrite;
+    BOOL verify = allowed && !setupFailed;
+    BOOL write = verify && !wrongPin;
+    expect(card.setups == (allowed && fresh), @"Only a confirmed empty new card may set PIN");
+    expect(card.verifies == verify && card.writes == write, @"V2 verifies once before writing and stops on failure");
+    if (write) expect(card.hasBackup.boolValue && card.status == OKNFCLiteStatusActivated, @"Success returns the new state");
+    if (wrongPin) expect(result == OKNFCLiteSetMncStatusPinNotMatch, @"Existing PIN failure retains retry semantics");
+    expect(callbacks == 1 && (result == OKNFCLiteSetMncStatusSuccess) == write, @"V2 backup reports one result");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         messages = [NSMutableArray array];
@@ -196,6 +290,13 @@ int main(int argc, const char *argv[]) {
             checkPinIdentity(v2.boolValue, nil, @"other-card", NO, NO);
             checkPinIdentity(v2.boolValue, @"verified-card", @"verified-card", NO, YES);
         }
+        checkV2Status();
+        for (NSNumber *fresh in @[@NO, @YES])
+            for (NSNumber *occupied in @[@NO, @YES])
+                for (NSNumber *overwrite in @[@NO, @YES])
+                    checkV2Backup(fresh.boolValue, occupied.boolValue, overwrite.boolValue, NO, NO);
+        checkV2Backup(YES, NO, NO, YES, NO);
+        checkV2Backup(NO, NO, YES, NO, YES);
         NSString *nul = [NSString stringWithCharacters:(unichar[]){'1', 0} length:2];
         for (NSNumber *v2 in @[@NO, @YES]) {
             NSUInteger maxDigits = (v2.boolValue ? 65511 : 65535) * 2;

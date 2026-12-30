@@ -176,25 +176,14 @@ object OneKeyLiteCard {
 
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=card_state isNewCard=${cardState.isNewCard} hasBackup=${cardState.hasBackup} overwrite=$overwrite wallTimeMs=${System.currentTimeMillis()}")
 
-        if (!overwrite) {
-            // 不是覆写要验证是否已经已经存有备份
-            if (!cardState.isNewCard || cardState.hasBackup) {
-                OneKeyLog.info("LiteCard", "operation=setMnemonic stage=already_initialized")
-                throw NFCExceptions.InitializedException()
-            }
-        }
-
-        if (overwrite && session.connection.getCardType() == AppleCardType.V2) {
-            // Verify the password before clearing the card
-            OneKeyLog.info("LiteCard", "operation=setMnemonic stage=overwrite_verify_begin")
-            val verifyPin = verifyPinBackupRequest(session, pwd)
-            OneKeyLog.info("LiteCard", "operation=setMnemonic stage=overwrite_verify_result success=${verifyPin == NfcConstant.VERIFY_SUCCESS}")
-            if (verifyPin != NfcConstant.VERIFY_SUCCESS) {
-                handlerVerifyPinError(cardState, verifyPin)
-            }
-
-            // 如果是覆写,并且是V2卡,直接使用 setupNewPinRequest 清空卡片
-            cardState.isNewCard = true
+        if (version == 2) {
+            // V2 PIN setup erases the existing backup. Never turn an activated
+            // card into a new one, even when an older JS caller requests overwrite.
+            if (cardState.hasBackup) throw NFCExceptions.InitializedException()
+            if (overwrite == cardState.isNewCard) throw NFCExceptions.ConnectionFailException()
+            if (overwrite && expectedSerial == null) throw NFCExceptions.DeviceMismatchException()
+        } else if (!overwrite && (!cardState.isNewCard || cardState.hasBackup)) {
+            throw NFCExceptions.InitializedException()
         }
 
         if (cardState.isNewCard) {
@@ -221,6 +210,10 @@ object OneKeyLiteCard {
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=backup_begin")
         val backupSuccess = session.connection.backupData(mnemonic)
         OneKeyLog.info("LiteCard", "operation=setMnemonic stage=backup_result success=$backupSuccess")
+        if (backupSuccess && version == 2) {
+            cardState.isNewCard = false
+            cardState.hasBackup = true
+        }
         return backupSuccess
     }
 

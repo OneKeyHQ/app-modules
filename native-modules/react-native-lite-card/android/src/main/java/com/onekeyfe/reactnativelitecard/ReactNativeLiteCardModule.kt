@@ -216,13 +216,23 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
             it.putInt("code", 2)
             it.putString("message", "connected")
           }.copy())
-          execute(session)
+          try {
+            execute(session)
+          } catch (e: NFCExceptions) {
+            // A dropped write response leaves the card state unknown. Keep
+            // the retry counter for wrong PIN warnings.
+            if (operation == "setMnemonic" && session.cardState.cardVersion == 2 &&
+              e !is NFCExceptions.PasswordWrongException) {
+              cardState = null
+            }
+            throw e
+          }
         }
         OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=callback code=0 elapsedMs=${SystemClock.elapsedRealtime() - started}")
         callback?.invoke(null, executeResult, cardState.createArguments())
       } catch (e: NFCExceptions) {
         OneKeyLog.info("LiteCard", "operation=$operation operationID=$operationID stage=callback code=${e.code} elapsedMs=${SystemClock.elapsedRealtime() - started}")
-        callback?.invoke(e.createArguments(), null, cardState.createArguments())
+        callback?.invoke(e.createArguments(), null, cardState?.createArguments())
       } finally {
         releaseDevice()
       }
@@ -241,6 +251,7 @@ class ReactNativeLiteCardModule(val reactContext: ReactApplicationContext) :
     map.putBoolean("isNewCard", this.isNewCard)
     map.putString("serialNum", this.serialNum)
     map.putInt("pinRetryCount", this.pinRetryCount)
+    map.putInt("cardVersion", this.cardVersion)
     return map.copy()
   }
 

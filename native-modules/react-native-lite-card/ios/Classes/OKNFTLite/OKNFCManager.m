@@ -345,6 +345,12 @@ static void logBackupPreflight(NSString *input, BOOL overwrite, NSString *reason
         if (callback) callback(nil, OKNFCLiteSetMncStatusError);
         return;
     }
+    if (force && self.lite.version == OKNFCLiteVersionV2 && !expectedSerial.length) {
+        SetMnemonicCallback callback = [self takeCompletionForKey:kSetMnemonicBlock];
+        [self endNFCSessionWithError:YES];
+        if (callback) callback(nil, OKNFCLiteSetMncStatusSNNotMatch);
+        return;
+    }
     if (expectedSerial != nil) {
         BOOL infoValid = [self.lite syncLiteInfo];
         if (!infoValid || ![expectedSerial isEqualToString:self.lite.SN]) {

@@ -3,6 +3,8 @@ package com.onekeyfe.reactnativelitecard.onekeyLite
 import android.nfc.tech.IsoDep
 import com.onekeyfe.reactnativelitecard.nfc.NFCExceptions
 import com.onekeyfe.reactnativelitecard.onekeyLite.nfc.Probe
+import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.v2HasBackup
+import com.onekeyfe.reactnativelitecard.onekeyLite.entitys.v2HasPin
 import com.margelo.nitro.nativelogger.OneKeyLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -83,12 +85,48 @@ fun main() = runBlocking {
         Probe.reset()
         val unguarded = IsoDep("unguarded", "")
         expect(OneKeyLiteCard.withCardSession(unguarded) { write(it, null) }, "Omitted guard retains existing write behavior")
-        val overwritten = IsoDep("overwrite", newCard = false, backedUp = true)
-        expect(OneKeyLiteCard.withCardSession(overwritten) {
-            OneKeyLiteCard.setMnemonic(it, "1234", "synthetic-pin", true, "overwrite")
-        }, "Overwrite retains existing phases")
-        expect(phases(overwritten) == listOf("construct", "info", "verify", "setup", "verify", "backup", "finalize"), "Overwrite verifies and writes through the owned connection")
-        println("PASS identity guards and existing write modes")
+        for (newCard in listOf(false, true)) {
+            for (overwrite in listOf(false, true)) {
+                for (backedUp in listOf(false, true)) {
+                    val tag = IsoDep("v2", newCard = newCard, backedUp = backedUp)
+                    val result = runCatching {
+                        OneKeyLiteCard.withCardSession(tag) {
+                            val written = OneKeyLiteCard.setMnemonic(it, "1234", "synthetic-pin", overwrite, tag.serial)
+                            expect(it.cardState.hasBackup && !it.cardState.isNewCard, "Successful V2 write reports current state")
+                            written
+                        }
+                    }
+                    val allowed = !backedUp && (newCard != overwrite)
+                    val commands = when {
+                        !allowed -> emptyList()
+                        newCard -> listOf("setup", "verify", "backup")
+                        else -> listOf("verify", "backup")
+                    }
+                    expect(phases(tag) == listOf("construct", "info") + commands + "finalize",
+                        "V2 must never reinitialize a PIN or write over a backup")
+                    expect(if (allowed) result.getOrNull() == true else result.exceptionOrNull() is NFCExceptions,
+                        "V2 rejects occupied cards and stale write modes")
+                }
+            }
+        }
+        expect(v2HasPin("00") == true && v2HasPin("01") == true && v2HasPin("02") == false, "PIN flags")
+        expect(v2HasBackup("00") == false && v2HasBackup("02") == true && v2HasBackup("01") == null, "Backup flags")
+        for (flag in listOf(null, "", "03", "FF", "0000", "0200")) {
+            expect(v2HasBackup(flag) == null && v2HasPin(flag) == null, "Malformed status fails closed")
+        }
+        val noGuard = IsoDep("missing", newCard = false)
+        expect(runCatching {
+            OneKeyLiteCard.withCardSession(noGuard) {
+                OneKeyLiteCard.setMnemonic(it, "12", "synthetic-pin", true)
+            }
+        }.exceptionOrNull() is NFCExceptions.DeviceMismatchException, "Continuation requires identity")
+        expect(phases(noGuard) == listOf("construct", "info", "finalize"), "No anonymous continuation")
+        val v1 = IsoDep("v1", newCard = false, backedUp = true, v2 = false)
+        expect(OneKeyLiteCard.withCardSession(v1) {
+            OneKeyLiteCard.setMnemonic(it, "1234", "synthetic-pin", true, v1.serial)
+        }, "V1 retains explicit overwrite")
+        expect(phases(v1) == listOf("construct", "info", "verify", "backup", "finalize"), "V1 uses existing PIN")
+        println("PASS V2 resume and V1 overwrite")
 
         for (v2 in listOf(false, true)) {
             for ((expected, serial) in listOf(

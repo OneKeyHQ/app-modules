@@ -42,7 +42,8 @@
 - (id)cardInfo {
    if (_SN && _pinRTL && _status) {
      return @{
-       @"hasBackup":[NSNull null],
+       @"cardVersion":@(_version == OKNFCLiteVersionV2 ? 2 : 1),
+       @"hasBackup":_hasBackup ?: (id)[NSNull null],
        @"pinRetryCount":@(_pinRTL),
        @"isNewCard":@((BOOL)(_status == OKNFCLiteStatusNewCard)),
        @"serialNum":_SN
@@ -92,6 +93,12 @@
   self.status = status;
   self.pinRTL = PinStatus == OKNFC_PIN_UNSET ? 10 : PinStatus;
 
+  if (self.version == OKNFCLiteVersionV2) {
+    self.hasBackup = [self readBackupStatus];
+    if (!self.hasBackup || (self.hasBackup.boolValue && status == OKNFCLiteStatusNewCard)) {
+      self.status = status = OKNFCLiteStatusError;
+    }
+  }
   [self.delegate endNFCSessionWithError:status == OKNFCLiteStatusError];
   callback(self,status);
 }
@@ -99,6 +106,7 @@
 - (BOOL)syncLiteInfo {
 
   self.status = OKNFCLiteStatusError;
+  self.hasBackup = nil;
   OKNFCLiteStatus status = OKNFCLiteStatusError;
   self.pinRTL = 0;
   NSUInteger PinStatus = OKNFC_PIN_ERROR;
@@ -485,6 +493,23 @@
   return isVerificationPass;
 }
 
+- (NSNumber *)readBackupStatus {
+  if (self.version != OKNFCLiteVersionV2) return nil;
+  __block NSNumber *flag = nil;
+  dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+  OKLiteCommandModal *modal = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandGetBackupStatus version:self.version];
+  [self.commandTool sendCommandWithAPDU:[modal buildAPDU] modal:modal
+                     completionHandler:^(NSData *data, uint8_t sw1, uint8_t sw2, NSError *error, NSString *parsed) {
+    if (!error && sw1 == OKNFC_SW1_OK && sw2 == 0 && data.length == 1) {
+      uint8_t value = ((const uint8_t *)data.bytes)[0];
+      if (value == 0 || value == 2) flag = @((BOOL)(value == 2));
+    }
+    dispatch_semaphore_signal(sema);
+  }];
+  if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC))) return nil;
+  return flag;
+}
+
 // 获取 PIN 状态，-1: 无pin，0~10: 剩余次数
 - (NSInteger)getPINStatus {
 
@@ -497,6 +522,11 @@
                       completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString * _Nonnull parseRespon) {
     if (error != nil || sw1 != OKNFC_SW1_OK || responseData.length == 0) {
       [LCLogger error:@"获取 PIN 状态失败"];
+      dispatch_semaphore_signal(sema);
+      return;
+    }
+    if (self.version == OKNFCLiteVersionV2 &&
+        (sw2 != 0 || responseData.length != 1 || ((const uint8_t *)responseData.bytes)[0] > 2)) {
       dispatch_semaphore_signal(sema);
       return;
     }
@@ -530,7 +560,7 @@
   OKLiteCommandModal *modal = [[OKLiteCommandModal alloc] initWithCommand:OKLiteCommandImportMnemonic version:self.version];
   modal.parseResp = self.version == OKNFCLiteVersionV2;
   [self.commandTool sendCommandWithAPDU:[modal importMnemonic:mnc] modal:modal completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString * _Nonnull parseRespon) {
-    if (sw1 != OKNFC_SW1_OK) {
+    if (sw1 != OKNFC_SW1_OK || (self.version == OKNFCLiteVersionV2 && (error || sw2 != 0))) {
       dispatch_semaphore_signal(sema);
       return;
     }
@@ -574,7 +604,7 @@
   modal.parseResp = self.version == OKNFCLiteVersionV2;
 
   [self.commandTool sendCommandWithAPDU:[modal setPIN:pin] modal:modal completionHandler:^(NSData * _Nonnull responseData, uint8_t sw1, uint8_t sw2, NSError * _Nullable error, NSString * _Nonnull parseRespon) {
-    if (sw1 != OKNFC_SW1_OK) {
+    if (sw1 != OKNFC_SW1_OK || (self.version == OKNFCLiteVersionV2 && (error || sw2 != 0))) {
       dispatch_semaphore_signal(sema);
       return;
     }

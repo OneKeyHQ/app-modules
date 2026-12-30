@@ -226,14 +226,15 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         )
         val res = command.send(this)
         printLog(TAG, "<--- getBackupStatus end: ${res.getCode()} area:${mCommandArea}")
-        backupStatusValid = res.isSuccess() && !res.isEmptyData()
+        val backup = v2HasBackup(res.data)
+        backupStatusValid = res.isSuccess() && backup != null
         OneKeyLog.info("LiteCard", "stage=backup_state_read readSucceeded=$backupStatusValid hasBackup=${res.isSuccess() && res.data == "02"}")
 
         if (!backupStatusValid) {
             return false
         }
 
-        return (res.data == "02").also { hasBackup = it }
+        return (backup == true).also { hasBackup = it }
     }
 
     private fun loadPinStatus(): Boolean {
@@ -243,7 +244,9 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         )
         val res = command.send(this)
         printLog(TAG, "<--- getPinStatus end: ${res.getCode()} area:${mCommandArea}")
-        pinStatusValid = res.isSuccess() && !res.isEmptyData()
+        pinStatusValid = res.isSuccess() && if (mCardType == AppleCardType.V2) {
+            v2HasPin(res.data) != null
+        } else !res.isEmptyData()
         OneKeyLog.info("LiteCard", "stage=pin_state_read readSucceeded=$pinStatusValid isNewCard=${res.isSuccess() && res.data == "02"}")
 
         if (!pinStatusValid) {
@@ -307,7 +310,9 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
         if (!pinStatusValid) throw NFCExceptions.ConnectionFailException()
         if (mCardType == AppleCardType.V2) {
             loadBackupStatus()
-            if (!backupStatusValid) throw NFCExceptions.ConnectionFailException()
+            if (!backupStatusValid || (hasBackup && !hasSetupPin)) {
+                throw NFCExceptions.ConnectionFailException()
+            }
         } else {
             hasBackup = hasSetupPin
         }
@@ -316,7 +321,7 @@ class Connection(val isoDep: IsoDep, private val mCommandGenerator: CommandGener
 
     fun getCardInfo(): CardState {
         val retryCount = getRetryCount()
-        return CardState(hasBackup, !hasSetupPin, mCardSerialNumber, retryCount)
+        return CardState(hasBackup, !hasSetupPin, mCardSerialNumber, retryCount, if (mCardType == AppleCardType.V2) 2 else 1)
     }
 
     fun getSerialNumber() = mCardSerialNumber

@@ -84,6 +84,34 @@ rejects 1-5-byte plain payloads, uses an 8-bit ICV counter and advances the coun
 without protected-payload verification for non-success SW; recovery returns empty
 data in that iOS error path. These existing differences must remain explicit.
 
+## V2 backup safety
+
+Status: Implemented in source. Native card info adds optional numeric `cardVersion` (1 or 2).
+Older binaries omit it. The callback shape and method signatures stay compatible.
+Never infer permission to overwrite from a missing version or unknown state.
+
+On both platforms read V2 PIN and backup status on discovery and on the actual
+write connection. Require a successful single-byte response for each. PIN
+00/01 means set and 02 means unset. Backup 00 means empty and 02 means present.
+Unknown, inconsistent or failed reads cannot authorize a write (2001). A backup already
+present blocks both write modes before PIN verification or mutation (4001).
+A matching serial alone does not establish that state is unchanged.
+
+- With no PIN and no backup, only `overwrite=false` can set a new PIN. Stop on
+  setup failure. Verify the PIN and write through the same connection.
+- With a PIN and no backup, `overwrite=true` now requests continuation with
+  the existing PIN and a matching expected serial. Verify once and write
+  without setting the PIN again. This flag never permits replacing V2 data.
+- An interrupted write requires a fresh state read. Do not retry a mutation
+  automatically or treat an uncertain response as success. Successful writes
+  report an activated card with a backup. V1 retains its overwrite flow.
+- The JS caller must gate continuation on the new native version field. Deploy
+  rebuilt binaries for native protection. A JS update alone cannot protect
+  older native clients.
+
+Host tests cover dispatch, status decoding and interrupted writes. Physical
+card validation and read-back verification remain separate.
+
 ## Write identity and state reads
 
 Card information crosses the React Native boundary with `isNewCard` as a
@@ -207,6 +235,9 @@ Android consumer rules preserve only the existing logger class and static
 reviewed; a minified Android application logging run remains unverified.
 
 ### API, lifecycle, and compatibility
+
+This section describes the logging change only. The V2 backup policy above
+takes precedence for writes and card state.
 
 Except for command input compatibility/preflight, the identity guard, fail-closed
 state reads, card-info boolean correction and Android operation ownership above,
