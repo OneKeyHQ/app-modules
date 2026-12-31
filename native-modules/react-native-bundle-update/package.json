@@ -202,6 +202,6 @@
     "@onekeyfe/react-native-range-downloader": "6.9.0-1",
     "adm-zip": "0.6.1",
     "openpgp": "5.11.3",
-    "semver": "7.5.4"
+    "semver": "7.8.6"
   }
 }
