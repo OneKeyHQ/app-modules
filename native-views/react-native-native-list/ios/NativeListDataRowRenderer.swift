@@ -200,6 +200,10 @@ final class NativeListTableColumnView: UIStackView {
   private let secondaryLabel = NativeListTextLabel()
   private var linear = false
 
+  func timeLabel(for field: String) -> UILabel {
+    field == "text" ? primaryLabel : secondaryLabel
+  }
+
   override init(frame: CGRect) {
     super.init(frame: frame)
     axis = .vertical

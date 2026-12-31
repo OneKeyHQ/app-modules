@@ -55,6 +55,71 @@ describe.each([true, false])(
       env.__DEV__ = original;
     });
 
+    const liveTableRow = (timestampMs: number): DataRow => ({
+      type: 'dataRow',
+      key: 'table',
+      columns: [{ key: 'time', text: '1m' }],
+      tableColumns: [
+        {
+          key: 'time',
+          text: '1m',
+          relativeTime: {
+            timestampMs,
+            line: 'primary',
+            units: ['s', 'm', 'h', 'd', 'mo', 'y'],
+          },
+          textStyle: { fontSize: 14, fontWeight: 'medium' },
+          secondaryText: 'token',
+          secondaryTextStyle: { fontSize: 12, lineHeight: 16 },
+        },
+        { key: 'value', text: '0.000000001' },
+      ],
+    });
+
+    it('keeps live table values and styles through snapshots and incremental patches', () => {
+      const before = linear([liveTableRow(1_700_000_000_000)]);
+      const after = linear([liveTableRow(1_700_000_001_000)]);
+      expect(transformSnapshot(before)).toEqual(before);
+      const patches = planNativeListPatches(before, after);
+      expect(patches).toHaveLength(1);
+      expect(applyRowPatches(before, patches ?? [])).toEqual(after);
+    });
+
+    it.each([NaN, Infinity, -Infinity])(
+      'drops only the live descriptor for timestamp %s',
+      (invalid) => {
+        const row = liveTableRow(invalid);
+        const neighbor = baseIdentity();
+        const previous = linear([liveTableRow(0), neighbor]);
+        const input = linear([row, neighbor]);
+        const normalized = transformSnapshot(input);
+        const column = (normalized.rows[0] as DataRow).tableColumns?.[0];
+        expect(column?.relativeTime).toBeUndefined();
+        expect(column?.text).toBe('1m');
+        expect(normalized.rows[1]).toEqual(neighbor);
+        expect(row.tableColumns?.[0]?.relativeTime?.timestampMs).toBe(invalid);
+        expect(
+          applyRowPatches(previous, [
+            {
+              type: 'dataRow',
+              key: row.key,
+              changes: { tableColumns: row.tableColumns },
+            },
+          ])
+        ).toEqual(normalized);
+        expect(() =>
+          transformSnapshot(linear([{ ...row, height: invalid }]))
+        ).toThrow('numbers must be finite');
+        const unrelated = {
+          ...neighbor,
+          relativeTime: { timestampMs: invalid },
+        };
+        expect(() => transformSnapshot(linear([unrelated]))).toThrow(
+          'numbers must be finite'
+        );
+      }
+    );
+
     it('preserves data row style.columns, style.columnSecondary and style.index', () => {
       const textStyle = {
         fontSize: 12,

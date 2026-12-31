@@ -8,6 +8,16 @@
     "androidCxxLibName": "nativelist"
   },
   "autolinking": {
+    "NativeListCapabilities": {
+      "ios": {
+        "language": "swift",
+        "implementationClassName": "HybridNativeListCapabilities"
+      },
+      "android": {
+        "language": "kotlin",
+        "implementationClassName": "HybridNativeListCapabilities"
+      }
+    },
     "NativeList": {
       "ios": {
         "language": "swift",

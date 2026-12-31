@@ -31,6 +31,15 @@ test('normalizes a complete replacement and resets omitted faces to system', () 
   expect(NativeListFontProbe()).toBe('{}');
 });
 
+test('passes the optional monospace face only to capable hosts', () => {
+  configureNativeListFonts({ regular: 'Base', monospace: ' Monospaced ' });
+  expect(NativeListFontProbe()).toBe('{"regular":"Base"}');
+  expect(useNativeListFontFamiliesJson(() => false)).toBe('{"regular":"Base"}');
+  expect(useNativeListFontFamiliesJson(() => true)).toBe(
+    '{"regular":"Base","monospace":"Monospaced"}'
+  );
+});
+
 test('notifies all subscribed lists once, with idempotent mappings and cleanup', () => {
   NativeListFontProbe();
   const subscribe = jest.mocked(useSyncExternalStore).mock.calls[0][0];

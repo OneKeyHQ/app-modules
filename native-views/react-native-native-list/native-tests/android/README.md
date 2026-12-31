@@ -39,23 +39,28 @@ detached helper auto-scroll and stale callbacks, and the next valid/unmoved drop
 The same build command also includes `NativeListSectionIndexReparentingTest`.
 Run it on a task-owned emulator by replacing the `-e class` value above with
 `com.margelo.nitro.nativelist.NativeListSectionIndexReparentingTest` and require
-`OK (6 tests)`. It exercises the production `NativeListView` with real Android
+`OK (8 tests)`. It exercises the production `NativeListView` with real Android
 view transitions in both attachment directions, then checks delayed transition
 completion, visibility/configuration changes, RTL, and detach/reattach ownership.
 It also checks that absent or disabled indexes leave both views detached, empty
 entries can restore the same instances, pending returns cannot restore a disabled
 index, and the preview never masks RN touch targets across its visibility states.
+Holding the window rail across a snapshot keeps one interaction open. A changed
+entry in the same slot clears the old preview and can be selected immediately.
 It does not establish physical-device interaction acceptance.
 
 ## Vertical-drag React touch cancellation
 
 The same build command includes `NativeListTouchDeliveryTest`. Run it with
 `-e class com.margelo.nitro.nativelist.NativeListTouchDeliveryTest` and require
-`OK (4 tests)`. It dispatches actual MotionEvents through a standalone
+`OK (11 tests)`. It dispatches actual MotionEvents through a standalone
 NativeListView, its RecyclerView and a clickable container slot, using React
 Native's JSTouchDispatcher at the root. It checks one React touch-cancel per
 vertical drag, continued native scrolling, ordinary tap touch-end/click,
-ACTION_CANCEL cleanup, and removal/reattachment with the retained list and slot.
+ACTION_CANCEL cleanup, a hold and slow drag, natural fling completion,
+retouch during a fling, and removal/reattachment with the retained list and slot.
+It also covers sticky titles, sidecars, direct pager dispatch to RecyclerView
+and cancellation of a child while the outer list still owns the touch.
 It uses the existing platform runner without additional dependencies. It does
 not run JavaScript press handlers or establish physical-device gesture feel.
 
@@ -90,7 +95,8 @@ adb -s "$REORDER_TEST_SERIAL" shell am instrument -w -r \
   com.margelo.nitro.nativelist.test/android.test.InstrumentationTestRunner
 ```
 
-Require `OK (11 tests)`. The keyboard case checks that the chosen tap hits
+Require `OK (12 tests)`. The live clock case checks a displayed row, hiding,
+showing and removal from the window. The keyboard case checks that the chosen tap hits
 the expanded Copy target and would be rejected by the old root-relative
 bounds check before dispatching the pointer event.
 

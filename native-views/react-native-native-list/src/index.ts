@@ -1,4 +1,8 @@
-export { NativeList, preloadNativeListAvatarImages } from './NativeList';
+export {
+  NativeList,
+  preloadNativeListAvatarImages,
+  supportsNativeListLiveTable,
+} from './NativeList';
 export type {
   ActionAnchorState,
   NativeListKeyboardDismissMode,

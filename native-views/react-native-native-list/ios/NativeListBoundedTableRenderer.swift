@@ -107,7 +107,22 @@ private final class TableCellContent: UIView {
 private extension NativeListTableColumnView {
   func bindTableText(_ column: [String: Any], style: [String: Any], theme: [String: Any]?, fonts: NativeListFontFamilies) {
     bind(column: column, badges: [], theme: theme, fonts: fonts)
-    applyStyle(style) { label, textStyle in
+    var resolved = style
+    func applyTypography(_ key: String, to slot: String) {
+      guard let overrides = column.dictionary(key) else { return }
+      var line = style.dictionary(slot) ?? [:]
+      for name in ["fontSize", "lineHeight"] {
+        if let number = overrides[name] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+          number.doubleValue.isFinite, number.doubleValue > 0 { line[name] = number }
+      }
+      let weight = overrides.string("fontWeight")
+      if ["regular", "medium", "semibold", "bold"].contains(weight) { line["fontWeight"] = weight }
+      if overrides["monospace"] as? Bool == true { line["fontWeight"] = "monospace" }
+      resolved[slot] = line
+    }
+    applyTypography("textStyle", to: "columns")
+    applyTypography("secondaryTextStyle", to: "columnSecondary")
+    applyStyle(resolved) { label, textStyle in
       NativeListTextStyles.applyStyledText(label, textStyle, fonts: fonts)
     }
     applySegments(column)
@@ -144,6 +159,34 @@ private final class TableStrip: UIView {
 
 final class NativeListBoundedTableCell: NativeListRendererCell {
   private let strip = TableStrip()
+  private var times: [Int: NativeListRelativeTime] = [:]
+  var displayed = false {
+    didSet { if !times.isEmpty { syncClock() } }
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if !times.isEmpty { syncClock() }
+  }
+
+  private func syncClock() {
+    NativeListRelativeClock.shared.setDisplayed(self, displayed && window != nil && !times.isEmpty)
+  }
+
+  func updateRelativeTime(at now: Int64) {
+    var changed = false
+    for (index, time) in times {
+      let cell = strip.cells[index]
+      let label = cell.labels.timeLabel(for: time.field)
+      let text = time.text(at: now)
+      guard label.text != text, let before = label.attributedText, before.length > 0 else { continue }
+      label.attributedText = NSAttributedString(string: text, attributes: before.attributes(at: 0, effectiveRange: nil))
+      cell.setNeedsLayout()
+      changed = true
+    }
+    if changed, let item = boundItem { accessibilityLabel = accessibilityText(item) }
+  }
+
   private static func tableStyle(_ item: NativeListItem) -> [String: Any] {
     var style = item.data.dictionary("style") ?? [:]
     if item.type == "market" {
@@ -174,6 +217,15 @@ final class NativeListBoundedTableCell: NativeListRendererCell {
     var height: CGFloat = 0
     for (index, column) in columns.enumerated() {
       labels.bindTableText(column, style: style, theme: theme, fonts: fonts)
+      // Row heights are cached across ticks. Measure every allowed line with
+      // the live label's actual typography, regardless of the fallback length.
+      if let time = NativeListRelativeTime(column: column) {
+        let label = labels.timeLabel(for: time.field)
+        if label.numberOfLines > 1, let text = label.attributedText, text.length > 0 {
+          let lines = Array(repeating: "0", count: label.numberOfLines).joined(separator: "\n")
+          label.attributedText = NSAttributedString(string: lines, attributes: text.attributes(at: 0, effectiveRange: nil))
+        }
+      }
       let hasImage = column.dictionary("leading") != nil
       let inset = hasImage ? CGFloat(image.double("width", default: 24) + style.double("leadingGap", default: 4)) : 0
       let count = min(2, column.dictionaries("actions").count)
@@ -201,7 +253,9 @@ final class NativeListBoundedTableCell: NativeListRendererCell {
     let vp = CGFloat(style.double("verticalPadding"))
     contentInsets = UIEdgeInsets(top: vp, left: hp, bottom: vp, right: hp)
     let imageStyle = style.dictionary("image") ?? [:]
-    let columns = item.data.dictionaries("tableColumns").prefix(item.type == "market" ? 7 : 6)
+    let columns = item.data.dictionaries("tableColumns").prefix(7)
+    let hadTime = !times.isEmpty
+    times.removeAll(keepingCapacity: true)
     while strip.cells.count > columns.count {
       let cell = strip.cells.removeLast()
       cell.image.recycle()
@@ -218,6 +272,7 @@ final class NativeListBoundedTableCell: NativeListRendererCell {
       cell.verticalAlignment = style.dictionary("container")?.string("contentVerticalAlignment") ?? "center"
       cell.alignment = column.string("alignment", default: "start")
       cell.labels.bindTableText(column, style: style, theme: theme, fonts: fonts)
+      if let time = NativeListRelativeTime(column: column) { times[index] = time }
       if let leading = column.dictionary("leading") {
         cell.visualSize = CGSize(width: imageStyle.double("width", default: 24),
           height: imageStyle.double("height", default: 24))
@@ -246,6 +301,7 @@ final class NativeListBoundedTableCell: NativeListRendererCell {
       cell.setNeedsLayout()
     }
     strip.setNeedsLayout()
+    if hadTime || !times.isEmpty { syncClock() }
   }
 
   override func accessibilityText(_ item: NativeListItem) -> String {
@@ -259,12 +315,21 @@ final class NativeListBoundedTableCell: NativeListRendererCell {
       }
       return segments.map { $0.string("text") }.joined()
     }
-    return item.data.dictionaries("tableColumns").flatMap {
-      [spokenLine($0, "text"), spokenLine($0, "secondaryText")]
+    return item.data.dictionaries("tableColumns").enumerated().flatMap { index, column in
+      ["text", "secondaryText"].map { field in
+        if times[index]?.field == field {
+          return strip.cells[index].labels.timeLabel(for: field).text ?? ""
+        }
+        return spokenLine(column, field)
+      }
     }.filter { !$0.isEmpty }.joined(separator: ", ")
   }
 
   override func recycleContent() {
+    if !times.isEmpty {
+      times.removeAll()
+      syncClock()
+    }
     for cell in strip.cells {
       cell.bindActions([], disabled: true, color: .clear)
       cell.onIconPress = nil

@@ -52,7 +52,7 @@ internal class NativeListFonts {
   fun configure(json: String): Boolean {
     val objectValue = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return false
     val next = linkedMapOf<String, String>()
-    val weights = setOf("regular", "medium", "semibold", "bold")
+    val weights = setOf("regular", "medium", "semibold", "bold", "monospace")
     for (key in objectValue.keys()) {
       val name = objectValue.opt(key) as? String ?: return false
       if (key !in weights || name.isEmpty() || name.length > 128 || name.any { it.code < 32 || it.code == 127 }) return false
@@ -75,6 +75,8 @@ internal class NativeListFonts {
   fun medium(context: android.content.Context) = load(context, "medium", 500)
   fun semibold(context: android.content.Context) = load(context, "semibold", 600)
   fun bold(context: android.content.Context) = load(context, "bold", 700)
+  fun monospace(context: android.content.Context): Typeface =
+    if (families.containsKey("monospace")) load(context, "monospace", 400) else Typeface.MONOSPACE
 }
 
 internal class DottedUnderlineTextView(context: android.content.Context) :

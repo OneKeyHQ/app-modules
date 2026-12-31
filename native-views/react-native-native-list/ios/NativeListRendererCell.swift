@@ -52,6 +52,7 @@ class NativeListRendererCell: NativeListRowHost {
   private var contentPosition: NSLayoutConstraint?
   private var rootConstraints: [NSLayoutConstraint] = []
   private var item: NativeListItem?
+  var boundItem: NativeListItem? { item }
   private var theme: [String: Any]?
   private var layout = "linear"
   private var itemIndex: Int?

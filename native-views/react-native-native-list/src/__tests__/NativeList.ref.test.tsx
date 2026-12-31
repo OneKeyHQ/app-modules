@@ -22,6 +22,8 @@ let mockOnSelectionDelta: (payloadJson: string) => void;
 let mockOnReorder: (payloadJson: string) => void;
 let mockOnRowAction: (payloadJson: string) => void;
 const mockFontRenders = jest.fn();
+const mockHasHybridObject = jest.fn(() => false);
+const mockCreateHybridObject = jest.fn(() => ({ liveTable: true }));
 let mockRenderNativeChildren = false;
 let mockWrapNativeCallbacks = false;
 let mockDelayFirstNativeRef = false;
@@ -69,6 +71,10 @@ jest.mock('@onekeyfe/react-native-image', () => ({
 }));
 
 jest.mock('react-native-nitro-modules', () => ({
+  NitroModules: {
+    hasHybridObject: mockHasHybridObject,
+    createHybridObject: mockCreateHybridObject,
+  },
   callback: (value: unknown) =>
     mockWrapNativeCallbacks ? { f: value } : value,
   getHostComponent: () =>
@@ -161,6 +167,49 @@ describe('NativeList imperative ref', () => {
     mockWrapNativeCallbacks = false;
     mockDelayFirstNativeRef = false;
     mockDeliverFirstNativeRef = undefined;
+  });
+
+  it('checks the installed binary and discards callbacks after unsubscribe and unmount', async () => {
+    const { NativeList, supportsNativeListLiveTable } = jest.requireActual(
+      '../NativeList'
+    ) as typeof import('../NativeList');
+    mockWrapNativeCallbacks = true;
+    const listener = jest.fn();
+    const props = () => mockFontRenders.mock.calls.at(-1)?.[0];
+    const list = (
+      <NativeList snapshot={snapshot} onScrollInteractionChange={listener} />
+    );
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(<NativeList snapshot={snapshot} />);
+    });
+    expect(mockHasHybridObject).not.toHaveBeenCalled();
+    await act(async () => renderer.update(list));
+    expect(supportsNativeListLiveTable()).toBe(false);
+    expect(props().onScrollInteractionChange).toBeUndefined();
+    expect(mockCreateHybridObject).not.toHaveBeenCalled();
+
+    mockHasHybridObject.mockReturnValue(true);
+    expect(supportsNativeListLiveTable()).toBe(true);
+    expect(mockCreateHybridObject).toHaveBeenCalledWith(
+      'NativeListCapabilities'
+    );
+    await act(async () => renderer.update(<NativeList snapshot={snapshot} />));
+    expect(props().onScrollInteractionChange).toBeUndefined();
+    await act(async () => renderer.update(list));
+    const first = props().onScrollInteractionChange.f;
+    first(true);
+    await act(async () => renderer.update(<NativeList snapshot={snapshot} />));
+    expect(props().onScrollInteractionChange).toEqual({ f: undefined });
+    await act(async () => renderer.update(list));
+    const second = props().onScrollInteractionChange.f;
+    first(false);
+    second(true);
+    second(false);
+    await act(async () => renderer.unmount());
+    second(true);
+    expect(listener.mock.calls).toEqual([[true], [true], [false]]);
+    expect(mockCreateHybridObject).toHaveBeenCalledTimes(1);
   });
 
   it.each([0, 44.2])(

@@ -6,6 +6,11 @@ import com.facebook.proguard.annotations.DoNotStrip
 import com.facebook.react.uimanager.ThemedReactContext
 
 @DoNotStrip
+class HybridNativeListCapabilities : HybridNativeListCapabilitiesSpec() {
+  override val liveTable = true
+}
+
+@DoNotStrip
 class HybridNativeList(context: ThemedReactContext) : HybridNativeListSpec() {
   private val hostView = NativeListView(context)
 
@@ -22,6 +27,12 @@ class HybridNativeList(context: ThemedReactContext) : HybridNativeListSpec() {
     set(value) {
       field = value
       dispatchToUi { hostView.onScrollPositionThresholdChange = value }
+    }
+
+  override var onScrollInteractionChange: ((active: Boolean) -> Unit)? = null
+    set(value) {
+      field = value
+      dispatchToUi { hostView.onScrollInteractionChange = value }
     }
 
   override var containerSlotHeightsJson: String = "[]"

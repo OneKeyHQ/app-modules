@@ -243,6 +243,8 @@ internal class NativeListTableColumnView(
   private val secondaryLeading = NativeListTextView(context)
   private val secondary = NativeListTextView(context)
 
+  fun timeLabel(field: String) = if (field == "text") primary else secondary
+
   init {
     orientation = VERTICAL
     primaryLine.orientation = HORIZONTAL
@@ -391,6 +393,19 @@ internal class NativeListTableColumnView(
     ) {
       val resolved =
         JSONObject(style.optJSONObject(slot)?.toString() ?: "{}").apply {
+          if (wrapSecondary) {
+            val overrides = column.optJSONObject(if (slot == "columns") "textStyle" else "secondaryTextStyle")
+            if (overrides != null) {
+              for (key in listOf("fontSize", "lineHeight")) {
+                val number = overrides.opt(key) as? Number ?: continue
+                if (number.toDouble().isFinite() && number.toDouble() > 0) put(key, number)
+              }
+              when (val weight = overrides.optString("fontWeight")) {
+                "regular", "medium", "semibold", "bold" -> put("fontWeight", weight)
+              }
+              if (overrides.opt("monospace") == true) put("fontWeight", "monospace")
+            }
+          }
           if (!has("alignment")) put("alignment", column.optString("alignment", "start"))
         }
       NativeListResolvedText.resolve(context, fonts, value, resolved, size, weight, color, line, 1, false)

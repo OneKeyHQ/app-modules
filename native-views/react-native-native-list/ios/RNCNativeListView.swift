@@ -697,6 +697,21 @@ final class NativeListView: UIView {
   var onSelectionDelta: ((String) -> Void)?
   var onReorder: ((String) -> Void)?
   var onEndReached: ((String) -> Void)?
+  private var interaction: NativeListInteractionObserver?
+  var onScrollInteractionChange: ((Bool) -> Void)? {
+    didSet {
+      if let onScrollInteractionChange, !disposed {
+        if interaction == nil {
+          interaction = NativeListInteractionObserver(scrollView: collectionView)
+        }
+        interaction?.onChange = onScrollInteractionChange
+      } else if let observer = interaction {
+        observer.onChange = nil
+        collectionView.removeGestureRecognizer(observer)
+        interaction = nil
+      }
+    }
+  }
   var onStructuralTransitionSettled: ((String) -> Void)?
   var onVisibleRangeChanged: ((String) -> Void)? {
     didSet {
@@ -1045,6 +1060,7 @@ final class NativeListView: UIView {
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
+    if window == nil { interaction?.interrupt() }
     updateTopScrollEdge()
     updateSectionIndexAttachment()
     notifyPagerScrollViewReadyIfNeeded()
@@ -2025,6 +2041,7 @@ final class NativeListView: UIView {
     collectionView.isScrollEnabled = enabled
     sectionIndexView.isEnabled = enabled
     if !enabled {
+      interaction?.interrupt()
       if sectionIndexScrubbing { sectionIndexView.cancelTracking(with: nil) }
       finishSectionIndexInteraction(immediately: true)
       collectionView.setContentOffset(offset, animated: false)
@@ -2576,11 +2593,10 @@ final class NativeListView: UIView {
 
   private func configureSectionIndex(_ config: NativeListConfig) {
     let previousKey = sectionIndexView.activeIndex.flatMap { sectionIndexEntries[safe: $0]?.key }
-    finishSectionIndexInteraction(immediately: true)
     let enabled = config.sectionIndexEnabled &&
       config.layout == "sectioned" &&
       config.orientation != "horizontal"
-    sectionIndexEntries = enabled
+    let entries: [NativeListSectionIndexEntry] = enabled
       ? config.items.enumerated().compactMap { position, item in
           guard item.type == "sectionHeader" else { return nil }
           let title = item.data.string("indexTitle")
@@ -2591,6 +2607,14 @@ final class NativeListView: UIView {
           )
         }
       : []
+    // Preserve an observed scrub, but a slot may now point to another section.
+    if !sectionIndexScrubbing || interaction == nil || entries.isEmpty {
+      finishSectionIndexInteraction(immediately: true)
+    } else if entries != sectionIndexEntries {
+      sectionIndexView.invalidateTouchSlot()
+      hideSectionIndexPreview(immediately: true)
+    }
+    sectionIndexEntries = entries
     sectionIndexHapticsEnabled = config.sectionIndexHapticsEnabled
     sectionIndexView.configure(
       titles: sectionIndexEntries.map(\.title),
@@ -2615,7 +2639,6 @@ final class NativeListView: UIView {
     } else {
       sectionIndexView.setActiveIndex(nil)
     }
-    if sectionIndexEntries.isEmpty { finishSectionIndexInteraction(immediately: true) }
   }
 
   private func updateSectionIndexAttachment() {
@@ -2693,6 +2716,7 @@ final class NativeListView: UIView {
           let entry = sectionIndexEntries[safe: index] else { return }
     let changed = sectionIndexView.activeIndex != index
     sectionIndexScrubbing = interacting
+    interaction?.setScrubbing(interacting)
     sectionIndexView.setActiveIndex(index)
     scrollToIndex(entry.position, animated: false, alignment: "start")
     if interacting {
@@ -2710,6 +2734,12 @@ final class NativeListView: UIView {
 
   private func finishSectionIndexInteraction(immediately: Bool = false) {
     sectionIndexScrubbing = false
+    interaction?.setScrubbing(false)
+    if !immediately && interaction != nil { syncSectionIndexToVisibleRows() }
+    hideSectionIndexPreview(immediately: immediately)
+  }
+
+  private func hideSectionIndexPreview(immediately: Bool) {
     let hide: () -> Void = { [weak self] in
       guard let self else { return }
       self.sectionIndexPreview.alpha = 0
@@ -3254,6 +3284,7 @@ final class NativeListView: UIView {
     guard !disposed else { return }
     setTopScrollEdge(effect: .none, overlayHeight: 0)
     disposed = true
+    onScrollInteractionChange = nil
     tableHeights.removeAllObjects()
 
     disposeActionAnchor()
@@ -3743,7 +3774,18 @@ extension NativeListView: UICollectionViewDelegateFlowLayout {
       object: collectionView, userInfo: ["phase": 2])
   }
 
+  func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell,
+    forItemAt indexPath: IndexPath) {
+    (cell as? NativeListBoundedTableCell)?.displayed = true
+  }
+
+  func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell,
+    forItemAt indexPath: IndexPath) {
+    (cell as? NativeListBoundedTableCell)?.displayed = false
+  }
+
   func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+    interaction?.beginDrag()
     if structuralDisplayLink != nil {
       structuralScrollInterrupted = true
       if structuralTail != nil { finishStructuralTail(interrupted: true) }
@@ -3759,6 +3801,7 @@ extension NativeListView: UICollectionViewDelegateFlowLayout {
   }
 
   func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+    interaction?.endDrag(decelerating: decelerate)
     defer { if !decelerate { scheduleContentShrinkCorrection() } }
     minimumDragOffset = min(minimumDragOffset, scrollView.contentOffset.y + scrollView.contentInset.top)
     guard let threshold = config?.refreshTriggerDistance,
@@ -3769,6 +3812,7 @@ extension NativeListView: UICollectionViewDelegateFlowLayout {
   }
 
   func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+    interaction?.endDeceleration()
     scheduleContentShrinkCorrection()
   }
 
@@ -4139,7 +4183,7 @@ final class NativeListFlowLayout: UICollectionViewFlowLayout {
 
 }
 
-private struct NativeListSectionIndexEntry {
+private struct NativeListSectionIndexEntry: Equatable {
   let key: String
   let title: String
   let position: Int
@@ -4239,6 +4283,8 @@ private final class NativeListSectionIndexView: UIControl, UIGestureRecognizerDe
   private var activeTextColor: UIColor = .white
   private var lastTouchIndex: Int?
   private(set) var activeIndex: Int?
+
+  func invalidateTouchSlot() { lastTouchIndex = nil }
 
   override init(frame: CGRect) {
     super.init(frame: frame)

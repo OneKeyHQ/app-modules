@@ -177,6 +177,8 @@ export type NativeListProps = Omit<ViewProps, 'children'> &
     onReorder?: (event: ReorderEvent) => void;
     onEndReached?: (event: EndReachedEvent) => void;
     onVisibleRangeChanged?: (event: VisibleRangeChangedEvent) => void;
+    /** Native only. Covers touch down through release, cancellation and momentum. */
+    onScrollInteractionChange?: (active: boolean) => void;
     onStructuralTransitionSettled?: (
       event: StructuralTransitionSettledEvent
     ) => void;

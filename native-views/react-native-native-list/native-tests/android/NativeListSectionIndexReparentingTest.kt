@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.os.SystemClock
 import android.test.InstrumentationTestCase
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -54,6 +55,47 @@ class NativeListSectionIndexReparentingTest : InstrumentationTestCase() {
       activity.finish()
     }
     super.tearDown()
+  }
+
+  fun testWindowIndexScrubbingEndsOnceOnReleaseOrCancellation() {
+    onMain { list.visibility = View.VISIBLE }
+    instrumentation.waitForIdleSync()
+    onMain {
+      val rail = rail()
+      assertSame(window(), rail.parent)
+      val edges = mutableListOf<Boolean>()
+      list.onScrollInteractionChange = { edges.add(it) }
+      for (end in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL)) {
+        edges.clear()
+        val start = SystemClock.uptimeMillis()
+        fun touch(action: Int) {
+          val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+            rail.width / 2f, rail.height / 2f, 0)
+          try { assertTrue(rail.dispatchTouchEvent(event)) } finally { event.recycle() }
+        }
+        touch(MotionEvent.ACTION_DOWN)
+        assertEquals(listOf(true), edges)
+        touch(MotionEvent.ACTION_MOVE)
+        if (end == MotionEvent.ACTION_UP) {
+          list.applySnapshot(snapshot(generation = 2))
+          assertEquals(View.VISIBLE, preview().visibility)
+          assertEquals("A", preview().text.toString())
+          list.applySnapshot(snapshot(generation = 3, indexTitle = "B"))
+          assertEquals(View.INVISIBLE, preview().visibility)
+          touch(MotionEvent.ACTION_MOVE)
+          assertEquals(View.VISIBLE, preview().visibility)
+          assertEquals("B", preview().text.toString())
+        } else {
+          list.applySnapshot(snapshot(generation = 4, indexTitle = "C"))
+          assertEquals(View.INVISIBLE, preview().visibility)
+        }
+        assertEquals(listOf(true), edges)
+        touch(end)
+        assertEquals(listOf(true, false), edges)
+      }
+    }
+    instrumentation.waitForIdleSync()
+    onMain { assertEquals(0, field<Int?>(rail(), "activeIndex")) }
   }
 
   fun testListToWindowFinishesPreviousTransition() {
@@ -253,8 +295,8 @@ class NativeListSectionIndexReparentingTest : InstrumentationTestCase() {
       .put("capabilities", JSONObject().put("sectionIndex", JSONObject()
         .put("enabled", enabled).put("centeredInWindow", true)))
       .put("rows", JSONArray().put(JSONObject()
-        .put("key", "section-a").put("type", "sectionHeader")
-        .put("title", "A").put("indexTitle", indexTitle).put("height", 44)))
+        .put("key", "section-$indexTitle").put("type", "sectionHeader")
+        .put("title", indexTitle).put("indexTitle", indexTitle).put("height", 44)))
       .toString()
 
   private fun rail(): View = field(list, "sectionIndexView")

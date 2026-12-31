@@ -207,6 +207,7 @@ enum NativeListTextStyles {
     case "semibold": return .semibold
     case "bold": return .bold
     case "medium": return .medium
+    case "monospace": return .monospace
     default: return fallback
     }
   }

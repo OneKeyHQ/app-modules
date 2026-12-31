@@ -484,7 +484,9 @@ For completion criteria and the source audit, return to
 
 ### Opt-in table cells for dataRow and market
 
-Supply `tableColumns` with 2–6 ordered cells on dataRow or 2–7 on market.
+Supply `tableColumns` with 2–7 ordered cells on dataRow or market.
+See [live tables](SPEC.md#live-table-and-scroll-interaction) for
+optional native relative time and per-column text styles.
 Use the existing compact fields for the ordinary presentation. Fixed cells use
 `width` in layout units (up to 4096); other cells divide the remainder equally.
 Each cell can carry a leading visual and two formatted text lines, including
