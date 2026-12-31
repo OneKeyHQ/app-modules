@@ -313,8 +313,7 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
       requestLayout()
     }
 
-  private fun nativeTabReservationPx(width: Int): Int {
-    val reserved = nativeTabBarTrailingReservedWidth
+  private fun headerReservationPx(width: Int, reserved: Double): Int {
     val density = resources.displayMetrics.density
     return if (reserved.isFinite() && reserved > 0.0 && width > 0 && density > 0f) {
       (reserved.coerceAtMost(width / density.toDouble()) * density).roundToInt()
@@ -868,7 +867,7 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
     val nativeTabHeight = if (nativeTabBarView.visibility == View.VISIBLE) {
       nativeTabBarView.preferredHeightPx()
     } else 0
-    val tabReservedWidth = nativeTabReservationPx(width)
+    val tabReservedWidth = headerReservationPx(width, nativeTabBarTrailingReservedWidth)
     nativeTabBarView.measure(
       MeasureSpec.makeMeasureSpec(width - tabReservedWidth, MeasureSpec.EXACTLY),
       MeasureSpec.makeMeasureSpec(nativeTabHeight, MeasureSpec.EXACTLY),
@@ -876,8 +875,9 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
     val nativeSubHeaderHeight = if (nativeSubHeaderView.visibility == View.VISIBLE) {
       nativeSubHeaderView.preferredHeightPx()
     } else 0
+    val secondaryReservedWidth = headerReservationPx(width, nativeSubHeaderView.trailingReservedWidth)
     nativeSubHeaderView.measure(
-      MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+      MeasureSpec.makeMeasureSpec(width - secondaryReservedWidth, MeasureSpec.EXACTLY),
       MeasureSpec.makeMeasureSpec(nativeSubHeaderHeight, MeasureSpec.EXACTLY),
     )
     setMeasuredDimension(width, height)
@@ -900,18 +900,12 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
       headerHeightPx + stickyHeaderHeightPx,
     )
     val nativeTabHeight = nativeTabBarView.measuredHeight
-    val tabReservedWidth = nativeTabReservationPx(width)
-    val tabLeft = if (nativeTabBarView.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
-      tabReservedWidth
-    } else 0
-    nativeTabBarView.layout(tabLeft, headerHeightPx, tabLeft + width - tabReservedWidth,
-      headerHeightPx + nativeTabHeight)
-    nativeSubHeaderView.layout(
-      0,
-      headerHeightPx + nativeTabHeight,
-      width,
-      headerHeightPx + nativeTabHeight + nativeSubHeaderView.measuredHeight,
-    )
+    fun layoutHeader(view: View, y: Int) {
+      val x = if (view.layoutDirection == View.LAYOUT_DIRECTION_RTL) width - view.measuredWidth else 0
+      view.layout(x, y, x + view.measuredWidth, y + view.measuredHeight)
+    }
+    layoutHeader(nativeTabBarView, headerHeightPx)
+    layoutHeader(nativeSubHeaderView, headerHeightPx + nativeTabHeight)
     applyHeaderOffset()
     postForCurrentAttachment {
       prepareAdjacentPages()
@@ -2207,7 +2201,9 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
         if (x >= nativeTabBarView.left && x < nativeTabBarView.right) "primary-tab"
         else "sticky-controls"
       y < headerBottom + nativeTabBarView.measuredHeight + nativeSubHeaderView.measuredHeight &&
-        nativeSubHeaderView.visibility == View.VISIBLE -> "secondary-header"
+        nativeSubHeaderView.visibility == View.VISIBLE ->
+        if (x >= nativeSubHeaderView.left && x < nativeSubHeaderView.right) "secondary-header"
+        else "sticky-controls"
       else -> "sticky-controls"
     }
   }

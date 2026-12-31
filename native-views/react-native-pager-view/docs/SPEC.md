@@ -754,6 +754,63 @@ native-tab foreground order. Acceptance requires focused native layout and hit
 testing for zero, nonzero, reset, and RTL reservations; type forwarding alone
 is insufficient.
 
+## Native secondary header reservation and Android RTL
+
+Status: implemented locally, unreleased. The native secondary header can share the sticky slot
+with a trailing React control. The caller owns the control, its permissions,
+accessibility and padding. The pager owns native item layout and scrolling.
+
+On iOS and Android, `nativeSubHeader.style.trailingReservedWidth` reserves
+logical points or dp at the trailing edge of the secondary header, including
+its optional columns. Missing, negative and non-finite values mean zero.
+The reservation is clamped to the current width. The remaining viewport
+starts at zero in LTR and after the reservation in RTL. The primary tab
+reservation, full-width sticky React view, heights and page offsets are
+independent. The native secondary header must leave the reserved strip clear
+for the sibling control, including hit testing when pinned or reparented.
+Removing the configuration or recycling the view clears the reservation.
+Web keeps the caller-rendered sticky content and ignores this native option.
+
+Column labels use disjoint, nonnegative frames inside the remaining viewport
+in either direction. Preserve the normal midpoint and trailing column width
+when they fit. Otherwise fit the trailing column between the insets, then
+limit the middle and leading labels to the space before the gap. Labels
+truncate within their frames and can shrink to zero. The leading heading
+aligns to the logical start of its frame and the other two to the logical
+end. The header direction determines these edges for both Latin and RTL text.
+
+On iOS a width change during secondary dragging or deceleration defers
+selection centering until scrolling ends. End-of-drag without deceleration
+and end-of-deceleration both complete a pending request. A manual scroll
+without a pending request keeps its offset across unrelated layouts.
+
+The width travels in the existing configuration JSON. Native
+`onCollapsibleStateChanged` snapshots include
+`supportsNativeSubHeaderReservation: true` when the installed view supports
+this geometry and RTL behavior. Callers that need a sibling control must
+keep their fallback until a native snapshot confirms support. Older binaries
+ignore the JSON field and omit the flag. No new events, listeners, timers or
+persistent state are required.
+
+Scrollable Android tab bars and secondary headers lay out items from the
+logical start. Buttons, indicator progress and the scroll target use the
+same physical frames. Logical keys, press indices, pager direction and the
+segmented layout stay unchanged. Selection remains reachable after viewport
+or direction changes. Manual horizontal scrolling must not change pages or
+reset on unrelated layout passes.
+
+Acceptance covers zero, invalid, oversized and changing reservations, both
+directions, long labels, separate last-item and sibling presses, a collapsed
+header and an unchanged primary slot. Android additionally checks the
+indicator and selection before and after paging and direction changes.
+
+The focused iOS hit test and Android instrumentation tests exercise the native
+views with a 320-point or 320-dp viewport. To build the Android tests from
+`example/react-native/android`, pass
+`-I ../../../native-views/react-native-pager-view/tests/android/pager-test.init.gradle`
+to `./gradlew :onekeyfe_react-native-pager-view:assembleDebugAndroidTest`.
+The init script opts the test target into the platform instrumentation runner.
+
 ## Native tab item minimum width and label offset
 
 Status: implemented locally, unreleased. Focused iOS XCTest, Android

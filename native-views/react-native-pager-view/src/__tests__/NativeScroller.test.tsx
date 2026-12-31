@@ -133,6 +133,42 @@ describe("CollapsiblePagerView native tab reservation and press", () => {
     expect(host().nativeTabBarTrailingReservedWidth).toBe(0);
   });
 
+  it("keeps the secondary reservation independent and clears it with the row", () => {
+    const render = (width?: number) => (
+      <CollapsiblePagerView
+        testID="reservation-host"
+        header={<View />}
+        stickyHeader={<View />}
+        headerHeight={0}
+        stickyHeaderHeight={100}
+        nativeTabBar={{ items, style: { trailingReservedWidth: 60 } }}
+        nativeSubHeader={{
+          items,
+          selectedKey: "overview",
+          columns: { leading: "", middle: "", trailing: "" },
+          style: { trailingReservedWidth: width },
+        }}
+      >
+        <View key="overview" />
+        <View key="ethereum" />
+      </CollapsiblePagerView>
+    );
+    const reservation = () =>
+      JSON.parse(host().nativeSubHeaderConfig as string).style
+        .trailingReservedWidth;
+    act(() => {
+      renderer = create(render(44.5));
+    });
+    expect(reservation()).toBe(44.5);
+    for (const width of [undefined, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      act(() => renderer.update(render(width)));
+      expect(reservation()).toBe(0);
+      expect(host().nativeTabBarTrailingReservedWidth).toBe(60);
+    }
+    act(() => renderer.update(renderPager(60)));
+    expect(host().nativeSubHeaderConfig).toBeUndefined();
+  });
+
   it("forwards the opt-in segmented variant and resets to underline", () => {
     const configured = (variant?: "underline" | "segmented", padding?: number) => (
       <CollapsiblePagerView

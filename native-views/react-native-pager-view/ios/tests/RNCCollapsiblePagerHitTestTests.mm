@@ -47,6 +47,18 @@ using namespace facebook::react;
 - (void)setLeftToRight:(BOOL)leftToRight;
 @end
 
+// The hostless XCTest runner cannot reliably start UIKit deceleration.
+// Control just the busy states and drive the native row's actual delegate.
+@interface RNCPagerSecondaryTestScrollView : UIScrollView
+@property (nonatomic) BOOL testDragging;
+@property (nonatomic) BOOL testDecelerating;
+@end
+
+@implementation RNCPagerSecondaryTestScrollView
+- (BOOL)isDragging { return self.testDragging; }
+- (BOOL)isDecelerating { return self.testDecelerating; }
+@end
+
 @interface RNCCollapsiblePagerResizeSelectionSpy : RNCCollapsiblePagerViewComponentView
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *selectedIndexes;
 @end
@@ -165,6 +177,165 @@ using namespace facebook::react;
   XCTAssertEqualWithAccuracy(CGRectGetMinX(tabBar.frame), 0, 0.001);
   XCTAssertEqualWithAccuracy(CGRectGetWidth(tabBar.frame), 320, 0.001);
   XCTAssertEqual(sharedHost.subviews.lastObject, tabBar);
+}
+
+- (void)testSecondaryReservationKeepsLastItemAndSiblingHittableInBothDirections
+{
+  UIView *sharedHost = [self.pager valueForKey:@"sharedHeaderHostView"];
+  UIView *tab = [self.pager valueForKey:@"nativeTabBarView"];
+  UIView *secondary = [self.pager valueForKey:@"nativeSubHeaderView"];
+  RCTViewComponentView *sticky = [RCTViewComponentView new];
+  auto props = std::make_shared<ViewProps>();
+  props->pointerEvents = PointerEventsMode::BoxNone;
+  [sticky updateProps:props oldProps:nullptr];
+  UIButton *edit = [UIButton new];
+  [sticky addSubview:edit];
+  [sharedHost addSubview:sticky];
+  [sharedHost addSubview:tab];
+  [sharedHost addSubview:secondary];
+  [self.pager setValue:sticky forKey:@"stickyHeaderView"];
+  [self.pager setValue:@0 forKey:@"headerHeight"];
+  [self.pager setValue:@100 forKey:@"stickyHeaderHeight"];
+  [tab updateItemsJSON:@"[{\"key\":\"main\",\"title\":\"Main\"}]"];
+  tab.hidden = NO;
+  void (^layout)(NSNumber *, BOOL) = ^(NSNumber *reservation, BOOL columns) {
+    NSMutableDictionary *style = [@{@"height": @56, @"tabsHeight": columns ? @32 : @56,
+                                    @"trailingColumnWidth": @120} mutableCopy];
+    style[@"trailingReservedWidth"] = reservation;
+    NSDictionary *config = @{
+      @"style": style, @"selectedKey": @"last",
+      @"columns": columns ? @{@"leading": @"Very long leading column heading",
+                              @"middle": @"Very long middle column heading",
+                              @"trailing": @"Very long trailing column heading"} : @{},
+      @"items": @[@{@"key": @"all", @"title": @"Все"},
+                  @{@"key": @"spot", @"title": @"Криптовалюта"},
+                  @{@"key": @"stock", @"title": @"Акции"},
+                  @{@"key": @"last", @"title": @"Бессрочные"}]
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:config options:0 error:nil];
+    [secondary updateConfigJSON:[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]];
+    [self.pager layoutSharedHeaders];
+    [secondary layoutIfNeeded];
+    XCTAssertEqual(CGRectGetWidth(sticky.frame), 320);
+    XCTAssertEqual(CGRectGetWidth(tab.frame), 320);
+  };
+  for (NSString *direction in @[@"ltr", @"rtl"]) {
+    BOOL ltr = [direction isEqualToString:@"ltr"];
+    [self.pager setValue:direction forKey:@"layoutDirection"];
+    [secondary setLeftToRight:ltr];
+    layout(nil, YES);
+    XCTAssertEqual(CGRectGetWidth(secondary.frame), 320);
+    UIView *columns = [secondary valueForKey:@"columnsView"];
+    UILabel *leading = [secondary valueForKey:@"leadingColumnLabel"];
+    UILabel *middle = [secondary valueForKey:@"middleColumnLabel"];
+    UILabel *trailing = [secondary valueForKey:@"trailingColumnLabel"];
+    XCTAssertEqual(CGRectGetWidth(leading.frame), 140);
+    XCTAssertEqual(CGRectGetWidth(middle.frame), 12);
+    XCTAssertEqual(CGRectGetWidth(trailing.frame), 120);
+    edit.frame = CGRectMake(ltr ? 256 : 0, 44, 64, 56);
+    layout(@64, YES);
+    XCTAssertEqual(CGRectGetWidth(columns.bounds), 256);
+    XCTAssertEqual(CGRectGetHeight(columns.bounds), 24);
+    for (UILabel *label in @[leading, middle, trailing]) {
+      XCTAssertGreaterThan(label.intrinsicContentSize.width, CGRectGetWidth(label.frame));
+      XCTAssertEqual(label.lineBreakMode, NSLineBreakByTruncatingTail);
+      XCTAssertEqual(CGRectGetHeight(label.frame), 24);
+    }
+    XCTAssertEqual(CGRectGetMinX(leading.frame), ltr ? 20 : 148);
+    XCTAssertEqual(CGRectGetWidth(leading.frame), 88);
+    XCTAssertEqual(CGRectGetMinX(middle.frame), ltr ? 108 : 148);
+    XCTAssertEqual(CGRectGetWidth(middle.frame), 0);
+    XCTAssertEqual(CGRectGetMinX(trailing.frame), ltr ? 116 : 20);
+    XCTAssertEqual(CGRectGetWidth(trailing.frame), 120);
+    XCTAssertEqual([sharedHost hitTest:CGPointMake(ltr ? 255 : 64, 88) withEvent:nil], columns);
+    XCTAssertEqual([sharedHost hitTest:CGPointMake(ltr ? 256 : 63, 88) withEvent:nil], edit);
+
+    edit.frame = CGRectMake(ltr ? 276 : 0, 44, 44, 56);
+    layout(@44, NO);
+    XCTAssertEqual(CGRectGetMinX(secondary.frame), ltr ? 0 : 44);
+    XCTAssertEqual(CGRectGetWidth(secondary.frame), 276);
+    UIScrollView *row = [secondary valueForKey:@"tabsScrollView"];
+    UIButton *last = [[secondary valueForKey:@"buttons"] lastObject];
+    XCTAssertTrue(last.accessibilityTraits & UIAccessibilityTraitSelected);
+    XCTAssertTrue(CGRectContainsRect(row.bounds, last.frame));
+    CGPoint itemPoint = [row convertPoint:last.center toView:sharedHost];
+    XCTAssertEqual([sharedHost hitTest:itemPoint withEvent:nil], last);
+    XCTAssertEqual([sharedHost hitTest:edit.center withEvent:nil], edit);
+  }
+
+  // Collapsing a smooth header can reparent both rows into the pinned host.
+  UIScrollView *owner = [[UIScrollView alloc] initWithFrame:self.pager.bounds];
+  [self.pager addSubview:owner];
+  [owner addSubview:sharedHost];
+  [self.pager setValue:owner forKey:@"sharedHeaderScrollView"];
+  [self.pager setValue:@YES forKey:@"topScrollEdgeEnabled"];
+  [self.pager layoutSharedHeaders];
+  UIView *pinned = [self.pager valueForKey:@"pinnedStickyHostView"];
+  XCTAssertEqual(secondary.superview, pinned);
+  XCTAssertEqual(CGRectGetMinX(secondary.frame), 44);
+  XCTAssertEqual(CGRectGetWidth(secondary.frame), 276);
+  XCTAssertEqual([pinned hitTest:edit.center withEvent:nil], edit);
+  [self.pager setValue:@NO forKey:@"topScrollEdgeEnabled"];
+  [self.pager layoutSharedHeaders];
+  XCTAssertEqual(secondary.superview, sharedHost);
+  XCTAssertEqual([sharedHost hitTest:edit.center withEvent:nil], edit);
+
+  layout(@500, YES);
+  XCTAssertEqual(CGRectGetWidth(secondary.frame), 0);
+  for (UIView *label in [[secondary valueForKey:@"columnsView"] subviews]) {
+    XCTAssertEqual(CGRectGetWidth(label.frame), 0);
+  }
+  layout(@-1, NO);
+  XCTAssertEqual(CGRectGetWidth(secondary.frame), 320);
+  layout(nil, NO);
+  XCTAssertEqual(CGRectGetMinX(secondary.frame), 0);
+}
+
+- (void)testSecondarySelectionCentersOnlyForPendingResizesAtRest
+{
+  UIView *secondary = [self.pager valueForKey:@"nativeSubHeaderView"];
+  UIScrollView *original = [secondary valueForKey:@"tabsScrollView"];
+  RNCPagerSecondaryTestScrollView *row = [RNCPagerSecondaryTestScrollView new];
+  row.delegate = original.delegate;
+  [original removeFromSuperview];
+  [secondary addSubview:row];
+  [secondary setValue:row forKey:@"tabsScrollView"];
+  [secondary updateConfigJSON:@"{\"items\":[{\"key\":\"a\",\"title\":\"First\"},"
+    "{\"key\":\"b\",\"title\":\"Second category\"},{\"key\":\"c\",\"title\":\"Third category\"},"
+    "{\"key\":\"d\",\"title\":\"Last category\"}],\"selectedKey\":\"a\"}"];
+  for (NSNumber *momentum in @[@NO, @YES]) {
+    secondary.frame = CGRectMake(0, 0, 320, 74);
+    [secondary layoutIfNeeded];
+    XCTAssertEqual(row.contentOffset.x, 0);
+    row.testDragging = YES;
+    [row.delegate scrollViewWillBeginDragging:row];
+    row.contentOffset = CGPointMake(100, 0);
+    if (momentum.boolValue) {
+      row.testDragging = NO;
+      row.testDecelerating = YES;
+      [row.delegate scrollViewDidEndDragging:row willDecelerate:YES];
+    }
+    secondary.frame = CGRectMake(0, 0, 256, 74);
+    [secondary layoutIfNeeded];
+    XCTAssertEqual(row.contentOffset.x, 100);
+    if (momentum.boolValue) {
+      row.testDecelerating = NO;
+      [row.delegate scrollViewDidEndDecelerating:row];
+    } else {
+      row.testDragging = NO;
+      [row.delegate scrollViewDidEndDragging:row willDecelerate:NO];
+    }
+    [secondary layoutIfNeeded];
+    XCTAssertEqual(row.contentOffset.x, 0);
+
+    [row.delegate scrollViewWillBeginDragging:row];
+    row.contentOffset = CGPointMake(80, 0);
+    [row.delegate scrollViewDidEndDragging:row willDecelerate:momentum.boolValue];
+    if (momentum.boolValue) [row.delegate scrollViewDidEndDecelerating:row];
+    [secondary setNeedsLayout];
+    [secondary layoutIfNeeded];
+    XCTAssertEqual(row.contentOffset.x, 80);
+  }
 }
 
 - (void)testNativeTabReservationPropsRestoreDefaultOnRemoval

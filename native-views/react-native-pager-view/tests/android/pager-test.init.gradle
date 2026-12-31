@@ -1,0 +1,14 @@
+// Opt in to the platform runner for the pager's real-view tests.
+gradle.beforeProject { project ->
+  if (project.path == ':onekeyfe_react-native-pager-view') {
+    project.plugins.withId('com.android.library') {
+      project.android {
+        useLibrary 'android.test.runner'
+        useLibrary 'android.test.base'
+        defaultConfig {
+          testInstrumentationRunner 'android.test.InstrumentationTestRunner'
+        }
+      }
+    }
+  }
+}

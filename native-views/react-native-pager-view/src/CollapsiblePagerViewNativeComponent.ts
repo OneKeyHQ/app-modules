@@ -32,6 +32,8 @@ export type OnCollapsibleStateChangedEventData = Readonly<{
   reason: string;
   pageKey: string;
   headerSettledAtTop: boolean;
+  /** Only present when the installed native view can reserve a secondary trailing slot. */
+  supportsNativeSubHeaderReservation?: boolean;
 }>;
 
 export type OnNativeTabPressEventData = Readonly<{
