@@ -233,14 +233,17 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
   private val hostIdentity = System.identityHashCode(this)
   private var headerView: View? = null
   private var stickyHeaderView: View? = null
-  private var headerTouchActive = false
   private var headerTouchRegion = "none"
   private var headerGestureOwner = HeaderGestureOwner.NONE
-  private var headerDownX = 0f
-  private var headerDownY = 0f
   private var headerDownEvent: MotionEvent? = null
   private var headerHasHorizontalChild = false
   private var forwardedScrollable: View? = null
+  private val forwardedTargetListener = object : OnAttachStateChangeListener {
+    override fun onViewAttachedToWindow(view: View) = Unit
+    override fun onViewDetachedFromWindow(view: View) {
+      if (view === forwardedScrollable) cancelForwardedTouch()
+    }
+  }
   private var pendingRefreshPull: WeakReference<SwipeRefreshLayout>? = null
   private var nativeGestureStarted = false
   private var pressCancelled = false
@@ -263,7 +266,10 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
   }
 
   var selectedPage = 0
-    private set
+    private set(value) {
+      if (value != field) cancelForwardedTouch()
+      field = value
+    }
   var pendingInitialPage = 0
   private var hasAppliedInitialPage = false
   var headerHeightPx = 0
@@ -542,6 +548,7 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
     val index = logicalChildren.indexOf(child)
     if (index < 0) return
     if (index >= PAGE_SLOT_OFFSET) {
+      if (forwardedScrollable?.let { isDescendant(it, child) } == true) cancelForwardedTouch()
       val observed = observedRecyclerView ?: observedOwnedScroller ?: observedNativeScroller
       val removingObservedPage = observed != null && isDescendant(observed, child)
       cancelPageTransitionForPageMutation()
@@ -574,6 +581,7 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
   }
 
   fun removeAllReactChildren() {
+    cancelForwardedTouch()
     cancelPageTransitionForPageMutation()
     cancelPagerTop()
     releaseRefreshForeground()
@@ -1483,7 +1491,9 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
       }
       offsetDiag("primary-replacement-cache-after", previous)
     }
-    when (val scrollable = primaryScrollableForPage(selectedPage)) {
+    val scrollable = primaryScrollableForPage(selectedPage)
+    if (forwardedScrollable != null && forwardedScrollable !== scrollable) cancelForwardedTouch()
+    when (scrollable) {
       is RecyclerView -> attachRecyclerObserver(scrollable)
       is ScrollView -> attachNativeScrollerObserver(scrollable)
       is NativeScrollerViewport -> attachOwnedScrollerObserver(scrollable)
@@ -2253,7 +2263,7 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
     )
   }
 
-  private fun dispatchToScrollable(scrollable: View, event: MotionEvent): Boolean {
+  private fun dispatchToScrollable(scrollable: View, event: MotionEvent) {
     val hostLocation = IntArray(2)
     val scrollableLocation = IntArray(2)
     getLocationOnScreen(hostLocation)
@@ -2263,73 +2273,108 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
       (hostLocation[0] - scrollableLocation[0]).toFloat(),
       (hostLocation[1] - scrollableLocation[1]).toFloat(),
     )
-    val handled = scrollable.dispatchTouchEvent(copy)
-    copy.recycle()
-    return handled
+    try { scrollable.dispatchTouchEvent(copy) } finally { copy.recycle() }
   }
 
   private fun beginForwardingToPrimaryScrollable(event: MotionEvent): Boolean {
+    val down = headerDownEvent ?: return false
     val scrollable = primaryScrollableForPage(selectedPage) ?: return false
+    if (!scrollable.isAttachedToWindow) return false
     forwardedScrollable = scrollable
-    headerDownEvent?.let { down -> dispatchToScrollable(scrollable, down) }
-    return dispatchToScrollable(scrollable, event)
+    scrollable.addOnAttachStateChangeListener(forwardedTargetListener)
+    dispatchToScrollable(scrollable, down)
+    if (forwardedScrollable === scrollable) dispatchToScrollable(scrollable, event)
+    return true
+  }
+
+  private fun cancelForwardedTouch() {
+    if (forwardedScrollable == null) return
+    val cancel = MotionEvent.obtain(headerDownEvent ?: return)
+    cancel.action = MotionEvent.ACTION_CANCEL
+    try { finishHeaderGesture(cancel) } finally { cancel.recycle() }
   }
 
   private fun finishHeaderGesture(event: MotionEvent) {
-    val owner = headerGestureOwner.name.lowercase()
-    if (nativeGestureStarted || nestedNativeGestureStarted) {
-      NativeGestureUtil.notifyNativeGestureEnded(this, event)
-      nativeGestureStarted = false
-      nestedNativeGestureStarted = false
+    // Dispatch may detach the target or synchronously request a nested fling.
+    // Remove the listener first and keep the gesture owner through release.
+    val target = forwardedScrollable
+    forwardedScrollable = null
+    target?.removeOnAttachStateChangeListener(forwardedTargetListener)
+    try {
+      if (target != null) dispatchToScrollable(target, event)
+      if (nativeGestureStarted || nestedNativeGestureStarted) {
+        NativeGestureUtil.notifyNativeGestureEnded(this, event)
+      }
+      log(
+        "gesture-end action=${event.actionMasked} owner=${headerGestureOwner.name.lowercase()} region=$headerTouchRegion " +
+          "inner=$selectedPage outer=${outerPagerIndex()} durationMs=" +
+          "${SystemClock.uptimeMillis() - event.downTime}",
+      )
+    } finally {
+      resetHeaderGesture()
     }
-    log(
-      "gesture-end action=${event.actionMasked} owner=$owner region=$headerTouchRegion " +
-        "inner=$selectedPage outer=${outerPagerIndex()} durationMs=" +
-        "${SystemClock.uptimeMillis() - event.downTime}",
-    )
+  }
+
+  private fun resetHeaderGesture() {
     headerDownEvent?.recycle()
     headerDownEvent = null
-    headerTouchActive = false
     headerTouchRegion = "none"
     headerGestureOwner = HeaderGestureOwner.NONE
     headerHasHorizontalChild = false
-    forwardedScrollable = null
     pressCancelled = false
+    nativeGestureStarted = false
+    nestedNativeGestureStarted = false
   }
 
   override fun dispatchTouchEvent(e: MotionEvent): Boolean {
     val event = e
-    if (!nativeSmoothHeaderScrollEnabled) return super.dispatchTouchEvent(event)
+    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+      if (forwardedScrollable != null) cancelForwardedTouch() else resetHeaderGesture()
+      if (!nativeSmoothHeaderScrollEnabled) return super.dispatchTouchEvent(event)
+      headerTouchRegion = headerRegionAt(event.x, event.y) ?: return super.dispatchTouchEvent(event)
+      headerDownEvent = MotionEvent.obtain(event)
+      headerHasHorizontalChild = hasHorizontalScrollOwner(event.x, event.y)
+      parent.requestDisallowInterceptTouchEvent(true)
+      log(
+        "gesture-begin region=$headerTouchRegion owner=pending " +
+          "horizontalChild=$headerHasHorizontalChild inner=$selectedPage " +
+          "outer=${outerPagerIndex()} headerOffset=$headerOffsetPx",
+      )
+      return super.dispatchTouchEvent(event)
+    }
+
+    val down = headerDownEvent ?: return super.dispatchTouchEvent(event)
+    if (event.downTime != down.downTime) {
+      // ViewGroup can synthesize a fresh CANCEL. A stale event cannot start
+      // forwarding or terminate a later press.
+      if (event.actionMasked != MotionEvent.ACTION_CANCEL || event.downTime < down.downTime) return true
+      if (forwardedScrollable != null) {
+        cancelForwardedTouch()
+        return true
+      }
+    }
+
+    // The header press was cancelled at handoff. Only this route can finish
+    // the scroller's stream, even if React changes the mode mid-drag.
+    forwardedScrollable?.let { target ->
+      when (event.actionMasked) {
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          if (target === primaryScrollableForPage(selectedPage)) finishHeaderGesture(event)
+          else cancelForwardedTouch()
+        }
+        else -> {
+          parent?.requestDisallowInterceptTouchEvent(true)
+          dispatchToScrollable(target, event)
+        }
+      }
+      return true
+    }
 
     when (event.actionMasked) {
-      MotionEvent.ACTION_DOWN -> {
-        headerDownEvent?.recycle()
-        headerDownEvent = null
-        headerGestureOwner = HeaderGestureOwner.NONE
-        forwardedScrollable = null
-        pressCancelled = false
-        nativeGestureStarted = false
-        nestedNativeGestureStarted = false
-        headerTouchRegion = headerRegionAt(event.x, event.y) ?: "none"
-        headerTouchActive = headerTouchRegion != "none"
-        if (!headerTouchActive) return super.dispatchTouchEvent(event)
-        headerDownX = event.x
-        headerDownY = event.y
-        headerDownEvent = MotionEvent.obtain(event)
-        headerHasHorizontalChild = hasHorizontalScrollOwner(event.x, event.y)
-        parent.requestDisallowInterceptTouchEvent(true)
-        log(
-          "gesture-begin region=$headerTouchRegion owner=pending " +
-            "horizontalChild=$headerHasHorizontalChild inner=$selectedPage " +
-            "outer=${outerPagerIndex()} headerOffset=$headerOffsetPx",
-        )
-        return super.dispatchTouchEvent(event)
-      }
-
       MotionEvent.ACTION_MOVE -> {
-        if (!headerTouchActive) return super.dispatchTouchEvent(event)
-        val dx = event.x - headerDownX
-        val dy = event.y - headerDownY
+        if (!nativeSmoothHeaderScrollEnabled) return super.dispatchTouchEvent(event)
+        val dx = event.x - down.x
+        val dy = event.y - down.y
         // A horizontal header guard must not consume a later vertical drag.
         if (headerGestureOwner != HeaderGestureOwner.LIST &&
           kotlin.math.abs(dy) > touchSlopPx && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
@@ -2355,16 +2400,11 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
         return when (headerGestureOwner) {
           HeaderGestureOwner.LIST -> {
             cancelHeaderPress(event, "list")
-            val scrollable = forwardedScrollable
-            if (scrollable != null) {
-              dispatchToScrollable(scrollable, event)
-            } else if (beginForwardingToPrimaryScrollable(event)) {
-              true
-            } else {
+            if (!beginForwardingToPrimaryScrollable(event)) {
               headerGestureOwner = HeaderGestureOwner.HEADER_GUARD
               log("gesture-list-unavailable region=$headerTouchRegion inner=$selectedPage")
-              true
             }
+            true
           }
           HeaderGestureOwner.HORIZONTAL_CHILD -> super.dispatchTouchEvent(event)
           HeaderGestureOwner.HEADER_GUARD -> {
@@ -2376,11 +2416,7 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
       }
 
       MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-        if (!headerTouchActive) return super.dispatchTouchEvent(event)
         val handled = when (headerGestureOwner) {
-          HeaderGestureOwner.LIST -> forwardedScrollable?.let { scrollable ->
-            dispatchToScrollable(scrollable, event)
-          } ?: true
           HeaderGestureOwner.HEADER_GUARD -> true
           else -> super.dispatchTouchEvent(event)
         }
@@ -2517,7 +2553,8 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
   override fun onNestedPreFling(target: View, velocityX: Float, velocityY: Float): Boolean {
     val refresh = pendingRefreshPull?.get()
     val scrollable = primaryScrollableForPage(selectedPage)
-    if (nativeSmoothHeaderScrollEnabled && refresh != null && refresh === target && isCurrentPageTarget(target) &&
+    val smoothGesture = nativeSmoothHeaderScrollEnabled || headerGestureOwner == HeaderGestureOwner.LIST
+    if (smoothGesture && refresh != null && refresh === target && isCurrentPageTarget(target) &&
       headerOffsetPx == 0 && scrollable != null && !scrollable.canScrollVertically(-1) &&
       refresh.isEnabled && !refresh.isRefreshing &&
       refreshIndicatorFor(refresh)?.visibility == View.VISIBLE) {
@@ -2553,6 +2590,7 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
   }
 
   override fun onDetachedFromWindow() {
+    cancelForwardedTouch()
     suspendNativeToolbar()
     cancelHeaderSettledCheck()
     headerCommandOwner = null
@@ -2560,13 +2598,7 @@ class CollapsiblePagerHost(context: Context) : NestedScrollableHost(context), Ne
     pendingRefreshPull = null
     releaseRefreshForeground()
     attachmentGeneration += 1
-    headerDownEvent?.recycle()
-    headerDownEvent = null
-    headerTouchActive = false
-    forwardedScrollable = null
-    pressCancelled = false
-    nativeGestureStarted = false
-    nestedNativeGestureStarted = false
+    resetHeaderGesture()
     viewTreeObserver.removeOnPreDrawListener(pageContentLayoutListener)
     detachPrimaryScrollObserver()
     pageRestoreRequests.clear()

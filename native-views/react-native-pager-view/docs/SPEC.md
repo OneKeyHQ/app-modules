@@ -606,6 +606,24 @@ On Android, smooth-touch coordination and nested interception share the same
 native-gesture state. Once either path starts the gesture, later MOVE events
 MUST NOT start it again before its end or cancellation clears that state.
 
+A header MOVE can start Android forwarding only for the same DOWN received
+with smooth scrolling enabled. A disabled press cannot inherit a previous
+press when the setting changes. A terminal event also clears a pending press
+when forwarding has not started.
+
+After the Android header forwards DOWN to the selected page's scroller,
+that scroller owns the stream through a single UP or CANCEL. Changing
+`nativeSmoothHeaderScrollEnabled` applies to the next gesture. It cannot
+strand the current scroller or redirect the remaining events to another
+page. Removing or replacing that scroller, detaching the host or receiving
+a new DOWN interrupts forwarding with CANCEL. A normal UP still permits
+the scroller to fling. There is no idle or elapsed-time inference.
+
+The Android `RNCCollapsiblePagerView` manager exports
+`Constants.supportsForwardedHeaderTouchCompletion` for callers that depend
+on this guarantee across JS updates. A missing constant is unsupported.
+There is no new caller setting or per-frame JS event.
+
 The current native implementation confirms horizontal intent after at least
 32 points on iOS or 32 dp on Android, with horizontal displacement exceeding
 vertical displacement. Vertical intent uses the native vertical scroll threshold
@@ -886,6 +904,9 @@ at the top, the coordinator MUST consume nested pre-fling on release. A small
 upward reversal before lifting must settle the pull instead of starting a
 content fling and abruptly collapsing the header. SwipeRefreshLayout still owns
 whether the release triggers or cancels refresh.
+
+The same settlement rule applies while delivering a forwarded UP, even
+when smooth mode has since been disabled for new gestures.
 
 The pending target is weak, scoped to the current touch nested-scroll gesture,
 and cleared at its stop or replacement. An old indicator's exit animation alone
